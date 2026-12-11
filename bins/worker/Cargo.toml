@@ -9,6 +9,14 @@ license.workspace = true
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+futures-util = "0.3"
+sqlx = { workspace = true }
+rakazo-contracts = { path = "../../crates/contracts" }
 rakazo-core = { path = "../../crates/core" }
 rakazo-db = { path = "../../crates/db" }
+rakazo-adapters = { path = "../../crates/adapters" }
 rakazo-logging = { path = "../../crates/logging" }

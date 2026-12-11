@@ -1,8 +1,11 @@
 //! TS source: ~/projects/rakazo/infra/sandboxes/supervisor/src/index.ts
-//! Wave 1 skeleton — supervisor port pending (docs/04 Wave 5, :7091).
-use tracing::info;
+//! Wave 5: Axum supervisor on SUPERVISOR_PORT (default 7091), bearer-token
+//! auth, Docker or fake computer backend (see lib.rs).
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
-    info!(ts_source = "infra/sandboxes/supervisor/src", "rakazo-supervisor skeleton");
+    rakazo_logging::init_redaction();
+    if let Err(error) = rakazo_supervisor::run().await {
+        eprintln!("rakazo-supervisor: {error}");
+        std::process::exit(1);
+    }
 }

@@ -12,6 +12,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+futures-util = "0.3"
+thiserror = { workspace = true }
+chrono = { workspace = true }
+sqlx = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 rakazo-contracts = { path = "../../crates/contracts" }
 rakazo-core = { path = "../../crates/core" }
 rakazo-db = { path = "../../crates/db" }

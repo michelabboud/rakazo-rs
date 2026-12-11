@@ -1,0 +1,147 @@
+//! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/wakeup.ts (`GraphileJobPublisher`, `InMemoryJobQueue`)
+//! TS source: ~/projects/rakazo/apps/worker/src/index.ts (`WAKEUP_DRIVER` selection)
+//!
+//! Worker-facing queue over the Wave-3 twins: [`MemoryJobQueue`] for
+//! `WAKEUP_DRIVER=memory` and [`PgJobQueue`] for graphile/default with a
+//! database URL. Both share one claim/ack/nack surface with the same
+//! 5-minute lease and owner fencing; the only difference is where the
+//! rows live. The TS Graphile host (concurrency 4, reserved lanes) is
+//! replaced by the Postgres lease queue landed in Wave 3 — job names
+//! (`run.continue`) and payloads (`{"runId": ...}`, ids only) are
+//! unchanged, so jobs written by either side dispatch identically.
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use chrono::Utc;
+use rakazo_db::{ClaimedJob, DbError, Job, MemoryJobQueue, PgJobQueue};
+
+#[derive(Debug, thiserror::Error)]
+pub enum QueueError {
+    #[error("database queue error: {0}")]
+    Db(#[from] DbError),
+    #[error("invalid DATABASE_URL: {0}")]
+    InvalidUrl(String),
+}
+
+pub type QueueResult<T> = Result<T, QueueError>;
+
+/// Connect the Postgres lease queue (`application_name: rakazo-worker`,
+/// pool from `DB_POOL_MAX` with the TS worker default of 8). Installs no
+/// schema: `rakazo_jobs` arrives via migration, as Graphile tables did.
+pub async fn connect_pg(url: &str, pool_max: u32) -> QueueResult<PgJobQueue> {
+    let opts = sqlx::postgres::PgConnectOptions::from_str(url)
+        .map_err(|e| QueueError::InvalidUrl(e.to_string()))?
+        .application_name("rakazo-worker");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(pool_max)
+        .min_connections(0)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .idle_timeout(None)
+        .connect_with(opts)
+        .await
+        .map_err(DbError::Sqlx)?;
+    Ok(PgJobQueue::new(pool))
+}
+
+pub enum WorkerQueue {
+    Memory(Arc<MemoryJobQueue>),
+    Pg(Arc<PgJobQueue>),
+}
+
+impl WorkerQueue {
+    pub fn memory() -> Self {
+        Self::Memory(Arc::new(MemoryJobQueue::new()))
+    }
+
+    pub fn pg(queue: PgJobQueue) -> Self {
+        Self::Pg(Arc::new(queue))
+    }
+
+    pub fn is_memory(&self) -> bool {
+        matches!(self, Self::Memory(_))
+    }
+
+    /// Rows held, for the memory backend (tests/diagnostics).
+    pub fn memory_len(&self) -> Option<usize> {
+        match self {
+            Self::Memory(q) => Some(q.len()),
+            Self::Pg(_) => None,
+        }
+    }
+
+    pub async fn enqueue(&self, job: &Job) -> QueueResult<()> {
+        match self {
+            Self::Memory(q) => {
+                q.enqueue(job.clone());
+                Ok(())
+            }
+            Self::Pg(q) => Ok(q.enqueue(job).await?),
+        }
+    }
+
+    /// Claim the next due job under the 5-minute lease. The memory twin
+    /// takes the caller's clock; the Postgres twin reads `now()` in SQL.
+    pub async fn claim(&self, worker: &str) -> QueueResult<Option<ClaimedJob>> {
+        match self {
+            Self::Memory(q) => Ok(q.claim(worker, None, Utc::now())),
+            Self::Pg(q) => Ok(q.claim(worker, None).await?),
+        }
+    }
+
+    pub async fn ack(&self, claimed: &ClaimedJob) -> QueueResult<bool> {
+        match self {
+            Self::Memory(q) => Ok(q.ack(claimed)),
+            Self::Pg(q) => Ok(q.ack(claimed).await?),
+        }
+    }
+
+    pub async fn nack(&self, claimed: &ClaimedJob, delay_secs: i64) -> QueueResult<bool> {
+        match self {
+            Self::Memory(q) => Ok(q.nack(claimed, delay_secs, Utc::now())),
+            Self::Pg(q) => Ok(q.nack(claimed, delay_secs).await?),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(name: &str) -> Job {
+        Job {
+            name: name.into(),
+            payload: serde_json::json!({"runId": "run-1"}),
+            queue_name: None,
+            available_at: None,
+            max_attempts: None,
+            replace_key: Some("run:run-1".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_backend_roundtrips_enqueue_claim_ack() {
+        let queue = WorkerQueue::memory();
+        assert!(queue.is_memory());
+        queue.enqueue(&job("run.continue")).await.unwrap();
+        assert_eq!(queue.memory_len(), Some(1));
+        let claimed = queue.claim("w1").await.unwrap().expect("due job");
+        assert_eq!(claimed.name, "run.continue");
+        assert_eq!(claimed.attempts, 1);
+        assert!(queue.ack(&claimed).await.unwrap());
+        assert_eq!(queue.memory_len(), Some(0));
+        assert!(queue.claim("w1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_backend_nack_reschedules() {
+        let queue = WorkerQueue::memory();
+        queue.enqueue(&job("run.continue")).await.unwrap();
+        let claimed = queue.claim("w1").await.unwrap().unwrap();
+        assert!(queue.nack(&claimed, 3_600).await.unwrap());
+        assert!(
+            queue.claim("w1").await.unwrap().is_none(),
+            "nacked job is delayed an hour, not immediately claimable"
+        );
+    }
+}

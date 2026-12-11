@@ -1,0 +1,612 @@
+//! TS source: ~/projects/rakazo/apps/worker/src/index.ts (`jobHost.start(jobHandlers)`, `withRunWorker`)
+//! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/background-job-handlers.ts (`run.continue` handler)
+//! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/run-wakeup.ts (`RunJobPublisher`, `drainRuns`)
+//!
+//! Job dispatch loop and handler registry. The loop claims due jobs under
+//! the queue lease, routes each to its registered handler, and acks on
+//! success or nacks with a retry delay on failure — the lease (5 min)
+//! reclaims anything a dead worker was running, as Graphile did.
+//!
+//! `run.continue` is the one handler this wave ports: it leases the run
+//! (`queued -> leased -> running`, exact core table), feeds the turn to
+//! the scripted agent runtime (`AGENT_RUNTIME=scripted`), records every
+//! runtime event into the run store, and settles the run terminally
+//! (`completed` / `failed`) or paused (`waiting_input` on ask,
+//! `waiting_takeover` on takeover). Past the drain deadline the runtime
+//! ends its turn as `stopped`; the handler then hands the run back
+//! (`running -> queued`, job nacked for redelivery) instead of cutting
+//! it mid-turn, mirroring the TS executor's yield.
+//!
+//! Deferred, named at their TS sources: the Pi runtime (Wave 6) behind
+//! `AGENT_RUNTIME`, the reconciler/leadership loop, realtime handoff
+//! (`runs:ready`), and every non-run background handler (email, routines
+//! wakeups, cleanup jobs) — unregistered jobs are acked with a warning
+//! rather than retried forever, so a mixed-version queue drains cleanly.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use rakazo_adapters::{
+    AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent, ScriptedAgentRuntime,
+};
+use rakazo_contracts::ids::RunStatus;
+use rakazo_db::{ClaimedJob, Job};
+
+use crate::health::{HealthStatus, now_ms};
+use crate::queue::{QueueError, WorkerQueue};
+use crate::run_store::{RunRecord, RunStore};
+
+/// Graphile task identifier for run turns (unchanged wire name).
+pub const RUN_CONTINUE_TASK: &str = "run.continue";
+
+/// What a handler decided for its claimed job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerOutcome {
+    /// Job finished (or was deliberately dropped): ack it.
+    Ack,
+    /// Hand the job back for redelivery after a delay: nack it.
+    Retry { delay_secs: i64 },
+}
+
+pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<HandlerOutcome, String>> + Send>>;
+
+/// A registered job handler (TS `BackgroundJobHandlers` entry).
+pub type JobHandler = Arc<dyn Fn(JobContext, ClaimedJob) -> HandlerFuture + Send + Sync>;
+
+/// Per-job handler context: worker identity plus the shutdown/drain
+/// signals (TS `stoppingSignal` / `shutdownSignal` in index.ts).
+#[derive(Clone)]
+pub struct JobContext {
+    pub worker_id: String,
+    pub stopping: AbortSignal,
+    pub drain: AbortSignal,
+}
+
+#[derive(Default)]
+pub struct HandlerRegistry {
+    handlers: HashMap<String, JobHandler>,
+}
+
+impl HandlerRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, name: impl Into<String>, handler: JobHandler) {
+        self.handlers.insert(name.into(), handler);
+    }
+
+    pub fn get(&self, name: &str) -> Option<JobHandler> {
+        self.handlers.get(name).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.handlers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.handlers.is_empty()
+    }
+}
+
+/// Registry with the handlers this wave ports: just `run.continue`.
+pub fn default_registry(store: Arc<RunStore>, runtime: ScriptedAgentRuntime) -> HandlerRegistry {
+    let mut registry = HandlerRegistry::new();
+    registry.register(RUN_CONTINUE_TASK, run_continue_handler(store, runtime));
+    registry
+}
+
+pub fn run_continue_handler(store: Arc<RunStore>, runtime: ScriptedAgentRuntime) -> JobHandler {
+    Arc::new(move |ctx: JobContext, job: ClaimedJob| {
+        let store = Arc::clone(&store);
+        let runtime = runtime.clone();
+        Box::pin(async move { handle_run_continue(&store, &runtime, &ctx, &job).await })
+    })
+}
+
+/// Seed a run and enqueue its `run.continue` job (ids-only payload, as
+/// `wrapJobPayload` stores it). The replace key `run:<id>` matches the TS
+/// `RunJobPublisher` cancel convention, so a re-wake replaces in place.
+pub async fn enqueue_run(
+    queue: &WorkerQueue,
+    store: &RunStore,
+    record: RunRecord,
+) -> Result<(), QueueError> {
+    let run_id = record.run_id.clone();
+    store.create(record);
+    queue
+        .enqueue(&Job {
+            name: RUN_CONTINUE_TASK.to_string(),
+            payload: serde_json::json!({"runId": run_id}),
+            queue_name: None,
+            available_at: None,
+            max_attempts: None,
+            replace_key: Some(format!("run:{run_id}")),
+        })
+        .await
+}
+
+fn err_string(message: impl std::fmt::Display) -> String {
+    message.to_string()
+}
+
+/// The `run.continue` handler: lease, run one scripted turn recording
+/// events, settle or pause the run. See the module docs for the drain
+/// hand-back. Unknown runs are acked (dropped with a warning): the TS
+/// executor loads the durable run row and a missing row cannot be fixed
+/// by retrying, and the Postgres run store that replaces the in-memory
+/// one keeps that rule.
+async fn handle_run_continue(
+    store: &RunStore,
+    runtime: &ScriptedAgentRuntime,
+    ctx: &JobContext,
+    job: &ClaimedJob,
+) -> Result<HandlerOutcome, String> {
+    let run_id = job
+        .payload
+        .get("runId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if run_id.is_empty() {
+        tracing::warn!(task = %job.name, "run.continue job without runId; dropping");
+        return Ok(HandlerOutcome::Ack);
+    }
+    let Some(record) = store.get(&run_id) else {
+        tracing::warn!(%run_id, "run.continue for unknown run; dropping job");
+        return Ok(HandlerOutcome::Ack);
+    };
+
+    // Claim the run: queued -> leased -> running (exact core table). A
+    // reclaimed lease may find the run already leased or running; a
+    // paused/terminal run has nothing to do for this delivery.
+    match store.status(&run_id) {
+        Some(RunStatus::Queued) => {
+            store
+                .transition(&run_id, RunStatus::Leased)
+                .map_err(err_string)?;
+            store
+                .transition(&run_id, RunStatus::Running)
+                .map_err(err_string)?;
+        }
+        Some(RunStatus::Leased) => {
+            store
+                .transition(&run_id, RunStatus::Running)
+                .map_err(err_string)?;
+        }
+        Some(RunStatus::Running) => {}
+        Some(other) => {
+            tracing::debug!(%run_id, status = ?other, "run.continue for non-working run; no-op");
+            return Ok(HandlerOutcome::Ack);
+        }
+        None => return Ok(HandlerOutcome::Ack),
+    }
+
+    let request = AgentRunRequest {
+        run_id: run_id.clone(),
+        bot_id: record.bot_id.clone(),
+        thread_id: record.thread_id.clone(),
+        prompt: record.prompt.clone(),
+        script: record.script.clone(),
+        ..Default::default()
+    };
+    // The drain signal is the runtime's yield signal: past the drain
+    // deadline the turn ends at its next step boundary as `stopped`.
+    let mut stream = runtime.run(request, Some(ctx.drain.clone().into()));
+    let mut outcome = HandlerOutcome::Ack;
+
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => {
+                store.record_event(&run_id, &event).map_err(err_string)?;
+                match &event {
+                    AgentRuntimeEvent::Ask { .. } => {
+                        store
+                            .transition(&run_id, RunStatus::WaitingInput)
+                            .map_err(err_string)?;
+                        break;
+                    }
+                    AgentRuntimeEvent::Takeover { .. } => {
+                        store
+                            .transition(&run_id, RunStatus::WaitingTakeover)
+                            .map_err(err_string)?;
+                        break;
+                    }
+                    AgentRuntimeEvent::Done { text } => {
+                        if ctx.drain.is_aborted() && text.as_deref() == Some("stopped") {
+                            // Shutdown hand-back: the turn ended cleanly at
+                            // a step boundary; requeue for another worker.
+                            store
+                                .transition(&run_id, RunStatus::Queued)
+                                .map_err(err_string)?;
+                            outcome = HandlerOutcome::Retry { delay_secs: 0 };
+                        } else {
+                            store
+                                .transition(&run_id, RunStatus::Completed)
+                                .map_err(err_string)?;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let _ = store.record_error(&run_id, &message);
+                if let Err(e) = store.transition(&run_id, RunStatus::Failed) {
+                    tracing::warn!(%run_id, error = %e, "could not mark run failed");
+                }
+                break;
+            }
+        }
+    }
+
+    // The scripted runtime always ends with done/ask/takeover; anything
+    // still running here had its stream cut, so settle it completed
+    // rather than stranding it in `running` until lease expiry.
+    if store.status(&run_id) == Some(RunStatus::Running) {
+        tracing::warn!(%run_id, "runtime stream ended without a terminal event; completing run");
+        let _ = store.transition(&run_id, RunStatus::Completed);
+    }
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone)]
+pub struct DispatchConfig {
+    /// Idle claim poll cadence (the TS hosts wake on notifications; this
+    /// loop polls, which is sufficient for both backends here).
+    pub poll_interval: Duration,
+    pub retry_delay_secs: i64,
+    pub worker_id: String,
+}
+
+impl Default for DispatchConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(250),
+            retry_delay_secs: 5,
+            worker_id: format!("rakazo-worker-{}", std::process::id()),
+        }
+    }
+}
+
+async fn sleep_or_aborted(duration: Duration, signal: &AbortSignal) {
+    let deadline = tokio::time::Instant::now() + duration;
+    while !signal.is_aborted() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Claim-and-dispatch loop until `stopping` aborts. Claims no new job
+/// once stopping fires; a job in flight runs to its handler outcome
+/// (the drain signal bounds it, see [`crate::drain`]). Claim failures
+/// mark the runner down for the heartbeat and retry after one poll,
+/// matching the TS worker's stay-up-during-an-outage posture.
+pub async fn run_dispatch_loop(
+    queue: Arc<WorkerQueue>,
+    registry: HandlerRegistry,
+    stopping: AbortSignal,
+    drain_signal: AbortSignal,
+    health: HealthStatus,
+    config: DispatchConfig,
+) {
+    loop {
+        if stopping.is_aborted() {
+            tracing::info!("worker dispatch loop stopping; claiming no new jobs");
+            break;
+        }
+        health.set_reconciled(now_ms());
+        let claimed = match queue.claim(&config.worker_id).await {
+            Ok(claimed) => {
+                health.mark_jobs_up();
+                claimed
+            }
+            Err(error) => {
+                health.mark_jobs_down();
+                tracing::warn!(%error, "job claim failed; retrying after poll interval");
+                sleep_or_aborted(config.poll_interval, &stopping).await;
+                continue;
+            }
+        };
+        let Some(job) = claimed else {
+            sleep_or_aborted(config.poll_interval, &stopping).await;
+            continue;
+        };
+
+        let Some(handler) = registry.get(&job.name) else {
+            tracing::warn!(task = %job.name, job_id = job.id, "no handler registered; dropping job");
+            if let Err(error) = queue.ack(&job).await {
+                tracing::warn!(%error, "ack of dropped job failed");
+            }
+            continue;
+        };
+
+        let ctx = JobContext {
+            worker_id: config.worker_id.clone(),
+            stopping: stopping.clone(),
+            drain: drain_signal.clone(),
+        };
+        match handler(ctx, job.clone()).await {
+            Ok(HandlerOutcome::Ack) => {
+                if let Err(error) = queue.ack(&job).await {
+                    tracing::warn!(%error, job_id = job.id, "job ack failed; lease expiry will reclaim");
+                }
+            }
+            Ok(HandlerOutcome::Retry { delay_secs }) => {
+                if let Err(error) = queue.nack(&job, delay_secs).await {
+                    tracing::warn!(%error, job_id = job.id, "job nack failed");
+                }
+            }
+            Err(message) => {
+                tracing::warn!(%message, task = %job.name, job_id = job.id, "job handler failed; nacking for retry");
+                if let Err(error) = queue.nack(&job, config.retry_delay_secs).await {
+                    tracing::warn!(%error, job_id = job.id, "job nack after handler failure failed");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rakazo_adapters::{ScriptedAsk, ScriptedTurn};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fast_config() -> DispatchConfig {
+        DispatchConfig {
+            poll_interval: Duration::from_millis(10),
+            retry_delay_secs: 1,
+            worker_id: "test-worker".to_string(),
+        }
+    }
+
+    /// Run the dispatch loop until `done` holds (or the deadline), then
+    /// stop it and return the run's status history.
+    async fn drive_until(
+        queue: Arc<WorkerQueue>,
+        registry: HandlerRegistry,
+        store: Arc<RunStore>,
+        run_id: &str,
+        done: impl Fn(&RunStore) -> bool,
+    ) -> Vec<RunStatus> {
+        let stopping = AbortSignal::new();
+        let stopper = stopping.clone();
+        let health = HealthStatus::new(now_ms());
+        let handle = tokio::spawn(async move {
+            run_dispatch_loop(
+                queue,
+                registry,
+                stopper,
+                AbortSignal::new(),
+                health,
+                fast_config(),
+            )
+            .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done(&store) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let reached = done(&store);
+        stopping.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(reached, "condition reached before deadline");
+        store.status_history(run_id).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn memory_queue_run_lifecycle_end_to_end() {
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let runtime = ScriptedAgentRuntime::new();
+        let registry = default_registry(Arc::clone(&store), runtime.clone());
+
+        let record = RunRecord::new("run-1", "bot-1", "thread-1", "say hello").with_script(vec![
+            ScriptedTurn {
+                assistant: Some("hello back".to_string()),
+                complete: true,
+                ..Default::default()
+            },
+        ]);
+        enqueue_run(&queue, &store, record).await.unwrap();
+
+        let history = drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-1",
+            |s| s.status("run-1") == Some(RunStatus::Completed),
+        )
+        .await;
+
+        assert_eq!(
+            history,
+            vec![
+                RunStatus::Queued,
+                RunStatus::Leased,
+                RunStatus::Running,
+                RunStatus::Completed
+            ]
+        );
+        let events = store.events("run-1").unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["progress", "text", "usage", "done"],
+            "{events:?}"
+        );
+        assert_eq!(events[1].payload["text"], "hello back");
+        assert_eq!(queue.memory_len(), Some(0), "job acked after completion");
+        assert_eq!(runtime.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn scripted_failure_marks_run_failed_and_acks() {
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let registry = default_registry(Arc::clone(&store), ScriptedAgentRuntime::new());
+
+        // The scripted runtime fails any prompt containing "fail this run".
+        enqueue_run(
+            &queue,
+            &store,
+            RunRecord::new("run-2", "bot-1", "thread-1", "please fail this run"),
+        )
+        .await
+        .unwrap();
+
+        let history = drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-2",
+            |s| s.status("run-2") == Some(RunStatus::Failed),
+        )
+        .await;
+
+        assert_eq!(
+            history,
+            vec![
+                RunStatus::Queued,
+                RunStatus::Leased,
+                RunStatus::Running,
+                RunStatus::Failed
+            ]
+        );
+        let events = store.events("run-2").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "error");
+        assert_eq!(
+            queue.memory_len(),
+            Some(0),
+            "failed run job acked, not retried forever"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_pauses_run_waiting_input() {
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let registry = default_registry(Arc::clone(&store), ScriptedAgentRuntime::new());
+
+        let record = RunRecord::new("run-3", "bot-1", "thread-1", "ask me").with_script(vec![
+            ScriptedTurn {
+                assistant: Some("which one?".to_string()),
+                ask: Some(ScriptedAsk {
+                    text: "pick one".to_string(),
+                    detail: None,
+                    actions: None,
+                }),
+                ..Default::default()
+            },
+        ]);
+        enqueue_run(&queue, &store, record).await.unwrap();
+
+        let history = drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-3",
+            |s| s.status("run-3") == Some(RunStatus::WaitingInput),
+        )
+        .await;
+
+        assert_eq!(
+            history,
+            vec![
+                RunStatus::Queued,
+                RunStatus::Leased,
+                RunStatus::Running,
+                RunStatus::WaitingInput
+            ]
+        );
+        let events = store.events("run-3").unwrap();
+        assert_eq!(events.last().unwrap().kind, "ask");
+        assert_eq!(queue.memory_len(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn unknown_run_and_unknown_job_are_dropped() {
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let registry = default_registry(Arc::clone(&store), ScriptedAgentRuntime::new());
+
+        queue
+            .enqueue(&Job {
+                name: RUN_CONTINUE_TASK.to_string(),
+                payload: serde_json::json!({"runId": "gone"}),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: None,
+            })
+            .await
+            .unwrap();
+        queue
+            .enqueue(&Job {
+                name: "bogus.task".to_string(),
+                payload: serde_json::json!({}),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: None,
+            })
+            .await
+            .unwrap();
+
+        let _ = drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "gone",
+            |_| queue.memory_len() == Some(0),
+        )
+        .await;
+        assert!(store.is_empty(), "no phantom runs created for dropped jobs");
+    }
+
+    #[tokio::test]
+    async fn registry_routes_custom_handler() {
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let mut registry = HandlerRegistry::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        registry.register(
+            "test.echo",
+            Arc::new(move |_ctx: JobContext, _job: ClaimedJob| {
+                let counter = Arc::clone(&counter);
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(HandlerOutcome::Ack)
+                })
+            }),
+        );
+        queue
+            .enqueue(&Job {
+                name: "test.echo".to_string(),
+                payload: serde_json::json!({"runId": "run-x"}),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: None,
+            })
+            .await
+            .unwrap();
+
+        let _ = drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-x",
+            |_| calls.load(Ordering::SeqCst) == 1 && queue.memory_len() == Some(0),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}

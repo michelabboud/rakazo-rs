@@ -10,4 +10,9 @@ clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 rakazo-contracts = { path = "../../crates/contracts" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,12 +1,37 @@
-//! TS source: ~/projects/rakazo/apps/api/src/app.ts
-//! Wave 1 skeleton — Axum server port pending (docs/04 Wave 5).
-use axum::{routing::get, Router};
-use tracing::info;
+//! TS sources: ~/projects/rakazo/apps/api/src/index.ts (boot + listen) and
+//! app.ts (`createApp`). Binds `API_HOST`/`API_PORT` (default 127.0.0.1:3100,
+//! env.ts) and serves the Axum app from `app.rs`.
+//! TODO(wave-5+): TS's connection tracking, run drain and dual ingress
+//! listener; graceful shutdown here is plain Axum drain on SIGINT/SIGTERM.
+
+use rakazo_api::{app, env::AppEnv};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
-    info!(ts_source = "apps/api/src/app.ts", "rakazo-api skeleton");
-    let app = Router::new().route("/health", get(|| async { "ok" }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    axum::serve(listener, app).await.expect("serve");
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let env = AppEnv::from_process();
+    let addr = env.socket_addr();
+    let state = app::AppState::new(env.database_url.clone());
+    let application = app::router(state);
+
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!(%addr, error = %err, "api bind failed");
+            std::process::exit(1);
+        }
+    };
+    info!(%addr, "rakazo-api listening");
+    let server = axum::serve(listener, application).with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        warn!("shutdown signal received");
+    });
+    if let Err(err) = server.await {
+        tracing::error!(error = %err, "api server error");
+        std::process::exit(1);
+    }
 }
