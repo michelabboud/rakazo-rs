@@ -17,6 +17,7 @@ bollard = "0.22"
 sha2 = "0.10"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
 rakazo-logging = { path = "../../crates/logging" }
 
 [dev-dependencies]

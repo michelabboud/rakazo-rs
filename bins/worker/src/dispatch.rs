@@ -17,11 +17,16 @@
 //! (`running -> queued`, job nacked for redelivery) instead of cutting
 //! it mid-turn, mirroring the TS executor's yield.
 //!
-//! Deferred, named at their TS sources: the Pi runtime (Wave 6) behind
-//! `AGENT_RUNTIME`, the reconciler/leadership loop, realtime handoff
-//! (`runs:ready`), and every non-run background handler (email, routines
-//! wakeups, cleanup jobs) — unregistered jobs are acked with a warning
-//! rather than retried forever, so a mixed-version queue drains cleanly.
+//! The runtime is selected at boot (`crate::runtime`): scripted for
+//! `AGENT_RUNTIME=scripted`, Pi for the TS default when a model key
+//! resolves, scripted-with-warning otherwise. Background handlers
+//! (`routine.wakeup`, `secret.cleanup`, `approval.expire`, `jobs.prune`)
+//! register via [`register_background_handlers`] over in-memory stores
+//! (see `crate::routines` / `crate::cleanup`). Still deferred: the
+//! reconciler/leadership loop, realtime handoff (`runs:ready`), and the
+//! remaining non-run handlers (email, messaging, computers, ...) —
+//! unregistered jobs are acked with a warning rather than retried
+//! forever, so a mixed-version queue drains cleanly.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -30,15 +35,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use rakazo_adapters::{
-    AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent, ScriptedAgentRuntime,
-};
+use rakazo_adapters::{AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent};
 use rakazo_contracts::ids::RunStatus;
 use rakazo_db::{ClaimedJob, Job};
 
+use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use crate::health::{HealthStatus, now_ms};
 use crate::queue::{QueueError, WorkerQueue};
+use crate::routines::RoutineStore;
 use crate::run_store::{RunRecord, RunStore};
+use crate::runtime::WorkerRuntime;
 
 /// Graphile task identifier for run turns (unchanged wire name).
 pub const RUN_CONTINUE_TASK: &str = "run.continue";
@@ -93,14 +99,45 @@ impl HandlerRegistry {
     }
 }
 
-/// Registry with the handlers this wave ports: just `run.continue`.
-pub fn default_registry(store: Arc<RunStore>, runtime: ScriptedAgentRuntime) -> HandlerRegistry {
+/// Registry with the core handler: `run.continue` over the selected runtime.
+pub fn default_registry(store: Arc<RunStore>, runtime: WorkerRuntime) -> HandlerRegistry {
     let mut registry = HandlerRegistry::new();
     registry.register(RUN_CONTINUE_TASK, run_continue_handler(store, runtime));
     registry
 }
 
-pub fn run_continue_handler(store: Arc<RunStore>, runtime: ScriptedAgentRuntime) -> JobHandler {
+/// Register the non-run background handlers (`routine.wakeup`,
+/// `secret.cleanup`, `approval.expire`, `jobs.prune`) over the given
+/// in-memory stores. The wakeup/approval handlers enqueue follow-up
+/// jobs, so they hold the queue directly, as TS handlers hold `jobs`.
+pub fn register_background_handlers(
+    registry: &mut HandlerRegistry,
+    queue: Arc<WorkerQueue>,
+    runs: Arc<RunStore>,
+    routines: Arc<RoutineStore>,
+    secrets: Arc<SecretStore>,
+    approvals: Arc<ApprovalStore>,
+    dead_jobs: Arc<DeadJobStore>,
+) {
+    registry.register(
+        crate::routines::ROUTINE_WAKEUP_TASK,
+        crate::routines::routine_wakeup_handler(Arc::clone(&queue), Arc::clone(&runs), routines),
+    );
+    registry.register(
+        crate::cleanup::SECRET_CLEANUP_TASK,
+        crate::cleanup::secret_cleanup_handler(secrets),
+    );
+    registry.register(
+        crate::cleanup::APPROVAL_EXPIRE_TASK,
+        crate::cleanup::approval_expire_handler(approvals, runs, queue),
+    );
+    registry.register(
+        crate::cleanup::JOBS_PRUNE_TASK,
+        crate::cleanup::jobs_prune_handler(dead_jobs),
+    );
+}
+
+pub fn run_continue_handler(store: Arc<RunStore>, runtime: WorkerRuntime) -> JobHandler {
     Arc::new(move |ctx: JobContext, job: ClaimedJob| {
         let store = Arc::clone(&store);
         let runtime = runtime.clone();
@@ -130,7 +167,7 @@ pub async fn enqueue_run(
         .await
 }
 
-fn err_string(message: impl std::fmt::Display) -> String {
+pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
     message.to_string()
 }
 
@@ -142,7 +179,7 @@ fn err_string(message: impl std::fmt::Display) -> String {
 /// one keeps that rule.
 async fn handle_run_continue(
     store: &RunStore,
-    runtime: &ScriptedAgentRuntime,
+    runtime: &WorkerRuntime,
     ctx: &JobContext,
     job: &ClaimedJob,
 ) -> Result<HandlerOutcome, String> {
@@ -186,7 +223,7 @@ async fn handle_run_continue(
         None => return Ok(HandlerOutcome::Ack),
     }
 
-    let request = AgentRunRequest {
+    let mut request = AgentRunRequest {
         run_id: run_id.clone(),
         bot_id: record.bot_id.clone(),
         thread_id: record.thread_id.clone(),
@@ -194,6 +231,12 @@ async fn handle_run_continue(
         script: record.script.clone(),
         ..Default::default()
     };
+    // A pinned model connection rides the request for the Pi runtime;
+    // the scripted runtime ignores it (same event surface either way).
+    if let (Some(provider), Some(model_id)) = (&record.model_provider, &record.model_id) {
+        request.model.provider = provider.clone();
+        request.model.id = model_id.clone();
+    }
     // The drain signal is the runtime's yield signal: past the drain
     // deadline the turn ends at its next step boundary as `stopped`.
     let mut stream = runtime.run(request, Some(ctx.drain.clone().into()));
@@ -403,7 +446,7 @@ mod tests {
     async fn memory_queue_run_lifecycle_end_to_end() {
         let queue = Arc::new(WorkerQueue::memory());
         let store = Arc::new(RunStore::new());
-        let runtime = ScriptedAgentRuntime::new();
+        let runtime = WorkerRuntime::scripted();
         let registry = default_registry(Arc::clone(&store), runtime.clone());
 
         let record = RunRecord::new("run-1", "bot-1", "thread-1", "say hello").with_script(vec![
@@ -442,14 +485,14 @@ mod tests {
         );
         assert_eq!(events[1].payload["text"], "hello back");
         assert_eq!(queue.memory_len(), Some(0), "job acked after completion");
-        assert_eq!(runtime.running_count(), 0);
+        assert_eq!(runtime.kind_id(), "scripted");
     }
 
     #[tokio::test]
     async fn scripted_failure_marks_run_failed_and_acks() {
         let queue = Arc::new(WorkerQueue::memory());
         let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), ScriptedAgentRuntime::new());
+        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
 
         // The scripted runtime fails any prompt containing "fail this run".
         enqueue_run(
@@ -492,7 +535,7 @@ mod tests {
     async fn ask_pauses_run_waiting_input() {
         let queue = Arc::new(WorkerQueue::memory());
         let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), ScriptedAgentRuntime::new());
+        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
 
         let record = RunRecord::new("run-3", "bot-1", "thread-1", "ask me").with_script(vec![
             ScriptedTurn {
@@ -534,7 +577,7 @@ mod tests {
     async fn unknown_run_and_unknown_job_are_dropped() {
         let queue = Arc::new(WorkerQueue::memory());
         let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), ScriptedAgentRuntime::new());
+        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
 
         queue
             .enqueue(&Job {

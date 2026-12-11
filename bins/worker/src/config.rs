@@ -41,8 +41,11 @@ pub struct WorkerConfig {
     /// TS: `process.env.RUN_DRAIN_ENABLED === "true"` (index.ts `drainRuns`).
     pub run_drain_enabled: bool,
     /// TS: `process.env.AGENT_RUNTIME === "scripted"` selects the scripted
-    /// runtime; anything else selects Pi, deferred to Wave 6 here.
+    /// runtime; anything else selects Pi (see `crate::runtime` selection:
+    /// Pi when a model key resolves, scripted-with-warning otherwise).
     pub agent_runtime_scripted: bool,
+    /// Raw `AGENT_RUNTIME` value, for boot logging/selection parity.
+    pub agent_runtime: Option<String>,
     pub worker_id: String,
 }
 
@@ -99,6 +102,7 @@ impl WorkerConfig {
             pool_max,
             run_drain_enabled: get("RUN_DRAIN_ENABLED").as_deref() == Some("true"),
             agent_runtime_scripted: get("AGENT_RUNTIME").as_deref() == Some("scripted"),
+            agent_runtime: present(get("AGENT_RUNTIME")),
             worker_id: format!("rakazo-worker-{}", std::process::id()),
         })
     }

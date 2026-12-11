@@ -4,7 +4,12 @@
 
 pub mod app;
 pub mod auth_guard;
+pub mod auth_routes;
 pub mod env;
 pub mod health;
+pub mod public_api;
 pub mod rpc;
+pub mod rpc_bts;
+pub mod rpc_rrsm;
+pub mod store;
 pub mod threads_stream;

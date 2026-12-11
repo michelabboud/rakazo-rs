@@ -10,6 +10,18 @@
 //! (routes.ts resume block), volume-subpath homes, screen setup
 //! (screens.ts), and the host-run supervisor user fallback
 //! (`hostComputerUser`): containers here always run as 1000:1000.
+//!
+//! Wave 7 control surface: files list/read/write run through exec with the
+//! TS python scripts (exec.ts / routes.ts), so they work against a real
+//! container. The screen/browser paths (browser, observe, actions,
+//! terminal, input, screen, screen-mode, screen release) need the
+//! screens.ts desktop runtime (ensure-screen, screen registry with lease
+//! fences, published screen/control URLs, computer-control endpoint) and
+//! answer a typed `BackendError::NotYetPorted` until that lands; routes.rs
+//! maps it to 501 {error, todo}. File writes pass content base64-encoded
+//! as an argv entry instead of TS's exec stdin (bollard stdin attach is a
+//! later wave), which caps practical writes well below the 1 MiB request
+//! limit — documented divergence.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -27,9 +39,14 @@ use bollard::Docker;
 use futures_util::StreamExt;
 use uuid::Uuid;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+
 use crate::backend::{
-    BackendError, BoxFuture, ComputerBackend, ComputerIdentity, ComputerRecord,
-    CreateComputerOutcome, CreateComputerRequest, ExecOutcome, ExecRequest,
+    ActionsOutcome, BackendError, BoxFuture, BrowserRequest, ComputerAction, ComputerBackend,
+    ComputerIdentity, ComputerRecord, CreateComputerOutcome, CreateComputerRequest, ExecOutcome,
+    ExecRequest, FileEntry, Observation, SandboxInput, normalize_workspace_relative,
+    workspace_target,
 };
 use crate::spec::{
     COMPUTER_CACHE_ENV, COMPUTER_USER, ComputerSpecConfig, SCREEN_VIEW_PORT, container_name_for,
@@ -145,6 +162,106 @@ impl DockerBackend {
         } else {
             None
         }
+    }
+
+    /// Run one argv in a container and collect output (TS
+    /// `runContainerCommand` in exec.ts, minus stdin and live streaming).
+    async fn exec_argv(
+        &self,
+        container_id: &str,
+        request: ExecRequest,
+    ) -> Result<ExecOutcome, BackendError> {
+        let argv = if request.argv.is_empty() {
+            vec!["/bin/echo".to_string(), "ready".to_string()]
+        } else {
+            request.argv.clone()
+        };
+        let env: Vec<String> = request
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let exec_config = CreateExecOptions {
+            cmd: Some(argv),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            working_dir: Some(request.cwd.clone().unwrap_or_else(|| "/home/rakazo".into())),
+            env: Some(env),
+            ..Default::default()
+        };
+        let created = self
+            .docker
+            .create_exec(container_id, exec_config)
+            .await
+            .map_err(map_docker_error)?;
+        // TS bounds the command wall-clock (boundedSandboxCommandTimeoutMs
+        // is applied by the route); enforce it here around the stream.
+        let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(300_000));
+        let collect = async {
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            match self
+                .docker
+                .start_exec(
+                    &created.id,
+                    Some(StartExecOptions {
+                        detach: false,
+                        tty: false,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(StartExecResults::Attached { mut output, .. }) => {
+                    while let Some(item) = output.next().await {
+                        match item {
+                            Ok(LogOutput::StdOut { message }) => {
+                                stdout.push_str(&String::from_utf8_lossy(&message));
+                            }
+                            Ok(LogOutput::StdErr { message }) => {
+                                stderr.push_str(&String::from_utf8_lossy(&message));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                stderr.push_str(&e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(StartExecResults::Detached) => {}
+                Err(e) => {
+                    return ExecOutcome {
+                        stdout,
+                        stderr: format!("{stderr}{e}"),
+                        code: 1,
+                    };
+                }
+            }
+            let code = match self.docker.inspect_exec(&created.id).await {
+                Ok(info) => info.exit_code.unwrap_or(1) as i32,
+                Err(_) => 1,
+            };
+            ExecOutcome {
+                stdout,
+                stderr,
+                code,
+            }
+        };
+        match tokio::time::timeout(timeout, collect).await {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => Ok(ExecOutcome {
+                stdout: String::new(),
+                stderr: "command timed out".to_string(),
+                code: 1,
+            }),
+        }
+    }
+
+    fn not_yet_ported(what: &str) -> BackendError {
+        BackendError::NotYetPorted(format!(
+            "{what} not yet ported for the Docker backend: needs the screens.ts desktop runtime (ensure-screen, screen registry, published screen/control URLs)"
+        ))
     }
 }
 
@@ -430,6 +547,269 @@ impl ComputerBackend for DockerBackend {
         })
     }
 
+    fn browser<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+        _request: BrowserRequest,
+    ) -> BoxFuture<'a, Result<serde_json::Value, BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts POST /computers/{id}/browser (rakazo-page-browser helper)",
+            ))
+        })
+    }
+
+    fn observe<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+    ) -> BoxFuture<'a, Result<Observation, BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts POST /computers/{id}/observe (screens.ts + computer-control.ts)",
+            ))
+        })
+    }
+
+    fn actions<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+        _actions: Vec<ComputerAction>,
+        _observe: bool,
+        _settle_ms: u64,
+    ) -> BoxFuture<'a, Result<ActionsOutcome, BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts POST /computers/{id}/actions (computer-control.ts + exec.ts)",
+            ))
+        })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        id: &'a str,
+        identity: &'a ComputerIdentity,
+        relative: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FileEntry>, BackendError>> {
+        Box::pin(async move {
+            let relative = normalize_workspace_relative(relative)?;
+            let record = self.get(id, identity).await?;
+            let target = workspace_target(&relative);
+            // TS list script (routes.ts GET /computers/:id/files).
+            let script = [
+                "import json, os, stat, sys",
+                "root, rel = sys.argv[1], sys.argv[2]",
+                "out = []",
+                "for item in os.scandir(root):",
+                "  if item.is_symlink(): continue",
+                "  info = item.stat(follow_symlinks=False)",
+                "  child = '/'.join(x for x in (rel, item.name) if x)",
+                "  out.append({'path': child, 'kind': 'dir' if item.is_dir(follow_symlinks=False) else 'file', 'size': info.st_size, **({'executable': True} if item.is_file(follow_symlinks=False) and bool(info.st_mode & stat.S_IXUSR) else {})})",
+                "print(json.dumps(sorted(out, key=lambda x: x['path'])))",
+            ]
+            .join("\n");
+            let outcome = self
+                .exec_argv(
+                    &record.id,
+                    ExecRequest {
+                        argv: vec!["python3".into(), "-c".into(), script, target, relative],
+                        cwd: None,
+                        env: HashMap::new(),
+                        timeout_ms: None,
+                    },
+                )
+                .await?;
+            if outcome.code != 0 {
+                let message = outcome.stderr.trim();
+                return Err(BackendError::FileNotFound(if message.is_empty() {
+                    "directory not found".to_string()
+                } else {
+                    message.to_string()
+                }));
+            }
+            serde_json::from_str(&outcome.stdout)
+                .map_err(|e| BackendError::Other(format!("computer file list: {e}")))
+        })
+    }
+
+    fn read_file<'a>(
+        &'a self,
+        id: &'a str,
+        identity: &'a ComputerIdentity,
+        relative: &'a str,
+        max_bytes: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
+        Box::pin(async move {
+            let relative = normalize_workspace_relative(relative)?;
+            let record = self.get(id, identity).await?;
+            let target = workspace_target(&relative);
+            // TS read script (routes.ts GET /computers/:id/files?mode=read);
+            // exit 42 means the file exceeds maxBytes.
+            let script = [
+                "import base64, sys",
+                "target, limit = sys.argv[1], int(sys.argv[2])",
+                "with open(target, 'rb') as source:",
+                "  content = source.read() if limit < 0 else source.read(limit + 1)",
+                "if limit >= 0 and len(content) > limit: sys.exit(42)",
+                "sys.stdout.write(base64.b64encode(content).decode())",
+            ]
+            .join("\n");
+            let limit = max_bytes.map_or("-1".to_string(), |max| max.to_string());
+            let outcome = self
+                .exec_argv(
+                    &record.id,
+                    ExecRequest {
+                        argv: vec!["python3".into(), "-c".into(), script, target, limit],
+                        cwd: None,
+                        env: HashMap::new(),
+                        timeout_ms: None,
+                    },
+                )
+                .await?;
+            if outcome.code == 42 {
+                return Err(BackendError::TooLarge(format!(
+                    "computer file exceeds {} bytes",
+                    max_bytes.unwrap_or(0)
+                )));
+            }
+            if outcome.code != 0 {
+                let message = outcome.stderr.trim();
+                return Err(BackendError::FileNotFound(if message.is_empty() {
+                    "file not found".to_string()
+                } else {
+                    message.to_string()
+                }));
+            }
+            BASE64
+                .decode(outcome.stdout.trim())
+                .map_err(|e| BackendError::Other(format!("computer file content: {e}")))
+        })
+    }
+
+    fn write_file<'a>(
+        &'a self,
+        id: &'a str,
+        identity: &'a ComputerIdentity,
+        relative: &'a str,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            let relative = normalize_workspace_relative(relative)?;
+            let record = self.get(id, identity).await?;
+            let target = workspace_target(&relative);
+            // TS writeContainerFile streams content over exec stdin; this
+            // backend has no stdin attach yet, so content rides base64 in
+            // argv (see module docs).
+            let script = [
+                "import base64, os, sys",
+                "target = sys.argv[1]",
+                "os.makedirs(os.path.dirname(target), exist_ok=True)",
+                "with open(target, 'wb') as f: f.write(base64.b64decode(sys.argv[2]))",
+                "os.chmod(target, int(sys.argv[3], 8))",
+            ]
+            .join("\n");
+            let mode = if executable { "0o700" } else { "0o600" };
+            let outcome = self
+                .exec_argv(
+                    &record.id,
+                    ExecRequest {
+                        argv: vec![
+                            "python3".into(),
+                            "-c".into(),
+                            script,
+                            target,
+                            BASE64.encode(&content),
+                            mode.to_string(),
+                        ],
+                        cwd: None,
+                        env: HashMap::new(),
+                        timeout_ms: None,
+                    },
+                )
+                .await?;
+            if outcome.code != 0 {
+                let message = outcome.stderr.trim();
+                return Err(BackendError::Other(if message.is_empty() {
+                    "file write failed".to_string()
+                } else {
+                    message.to_string()
+                }));
+            }
+            Ok(())
+        })
+    }
+
+    fn get_screen<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+    ) -> BoxFuture<'a, Result<String, BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts GET /computers/{id}/screen (screens.ts + readiness.ts publishedScreenUrl)",
+            ))
+        })
+    }
+
+    fn set_screen_mode<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+        _interactive: bool,
+        _control_token: Option<String>,
+        _revoke_control: Option<bool>,
+    ) -> BoxFuture<'a, Result<String, BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts POST /computers/{id}/screen-mode (screens.ts ensureManagedScreen + setInteractiveScreen)",
+            ))
+        })
+    }
+
+    fn terminal<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+        _control_token: &'a str,
+        _cwd: &'a str,
+    ) -> BoxFuture<'a, Result<String, BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts POST /computers/{id}/terminal (screens.ts terminalCommand)",
+            ))
+        })
+    }
+
+    fn input<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+        _input: SandboxInput,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts POST /computers/{id}/input (screens.ts managedScreen + exec.ts xdotool)",
+            ))
+        })
+    }
+
+    fn release_screen<'a>(
+        &'a self,
+        _id: &'a str,
+        _identity: &'a ComputerIdentity,
+        _cancel_run_work: bool,
+        _preserve_screen: bool,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            Err(Self::not_yet_ported(
+                "routes.ts DELETE /computers/{id}/screen (screens.ts releaseAssignedScreen + teardown)",
+            ))
+        })
+    }
+
     fn exec<'a>(
         &'a self,
         id: &'a str,
@@ -441,91 +821,79 @@ impl ComputerBackend for DockerBackend {
             if !record.running {
                 return Err(BackendError::NotRunning);
             }
-            let argv = if request.argv.is_empty() {
-                vec!["/bin/echo".to_string(), "ready".to_string()]
-            } else {
-                request.argv.clone()
-            };
-            let env: Vec<String> = request
-                .env
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            let exec_config = CreateExecOptions {
-                cmd: Some(argv),
-                attach_stdout: Some(true),
-                attach_stderr: Some(true),
-                working_dir: Some(request.cwd.clone().unwrap_or_else(|| "/home/rakazo".into())),
-                env: Some(env),
-                ..Default::default()
-            };
-            let created = self
-                .docker
-                .create_exec(&record.id, exec_config)
-                .await
-                .map_err(map_docker_error)?;
-            // TS bounds the command wall-clock (boundedSandboxCommandTimeoutMs
-            // is applied by the route); enforce it here around the stream.
-            let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(300_000));
-            let collect = async {
-                let mut stdout = String::new();
-                let mut stderr = String::new();
-                match self
-                    .docker
-                    .start_exec(
-                        &created.id,
-                        Some(StartExecOptions {
-                            detach: false,
-                            tty: false,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                {
-                    Ok(StartExecResults::Attached { mut output, .. }) => {
-                        while let Some(item) = output.next().await {
-                            match item {
-                                Ok(LogOutput::StdOut { message }) => {
-                                    stdout.push_str(&String::from_utf8_lossy(&message));
-                                }
-                                Ok(LogOutput::StdErr { message }) => {
-                                    stderr.push_str(&String::from_utf8_lossy(&message));
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    stderr.push_str(&e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(StartExecResults::Detached) => {}
-                    Err(e) => {
-                        return ExecOutcome {
-                            stdout,
-                            stderr: format!("{stderr}{e}"),
-                            code: 1,
-                        };
-                    }
-                }
-                let code = match self.docker.inspect_exec(&created.id).await {
-                    Ok(info) => info.exit_code.unwrap_or(1) as i32,
-                    Err(_) => 1,
-                };
-                ExecOutcome {
-                    stdout,
-                    stderr,
-                    code,
-                }
-            };
-            match tokio::time::timeout(timeout, collect).await {
-                Ok(outcome) => Ok(outcome),
-                Err(_) => Ok(ExecOutcome {
-                    stdout: String::new(),
-                    stderr: "command timed out".to_string(),
-                    code: 1,
-                }),
-            }
+            self.exec_argv(&record.id, request).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> ComputerIdentity {
+        ComputerIdentity {
+            bot_id: Some("bot-1".into()),
+            space_id: Some("space-1".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_screen_paths_are_typed_not_yet_ported() {
+        // Construction does no IO; every screen/browser path must refuse
+        // before touching the daemon.
+        let backend = DockerBackend::connect_http("http://127.0.0.1:2375").unwrap();
+        let who = identity();
+        let observe = backend.observe("any", &who).await;
+        assert!(
+            matches!(observe, Err(BackendError::NotYetPorted(ref m)) if m.contains("observe")),
+            "{observe:?}"
+        );
+        let screen = backend.get_screen("any", &who).await;
+        assert!(
+            matches!(screen, Err(BackendError::NotYetPorted(_))),
+            "{screen:?}"
+        );
+        let released = backend.release_screen("any", &who, false, false).await;
+        assert!(
+            matches!(released, Err(BackendError::NotYetPorted(_))),
+            "{released:?}"
+        );
+        let browser = backend
+            .browser(
+                "any",
+                &who,
+                BrowserRequest {
+                    command: "snapshot".into(),
+                    url: None,
+                    downloads: None,
+                    action_count: 0,
+                },
+            )
+            .await;
+        assert!(
+            matches!(browser, Err(BackendError::NotYetPorted(_))),
+            "{browser:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn docker_files_reject_escaping_paths_before_any_io() {
+        let backend = DockerBackend::connect_http("http://127.0.0.1:2375").unwrap();
+        let who = identity();
+        assert_eq!(
+            backend.list_files("any", &who, "../escape").await,
+            Err(BackendError::Other(
+                "path escapes the computer workspace".to_string()
+            ))
+        );
+        assert_eq!(
+            backend
+                .write_file("any", &who, "../escape", b"x".to_vec(), false)
+                .await,
+            Err(BackendError::Other(
+                "path escapes the computer workspace".to_string()
+            ))
+        );
     }
 }

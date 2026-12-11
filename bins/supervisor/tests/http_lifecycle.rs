@@ -274,16 +274,58 @@ async fn fake_computer_lifecycle_over_http() {
 }
 
 #[tokio::test]
-async fn deferred_routes_answer_501_with_todo() {
+async fn browser_route_validates_then_falls_back_like_ts() {
     let server = spawn().await;
     let client = client();
-    let resp = authed(client.post(format!("{}/computers/some-id/browser", server.base)))
-        .json(&json!({ "command": "snapshot" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 501);
+    let bot = "bot-1";
+    let space = "space-1";
+
+    // Invalid navigate URL: TS 400 invalid_browser_request, before any lookup.
+    let resp = identity(
+        authed(client.post(format!("{}/computers/some-id/browser", server.base))),
+        bot,
+        space,
+    )
+    .json(&json!({ "command": "navigate", "url": "ftp://example.com" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "not implemented");
-    assert!(body["todo"].as_str().unwrap().contains("routes.ts"));
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["code"], "invalid_browser_request");
+    assert_eq!(body["error"], "Invalid page browser request");
+
+    // Valid snapshot on a missing computer: TS catch answers 200 with the
+    // computer_act fallback (uncertain only for act).
+    let resp = identity(
+        authed(client.post(format!("{}/computers/some-id/browser", server.base))),
+        bot,
+        space,
+    )
+    .json(&json!({ "command": "snapshot" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["fallback"], "computer_act");
+    assert_eq!(body["uncertain"], false);
+    assert_eq!(body["error"], "computer not found");
+
+    let resp = identity(
+        authed(client.post(format!("{}/computers/some-id/browser", server.base))),
+        bot,
+        space,
+    )
+    .json(&json!({
+        "command": "act",
+        "actions": [{ "kind": "click", "ref": "buy" }],
+    }))
+    .send()
+    .await
+    .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["uncertain"], true);
 }

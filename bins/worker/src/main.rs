@@ -11,11 +11,16 @@
 //! Wave-5 scope and recorded deferrals (TS source named at each):
 //! - Queue: Postgres lease queue (`PgJobQueue`, Wave 3) replaces the
 //!   Graphile host; `WAKEUP_DRIVER=memory` keeps the in-memory twin.
-//! - Runtime: scripted only. `AGENT_RUNTIME=pi` (PiAgentRuntime) is
-//!   Wave 6; a non-scripted value logs that and still uses scripted.
-//! - No reconciler/leadership loop, realtime `runs:ready` handoff, or
-//!   non-run background handlers yet (index.ts `createRunReconciler`,
-//!   `RunWorkerHost`, `createRunRuntime` job handlers): unregistered
+//! - Runtime: selected in `runtime.rs` — scripted for
+//!   `AGENT_RUNTIME=scripted`, Pi for the TS default when a model key
+//!   resolves via `PiRuntimeConfig::resolve`, scripted-with-warning
+//!   otherwise (loud fallback, never silent).
+//! - Background handlers (`routine.wakeup`, `secret.cleanup`,
+//!   `approval.expire`, `jobs.prune`) run over in-memory stores
+//!   (`routines.rs` tick with fenced claims; `cleanup.rs`); the tick
+//!   loop below claims due routines on an interval. No
+//!   reconciler/leadership loop or realtime `runs:ready` handoff yet
+//!   (index.ts `createRunReconciler`, `RunWorkerHost`): unregistered
 //!   jobs are acked with a warning instead of failing the queue.
 //! - Run store is in-memory (see run_store.rs); Postgres rows land with
 //!   the API/worker integration wave.
@@ -27,25 +32,30 @@
 
 #![allow(dead_code)]
 
+mod cleanup;
 mod config;
 mod dispatch;
 mod drain;
 mod health;
 mod queue;
+mod routines;
 mod run_store;
+mod runtime;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rakazo_adapters::{AbortSignal, ScriptedAgentRuntime};
+use rakazo_adapters::AbortSignal;
 use tracing::{error, info, warn};
 
+use cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use config::{QueueKind, WorkerConfig};
-use dispatch::{DispatchConfig, default_registry, run_dispatch_loop};
+use dispatch::{DispatchConfig, default_registry, register_background_handlers, run_dispatch_loop};
 use drain::{RunDrain, run_drain_limit_ms};
 use health::{HEALTH_INTERVAL, HealthStatus, WORKER_HEALTH_FILE, now_ms, start_worker_health};
 use queue::WorkerQueue;
+use routines::RoutineStore;
 
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
@@ -88,16 +98,25 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if let Some(warning) = &config.queue_warning {
         warn!("{warning}");
     }
-    if !config.agent_runtime_scripted {
-        warn!(
-            "AGENT_RUNTIME is not scripted; PiAgentRuntime is deferred to Wave 6 \
-             (TS apps/worker/src/index.ts), using ScriptedAgentRuntime"
-        );
+    let selection = runtime::select_worker_runtime(&|k| std::env::var(k).ok());
+    if let Some(warning) = &selection.warning {
+        warn!("{warning}");
     }
+    let runtime_kind = selection.runtime.kind_id();
 
     let job_queue = build_queue(&config).await;
     let store = Arc::new(run_store::RunStore::new());
-    let registry = default_registry(store, ScriptedAgentRuntime::new());
+    let routine_store = Arc::new(RoutineStore::new());
+    let mut registry = default_registry(Arc::clone(&store), selection.runtime);
+    register_background_handlers(
+        &mut registry,
+        Arc::clone(&job_queue),
+        Arc::clone(&store),
+        Arc::clone(&routine_store),
+        Arc::new(SecretStore::new()),
+        Arc::new(ApprovalStore::new()),
+        Arc::new(DeadJobStore::new()),
+    );
 
     let stopping = AbortSignal::new();
     let drain = RunDrain::new(
@@ -128,8 +147,36 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         signal_stop.abort();
     });
 
+    // Routine tick: claim due routines (fenced) and fire each once.
+    // The `routine.wakeup` jobs the tick enqueues are the durable-form
+    // path; this loop is the in-memory safety net between wakeups.
+    {
+        let tick_queue = Arc::clone(&job_queue);
+        let tick_runs = Arc::clone(&store);
+        let tick_routines = Arc::clone(&routine_store);
+        let tick_stop = stopping.clone();
+        let tick_owner = config.worker_id.clone();
+        tokio::spawn(async move {
+            while !tick_stop.is_aborted() {
+                routines::tick_routines(
+                    &tick_queue,
+                    &tick_runs,
+                    &tick_routines,
+                    &tick_owner,
+                    now_ms(),
+                )
+                .await;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !tick_stop.is_aborted() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        });
+    }
+
     info!(
         queue = if job_queue.is_memory() { "memory" } else { "postgres" },
+        agent_runtime = runtime_kind,
         run_drain_enabled = config.run_drain_enabled,
         worker_id = %config.worker_id,
         "worker ready"

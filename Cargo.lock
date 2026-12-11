@@ -1706,6 +1706,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "rakazo-adapters",
  "rakazo-auth",
  "rakazo-contracts",
  "rakazo-core",
@@ -1827,6 +1828,7 @@ name = "rakazo-supervisor"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bollard",
  "futures-util",
  "rakazo-logging",

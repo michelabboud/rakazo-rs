@@ -1,0 +1,1812 @@
+//! Wave 7 RRSM procedures: runs, routines, skills (+ agentSkills catalog)
+//! and models catalog/credentials.
+//! TS sources: apps/api/src/routes/content.ts (`runs.list` over
+//! `listSpaceRuns` in threads/runs.ts), routes/routines.ts (routines CRUD,
+//! history via routines/routine-runs.ts, stopRun/testRun), routes/memory.ts
+//! (`skills.*` taught skills, `agentSkills.*` catalog) and routes/models.ts
+//! (`models.list`/`forRole` catalog, `models.credentials`), all against the
+//! oRPC contracts in packages/contracts/src/{runs,routines,skills,models}.
+//!
+//! Wire shapes are the `rakazo-contracts` structs serialized to JSON; this
+//! module never hand-builds procedure payloads (the oRPC `{json}` envelope
+//! and the typed `{code,message,status}` error envelope mirror rpc.rs).
+//!
+//! TS surface notes: the contracts define only `runs.list`; `runs.get`,
+//! `runs.history` and `runs.cancel` here are Wave-7 additions over the
+//! contracts `Run` / `RoutineHistory` shapes so clients can complete the
+//! get/list/history/cancel loop offline. Routines pause/resume are the TS
+//! `routines.update(active)` toggles exposed as named procedures.
+//!
+//! Store: module-scoped in-memory [`RrsmStore`] seeded with the rpc.rs
+//! fixtures (TODO(wave-8+): swap for the Postgres-backed stores + actor
+//! resolution; scheduling, watch checks and model-probe side effects are
+//! worker/adapters concerns and stay out of these handlers).
+//!
+//! Wiring: [`router`] registers one static `/rpc/<domain>/<procedure>`
+//! route per procedure; matchit prefers those static segments over the
+//! generic `/rpc/{domain}/{procedure}` route in rpc.rs, which keeps
+//! serving `bots.list`, unknown-procedure 404s and sibling domains.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{MethodRouter, post},
+};
+use rakazo_contracts::{
+    ids::{Id, IsoDate, RunStatus},
+    models::{ForRoleInput, ModelCatalogEntry, ModelCredential},
+    routines::{
+        CreateRoutineInput, ListForMentionsInput, ListForMentionsOutput, OkOutput,
+        ROUTINE_MENTION_BATCH_MAX, ROUTINE_TRIGGER_REQUIRED, Routine, RoutineHistory,
+        RoutineHistoryInput, RoutineRun, RoutineRunCursor, RoutinesListInput, StopRunInput,
+        TestRunInput, TestRunOutput, UpdateRoutineInput,
+    },
+    runs::{
+        ROUTINE_HISTORY_PAGE_SIZE, Run, RunActivityRow, RunTrigger, RunsListFilter, RunsListInput,
+        RunsListOutput,
+    },
+    skills::{
+        AgentSkill, AgentSkillCatalogEntry, AgentSkillSource, BotIdInput, GetAgentSkillInput,
+        SkillIdInput, SkillPlaybook, SpaceAvailability, TaughtSkill, TaughtSkillStatus,
+        TeachRecording,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
+
+const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
+
+fn now_string() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+fn id(value: &str) -> Id {
+    Id::new(value.to_owned()).expect("seed id is non-empty without NUL")
+}
+
+fn iso(value: &str) -> IsoDate {
+    IsoDate::new(value.to_owned()).expect("seed timestamp is RFC3339 with offset")
+}
+
+/// One stored run: the contracts `Run` (get/cancel surface) plus its
+/// activity row (list surface), kept in sync on status transitions.
+#[derive(Clone)]
+struct RunRecord {
+    run: Run,
+    activity: RunActivityRow,
+    late_since: Option<String>,
+    message_id: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    runs: Vec<RunRecord>,
+    routines: Vec<Routine>,
+    agent_skills: Vec<AgentSkill>,
+    taught_skills: Vec<TaughtSkill>,
+    model_catalog: Vec<ModelCatalogEntry>,
+    model_credentials: Vec<ModelCredential>,
+    test_run_nonces: HashMap<String, String>,
+    next_routine: u64,
+    next_run: u64,
+}
+
+/// In-memory RRSM store. TODO(wave-8+): replace with Postgres stores.
+pub struct RrsmStore {
+    inner: Mutex<Inner>,
+}
+
+impl Default for RrsmStore {
+    fn default() -> Self {
+        Self::new_seeded()
+    }
+}
+
+impl RrsmStore {
+    pub fn new_seeded() -> Self {
+        let inner = Inner {
+            runs: seed_runs(),
+            routines: seed_routines(),
+            agent_skills: seed_agent_skills(),
+            taught_skills: seed_taught_skills(),
+            model_catalog: seed_model_catalog(),
+            model_credentials: seed_model_credentials(),
+            ..Default::default()
+        };
+        Self {
+            inner: Mutex::new(inner),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Dispatch one procedure. Returns `Err` with the typed RPC codes the
+    /// TS handlers raise: BAD_REQUEST (400) for contract/validation
+    /// failures, NOT_FOUND (404) for unknown procedures and entities,
+    /// CONFLICT (409) for impossible run transitions.
+    pub fn dispatch(
+        &self,
+        domain: &str,
+        procedure: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        match (domain, procedure) {
+            ("runs", "list") => self.runs_list(input),
+            ("runs", "get") => self.runs_get(input),
+            ("runs", "history") => self.routine_history(input),
+            ("runs", "cancel") => self.runs_cancel(input),
+            ("routines", "list") => self.routines_list(input),
+            ("routines", "listForMentions") => self.routines_list_for_mentions(input),
+            ("routines", "create") => self.routines_create(input),
+            ("routines", "update") => self.routines_update(input),
+            ("routines", "remove") => self.routines_remove(input),
+            ("routines", "pause") => self.routines_set_active(input, false),
+            ("routines", "resume") => self.routines_set_active(input, true),
+            ("routines", "history") => self.routine_history(input),
+            ("routines", "stopRun") => self.routines_stop_run(input),
+            ("routines", "testRun") => self.routines_test_run(input),
+            ("skills", "list") => self.skills_list(input),
+            ("skills", "get") => self.skills_get(input),
+            ("agentSkills", "list") => self.agent_skills_list(),
+            ("agentSkills", "get") => self.agent_skills_get(input),
+            ("models", "list") => self.models_list(),
+            ("models", "forRole") => self.models_for_role(input),
+            ("models", "credentials") => self.models_credentials(),
+            _ => Err(RpcError::not_found(&format!("{domain}/{procedure}"))),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunIdInput {
+    run_id: Id,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RoutineIdInput {
+    routine_id: Id,
+}
+
+fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::from_value(input.clone())
+        .map_err(|err| RpcError::bad_request(format!("{procedure} input is invalid: {err}")))
+}
+
+fn entity_not_found(procedure: &str, kind: &str, entity_id: &str) -> RpcError {
+    RpcError {
+        code: "NOT_FOUND",
+        message: format!("{procedure}: {kind} {entity_id} not found"),
+        status: client_error_status(ClientErrorKind::NotFound),
+    }
+}
+
+fn conflict(message: impl Into<String>) -> RpcError {
+    RpcError {
+        code: "CONFLICT",
+        message: message.into(),
+        status: client_error_status(ClientErrorKind::Conflict),
+    }
+}
+
+fn to_value<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).expect("contracts types serialize")
+}
+
+fn is_terminal(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+    )
+}
+
+fn is_active(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Queued
+            | RunStatus::Leased
+            | RunStatus::Running
+            | RunStatus::WaitingInput
+            | RunStatus::WaitingTakeover
+    )
+}
+
+fn bot_name(bot_id: &str) -> String {
+    match bot_id {
+        "bot_fixture_chief" => "Chief".to_owned(),
+        "bot_fixture_helper" => "Helper".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+impl RrsmStore {
+    fn runs_list(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: RunsListInput = parse(input, "runs.list")?;
+        // TS `listSpaceRuns`: "active" shows ACTIVE_RUN_STATUSES, "recent"
+        // shows terminal runs; a status outside the section reads empty.
+        let in_section = |status: RunStatus| match parsed.filter {
+            RunsListFilter::Active => is_active(status),
+            RunsListFilter::Recent => is_terminal(status),
+        };
+        if let Some(status) = parsed.status
+            && !in_section(status)
+        {
+            return Ok(to_value(&RunsListOutput { runs: Vec::new() }));
+        }
+        let inner = self.lock();
+        let mut runs: Vec<RunActivityRow> = inner
+            .runs
+            .iter()
+            .map(|record| record.activity.clone())
+            .filter(|run| in_section(run.status))
+            .filter(|run| parsed.status.is_none_or(|status| status == run.status))
+            .filter(|run| match &parsed.chats {
+                None => true,
+                Some(chats) => match &run.group_id {
+                    Some(group_id) => chats.groups.iter().any(|g| g == group_id),
+                    None => chats.bots.iter().any(|b| b == &run.bot_id),
+                },
+            })
+            .collect();
+        runs.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.run_id.cmp(&a.run_id))
+        });
+        Ok(to_value(&RunsListOutput { runs }))
+    }
+
+    fn runs_get(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: RunIdInput = parse(input, "runs.get")?;
+        let inner = self.lock();
+        let record = inner
+            .runs
+            .iter()
+            .find(|record| record.run.id == parsed.run_id.as_str())
+            .ok_or_else(|| entity_not_found("runs.get", "run", parsed.run_id.as_str()))?;
+        Ok(to_value(&record.run))
+    }
+
+    fn runs_cancel(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: RunIdInput = parse(input, "runs.cancel")?;
+        let mut inner = self.lock();
+        let record = inner
+            .runs
+            .iter_mut()
+            .find(|record| record.run.id == parsed.run_id.as_str())
+            .ok_or_else(|| entity_not_found("runs.cancel", "run", parsed.run_id.as_str()))?;
+        match record.run.status {
+            RunStatus::Cancelled => Ok(to_value(&OkOutput { ok: true })),
+            RunStatus::Completed | RunStatus::Failed => Err(conflict(format!(
+                "runs.cancel: run {} already finished with status {:?}",
+                parsed.run_id, record.run.status
+            ))),
+            _ => {
+                let now = now_string();
+                record.run.status = RunStatus::Cancelled;
+                record.run.completed_at = Some(now.clone());
+                record.activity.status = RunStatus::Cancelled;
+                record.activity.updated_at = now;
+                Ok(to_value(&OkOutput { ok: true }))
+            }
+        }
+    }
+}
+
+fn has_any_trigger(
+    crons: &[String],
+    webhook_enabled: bool,
+    github_enabled: bool,
+    message_provider: Option<&str>,
+    email_senders: Option<rakazo_contracts::routines::RoutineEmailSenders>,
+    watch: &Option<rakazo_contracts::routines::RoutineWatch>,
+) -> bool {
+    !crons.is_empty()
+        || webhook_enabled
+        || github_enabled
+        || message_provider.is_some()
+        || email_senders.is_some()
+        || watch.is_some()
+}
+
+fn apply_nullable<T>(current: &mut Option<T>, update: &Option<Option<T>>)
+where
+    T: Clone,
+{
+    if let Some(value) = update {
+        *current = value.clone();
+    }
+}
+
+fn merged_nullable<T: Clone>(current: &Option<T>, update: &Option<Option<T>>) -> Option<T> {
+    match update {
+        Some(value) => value.clone(),
+        None => current.clone(),
+    }
+}
+
+impl RrsmStore {
+    fn with_active_runs(&self, inner: &Inner, routine: &Routine) -> Routine {
+        let mut view = routine.clone();
+        view.active_run_id = inner
+            .runs
+            .iter()
+            .filter(|record| {
+                record.run.routine_id.as_deref() == Some(routine.id.as_str())
+                    && is_active(record.run.status)
+            })
+            .max_by(|a, b| {
+                a.run
+                    .created_at
+                    .cmp(&b.run.created_at)
+                    .then_with(|| a.run.id.cmp(&b.run.id))
+            })
+            .map(|record| id(&record.run.id));
+        view
+    }
+
+    fn routines_list(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: RoutinesListInput = parse(input, "routines.list")?;
+        let inner = self.lock();
+        let routines: Vec<Routine> = inner
+            .routines
+            .iter()
+            .filter(|routine| routine.bot_id == parsed.bot_id)
+            .map(|routine| {
+                if parsed.include_active_runs == Some(true) {
+                    self.with_active_runs(&inner, routine)
+                } else {
+                    routine.clone()
+                }
+            })
+            .collect();
+        Ok(to_value(&routines))
+    }
+
+    fn routines_list_for_mentions(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: ListForMentionsInput = parse(input, "routines.listForMentions")?;
+        if parsed.bot_ids.is_empty() || parsed.bot_ids.len() > ROUTINE_MENTION_BATCH_MAX {
+            return Err(RpcError::bad_request(format!(
+                "routines.listForMentions: botIds must hold 1..={ROUTINE_MENTION_BATCH_MAX} ids"
+            )));
+        }
+        let inner = self.lock();
+        let out: Vec<ListForMentionsOutput> = parsed
+            .bot_ids
+            .iter()
+            .map(|bot_id| ListForMentionsOutput {
+                bot_id: bot_id.clone(),
+                routines: inner
+                    .routines
+                    .iter()
+                    .filter(|routine| &routine.bot_id == bot_id)
+                    .cloned()
+                    .collect(),
+            })
+            .collect();
+        Ok(to_value(&out))
+    }
+
+    fn routines_create(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: CreateRoutineInput = parse(input, "routines.create")?;
+        if parsed.name.trim().is_empty() {
+            return Err(RpcError::bad_request(
+                "routines.create: name must not be empty",
+            ));
+        }
+        if parsed.prompt.trim().is_empty() {
+            return Err(RpcError::bad_request(
+                "routines.create: prompt must not be empty",
+            ));
+        }
+        if !has_any_trigger(
+            &parsed.crons,
+            parsed.webhook_enabled,
+            parsed.github_enabled,
+            parsed.message_provider.as_deref(),
+            parsed.email_senders,
+            &parsed.watch,
+        ) {
+            return Err(RpcError::bad_request(ROUTINE_TRIGGER_REQUIRED));
+        }
+        if parsed.model_provider.is_some() != parsed.model_id.is_some() {
+            return Err(RpcError::bad_request(
+                "routines.create: Model provider and model id must both be set or both cleared",
+            ));
+        }
+        if parsed.thinking_level.is_some() && parsed.model_id.is_none() {
+            return Err(RpcError::bad_request(
+                "routines.create: Pick a model for this routine first",
+            ));
+        }
+        let mut inner = self.lock();
+        inner.next_routine += 1;
+        let routine = Routine {
+            id: id(&format!("routine_rrsm_{}", inner.next_routine)),
+            bot_id: parsed.bot_id.clone(),
+            name: parsed.name,
+            prompt: parsed.prompt,
+            crons: parsed.crons,
+            timezone: parsed.timezone,
+            active: parsed.active,
+            active_run_id: None,
+            notify: parsed.notify,
+            in_chat: parsed.in_chat,
+            remember_items: parsed.remember_items,
+            webhook_enabled: parsed.webhook_enabled,
+            github_enabled: parsed.github_enabled,
+            message_provider: parsed.message_provider,
+            email_senders: parsed.email_senders,
+            event_filters: parsed.event_filters,
+            model_provider: parsed.model_provider,
+            model_id: parsed.model_id,
+            thinking_level: parsed.thinking_level,
+            watch: parsed.watch,
+            watch_state: None,
+            last_run_at: None,
+            // TODO(wave-8+): next-run computation lives in the worker engine.
+            next_run_at: None,
+            ends_at: parsed.ends_at.map(|date| date.as_str().to_owned()),
+            schedule_delayed: None,
+            created_at: now_string(),
+            editable: None,
+            can_use_inbound_triggers: None,
+            runs_as: None,
+            use_computer: None,
+        };
+        inner.routines.push(routine.clone());
+        Ok(to_value(&routine))
+    }
+
+    fn routines_update(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: UpdateRoutineInput = parse(input, "routines.update")?;
+        if parsed
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(RpcError::bad_request(
+                "routines.update: name must not be empty",
+            ));
+        }
+        if parsed
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(RpcError::bad_request(
+                "routines.update: prompt must not be empty",
+            ));
+        }
+        let mut inner = self.lock();
+        let position = inner
+            .routines
+            .iter()
+            .position(|routine| routine.id == parsed.routine_id)
+            .ok_or_else(|| {
+                entity_not_found("routines.update", "routine", parsed.routine_id.as_str())
+            })?;
+        // Validate the merged view before mutating, so a refused update
+        // leaves the stored routine untouched.
+        let current = inner.routines[position].clone();
+        let eff_provider = merged_nullable(&current.model_provider, &parsed.model_provider);
+        let eff_model = merged_nullable(&current.model_id, &parsed.model_id);
+        if eff_provider.is_some() != eff_model.is_some() {
+            return Err(RpcError::bad_request(
+                "routines.update: Model provider and model id must both be set or both cleared",
+            ));
+        }
+        // A thinking level belongs to a model (TS update handler).
+        let model_touched = parsed.model_provider.is_some()
+            || parsed.model_id.is_some()
+            || parsed.thinking_level.is_some();
+        if parsed.thinking_level.is_some() && eff_model.is_none() {
+            return Err(RpcError::bad_request(
+                "routines.update: Pick a model for this routine first",
+            ));
+        }
+        let eff_crons = parsed
+            .crons
+            .clone()
+            .unwrap_or_else(|| current.crons.clone());
+        let eff_watch = merged_nullable(&current.watch, &parsed.watch);
+        if !has_any_trigger(
+            &eff_crons,
+            parsed.webhook_enabled.unwrap_or(current.webhook_enabled),
+            parsed.github_enabled.unwrap_or(current.github_enabled),
+            merged_nullable(&current.message_provider, &parsed.message_provider)
+                .as_deref()
+                .map(str::to_owned)
+                .as_deref(),
+            merged_nullable(&current.email_senders, &parsed.email_senders),
+            &eff_watch,
+        ) {
+            return Err(RpcError::bad_request(ROUTINE_TRIGGER_REQUIRED));
+        }
+        if eff_watch.is_some() && !eff_crons.is_empty() {
+            return Err(RpcError::bad_request(
+                "routines.update: A change trigger checks on its own interval; remove the schedule",
+            ));
+        }
+        let routine = &mut inner.routines[position];
+        if let Some(name) = &parsed.name {
+            routine.name = name.clone();
+        }
+        if let Some(prompt) = &parsed.prompt {
+            routine.prompt = prompt.clone();
+        }
+        if let Some(crons) = &parsed.crons {
+            routine.crons = crons.clone();
+        }
+        if let Some(timezone) = &parsed.timezone {
+            routine.timezone = timezone.clone();
+        }
+        if let Some(active) = parsed.active {
+            routine.active = active;
+        }
+        if let Some(notify) = parsed.notify {
+            routine.notify = notify;
+        }
+        if let Some(in_chat) = parsed.in_chat {
+            routine.in_chat = in_chat;
+        }
+        if parsed.remember_items.is_some() {
+            routine.remember_items = parsed.remember_items;
+        }
+        if let Some(use_computer) = parsed.use_computer {
+            routine.use_computer = Some(use_computer);
+        }
+        if let Some(webhook_enabled) = parsed.webhook_enabled {
+            routine.webhook_enabled = webhook_enabled;
+        }
+        if let Some(github_enabled) = parsed.github_enabled {
+            routine.github_enabled = github_enabled;
+        }
+        apply_nullable(&mut routine.message_provider, &parsed.message_provider);
+        apply_nullable(&mut routine.email_senders, &parsed.email_senders);
+        if let Some(event_filters) = &parsed.event_filters {
+            routine.event_filters = event_filters.clone();
+        }
+        apply_nullable(&mut routine.model_provider, &parsed.model_provider);
+        apply_nullable(&mut routine.model_id, &parsed.model_id);
+        if parsed.thinking_level.is_some() {
+            apply_nullable(&mut routine.thinking_level, &parsed.thinking_level);
+        } else if model_touched {
+            routine.thinking_level = None;
+        }
+        let watch_touched = parsed.watch.is_some();
+        if watch_touched {
+            apply_nullable(&mut routine.watch, &parsed.watch);
+            routine.watch_state = None;
+        }
+        apply_nullable(
+            &mut routine.ends_at,
+            &parsed
+                .ends_at
+                .as_ref()
+                .map(|ends| ends.as_ref().map(|date| date.as_str().to_owned())),
+        );
+        if let Some(run_at) = &parsed.run_at {
+            routine.next_run_at = Some(run_at.as_str().to_owned());
+        }
+        Ok(to_value(routine))
+    }
+
+    fn routines_remove(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: RoutineIdInput = parse(input, "routines.remove")?;
+        let mut inner = self.lock();
+        let position = inner
+            .routines
+            .iter()
+            .position(|routine| routine.id == parsed.routine_id)
+            .ok_or_else(|| {
+                entity_not_found("routines.remove", "routine", parsed.routine_id.as_str())
+            })?;
+        inner.routines.remove(position);
+        Ok(to_value(&OkOutput { ok: true }))
+    }
+
+    fn routines_set_active(&self, input: &Value, active: bool) -> Result<Value, RpcError> {
+        let procedure = if active {
+            "routines.resume"
+        } else {
+            "routines.pause"
+        };
+        let parsed: RoutineIdInput = parse(input, procedure)?;
+        let mut inner = self.lock();
+        let routine = inner
+            .routines
+            .iter_mut()
+            .find(|routine| routine.id == parsed.routine_id)
+            .ok_or_else(|| entity_not_found(procedure, "routine", parsed.routine_id.as_str()))?;
+        routine.active = active;
+        if !active {
+            routine.next_run_at = None;
+        }
+        Ok(to_value(routine))
+    }
+
+    fn routine_history(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: RoutineHistoryInput = parse(input, "routines.history")?;
+        let limit = parsed.limit.unwrap_or(ROUTINE_HISTORY_PAGE_SIZE as i64);
+        if !(1..=ROUTINE_HISTORY_PAGE_SIZE as i64).contains(&limit) {
+            return Err(RpcError::bad_request(format!(
+                "routines.history: limit must be between 1 and {ROUTINE_HISTORY_PAGE_SIZE}"
+            )));
+        }
+        let inner = self.lock();
+        if !inner
+            .routines
+            .iter()
+            .any(|routine| routine.id == parsed.routine_id)
+        {
+            return Err(entity_not_found(
+                "routines.history",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        }
+        // TS `listRoutineRuns`: createdAt desc, id desc; cursor is exclusive.
+        let mut rows: Vec<&RunRecord> = inner
+            .runs
+            .iter()
+            .filter(|record| record.run.routine_id.as_deref() == Some(parsed.routine_id.as_str()))
+            .filter(|record| match &parsed.before {
+                None => true,
+                Some(before) => {
+                    record.run.created_at.as_str() < before.created_at.as_str()
+                        || (record.run.created_at.as_str() == before.created_at.as_str()
+                            && record.run.id.as_str() < before.id.as_str())
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.run
+                .created_at
+                .cmp(&a.run.created_at)
+                .then_with(|| b.run.id.cmp(&a.run.id))
+        });
+        let has_more = rows.len() > limit as usize;
+        let page: Vec<RoutineRun> =
+            rows.iter()
+                .take(limit as usize)
+                .map(|record| RoutineRun {
+                    id: id(&record.run.id),
+                    bot_id: id(&record.run.bot_id),
+                    group_id: record
+                        .activity
+                        .group_id
+                        .as_deref()
+                        .map(|group| Id::new(group.to_owned()).expect("seed group id is valid")),
+                    status: record.run.status,
+                    error: record.run.error.clone(),
+                    created_at: iso(&record.run.created_at),
+                    started_at: record.run.started_at.as_deref().map(iso),
+                    late_since: record.late_since.as_deref().map(iso),
+                    completed_at: record.run.completed_at.as_deref().map(iso),
+                    message_id: record.message_id.as_deref().map(|message| {
+                        Id::new(message.to_owned()).expect("seed message id is valid")
+                    }),
+                })
+                .collect();
+        let next_cursor = if has_more {
+            page.last().map(|run| RoutineRunCursor {
+                id: run.id.clone(),
+                created_at: run.created_at.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(to_value(&RoutineHistory {
+            runs: page,
+            next_cursor,
+        }))
+    }
+
+    fn routines_stop_run(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: StopRunInput = parse(input, "routines.stopRun")?;
+        let mut inner = self.lock();
+        if !inner
+            .routines
+            .iter()
+            .any(|routine| routine.id == parsed.routine_id)
+        {
+            return Err(entity_not_found(
+                "routines.stopRun",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        }
+        // TS stops the run only when it belongs to this routine/bot and
+        // answers ok either way.
+        if let Some(record) = inner.runs.iter_mut().find(|record| {
+            record.run.id == parsed.run_id.as_str()
+                && record.run.routine_id.as_deref() == Some(parsed.routine_id.as_str())
+                && record.run.bot_id == parsed.bot_id.as_str()
+        }) && is_active(record.run.status)
+        {
+            let now = now_string();
+            record.run.status = RunStatus::Cancelled;
+            record.run.completed_at = Some(now.clone());
+            record.activity.status = RunStatus::Cancelled;
+            record.activity.updated_at = now;
+        }
+        Ok(to_value(&OkOutput { ok: true }))
+    }
+
+    fn routines_test_run(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: TestRunInput = parse(input, "routines.testRun")?;
+        if let Some(nonce) = &parsed.client_nonce
+            && (nonce.trim().is_empty() || nonce.chars().count() > 200)
+        {
+            return Err(RpcError::bad_request(
+                "routines.testRun: clientNonce must hold 1..=200 characters",
+            ));
+        }
+        let mut inner = self.lock();
+        let routine = inner
+            .routines
+            .iter()
+            .find(|routine| routine.id == parsed.routine_id)
+            .ok_or_else(|| {
+                entity_not_found("routines.testRun", "routine", parsed.routine_id.as_str())
+            })?
+            .clone();
+        // Idempotent retry: the same client nonce returns the same run (TS
+        // `routineTestRunNonce` lookup).
+        if let Some(nonce) = &parsed.client_nonce {
+            let key = format!("{}:{nonce}", routine.id);
+            if let Some(run_id) = inner.test_run_nonces.get(&key).cloned() {
+                return Ok(to_value(&TestRunOutput {
+                    run_id: id(&run_id),
+                    group_id: None,
+                }));
+            }
+        }
+        inner.next_run += 1;
+        let run_id = format!("run_rrsm_test_{}", inner.next_run);
+        let now = now_string();
+        let snippet: String = routine.prompt.chars().take(120).collect();
+        let record = RunRecord {
+            run: Run {
+                id: run_id.clone(),
+                user_id: None,
+                bot_id: routine.bot_id.as_str().to_owned(),
+                thread_id: format!("thread_{}", routine.bot_id.as_str()),
+                task_id: format!("task_{run_id}"),
+                status: RunStatus::Queued,
+                trigger: RunTrigger::Routine,
+                routine_id: Some(routine.id.as_str().to_owned()),
+                routine_name: None,
+                model_provider: routine.model_provider.clone(),
+                model_id: routine.model_id.clone(),
+                error: None,
+                retryable: None,
+                started_at: None,
+                completed_at: None,
+                created_at: now.clone(),
+            },
+            activity: RunActivityRow {
+                run_id: run_id.clone(),
+                bot_id: routine.bot_id.as_str().to_owned(),
+                bot_name: bot_name(routine.bot_id.as_str()),
+                group_id: None,
+                group_name: None,
+                thread_id: format!("thread_{}", routine.bot_id.as_str()),
+                status: RunStatus::Queued,
+                trigger: RunTrigger::Routine,
+                browser_egress_route: None,
+                notifications_enabled: true,
+                prompt_snippet: snippet,
+                agent_message: None,
+                updated_at: now,
+            },
+            late_since: None,
+            message_id: None,
+        };
+        inner.runs.push(record);
+        if let Some(nonce) = &parsed.client_nonce {
+            inner
+                .test_run_nonces
+                .insert(format!("{}:{nonce}", routine.id), run_id.clone());
+        }
+        Ok(to_value(&TestRunOutput {
+            run_id: id(&run_id),
+            group_id: None,
+        }))
+    }
+
+    fn skills_list(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: BotIdInput = parse(input, "skills.list")?;
+        let inner = self.lock();
+        let skills: Vec<TaughtSkill> = inner
+            .taught_skills
+            .iter()
+            .filter(|skill| skill.bot_id == parsed.bot_id)
+            .cloned()
+            .collect();
+        Ok(to_value(&skills))
+    }
+
+    fn skills_get(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: SkillIdInput = parse(input, "skills.get")?;
+        let inner = self.lock();
+        let skill = inner
+            .taught_skills
+            .iter()
+            .find(|skill| skill.id == parsed.skill_id)
+            .ok_or_else(|| entity_not_found("skills.get", "skill", parsed.skill_id.as_str()))?;
+        Ok(to_value(skill))
+    }
+
+    fn agent_skills_list(&self) -> Result<Value, RpcError> {
+        let inner = self.lock();
+        let catalog: Vec<AgentSkillCatalogEntry> = inner
+            .agent_skills
+            .iter()
+            .map(|skill| AgentSkillCatalogEntry {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                source: skill.source,
+                read_only: skill.read_only,
+                organization: skill.organization,
+                install_id: skill.install_id.clone(),
+                availability: skill.availability.clone(),
+            })
+            .collect();
+        Ok(to_value(&catalog))
+    }
+
+    fn agent_skills_get(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: GetAgentSkillInput = parse(input, "agentSkills.get")?;
+        let name = parsed
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        if parsed.skill_id.is_none() && name.is_none() {
+            return Err(RpcError::bad_request(
+                "agentSkills.get: Provide skillId or name",
+            ));
+        }
+        let inner = self.lock();
+        let skill = inner
+            .agent_skills
+            .iter()
+            .find(|skill| match (&parsed.skill_id, name) {
+                (Some(skill_id), _) => &skill.id == skill_id,
+                (None, Some(name)) => skill.name == name,
+                (None, None) => false,
+            })
+            .ok_or_else(|| {
+                let shown = parsed
+                    .skill_id
+                    .as_ref()
+                    .map(|skill_id| skill_id.as_str().to_owned())
+                    .or_else(|| name.map(str::to_owned))
+                    .unwrap_or_default();
+                entity_not_found("agentSkills.get", "skill", &shown)
+            })?;
+        Ok(to_value(skill))
+    }
+
+    fn models_list(&self) -> Result<Value, RpcError> {
+        let inner = self.lock();
+        Ok(to_value(&inner.model_catalog))
+    }
+
+    fn models_for_role(&self, input: &Value) -> Result<Value, RpcError> {
+        let _parsed: ForRoleInput = parse(input, "models.forRole")?;
+        // TODO(wave-8+): TS `modelRoleCatalog` narrows by role + credentials;
+        // offline this returns the seeded catalog for any valid role.
+        let inner = self.lock();
+        Ok(to_value(&inner.model_catalog))
+    }
+
+    fn models_credentials(&self) -> Result<Value, RpcError> {
+        let inner = self.lock();
+        Ok(to_value(&inner.model_credentials))
+    }
+}
+
+struct SeedRunSpec<'a> {
+    run_id: &'a str,
+    bot_id: &'a str,
+    bot_name: &'a str,
+    thread_id: &'a str,
+    status: RunStatus,
+    trigger: RunTrigger,
+    routine_id: Option<&'a str>,
+    prompt_snippet: &'a str,
+    created_at: &'a str,
+    completed_at: Option<&'a str>,
+}
+
+fn seed_run(spec: SeedRunSpec<'_>) -> RunRecord {
+    let SeedRunSpec {
+        run_id,
+        bot_id,
+        bot_name,
+        thread_id,
+        status,
+        trigger,
+        routine_id,
+        prompt_snippet,
+        created_at,
+        completed_at,
+    } = spec;
+    RunRecord {
+        run: Run {
+            id: run_id.to_owned(),
+            user_id: None,
+            bot_id: bot_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            task_id: format!("task_{run_id}"),
+            status,
+            trigger,
+            routine_id: routine_id.map(str::to_owned),
+            routine_name: None,
+            model_provider: None,
+            model_id: None,
+            error: None,
+            retryable: None,
+            started_at: Some(created_at.to_owned()),
+            completed_at: completed_at.map(str::to_owned),
+            created_at: created_at.to_owned(),
+        },
+        activity: RunActivityRow {
+            run_id: run_id.to_owned(),
+            bot_id: bot_id.to_owned(),
+            bot_name: bot_name.to_owned(),
+            group_id: None,
+            group_name: None,
+            thread_id: thread_id.to_owned(),
+            status,
+            trigger,
+            browser_egress_route: None,
+            notifications_enabled: true,
+            prompt_snippet: prompt_snippet.to_owned(),
+            agent_message: None,
+            updated_at: completed_at.unwrap_or(created_at).to_owned(),
+        },
+        late_since: None,
+        message_id: None,
+    }
+}
+
+fn seed_runs() -> Vec<RunRecord> {
+    vec![
+        // Mirrors the rpc.rs fixtures so existing runs.list expectations hold.
+        seed_run(SeedRunSpec {
+            run_id: "run_fixture_active",
+            bot_id: "bot_fixture_chief",
+            bot_name: "Chief",
+            thread_id: "thread_fixture_chief",
+            status: RunStatus::Running,
+            trigger: RunTrigger::User,
+            routine_id: None,
+            prompt_snippet: "Summarize the plan",
+            created_at: "2026-12-11T00:00:00.000Z",
+            completed_at: None,
+        }),
+        seed_run(SeedRunSpec {
+            run_id: "run_fixture_done",
+            bot_id: "bot_fixture_chief",
+            bot_name: "Chief",
+            thread_id: "thread_fixture_chief",
+            status: RunStatus::Completed,
+            trigger: RunTrigger::Routine,
+            routine_id: Some("routine_fixture_morning"),
+            prompt_snippet: "Nightly report",
+            created_at: "2026-12-10T00:00:00.000Z",
+            completed_at: Some("2026-12-10T00:05:00.000Z"),
+        }),
+        seed_run(SeedRunSpec {
+            run_id: "run_fixture_hist_2",
+            bot_id: "bot_fixture_chief",
+            bot_name: "Chief",
+            thread_id: "thread_fixture_chief",
+            status: RunStatus::Completed,
+            trigger: RunTrigger::Routine,
+            routine_id: Some("routine_fixture_morning"),
+            prompt_snippet: "Nightly report",
+            created_at: "2026-12-09T00:00:00.000Z",
+            completed_at: Some("2026-12-09T00:05:00.000Z"),
+        }),
+        seed_run(SeedRunSpec {
+            run_id: "run_fixture_hist_1",
+            bot_id: "bot_fixture_chief",
+            bot_name: "Chief",
+            thread_id: "thread_fixture_chief",
+            status: RunStatus::Failed,
+            trigger: RunTrigger::Routine,
+            routine_id: Some("routine_fixture_morning"),
+            prompt_snippet: "Nightly report",
+            created_at: "2026-12-08T00:00:00.000Z",
+            completed_at: Some("2026-12-08T00:05:00.000Z"),
+        }),
+    ]
+}
+
+fn seed_routines() -> Vec<Routine> {
+    vec![
+        Routine {
+            id: id("routine_fixture_morning"),
+            bot_id: id("bot_fixture_chief"),
+            name: "Morning report".to_owned(),
+            prompt: "Summarize yesterday and post the report".to_owned(),
+            crons: vec!["0 9 * * *".to_owned()],
+            timezone: "UTC".to_owned(),
+            active: true,
+            active_run_id: None,
+            notify: true,
+            in_chat: false,
+            remember_items: None,
+            webhook_enabled: false,
+            github_enabled: false,
+            message_provider: None,
+            email_senders: None,
+            event_filters: Default::default(),
+            model_provider: None,
+            model_id: None,
+            thinking_level: None,
+            watch: None,
+            watch_state: None,
+            last_run_at: Some("2026-12-10T09:00:00.000Z".to_owned()),
+            next_run_at: Some("2026-12-12T09:00:00.000Z".to_owned()),
+            ends_at: None,
+            schedule_delayed: None,
+            created_at: "2026-12-01T00:00:00.000Z".to_owned(),
+            editable: None,
+            can_use_inbound_triggers: None,
+            runs_as: None,
+            use_computer: None,
+        },
+        Routine {
+            id: id("routine_fixture_paused"),
+            bot_id: id("bot_fixture_chief"),
+            name: "Evening digest".to_owned(),
+            prompt: "Post the evening digest".to_owned(),
+            crons: vec!["0 18 * * *".to_owned()],
+            timezone: "UTC".to_owned(),
+            active: false,
+            active_run_id: None,
+            notify: true,
+            in_chat: false,
+            remember_items: None,
+            webhook_enabled: false,
+            github_enabled: false,
+            message_provider: None,
+            email_senders: None,
+            event_filters: Default::default(),
+            model_provider: None,
+            model_id: None,
+            thinking_level: None,
+            watch: None,
+            watch_state: None,
+            last_run_at: None,
+            next_run_at: None,
+            ends_at: None,
+            schedule_delayed: None,
+            created_at: "2026-12-02T00:00:00.000Z".to_owned(),
+            editable: None,
+            can_use_inbound_triggers: None,
+            runs_as: None,
+            use_computer: None,
+        },
+    ]
+}
+
+fn seed_agent_skills() -> Vec<AgentSkill> {
+    vec![
+        AgentSkill {
+            id: id("skill_fixture_email"),
+            name: "Email triage".to_owned(),
+            description: "Sort the inbox by sender and urgency".to_owned(),
+            content: "# Email triage\nRead every unread message.".to_owned(),
+            source: AgentSkillSource::User,
+            read_only: false,
+            organization: None,
+            install_id: None,
+            availability: Some(SpaceAvailability {
+                all_spaces: false,
+                space_ids: vec![id("space_fixture")],
+            }),
+            created_at: SEED_TIME.to_owned(),
+            updated_at: SEED_TIME.to_owned(),
+        },
+        AgentSkill {
+            id: id("skill_fixture_browser"),
+            name: "Browser".to_owned(),
+            description: "Built-in browser guidance".to_owned(),
+            content: "# Browser\nUse the computer tools.".to_owned(),
+            source: AgentSkillSource::Builtin,
+            read_only: true,
+            organization: None,
+            install_id: None,
+            availability: None,
+            created_at: SEED_TIME.to_owned(),
+            updated_at: SEED_TIME.to_owned(),
+        },
+    ]
+}
+
+fn seed_taught_skills() -> Vec<TaughtSkill> {
+    vec![TaughtSkill {
+        id: id("taught_fixture_onboard"),
+        bot_id: id("bot_fixture_chief"),
+        name: "Onboarding flow".to_owned(),
+        goal: "Teach the onboarding flow".to_owned(),
+        status: TaughtSkillStatus::Draft,
+        playbook: SkillPlaybook {
+            when_to_use: "When a new user arrives".to_owned(),
+            inputs: vec!["workspace url".to_owned()],
+            steps: vec!["Open the workspace".to_owned()],
+            how_to_check: "The welcome page is visible".to_owned(),
+            what_to_return: "A short confirmation".to_owned(),
+            approval_boundaries: "Ask before sending mail".to_owned(),
+            failure_handling: "Stop and report".to_owned(),
+        },
+        recording: TeachRecording {
+            events: Vec::new(),
+            snapshots: Vec::new(),
+            control_lease_id: None,
+        },
+        started_at: Some(SEED_TIME.to_owned()),
+        expires_at: None,
+        stopped_at: None,
+        created_at: SEED_TIME.to_owned(),
+        updated_at: SEED_TIME.to_owned(),
+    }]
+}
+
+fn seed_model_catalog() -> Vec<ModelCatalogEntry> {
+    [
+        json!({
+            "provider": "openai",
+            "providerName": "OpenAI",
+            "id": "gpt-5",
+            "label": "GPT-5",
+            "billing": "included",
+            "recommended": true,
+            "reasoning": true,
+            "images": true,
+            "contextWindow": 400000
+        }),
+        json!({
+            "provider": "anthropic",
+            "providerName": "Anthropic",
+            "id": "claude-sonnet-4-5",
+            "label": "Claude Sonnet 4.5",
+            "billing": "metered",
+            "reasoning": true,
+            "contextWindow": 1000000
+        }),
+    ]
+    .into_iter()
+    .map(|value| serde_json::from_value(value).expect("seed catalog entry matches contracts"))
+    .collect()
+}
+
+fn seed_model_credentials() -> Vec<ModelCredential> {
+    vec![
+        serde_json::from_value(json!({
+            "id": "cred_fixture_openai",
+            "provider": "openai",
+            "label": "OpenAI",
+            "hasKey": true,
+            "isDefault": true,
+            "modelId": "gpt-5"
+        }))
+        .expect("seed credential matches contracts"),
+    ]
+}
+
+/// One static procedure route. Static segments win over the generic
+/// `/rpc/{domain}/{procedure}` param route in rpc.rs (matchit priority).
+fn procedure_route(domain: &'static str, procedure: &'static str) -> MethodRouter<Arc<RrsmStore>> {
+    post(
+        move |State(store): State<Arc<RrsmStore>>, body: Bytes| async move {
+            handle_envelope(&store, domain, procedure, body)
+        },
+    )
+}
+
+fn handle_envelope(store: &Arc<RrsmStore>, domain: &str, procedure: &str, body: Bytes) -> Response {
+    let input: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value.get("json").cloned().unwrap_or(value),
+            Err(err) => {
+                return error_response(RpcError::bad_request(format!(
+                    "Request body is not valid JSON: {err}"
+                )));
+            }
+        }
+    };
+    match store.dispatch(domain, procedure, &input) {
+        Ok(output) => Json(json!({ "json": output })).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+fn error_response(err: RpcError) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        Json(json!({
+            "code": err.code,
+            "message": err.message,
+            "status": err.status,
+        })),
+    )
+        .into_response()
+}
+
+/// Router for the RRSM procedures with a freshly seeded store baked in.
+pub fn router() -> Router {
+    router_with_store(Arc::new(RrsmStore::new_seeded()))
+}
+
+/// Router over a caller-supplied store (tests, future Postgres swap).
+pub fn router_with_store(store: Arc<RrsmStore>) -> Router {
+    Router::new()
+        .route("/rpc/runs/list", procedure_route("runs", "list"))
+        .route("/rpc/runs/get", procedure_route("runs", "get"))
+        .route("/rpc/runs/history", procedure_route("runs", "history"))
+        .route("/rpc/runs/cancel", procedure_route("runs", "cancel"))
+        .route("/rpc/routines/list", procedure_route("routines", "list"))
+        .route(
+            "/rpc/routines/listForMentions",
+            procedure_route("routines", "listForMentions"),
+        )
+        .route(
+            "/rpc/routines/create",
+            procedure_route("routines", "create"),
+        )
+        .route(
+            "/rpc/routines/update",
+            procedure_route("routines", "update"),
+        )
+        .route(
+            "/rpc/routines/remove",
+            procedure_route("routines", "remove"),
+        )
+        .route("/rpc/routines/pause", procedure_route("routines", "pause"))
+        .route(
+            "/rpc/routines/resume",
+            procedure_route("routines", "resume"),
+        )
+        .route(
+            "/rpc/routines/history",
+            procedure_route("routines", "history"),
+        )
+        .route(
+            "/rpc/routines/stopRun",
+            procedure_route("routines", "stopRun"),
+        )
+        .route(
+            "/rpc/routines/testRun",
+            procedure_route("routines", "testRun"),
+        )
+        .route("/rpc/skills/list", procedure_route("skills", "list"))
+        .route("/rpc/skills/get", procedure_route("skills", "get"))
+        .route(
+            "/rpc/agentSkills/list",
+            procedure_route("agentSkills", "list"),
+        )
+        .route(
+            "/rpc/agentSkills/get",
+            procedure_route("agentSkills", "get"),
+        )
+        .route("/rpc/models/list", procedure_route("models", "list"))
+        .route("/rpc/models/forRole", procedure_route("models", "forRole"))
+        .route(
+            "/rpc/models/credentials",
+            procedure_route("models", "credentials"),
+        )
+        .with_state(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    fn store() -> RrsmStore {
+        RrsmStore::new_seeded()
+    }
+
+    #[test]
+    fn runs_list_sections_and_status_filter() {
+        let store = store();
+        let active = store
+            .dispatch("runs", "list", &json!({"filter": "active"}))
+            .unwrap();
+        let rows = active["runs"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["runId"], "run_fixture_active");
+        assert_eq!(rows[0]["botName"], "Chief");
+        assert_eq!(rows[0]["promptSnippet"], "Summarize the plan");
+
+        let recent = store
+            .dispatch("runs", "list", &json!({"filter": "recent"}))
+            .unwrap();
+        assert_eq!(recent["runs"].as_array().unwrap().len(), 3);
+
+        // A status outside the section reads empty (TS listSpaceRuns).
+        let mismatched = store
+            .dispatch(
+                "runs",
+                "list",
+                &json!({"filter": "active", "status": "completed"}),
+            )
+            .unwrap();
+        assert!(mismatched["runs"].as_array().unwrap().is_empty());
+
+        let failed = store
+            .dispatch(
+                "runs",
+                "list",
+                &json!({"filter": "recent", "status": "failed"}),
+            )
+            .unwrap();
+        let failed_rows = failed["runs"].as_array().unwrap();
+        assert_eq!(failed_rows.len(), 1);
+        assert_eq!(failed_rows[0]["runId"], "run_fixture_hist_1");
+
+        let err = store.dispatch("runs", "list", &json!({})).unwrap_err();
+        assert_eq!((err.code, err.status), ("BAD_REQUEST", 400));
+    }
+
+    #[test]
+    fn runs_get_and_cancel_transitions() {
+        let store = store();
+        let run = store
+            .dispatch("runs", "get", &json!({"runId": "run_fixture_active"}))
+            .unwrap();
+        assert_eq!(run["status"], "running");
+        assert_eq!(run["threadId"], "thread_fixture_chief");
+        assert_eq!(run["taskId"], "task_run_fixture_active");
+
+        let missing = store
+            .dispatch("runs", "get", &json!({"runId": "run_nope"}))
+            .unwrap_err();
+        assert_eq!((missing.code, missing.status), ("NOT_FOUND", 404));
+
+        let empty = store
+            .dispatch("runs", "get", &json!({"runId": ""}))
+            .unwrap_err();
+        assert_eq!((empty.code, empty.status), ("BAD_REQUEST", 400));
+
+        let cancelled = store
+            .dispatch("runs", "cancel", &json!({"runId": "run_fixture_active"}))
+            .unwrap();
+        assert_eq!(cancelled, json!({"ok": true}));
+        let after = store
+            .dispatch("runs", "get", &json!({"runId": "run_fixture_active"}))
+            .unwrap();
+        assert_eq!(after["status"], "cancelled");
+        assert!(after["completedAt"].as_str().is_some_and(|v| !v.is_empty()));
+
+        // Idempotent re-cancel; finished runs conflict.
+        let again = store
+            .dispatch("runs", "cancel", &json!({"runId": "run_fixture_active"}))
+            .unwrap();
+        assert_eq!(again, json!({"ok": true}));
+        let done = store
+            .dispatch("runs", "cancel", &json!({"runId": "run_fixture_done"}))
+            .unwrap_err();
+        assert_eq!((done.code, done.status), ("CONFLICT", 409));
+        let active_now = store
+            .dispatch("runs", "list", &json!({"filter": "active"}))
+            .unwrap();
+        assert!(active_now["runs"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn routines_crud_pause_resume_and_validation() {
+        let store = store();
+        let list = store
+            .dispatch("routines", "list", &json!({"botId": "bot_fixture_chief"}))
+            .unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2);
+
+        // No trigger at all is the TS ROUTINE_TRIGGER_REQUIRED refusal.
+        let no_trigger = store
+            .dispatch(
+                "routines",
+                "create",
+                &json!({"botId": "bot_fixture_chief", "name": "N", "prompt": "p"}),
+            )
+            .unwrap_err();
+        assert_eq!((no_trigger.code, no_trigger.status), ("BAD_REQUEST", 400));
+        assert!(no_trigger.message.contains(ROUTINE_TRIGGER_REQUIRED));
+
+        let unpaired = store
+            .dispatch(
+                "routines",
+                "create",
+                &json!({
+                    "botId": "bot_fixture_chief", "name": "N", "prompt": "p",
+                    "crons": ["0 9 * * *"], "modelProvider": "openai"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(unpaired.status, 400);
+
+        let created = store
+            .dispatch(
+                "routines",
+                "create",
+                &json!({
+                    "botId": "bot_fixture_chief", "name": "Weekly sync", "prompt": "Post updates",
+                    "crons": ["0 10 * * 1"], "active": true,
+                    "modelProvider": "openai", "modelId": "gpt-5"
+                }),
+            )
+            .unwrap();
+        assert_eq!(created["name"], "Weekly sync");
+        assert_eq!(created["active"], true);
+        assert_eq!(created["timezone"], "UTC");
+        assert_eq!(created["modelId"], "gpt-5");
+        let routine_id = created["id"].as_str().unwrap().to_owned();
+
+        // Pause / resume flip `active`; resume does not invent triggers.
+        let paused = store
+            .dispatch("routines", "pause", &json!({"routineId": routine_id}))
+            .unwrap();
+        assert_eq!(paused["active"], false);
+        let resumed = store
+            .dispatch("routines", "resume", &json!({"routineId": routine_id}))
+            .unwrap();
+        assert_eq!(resumed["active"], true);
+
+        // Explicit nulls clear the model pair; a lone provider is refused.
+        let bad_clear = store
+            .dispatch(
+                "routines",
+                "update",
+                &json!({"routineId": routine_id, "modelProvider": null}),
+            )
+            .unwrap_err();
+        assert_eq!(bad_clear.status, 400);
+        // A refused update leaves the stored routine untouched.
+        let untouched = store
+            .dispatch(
+                "routines",
+                "update",
+                &json!({"routineId": routine_id, "name": "Weekly sync"}),
+            )
+            .unwrap();
+        assert_eq!(untouched["modelProvider"], "openai");
+        assert_eq!(untouched["modelId"], "gpt-5");
+        let cleared = store
+            .dispatch(
+                "routines",
+                "update",
+                &json!({"routineId": routine_id, "modelProvider": null, "modelId": null}),
+            )
+            .unwrap();
+        assert_eq!(cleared["modelProvider"], Value::Null);
+        assert_eq!(cleared["modelId"], Value::Null);
+
+        let missing = store
+            .dispatch("routines", "pause", &json!({"routineId": "routine_nope"}))
+            .unwrap_err();
+        assert_eq!((missing.code, missing.status), ("NOT_FOUND", 404));
+
+        let removed = store
+            .dispatch("routines", "remove", &json!({"routineId": routine_id}))
+            .unwrap();
+        assert_eq!(removed, json!({"ok": true}));
+        let gone = store
+            .dispatch("routines", "remove", &json!({"routineId": routine_id}))
+            .unwrap_err();
+        assert_eq!(gone.status, 404);
+    }
+
+    #[test]
+    fn routines_history_paging_and_test_run_nonce() {
+        let store = store();
+        let page1 = store
+            .dispatch(
+                "routines",
+                "history",
+                &json!({"routineId": "routine_fixture_morning", "limit": 2}),
+            )
+            .unwrap();
+        let runs = page1["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["id"], "run_fixture_done");
+        assert_eq!(runs[0]["status"], "completed");
+        let cursor = page1["nextCursor"].clone();
+        assert_eq!(cursor["id"], "run_fixture_hist_2");
+
+        let page2 = store
+            .dispatch(
+                "routines",
+                "history",
+                &json!({"routineId": "routine_fixture_morning", "limit": 2, "before": cursor}),
+            )
+            .unwrap();
+        let runs2 = page2["runs"].as_array().unwrap();
+        assert_eq!(runs2.len(), 1);
+        assert_eq!(runs2[0]["id"], "run_fixture_hist_1");
+        assert_eq!(runs2[0]["status"], "failed");
+        assert_eq!(page2["nextCursor"], Value::Null);
+
+        let bad_limit = store
+            .dispatch(
+                "routines",
+                "history",
+                &json!({"routineId": "routine_fixture_morning", "limit": 21}),
+            )
+            .unwrap_err();
+        assert_eq!(bad_limit.status, 400);
+        let missing = store
+            .dispatch("routines", "history", &json!({"routineId": "routine_nope"}))
+            .unwrap_err();
+        assert_eq!(missing.status, 404);
+
+        // runs.history shares the shape.
+        let via_runs = store
+            .dispatch(
+                "runs",
+                "history",
+                &json!({"routineId": "routine_fixture_morning"}),
+            )
+            .unwrap();
+        assert_eq!(via_runs["runs"].as_array().unwrap().len(), 3);
+
+        let first = store
+            .dispatch(
+                "routines",
+                "testRun",
+                &json!({"routineId": "routine_fixture_morning", "clientNonce": "n1"}),
+            )
+            .unwrap();
+        let retry = store
+            .dispatch(
+                "routines",
+                "testRun",
+                &json!({"routineId": "routine_fixture_morning", "clientNonce": "n1"}),
+            )
+            .unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(first["groupId"], Value::Null);
+        let queued = store
+            .dispatch("runs", "get", &json!({"runId": first["runId"]}))
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["trigger"], "routine");
+    }
+
+    #[test]
+    fn routines_stop_run_cancels_only_matching_run() {
+        let store = store();
+        let stopped = store
+            .dispatch(
+                "routines",
+                "testRun",
+                &json!({"routineId": "routine_fixture_morning"}),
+            )
+            .unwrap();
+        let run_id = stopped["runId"].as_str().unwrap();
+        let ok = store
+            .dispatch(
+                "routines",
+                "stopRun",
+                &json!({
+                    "botId": "bot_fixture_chief",
+                    "routineId": "routine_fixture_morning",
+                    "runId": run_id
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok, json!({"ok": true}));
+        let after = store
+            .dispatch("runs", "get", &json!({"runId": run_id}))
+            .unwrap();
+        assert_eq!(after["status"], "cancelled");
+
+        // Wrong bot: still ok, run untouched (TS findFirst miss).
+        let second = store
+            .dispatch(
+                "routines",
+                "testRun",
+                &json!({"routineId": "routine_fixture_morning"}),
+            )
+            .unwrap();
+        let run2 = second["runId"].as_str().unwrap().to_owned();
+        let ok2 = store
+            .dispatch(
+                "routines",
+                "stopRun",
+                &json!({
+                    "botId": "bot_fixture_helper",
+                    "routineId": "routine_fixture_morning",
+                    "runId": run2
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok2, json!({"ok": true}));
+        let after2 = store
+            .dispatch("runs", "get", &json!({"runId": run2}))
+            .unwrap();
+        assert_eq!(after2["status"], "queued");
+
+        let missing_routine = store
+            .dispatch(
+                "routines",
+                "stopRun",
+                &json!({
+                    "botId": "bot_fixture_chief",
+                    "routineId": "routine_nope",
+                    "runId": run2
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(missing_routine.status, 404);
+    }
+
+    #[test]
+    fn skills_list_catalog_and_get_validation() {
+        let store = store();
+        let taught = store
+            .dispatch("skills", "list", &json!({"botId": "bot_fixture_chief"}))
+            .unwrap();
+        assert_eq!(taught.as_array().unwrap().len(), 1);
+        assert_eq!(taught[0]["status"], "draft");
+        assert_eq!(
+            taught[0]["playbook"]["whenToUse"],
+            "When a new user arrives"
+        );
+
+        let none = store
+            .dispatch("skills", "list", &json!({"botId": "bot_fixture_helper"}))
+            .unwrap();
+        assert!(none.as_array().unwrap().is_empty());
+
+        let got = store
+            .dispatch(
+                "skills",
+                "get",
+                &json!({"skillId": "taught_fixture_onboard"}),
+            )
+            .unwrap();
+        assert_eq!(got["name"], "Onboarding flow");
+        let missing = store
+            .dispatch("skills", "get", &json!({"skillId": "skill_nope"}))
+            .unwrap_err();
+        assert_eq!((missing.code, missing.status), ("NOT_FOUND", 404));
+
+        // Catalog entries drop content/dates (AgentSkillCatalogEntry).
+        let catalog = store.dispatch("agentSkills", "list", &Value::Null).unwrap();
+        let entries = catalog.as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].get("content").is_none());
+        assert!(entries[0].get("createdAt").is_none());
+        assert_eq!(entries[0]["source"], "user");
+        assert_eq!(entries[0]["readOnly"], false);
+        assert_eq!(entries[1]["source"], "builtin");
+
+        let by_name = store
+            .dispatch("agentSkills", "get", &json!({"name": "Email triage"}))
+            .unwrap();
+        assert!(
+            by_name["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Email triage"))
+        );
+        let neither = store
+            .dispatch("agentSkills", "get", &json!({}))
+            .unwrap_err();
+        assert_eq!((neither.code, neither.status), ("BAD_REQUEST", 400));
+        assert!(neither.message.contains("Provide skillId or name"));
+        let unknown = store
+            .dispatch("agentSkills", "get", &json!({"skillId": "skill_nope"}))
+            .unwrap_err();
+        assert_eq!(unknown.status, 404);
+    }
+
+    #[test]
+    fn models_catalog_list_for_role_and_credentials() {
+        let store = store();
+        let catalog = store.dispatch("models", "list", &Value::Null).unwrap();
+        let entries = catalog.as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["provider"], "openai");
+        assert_eq!(entries[0]["id"], "gpt-5");
+        assert_eq!(entries[0]["billing"], "included");
+        assert_eq!(entries[0]["contextWindow"], 400000);
+
+        let main = store
+            .dispatch("models", "forRole", &json!({"role": "main"}))
+            .unwrap();
+        assert_eq!(main.as_array().unwrap().len(), 2);
+        let bad_role = store
+            .dispatch("models", "forRole", &json!({"role": "bogus"}))
+            .unwrap_err();
+        assert_eq!((bad_role.code, bad_role.status), ("BAD_REQUEST", 400));
+
+        let credentials = store
+            .dispatch("models", "credentials", &Value::Null)
+            .unwrap();
+        let creds = credentials.as_array().unwrap();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0]["hasKey"], true);
+        assert_eq!(creds[0]["isDefault"], true);
+        assert_eq!(creds[0]["modelId"], "gpt-5");
+        // Secrets never serialize: no key material field on the wire type.
+        assert!(creds[0].get("apiKey").is_none());
+    }
+
+    #[tokio::test]
+    async fn router_envelope_and_typed_errors() {
+        let app = router();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/rpc/routines/list")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"json": {"botId": "bot_fixture_chief"}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["json"].as_array().unwrap().len(), 2);
+        assert_eq!(body["json"][0]["id"], "routine_fixture_morning");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/rpc/agentSkills/get")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"json": {}}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "BAD_REQUEST");
+        assert_eq!(body["status"], 400);
+    }
+}

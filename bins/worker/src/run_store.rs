@@ -34,6 +34,10 @@ pub struct RunRecord {
     pub bot_id: String,
     pub thread_id: String,
     pub prompt: String,
+    /// Pinned model connection (`provider`, `id`) for the Pi runtime;
+    /// absent = runtime default model resolution (scripted ignores it).
+    pub model_provider: Option<String>,
+    pub model_id: Option<String>,
     pub script: Option<Vec<ScriptedTurn>>,
     pub status: RunStatus,
     pub status_history: Vec<RunStatus>,
@@ -53,12 +57,20 @@ impl RunRecord {
             bot_id: bot_id.into(),
             thread_id: thread_id.into(),
             prompt: prompt.into(),
+            model_provider: None,
+            model_id: None,
             script: None,
             status: RunStatus::Queued,
             status_history: vec![RunStatus::Queued],
             fence: 0,
             events: Vec::new(),
         }
+    }
+
+    pub fn with_model(mut self, provider: impl Into<String>, model_id: impl Into<String>) -> Self {
+        self.model_provider = Some(provider.into());
+        self.model_id = Some(model_id.into());
+        self
     }
 
     pub fn with_script(mut self, script: Vec<ScriptedTurn>) -> Self {

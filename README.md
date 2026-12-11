@@ -40,10 +40,10 @@ Rust twin, or an explicitly recorded cut. Nothing is dropped in silence.
 | 4 | Auth: sessions, passkeys, SCIM, API keys, MCP OAuth, crypto parity | Done — Node-verified `rkz1:` parity |
 | 5 | Server binaries: API, worker, supervisor, updater | Done — 500 tests green |
 | 6 | Adapters: Pi runtime, 18 computer providers, 9 messaging channels, voice | Done — 687 tests green |
-| 7 | Clients: web against the Rust API, CLI, optional Tauri desktop | Planned |
+| 7 | API completion: RPC domains, public bot API, auth routes, supervisor routes | Done — 759 tests green |
 | 8 | Hardening and cutover: perf budgets, backup drill, release | Planned |
 
-Waves 1–6 landed through `checkpoint/0.1.3` (waves 1–2 at [checkpoint/0.1.0](https://github.com/michelabboud/rakazo-rs/releases/tag/checkpoint%2F0.1.0):
+Waves 1–7 landed through `checkpoint/0.1.4` (waves 1–2 at [checkpoint/0.1.0](https://github.com/michelabboud/rakazo-rs/releases/tag/checkpoint%2F0.1.0):
 the full contract domains, the exact run-state transition table, the approval
 engine core, thread subscription and retry state machines, routine schedules,
 the three Postgres pools with the lease job queue, log redaction, the

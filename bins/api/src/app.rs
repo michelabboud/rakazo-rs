@@ -17,7 +17,7 @@ use axum::{
 };
 use sqlx::PgPool;
 
-use crate::{health, rpc, threads_stream};
+use crate::{health, public_api, rpc, rpc_bts, threads_stream};
 
 /// TS `MAX_RPC_REQUEST_BYTES` (http/request-body-limit.ts): 16 MiB.
 pub const MAX_RPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -51,6 +51,26 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    router_with_bts(
+        state,
+        std::sync::Arc::new(crate::store::InMemoryStore::new()),
+        None,
+    )
+}
+
+/// [`router`] plus the bots/threads/spaces procedures (`rpc_bts`) over a
+/// caller-owned store. Pass `Some(guard)` to mount the `signedIn` auth
+/// guard over those routes; `None` keeps the legacy unguarded behavior
+/// (`bots.list` fixture fallback, typed 401 elsewhere — see `rpc_bts`).
+pub fn router_with_bts(
+    state: AppState,
+    store: std::sync::Arc<crate::store::InMemoryStore>,
+    guard: Option<crate::auth_guard::SignedInGuard>,
+) -> Router {
+    let bts_router = match guard {
+        Some(guard) => rpc_bts::router_with_guard(store, guard),
+        None => rpc_bts::router(store),
+    };
     // The subscribe router carries its own state, so merge only after both
     // routers are fully built (Router<()>), then layer the shared middleware.
     let main = Router::new()
@@ -63,6 +83,15 @@ pub fn router(state: AppState) -> Router {
             threads_stream::InMemoryEventSource::new(),
         )),
     ))
+    .merge(public_api::public_api_router(
+        public_api::PublicApiState::empty(),
+    ))
+    .merge(Router::new().nest(
+        "/api/auth",
+        crate::auth_routes::auth_router(crate::auth_routes::AuthStore::new_in_memory()),
+    ))
+    .merge(crate::rpc_rrsm::router())
+    .merge(bts_router)
     .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
     .layer(middleware::from_fn(request_id_and_tracing))
 }
