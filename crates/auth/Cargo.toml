@@ -1,0 +1,19 @@
+[package]
+name = "rakazo-auth"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+rakazo-contracts = { path = "../contracts" }
+rakazo-core = { path = "../core" }

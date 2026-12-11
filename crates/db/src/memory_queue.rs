@@ -1,0 +1,270 @@
+//! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/in-memory-job-queue.ts
+//! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/wakeup.ts
+//!
+//! In-memory twin of the Postgres lease queue (`WAKEUP_DRIVER=memory`).
+//! Same semantics: replace-by-key, `available_at` gating, attempts counted at
+//! claim with default cap 25, owner-fenced ack, lease expiry reclaiming jobs
+//! a dead worker claimed. No timers: claim is driven by the caller's clock,
+//! which keeps tests deterministic.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::queue::{ClaimedJob, DEFAULT_MAX_ATTEMPTS, Job, LEASE_SECS};
+
+#[derive(Debug)]
+struct Row {
+    id: i64,
+    job: Job,
+    attempts: i32,
+    locked_by: Option<String>,
+    locked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    rows: Vec<Row>,
+    keyed: HashMap<String, i64>,
+    next_id: i64,
+}
+
+/// In-memory lease queue. Clone-cheap via `Arc` semantics of the inner mutex
+/// is unnecessary; share one instance behind `Arc<Mutex<..>>` if needed.
+pub struct MemoryJobQueue {
+    state: Mutex<State>,
+    lease_secs: i64,
+}
+
+impl MemoryJobQueue {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            lease_secs: LEASE_SECS,
+        }
+    }
+    pub fn with_lease_secs(secs: i64) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            lease_secs: secs,
+        }
+    }
+
+    /// Enqueue; a replace key swaps the existing row (place kept), as in TS.
+    pub fn enqueue(&self, job: Job) -> i64 {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        if let Some(key) = &job.replace_key
+            && let Some(id) = st.keyed.get(key).copied()
+            && let Some(row) = st.rows.iter_mut().find(|r| r.id == id)
+        {
+            row.job = job;
+            row.attempts = 0;
+            row.locked_by = None;
+            row.locked_at = None;
+            return id;
+        }
+        st.next_id += 1;
+        let id = st.next_id;
+        if let Some(key) = &job.replace_key {
+            st.keyed.insert(key.clone(), id);
+        }
+        st.rows.push(Row {
+            id,
+            job,
+            attempts: 0,
+            locked_by: None,
+            locked_at: None,
+        });
+        id
+    }
+
+    /// Claim the next due job for `worker` (optionally queue-scoped).
+    /// Reclaims leases expired at `now`. Attempts increment on claim.
+    pub fn claim(
+        &self,
+        worker: &str,
+        queue: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Option<ClaimedJob> {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        let lease = Duration::seconds(self.lease_secs);
+        let idx = st.rows.iter().position(|r| {
+            let due = r.job.available_at.is_none_or(|t| t <= now);
+            let max = r.job.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+            let free = r.locked_at.is_none_or(|t| t < now - lease);
+            due && r.attempts < max
+                && free
+                && queue.is_none_or(|q| r.job.queue_name.as_deref() == Some(q))
+        })?;
+        let row = &mut st.rows[idx];
+        row.attempts += 1;
+        row.locked_by = Some(worker.to_string());
+        row.locked_at = Some(now);
+        Some(ClaimedJob {
+            id: row.id,
+            name: row.job.name.clone(),
+            payload: row.job.payload.clone(),
+            queue_name: row.job.queue_name.clone(),
+            attempts: row.attempts,
+            max_attempts: row.job.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+            replace_key: row.job.replace_key.clone(),
+            locked_by: worker.to_string(),
+        })
+    }
+
+    /// Delete when this claimant still owns the lease. False otherwise.
+    pub fn ack(&self, claimed: &ClaimedJob) -> bool {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        if let Some(pos) = st.rows.iter().position(|r| {
+            r.id == claimed.id && r.locked_by.as_deref() == Some(claimed.locked_by.as_str())
+        }) {
+            let row = st.rows.remove(pos);
+            if let Some(key) = &row.job.replace_key {
+                st.keyed.remove(key);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unlock and delay until `now + delay_secs`.
+    pub fn nack(&self, claimed: &ClaimedJob, delay_secs: i64, now: DateTime<Utc>) -> bool {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        if let Some(row) = st.rows.iter_mut().find(|r| {
+            r.id == claimed.id && r.locked_by.as_deref() == Some(claimed.locked_by.as_str())
+        }) {
+            row.locked_by = None;
+            row.locked_at = None;
+            row.job.available_at = Some(now + Duration::seconds(delay_secs));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Free leases expired at `now`; returns how many were freed.
+    pub fn expire_leases(&self, now: DateTime<Utc>) -> usize {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        let cutoff = now - Duration::seconds(self.lease_secs);
+        let mut freed = 0;
+        for row in &mut st.rows {
+            if row.locked_at.is_some_and(|t| t < cutoff) {
+                row.locked_at = None;
+                row.locked_by = None;
+                freed += 1;
+            }
+        }
+        freed
+    }
+
+    pub fn cancel(&self, replace_key: &str) -> bool {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        if let Some(id) = st.keyed.remove(replace_key) {
+            st.rows.retain(|r| r.id != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().expect("queue mutex poisoned").rows.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for MemoryJobQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn job(name: &str) -> Job {
+        Job {
+            name: name.into(),
+            payload: serde_json::json!({"runId": "r1"}),
+            queue_name: None,
+            available_at: None,
+            max_attempts: None,
+            replace_key: None,
+        }
+    }
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn claim_ack_roundtrip_owner_fenced() {
+        let q = MemoryJobQueue::new();
+        q.enqueue(job("run.continue"));
+        let c = q.claim("w1", None, t0()).unwrap();
+        assert_eq!(c.attempts, 1);
+        let mut thief = c.clone();
+        thief.locked_by = "w2".into();
+        assert!(!q.ack(&thief));
+        assert!(q.ack(&c));
+        assert!(q.is_empty());
+        assert!(q.claim("w1", None, t0()).is_none());
+    }
+    #[test]
+    fn lease_expiry_reclaims_after_5m() {
+        let q = MemoryJobQueue::new();
+        q.enqueue(job("run.continue"));
+        let c1 = q.claim("dead", None, t0()).unwrap();
+        assert!(q.claim("w2", None, t0() + Duration::seconds(299)).is_none());
+        let c2 = q
+            .claim("w2", None, t0() + Duration::seconds(301))
+            .expect("expired lease reclaimed");
+        assert_eq!(c2.id, c1.id);
+        assert_eq!(c2.attempts, 2);
+    }
+    #[test]
+    fn replace_key_swaps_and_resets() {
+        let q = MemoryJobQueue::new();
+        let mut j = job("a");
+        j.replace_key = Some("k".into());
+        let id1 = q.enqueue(j.clone());
+        q.claim("w", None, t0());
+        let id2 = q.enqueue(j);
+        assert_eq!(id1, id2);
+        assert_eq!(q.len(), 1);
+        let c = q.claim("w", None, t0()).unwrap();
+        assert_eq!(c.attempts, 1);
+    }
+    #[test]
+    fn nack_delays_and_attempts_cap() {
+        let q = MemoryJobQueue::new();
+        let mut j = job("a");
+        j.max_attempts = Some(1);
+        q.enqueue(j);
+        let c = q.claim("w", None, t0()).unwrap();
+        assert!(q.nack(&c, 60, t0()));
+        assert!(q.claim("w", None, t0() + Duration::seconds(59)).is_none());
+        assert!(
+            q.claim("w", None, t0() + Duration::seconds(61)).is_none(),
+            "attempts cap reached"
+        );
+        assert_eq!(q.expire_leases(t0() + Duration::seconds(61)), 0);
+    }
+    #[test]
+    fn queue_name_scoping_and_cancel() {
+        let q = MemoryJobQueue::new();
+        let mut j = job("a");
+        j.queue_name = Some("interactive".into());
+        j.replace_key = Some("k".into());
+        q.enqueue(j);
+        assert!(q.claim("w", Some("background"), t0()).is_none());
+        assert!(q.claim("w", Some("interactive"), t0()).is_some());
+        assert!(q.cancel("k"));
+        assert!(q.is_empty());
+    }
+}

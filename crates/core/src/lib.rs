@@ -1,0 +1,20 @@
+//! TS source: ~/projects/rakazo/packages/core/src/index.ts
+//! Wave 1 skeleton — port pending (see docs/04-ember-execution-plan.md).
+
+/// Identifies the originating TypeScript module for this crate.
+pub const TS_SOURCE: &str = "packages/core/src/index.ts";
+
+pub mod primitives;
+pub mod routines;
+pub mod threads;
+
+pub mod approvals;
+pub mod runs;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ts_source_recorded() {
+        assert!(!super::TS_SOURCE.is_empty());
+    }
+}

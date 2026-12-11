@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/contracts",
+  "crates/core",
+  "crates/db",
+  "crates/auth",
+  "crates/adapters",
+  "crates/memory",
+  "crates/logging",
+  "crates/page-kit",
+  "bins/api",
+  "bins/worker",
+  "bins/supervisor",
+  "bins/updater",
+  "bins/cli",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+# Versions pinned from docs/03-rust-stack.md (verified latest stable, Dec 2026).
+# Wave 1 (Ember) creates the member crates and wires these in.
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["full"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = "0.7"
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+validator = { version = "0.20", features = ["derive"] }

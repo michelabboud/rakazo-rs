@@ -1,0 +1,19 @@
+[package]
+name = "rakazo-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rakazo-contracts = { path = "../../crates/contracts" }
+rakazo-core = { path = "../../crates/core" }
+rakazo-db = { path = "../../crates/db" }
+rakazo-auth = { path = "../../crates/auth" }
+rakazo-logging = { path = "../../crates/logging" }

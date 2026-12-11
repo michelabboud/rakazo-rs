@@ -1,0 +1,6 @@
+//! TS source: ~/projects/rakazo/packages/core/src/routines/
+//! Routine schedule semantics (cron presets, formatting, next-run math). No IO.
+
+pub mod schedule;
+
+pub use schedule::*;
