@@ -9,14 +9,18 @@
 //!
 //! This wave ports the interface and an in-memory implementation
 //! ([`InMemoryMemoryStore`], the emulator/test-mode twin of the Prisma
-//! store). The Postgres-backed store lands with the `db` crate.
+//! store). The Postgres-backed store ([`PostgresMemoryStore`]) mirrors
+//! the TS `MarkdownMemoryStore` over sqlx, including the locked-bot
+//! assert on manual edits.
 
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/memory/src/index.ts";
 
 mod in_memory;
+pub mod postgres;
 
 pub use in_memory::InMemoryMemoryStore;
+pub use postgres::PostgresMemoryStore;
 
 use serde::{Deserialize, Serialize};
 
@@ -280,6 +284,19 @@ pub enum MemoryError {
         /// Configured byte ceiling.
         limit: usize,
     },
+    /// TS `ClientError("FORBIDDEN", ...)` from `assertCanChangeBot`:
+    /// only the bot's creator or a Space owner changes a private bot.
+    /// The Postgres store raises this on manual edits; the in-memory
+    /// twin has no bot-lock table and never does.
+    #[error("Only this bot's creator or a Space owner can change this bot's settings.")]
+    LockedBotForbidden,
+    /// TS `IsolationError` (`Resource not found`): the bot row named by a
+    /// manual edit does not exist in the actor's Space.
+    #[error("Resource not found")]
+    BotNotInSpace,
+    /// Postgres failure in the sqlx-backed store (message from sqlx).
+    #[error("Memory store database error: {0}")]
+    Database(String),
 }
 
 /// The durable Markdown memory interface (TS `MemoryStore` in adapter-kit

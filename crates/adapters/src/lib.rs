@@ -7,17 +7,78 @@
 //! provider kind in later waves; no network is touched here.
 
 pub mod agent_runtime;
+pub mod computer_providers;
 pub mod computers;
+pub mod connectors;
+pub mod context;
 pub mod fake_sandbox;
+pub mod memory_providers;
+pub mod messaging_rest;
+pub mod messaging_twa;
+pub mod pi_runtime;
+pub mod pi_sse;
 pub mod registry;
 pub mod scripted_runtime;
+pub mod telephony;
+pub mod tools_executor;
 pub mod types;
+pub mod voice_providers;
 
 pub use agent_runtime::*;
+pub use computer_providers::{
+    ComputerProviderDefinition, ComputerProviderError, CreatedProvider, DockerSupervisorStub,
+    EnvBinding, KNOWN_KINDS, NoneSandboxProvider, SandboxKindCapabilities, SandboxProviderOptions,
+    SettingsBlock, SettingsField, SettingsFieldKind, SignInDefinition, computer_providers, create,
+    create_from_env, descriptor, is_known_kind, is_unavailable, resolve_options, validate_settings,
+};
 pub use computers::*;
+pub use connectors::{
+    ComposioSettings, ConnectorCapabilities, ConnectorDescriptor, ConnectorRegistry,
+    ConnectorRoute, DEFAULT_CONNECTOR_ID, DEFAULT_MCP_DISCOVERY_TIMEOUT_MS,
+    DEFAULT_MCP_STDIO_IDLE_MS, DEFAULT_MCP_STDIO_INSTALL_TIMEOUT_MS,
+    DEFAULT_MCP_STDIO_STARTUP_TIMEOUT_MS, DISCOVERY_BACKOFF_MAX_MS, DISCOVERY_BACKOFF_MS, EnvMap,
+    FakeConnector, MAX_PAGES, MAX_PIPEDREAM_RESPONSE_BYTES, MAX_TOOLS, MCP_TIMEOUT_MS,
+    MCP_TOOL_TIMEOUT_MS, McpLimits, McpSettings, McpStdioDescriptor, McpStdioPolicy,
+    McpStdioTimings, PIPEDREAM_API_BASE, PIPEDREAM_MCP_ENDPOINT, PipedreamEnvironment,
+    PipedreamSettings, RECONNECT_BACKOFF_MS, UNAVAILABLE_TOOL, build_find_tool_by_ids,
+    build_find_tool_request, cap_tools, cap_tools_default, emulator_tools,
+    is_allowed_stdio_command, is_npx_command, is_package_runner_command, mcp_stdio_available,
+    mcp_stdio_refusal, mcp_tool_name, process_env as connectors_process_env, search_tools,
+    unavailable_tool,
+};
+pub use context::{
+    CacheWarmth, CompactedHistoryMessage, CompactedHistorySelection, ContextBudget,
+    ContextBudgetOverflow, ContextMessage, ContextOverflowReason, ContextPolicySettings,
+    ContextSelection, ContextSelectionError, ContextSelectionOptions, ContextStrategy,
+    EarlierHistory, EstimationKind, ImageTokens, ModelImageLimitError, RecalledMemory,
+    ShortenOptions, Size, StrategyResolution, VerbatimMcpServers, rebuild_pays_off, select_context,
+    should_enqueue_compaction,
+};
 pub use fake_sandbox::{FakeBox, FakeSandboxProvider, StoredFile};
+pub use memory_providers::{
+    CreatedMemoryProvider, FakeSemanticMemoryProvider, HttpRequestShape, MemoryProviderDefinition,
+    MemoryProviderDescriptorView, MemorySettings, MemorySettingsField, SemanticMemoryProvider,
+    create_emulator_memory_provider, create_memory_provider, known_memory_provider,
+    memory_provider_definitions, prepare_memory_connection,
+};
+pub use messaging_twa::{
+    EmulatorTelegramSurface, EmulatorWhatsAppSurface, MessagingError, MessagingSurface,
+    TelegramSurface, WhatsAppSurface,
+};
+pub use pi_runtime::{PiAgentRuntime, PiConfigError, PiFailure, PiRunErrorKind, PiRuntimeConfig};
 pub use registry::{AdapterRegistry, RegistryError, slots};
 pub use scripted_runtime::ScriptedAgentRuntime;
+pub use tools_executor::{
+    AdvanceOutcome, AllowAllGate, ApprovalDecision, ApprovalGate, CoreApprovalGate,
+    LoopGuardStopKind, LoopGuardStreak, MAX_ACTIONS_PER_CALL, MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS,
+    MAX_CONSECUTIVE_OVER_LIMIT_ACTION_CALLS, MAX_CONSECUTIVE_SIMILAR_TOOL_CALLS, Segment, ToolCall,
+    ToolDefinition, ToolHandler, ToolLoopState, ToolOutcome, ToolRegistry, ToolsExecutor,
+    advance_over_limit_action_calls, advance_tool_call_loop_guard, computer_action_count,
+    echo_handler, failing_handler, handler_fn, humanize_tool_name, is_failed_tool_result,
+    is_loop_guard_stop_text, loop_guard_stop, loop_guard_stop_text, over_limit_stop_text,
+    plan_segments, stable_json_value, tool_call_streak_length, tool_result_error,
+    tool_result_fingerprint, track_tool_call_streak,
+};
 pub use types::{
     AbortController, AbortSignal, AdapterContext, AdapterDescriptor, ConnectedConnector,
     PartialAdapterContext, create_adapter_context,
