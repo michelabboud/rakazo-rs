@@ -33,13 +33,8 @@ pub const COMPUTER_COMMAND_OUTPUT_MAX_CHARS: usize = 16_000;
 pub const TERMINAL_INPUT: u8 = 0;
 pub const TERMINAL_RESIZE: u8 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputerMode {
-    Team,
-    Dedicated,
-}
-
+/// Canonical `ComputerMode` (TS computers/computer.ts) lives in `crate::ids`.
+pub use crate::ids::ComputerMode;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComputerSize {

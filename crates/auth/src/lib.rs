@@ -10,10 +10,19 @@ pub mod api_keys;
 pub mod better_auth_stub;
 pub mod content_crypto;
 pub mod kdf;
+pub mod mcp_oauth;
+pub mod otp;
+pub mod password;
+pub mod scim;
+pub mod sessions;
 
 pub use api_keys::{
-    API_KEY_PREFIX, API_KEY_RATE_LIMIT, ApiKeyRateLimit, VerifiedApiKey, VerifyResult,
-    verified_api_key,
+    API_KEY_ENTROPY_BYTES, API_KEY_NAME_LIMIT, API_KEY_PREFIX, API_KEY_RATE_LIMIT,
+    API_KEY_START_LEN, ApiKeyError, ApiKeyRateLimit, CreatedApiKey, GeneratedApiKey,
+    RateLimitDecision, SlidingWindowRateLimiter, StoredApiKey, VerifiedApiKey, VerifyResult,
+    create_api_key, generate_api_key, generate_api_key_from_entropy, hash_api_key, hashes_equal,
+    sync_api_key_rate_limit, validate_api_key_name, verified_api_key, verify_against_stored,
+    verify_api_key_record,
 };
 pub use content_crypto::{
     CIPHERTEXT_PREFIX, ContentDecryptionError, ContentLocation, DataKey, SEALED_FIELD,
@@ -23,6 +32,35 @@ pub use content_crypto::{
     search_tokens,
 };
 pub use kdf::{KdfError, derive_from_encryption_key, derive_key, parse_encryption_key};
+pub use mcp_oauth::{
+    ACCESS_TOKEN_EXPIRES_IN_SECONDS, ACCESS_TOKEN_TYP, BOT_MCP_CONSENT_PATH, BOT_MCP_PATH,
+    CIMD_METADATA_PROFILE, CLIENT_PRUNE_LIMIT, CLIENT_RETENTION_MS, CONSENT_CLAIM,
+    DPOP_REPLAY_WINDOW_MS, DpopError, DpopProof, DpopReplayCache, GRANT_TYPES, MCP_OAUTH_ENDPOINTS,
+    MCP_SCOPE, MCP_SCOPES, McpAccessDenied, McpAccessTokenClaims, McpOAuthConfig, McpOAuthGrant,
+    McpOAuthPluginConfig, OFFLINE_ACCESS_SCOPE, REFRESH_TOKEN_REUSE_INTERVAL_SECONDS,
+    REGISTER_RATE_LIMIT, REQUIRED_CLAIMS, RegisterRateLimit, StoredTokenForm,
+    is_mcp_oauth_endpoint, mcp_fixed_window_retry_after_seconds, mcp_oauth_config,
+    mcp_rate_limit_key, registration_metadata_forbidden, validate_access_token_claims,
+};
+pub use otp::{
+    OTP_ALLOWED_ATTEMPTS, OTP_EXPIRES_IN_SECONDS, OTP_LENGTH, OtpError, StoredOtp, generate_otp,
+    hash_otp, otp_expires_at, otp_is_expired, verify_otp,
+};
+pub use password::{
+    MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, PasswordError, hash_password, verify_password,
+};
+pub use scim::{
+    AdditionalField, CONFLICT_MULTIPLE_ACCOUNTS, CONFLICT_UNVERIFIED_ACCOUNT, DEACTIVATED_AT_FIELD,
+    DirectoryAccountChange, LinkProfile, ReconcilePlan, ResolveUserOutcome, SCIM_CONNECTION_ID,
+    SCIM_CREDENTIAL_ID, SCIM_RATE_LIMIT, SCIM_SCOPES, ScimConnectionBinding, ScimConnectionConfig,
+    ScimGroup, ScimGroupMember, ScimIdentityTombstone, ScimProjectionGrant, ScimRateLimit,
+    ScimSubject, ScimUser, ScimValidationError, check_user_data, reconcile_plan,
+    resolve_user_action,
+};
+pub use sessions::{
+    SESSION_TOKEN_BYTES, SessionError, generate_session_token, hash_session_token,
+    verify_session_token,
+};
 
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/auth/src/index.ts";

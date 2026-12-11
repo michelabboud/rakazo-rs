@@ -15,5 +15,7 @@ base64 = "0.22"
 hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
+argon2 = "0.5"
+getrandom = "0.3"
 rakazo-contracts = { path = "../contracts" }
 rakazo-core = { path = "../core" }

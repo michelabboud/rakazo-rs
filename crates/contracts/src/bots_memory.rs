@@ -2,7 +2,7 @@
 //! TS source: ~/projects/rakazo/packages/contracts/src/bots/scratchpad.ts
 //! Ported Zod schemas as serde structs; JSON field names identical to TS.
 
-use crate::bots::ConversationMode;
+use crate::ids::ConversationMode;
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationError};
 
@@ -14,14 +14,8 @@ pub enum MemoryScopeSchema {
     Shared,
 }
 
-/// TS `MemoryScope` in ids.ts (a memory document's owning scope).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryScope {
-    Bot,
-    User,
-    Member,
-}
+/// TS `MemoryScope` in ids.ts (a memory document's owning scope); canonical in `crate::ids`.
+pub use crate::ids::MemoryScope;
 
 /// The heading seeded when a bot is created.
 pub fn initial_bot_memory(name: &str) -> String {
@@ -149,7 +143,6 @@ pub enum ScratchpadItemStatus {
     Parked,
     Done,
 }
-
 
 /// TS `ScratchpadItemSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

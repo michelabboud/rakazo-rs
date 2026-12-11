@@ -183,9 +183,9 @@ pub fn seal_json(
                         || field.is_string()
                         || field.is_number()
                         || field.is_boolean())
-                    {
-                        sealed.insert(key.clone(), field.clone());
-                    }
+                {
+                    sealed.insert(key.clone(), field.clone());
+                }
             }
         }
         sealed.insert(
@@ -337,15 +337,16 @@ fn han_pairs(terms: &[String]) -> HashSet<String> {
         for ch in term.chars() {
             let ch_is_han = is_han(ch);
             if let Some(prev) = previous
-                && (previous_is_han || ch_is_han) {
-                    let mut pair = String::new();
-                    pair.push(prev);
-                    pair.push(ch);
-                    pairs.insert(pair);
-                    if pairs.len() == MAX_HAN_PAIRS {
-                        return pairs;
-                    }
+                && (previous_is_han || ch_is_han)
+            {
+                let mut pair = String::new();
+                pair.push(prev);
+                pair.push(ch);
+                pairs.insert(pair);
+                if pairs.len() == MAX_HAN_PAIRS {
+                    return pairs;
                 }
+            }
             previous = Some(ch);
             previous_is_han = ch_is_han;
         }
@@ -588,6 +589,26 @@ mod tests {
         }
     }
 
+    // Independent TS known-vectors, produced outside Rust by a throwaway
+    // node:crypto script reimplementing content-crypto.ts encryptText with
+    // fixed inputs: key = bytes 0..32 (hex 000102..1f), iv = bytes 0..12
+    // (hex 000102030405060708090a0b), keyId/spaceId = key-1/space-1,
+    // location = Message/content/row-1/thread-1. See
+    // crates/auth/tests/content_crypto_vector.rs for the full recipe.
+    fn ts_vector_key() -> DataKey {
+        DataKey {
+            id: "key-1".into(),
+            space_id: "space-1".into(),
+            version: 1,
+            key: (0u8..32).collect(),
+        }
+    }
+    const TS_VECTOR_HELLO: &str =
+        "rkz1:key-1:AAECAwQFBgcICQoLL2e6d6rFsHrmIO3kmPqMpaCFQ3fLlIJ_NvLzxA";
+    const TS_VECTOR_UNICODE: &str =
+        "rkz1:key-1:AAECAwQFBgcICQoLL8F_d6mK4vkR0rdvDEmdyD6M0l5DO3oeNnblLixiZVk4";
+    const TS_VECTOR_EMPTY: &str = "rkz1:key-1:AAECAwQFBgcICQoLY4QtSTUbiEct_StMYhbxjQ";
+
     #[test]
     fn round_trip() {
         let key = test_key();
@@ -596,6 +617,47 @@ mod tests {
         assert!(is_ciphertext(&ct));
         assert_eq!(ciphertext_key_id(&ct), Some("key-1"));
         assert_eq!(open_text(&key, &loc(), &ct).unwrap(), "hello rakazo");
+    }
+
+    #[test]
+    fn ts_node_vectors_decrypt_in_rust() {
+        let key = ts_vector_key();
+        assert_eq!(
+            open_text(&key, &loc(), TS_VECTOR_HELLO).unwrap(),
+            "hello rakazo"
+        );
+        assert_eq!(
+            open_text(&key, &loc(), TS_VECTOR_UNICODE).unwrap(),
+            "héllo ✓ 你好"
+        );
+        assert_eq!(open_text(&key, &loc(), TS_VECTOR_EMPTY).unwrap(), "");
+    }
+
+    #[test]
+    fn ts_node_vector_rejects_wrong_aad_key_and_tamper() {
+        let key = ts_vector_key();
+        let mut wrong_row = loc();
+        wrong_row.row_id = "row-2".into();
+        assert!(open_text(&key, &wrong_row, TS_VECTOR_HELLO).is_err());
+        let mut wrong_owner = loc();
+        wrong_owner.owner = "thread-2".into();
+        assert!(open_text(&key, &wrong_owner, TS_VECTOR_HELLO).is_err());
+        let mut wrong_space = ts_vector_key();
+        wrong_space.space_id = "space-2".into();
+        assert!(open_text(&wrong_space, &loc(), TS_VECTOR_HELLO).is_err());
+        let mut wrong_key = ts_vector_key();
+        wrong_key.key[0] ^= 0xff;
+        assert!(open_text(&wrong_key, &loc(), TS_VECTOR_HELLO).is_err());
+        let mut wrong_id = ts_vector_key();
+        wrong_id.id = "key-2".into();
+        assert_eq!(
+            open_text(&wrong_id, &loc(), TS_VECTOR_HELLO).unwrap_err().0,
+            "Encrypted content names another key"
+        );
+        let mut tampered = TS_VECTOR_HELLO.to_string();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(open_text(&key, &loc(), &tampered).is_err());
     }
 
     #[test]

@@ -33,51 +33,10 @@ pub fn validate_agent_secret_name(value: &str) -> Result<(), ValidationError> {
     }
 }
 
-/// TS `ThinkingLevelSchema` (ids.ts; local copy until ids child lands).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThinkingLevel {
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-/// The effort a thinking model runs at when nothing chose one.
-pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
-
-/// TS `ReplyModeSchema` (ids.ts; local copy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[derive(Default)]
-pub enum ReplyMode {
-    #[default]
-    Chat,
-    Messages,
-}
-
-
-/// TS `ConversationModeSchema` (ids.ts; local copy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[derive(Default)]
-pub enum ConversationMode {
-    #[default]
-    Shared,
-    Private,
-}
-
-
-/// TS `ComputerModeSchema` (computers/computer.ts; local copy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComputerMode {
-    Team,
-    Dedicated,
-}
+/// Canonical definitions live in `crate::ids` (TS ids.ts, computer.ts for `ComputerMode`); re-exported here for existing paths.
+pub use crate::ids::{
+    ComputerMode, ConversationMode, DEFAULT_THINKING_LEVEL, ReplyMode, ThinkingLevel,
+};
 
 /// The spawn key of the bot a new account starts with.
 pub const FIRST_BOT_SPAWN_KEY: &str = "onboarding:first";
@@ -362,9 +321,10 @@ pub fn validate_update_model_pair(input: &UpdateBotInput) -> Result<(), Validati
     }
     // voiceId max 120 when set (TS field bound).
     if let Some(Some(v)) = &input.voice_id
-        && v.chars().count() > 120 {
-            return Err(ValidationError::new("voiceId"));
-        }
+        && v.chars().count() > 120
+    {
+        return Err(ValidationError::new("voiceId"));
+    }
     if !provider_provided && !model_provided {
         return Ok(());
     }

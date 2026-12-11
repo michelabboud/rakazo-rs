@@ -3,16 +3,27 @@
 //! TS source: ~/projects/rakazo/packages/db/src/database/database-access.ts
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/wakeup.ts
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/in-memory-job-queue.ts
+//! TS source: ~/projects/rakazo/packages/db/src/database/row-security.ts
+//! TS source: ~/projects/rakazo/packages/db/src/database/deferred-migrations.ts
+//! TS source: ~/projects/rakazo/packages/db/prisma/schema.prisma
 //!
 //! Data layer: three sqlx pools (app / migration owner / realtime) and the
 //! Postgres lease job queue with its in-memory twin. Postgres is the only
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
+pub mod deferred;
 pub mod error;
 pub mod memory_queue;
 pub mod pool;
 pub mod queue;
+pub mod queue_pg;
+pub mod row_security;
+pub mod schema_export;
 
+pub use deferred::{
+    CREATE_DEFERRED_MIGRATIONS_TABLE_SQL, DEFERRED_MIGRATION_MARKER, FORGET_DEFERRED_SQL,
+    LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
+};
 pub use error::{DbError, Result};
 pub use memory_queue::MemoryJobQueue;
 pub use pool::{
@@ -24,6 +35,14 @@ pub use queue::{
     DEFAULT_MAX_ATTEMPTS, ENQUEUE_JOB_SQL, EXPIRE_LEASES_SQL, GRANT_JOB_QUEUE_SQL,
     JOB_QUEUE_POLICY, Job, LEASE_SECS, NACK_JOB_SQL, PgJobQueue,
 };
+pub use row_security::{
+    CURRENT_RLS_SETTINGS_SQL, ConnectionCredentials, DbContext, LOCAL_SETTINGS_SQL,
+    RESTORE_RLS_SETTINGS_SQL, RLS_BYPASS_MESSAGE, ROW_SECURITY_MODELS, RowSecuritySettings,
+    SET_SESSION_SQL, SYSTEM_IN_TRANSACTION_SQL, VAULT_ACCESS_VERSION,
+    WRAPPED_OPERATION_MAX_WAIT_MS, WRAPPED_OPERATION_TIMEOUT_MS, connection_credentials,
+    is_row_security_model, restore_rls_params, rls_bypass_key, settings_for,
+};
+pub use schema_export::{BASE_SCHEMA_SQL, BASE_TABLE_COUNT};
 
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/db/src/index.ts";

@@ -1,5 +1,5 @@
 //! TS source: ~/projects/rakazo/packages/contracts/src/ids.ts
-//! Port of `Id`, `IsoDate`, `Actor`, `RunStatus`, `ThinkingLevel`,
+//! Port of `Id`, `IsoDate`, `Actor`, `RunStatus`, `ThinkingLevel`, `ComputerMode`,
 //! `ReplyMode`, `ConversationMode`, `MemoryScope`, and `SandboxKind`.
 //! Wire shapes match the Zod schemas exactly.
 
@@ -352,17 +352,19 @@ pub enum ThinkingLevel {
 pub const DEFAULT_THINKING_LEVEL: ThinkingLevel = ThinkingLevel::Medium;
 
 /// How a bot talks to people while it works: its written text, or only the messages it sends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyMode {
+    #[default]
     Chat,
     Messages,
 }
 
 /// One chat every member shares, or a private chat and memory for each member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationMode {
+    #[default]
     Shared,
     Private,
 }
@@ -374,6 +376,14 @@ pub enum MemoryScope {
     Bot,
     User,
     Member,
+}
+
+/// TS `ComputerModeSchema` (computers/computer.ts): a team-shared computer or a per-bot dedicated one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerMode {
+    Team,
+    Dedicated,
 }
 
 #[cfg(test)]
@@ -453,6 +463,12 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<MemoryScope>("\"member\"").unwrap(),
             MemoryScope::Member
+        );
+        assert_eq!(wire(&ComputerMode::Team), "\"team\"");
+        assert_eq!(wire(&ComputerMode::Dedicated), "\"dedicated\"");
+        assert_eq!(
+            serde_json::from_str::<ComputerMode>("\"team\"").unwrap(),
+            ComputerMode::Team
         );
     }
 

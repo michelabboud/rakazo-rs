@@ -4,8 +4,8 @@
 //! Fields whose TS type lives in another domain (integrations/phone-calls) are
 //! `serde_json::Value` placeholders until those children land; see unresolved.
 
-use crate::bots::ThinkingLevel;
 use crate::bots_secrets::{BotSecretDestination, OneTimeCodeTarget};
+use crate::ids::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 use validator::{Validate, ValidationError};
 
@@ -73,7 +73,6 @@ pub struct BotSettingsValues {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<Option<String>>,
 }
-
 
 /// TS `BotSettingsValuesSchema` bounds on the inner strings.
 pub fn validate_bot_settings_values(v: &BotSettingsValues) -> Result<(), ValidationError> {
@@ -828,7 +827,6 @@ pub enum McpApprovalStatus {
     Connected,
     Dismissed,
 }
-
 
 /// `tool_question.status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

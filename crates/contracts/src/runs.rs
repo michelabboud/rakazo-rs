@@ -4,20 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// TS source: ~/projects/rakazo/packages/contracts/src/ids.ts (`RunStatus`)
-/// Local copy until the ids child lands; parent synthesis dedups to one type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunStatus {
-    Queued,
-    Leased,
-    Running,
-    WaitingInput,
-    WaitingTakeover,
-    Completed,
-    Failed,
-    Cancelled,
-}
+/// TS source: ~/projects/rakazo/packages/contracts/src/ids.ts (`RunStatus`), canonical in `crate::ids`.
+pub use crate::ids::RunStatus;
 
 /// The computer provider refused a request at its own rate limit.
 pub const COMPUTER_RATE_LIMIT_ERROR: &str = "Too many computer requests. Try again later.";
