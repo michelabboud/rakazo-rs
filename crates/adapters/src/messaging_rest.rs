@@ -2643,7 +2643,7 @@ impl RequestSpec {
     /// Response handle (`id`/`ts`/`message_handle`) when the vendor body carries one.
     pub fn response_handle(&self, response: &Value) -> Option<String> {
         let root = as_record(response)?;
-        string_field(root, "message_handle")
+        let borrowed = string_field(root, "message_handle")
             .or_else(|| string_field(root, "id"))
             .or_else(|| string_field(root, "ts"))
             .or_else(|| {
@@ -2652,8 +2652,16 @@ impl RequestSpec {
                     .and_then(|a| a.first())
                     .and_then(|m| field_str(m, "id"))
             })
-            .or_else(|| root.get("result").and_then(|r| field_str(r, "message_id")))
-            .map(str::to_owned)
+            .or_else(|| root.get("result").and_then(|r| field_str(r, "message_id")));
+        if let Some(handle) = borrowed {
+            return Some(handle.to_owned());
+        }
+        // Telegram `result.message_id` is a JSON number; the handle is
+        // its decimal string (TS adapter behavior).
+        root.get("result")
+            .and_then(|r| r.get("message_id"))
+            .and_then(Value::as_i64)
+            .map(|n| n.to_string())
     }
 }
 

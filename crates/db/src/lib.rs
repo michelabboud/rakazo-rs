@@ -19,6 +19,7 @@ pub mod deferred;
 pub mod effect_receipts;
 pub mod error;
 pub mod memory_queue;
+pub mod messaging_outbound;
 pub mod migrate;
 pub mod pool;
 pub mod queue;

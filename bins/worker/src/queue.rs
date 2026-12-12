@@ -139,6 +139,23 @@ impl WorkerQueue {
             Self::Pg(q) => Ok(q.renew(claimed).await?),
         }
     }
+
+    /// Cancel by replace key. False when no queued row matched.
+    pub async fn cancel(&self, replace_key: &str) -> QueueResult<bool> {
+        match self {
+            Self::Memory(q) => Ok(q.cancel(replace_key)),
+            Self::Pg(q) => Ok(q.cancel(replace_key).await?),
+        }
+    }
+
+    /// The Postgres pool behind this queue, when PG-backed. Durable
+    /// delivery services (messaging outbound) key off this.
+    pub fn pool(&self) -> Option<sqlx::PgPool> {
+        match self {
+            Self::Pg(q) => Some(q.pool().clone()),
+            Self::Memory(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]

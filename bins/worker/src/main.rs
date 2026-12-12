@@ -41,6 +41,7 @@ use rakazo_worker::config;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
+use rakazo_worker::messaging_delivery;
 use rakazo_worker::routines;
 use rakazo_worker::runtime;
 use rakazo_worker::telemetry;
@@ -145,6 +146,21 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Arc::new(ApprovalStore::new()),
         Arc::new(DeadJobStore::new()),
     );
+    // H11: durable messaging delivery runs only against Postgres
+    // (the outbound rows and lane locks live there). Unregistered in
+    // memory mode, so messaging.send work stays queued for a capable
+    // PG worker instead of being claimed and dropped.
+    if let Some(pool) = job_queue.pool() {
+        let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
+            rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool),
+            Arc::new(messaging_delivery::HttpMessagingTransport::new()),
+            Arc::new(messaging_delivery::EnvProviderCredentials::from_env()),
+        ));
+        registry.register(
+            messaging_delivery::MESSAGING_SEND_TASK,
+            messaging_delivery::messaging_send_handler(delivery),
+        );
+    }
 
     let stopping = AbortSignal::new();
     let drain = RunDrain::new(
