@@ -945,7 +945,8 @@ mod tests {
             .expect("thread id")
             .to_owned();
 
-        // User send lands at seq 1; a nonce replay returns the same seq.
+        // User send lands at seq 0 (TS zero-based); a nonce replay
+        // returns the same seq.
         let (status, body) = call1(
             &app,
             "/rpc/threads/send",
@@ -953,7 +954,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["json"]["seq"], 1);
+        assert_eq!(body["json"]["seq"], 0);
         let (status, body) = call1(
             &app,
             "/rpc/threads/send",
@@ -961,9 +962,9 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["json"]["seq"], 1);
+        assert_eq!(body["json"]["seq"], 0);
 
-        // Two bot replies (seq 2, 3) mark the chat unread from seq 1.
+        // Two bot replies (seq 1, 2) mark the chat unread from seq 0.
         let actor1 = actor("user_1", "space_1");
         store
             .seed_bot_message(&actor1, &bot_id, "reply one")
@@ -973,7 +974,7 @@ mod tests {
             .expect("seed reply 2");
         let read = store.read_state(&thread_id, "user_1").expect("read row");
         assert!(read.unread);
-        assert_eq!(read.last_read_seq, 1);
+        assert_eq!(read.last_read_seq, 0);
 
         let (status, body) = call1(
             &app,
@@ -984,37 +985,37 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let messages = body["json"]["messages"].as_array().expect("messages");
         assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0]["seq"], 1);
-        assert_eq!(messages[2]["seq"], 3);
+        assert_eq!(messages[0]["seq"], 0);
+        assert_eq!(messages[2]["seq"], 2);
         assert_eq!(body["json"]["threadId"], thread_id);
         let first_message_id = messages[0]["id"].as_str().expect("msg id").to_owned();
 
-        // before=2 pages older than seq 2.
+        // before=1 pages older than seq 1.
         let (status, body) = call1(
             &app,
             "/rpc/threads/messages",
-            json!({"json": {"botId": bot_id.clone(), "before": 2}}),
+            json!({"json": {"botId": bot_id.clone(), "before": 1}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let page = body["json"]["messages"].as_array().expect("messages");
         assert_eq!(page.len(), 1);
-        assert_eq!(page[0]["seq"], 1);
+        assert_eq!(page[0]["seq"], 0);
 
-        // markRead capped at displayedSeq=2 (latest is 3): cursor stops
-        // at 2, unread flag retained, divider anchors at the old cursor 1.
+        // markRead capped at displayedSeq=1 (latest is 2): cursor stops
+        // at 1, unread flag retained, divider anchors at the old cursor 0.
         let (status, body) = call1(
             &app,
             "/rpc/threads/markRead",
-            json!({"json": {"botId": bot_id.clone(), "displayedSeq": 2}}),
+            json!({"json": {"botId": bot_id.clone(), "displayedSeq": 1}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["json"]["ok"], true);
-        assert_eq!(body["json"]["unreadAfterSeq"], 1);
+        assert_eq!(body["json"]["unreadAfterSeq"], 0);
         let read = store.read_state(&thread_id, "user_1").expect("read row");
         assert!(read.unread, "partial read keeps unread");
-        assert_eq!(read.last_read_seq, 2);
+        assert_eq!(read.last_read_seq, 1);
 
         // Cap beyond latest clamps to latest and clears unread.
         let (status, body) = call1(
@@ -1024,10 +1025,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["json"]["unreadAfterSeq"], 2);
+        assert_eq!(body["json"]["unreadAfterSeq"], 1);
         let read = store.read_state(&thread_id, "user_1").expect("read row");
         assert!(!read.unread);
-        assert_eq!(read.last_read_seq, 3);
+        assert_eq!(read.last_read_seq, 2);
 
         // Already current: no divider.
         let (status, body) = call1(
@@ -1039,7 +1040,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["json"]["unreadAfterSeq"], Value::Null);
 
-        // markUnread from a message moves the divider above it (seq 1 -> 0).
+        // markUnread from a message moves the divider above it (seq 0 -> -1).
         let (status, body) = call1(
             &app,
             "/rpc/threads/markUnread",
@@ -1050,7 +1051,7 @@ mod tests {
         assert_eq!(body["json"]["ok"], true);
         let read = store.read_state(&thread_id, "user_1").expect("read row");
         assert!(read.unread);
-        assert_eq!(read.last_read_seq, 0);
+        assert_eq!(read.last_read_seq, -1);
 
         // Unknown message id is NOT_FOUND (thread-read-state.ts).
         let (status, body) = call1(

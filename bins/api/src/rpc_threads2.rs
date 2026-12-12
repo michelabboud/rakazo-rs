@@ -197,7 +197,7 @@ impl ThreadRecord {
         Self {
             space_id: space_id.to_owned(),
             messages: Vec::new(),
-            next_seq: 1,
+            next_seq: 0,
             event_cursor: -1,
             nonces: BTreeMap::new(),
             pins: BTreeMap::new(),
@@ -3312,8 +3312,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let messages = body["json"]["messages"].as_array().expect("messages");
         assert_eq!(messages.len(), THREAD_MESSAGE_PAGE_SIZE);
-        assert_eq!(messages[0]["seq"], 6);
-        assert_eq!(body["json"]["olderCursor"], 6);
+        assert_eq!(messages[0]["seq"], 5);
+        assert_eq!(body["json"]["olderCursor"], 5);
         let head_cursor = body["json"]["cursor"].as_i64().expect("cursor");
         let (status, head) = call1(
             &app,

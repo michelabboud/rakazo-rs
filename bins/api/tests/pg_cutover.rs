@@ -154,11 +154,10 @@ async fn pg_cutover_http_flow_over_postgres() {
         .unwrap();
     assert_eq!(sent.status(), 200, "threads.send must accept the session");
     let sent_body = sent.json::<serde_json::Value>().await.unwrap();
-    assert!(
-        sent_body["json"]["seq"]
-            .as_i64()
-            .is_some_and(|seq| seq >= 1),
-        "send output carries a seq: {sent_body}"
+    assert_eq!(
+        sent_body["json"]["seq"].as_i64(),
+        Some(0),
+        "first message in a fresh thread carries TS zero-based seq 0: {sent_body}"
     );
 
     let mut stream = client

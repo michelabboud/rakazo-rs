@@ -595,9 +595,10 @@ pub fn thread_messages_around_sql() -> String {
 pub const MESSAGE_SEQ_BY_ID_SQL: &str =
     r#"SELECT "seq" FROM "messages" WHERE "id" = $1 AND "threadId" = $2"#;
 
-/// Latest seq in a thread (0 when empty), for markRead caps.
+/// Latest seq in a thread (-1 when empty: TS seqs are zero-based),
+/// for markRead caps.
 pub const LATEST_SEQ_SQL: &str =
-    r#"SELECT COALESCE(MAX("seq"), 0) FROM "messages" WHERE "threadId" = $1"#;
+    r#"SELECT COALESCE(MAX("seq"), -1) FROM "messages" WHERE "threadId" = $1"#;
 
 /// One member's read state row.
 pub const READ_STATE_SQL: &str =
@@ -617,13 +618,22 @@ pub const SEND_NONCE_SQL: &str = r#"SELECT "seq" AS seq, "runId" AS run_id
   FROM "messages" WHERE "threadId" = $1 AND "clientNonce" = $2"#;
 
 /// Row-lock the thread inside the send transaction so seq allocation
-/// (MAX+1) cannot race a concurrent send into the same thread.
+/// cannot race a concurrent send into the same thread.
 pub const LOCK_THREAD_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "id" = $1 FOR UPDATE"#;
 
-/// Next message seq in the thread (contiguous from 1, mirroring the
-/// in-memory `append_message`).
-pub const NEXT_SEQ_SQL: &str =
-    r#"SELECT COALESCE(MAX("seq"), 0) + 1 FROM "messages" WHERE "threadId" = $1"#;
+/// Seq allocation step 1 (TS `nextMessageSeq` counter): read the
+/// counter and the current max seq under the thread lock. TS seqs are
+/// zero-based (counter starts at 0, message seq is counter-1 after
+/// increment). The max-seq guard keeps threads written by the older
+/// one-based Rust allocator from ever reissuing a seq.
+pub const SEQ_COUNTER_SQL: &str = r#"SELECT "nextMessageSeq" AS counter,
+  (SELECT COALESCE(MAX("seq"), -1) FROM "messages" WHERE "threadId" = $1) AS max_seq
+  FROM "threads" WHERE "id" = $1"#;
+
+/// Seq allocation step 2: store counter = allocated seq + 1 and
+/// return the allocated (zero-based) seq.
+pub const ALLOC_SEQ_SQL: &str =
+    r#"UPDATE "threads" SET "nextMessageSeq" = $2 WHERE "id" = $1 RETURNING "nextMessageSeq" - 1 AS seq"#;
 
 /// Append one user message. $5 carries blocks as JSONB text; reply
 /// quotes ride the TS column as NULL (the in-memory detailed send also
@@ -1850,11 +1860,19 @@ impl PgStore {
                 ));
             }
         }
-        let next_row = sqlx::query(NEXT_SEQ_SQL)
+        let counter_row = sqlx::query(SEQ_COUNTER_SQL)
             .bind(&thread_id)
             .fetch_one(&mut *tx)
             .await?;
-        let seq_i32: i32 = next_row.try_get(0).map_err(db_err)?;
+        let counter: i32 = counter_row.try_get("counter").map_err(db_err)?;
+        let max_seq: i32 = counter_row.try_get("max_seq").map_err(db_err)?;
+        let next_counter = counter.max(max_seq + 1) + 1;
+        let alloc_row = sqlx::query(ALLOC_SEQ_SQL)
+            .bind(&thread_id)
+            .bind(next_counter)
+            .fetch_one(&mut *tx)
+            .await?;
+        let seq_i32: i32 = alloc_row.try_get("seq").map_err(db_err)?;
         let role = enum_to_text(&MessageRole::User).unwrap_or_else(|| "user".into());
         sqlx::query(INSERT_MESSAGE_SQL)
             .bind(&message_id)
@@ -2984,8 +3002,9 @@ mod pg_tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, bot.id);
 
-        // Two messages straight into the base table shape.
-        for (seq, role, text) in [(1, "user", "hello"), (2, "bot", "hi there")] {
+        // Two messages straight into the base table shape (TS-written
+        // rows are zero-based: seq 0, 1).
+        for (seq, role, text) in [(0, "user", "hello"), (1, "bot", "hi there")] {
             sqlx::query(
                 "INSERT INTO \"messages\" (\"id\", \"threadId\", \"seq\", \"role\", \
                  \"blocks\", \"botId\", \"authorUserId\", \"searchTokens\") \
@@ -3023,8 +3042,8 @@ mod pg_tests {
             .await
             .expect("thread_messages");
         assert_eq!(page.messages.len(), 2);
-        assert_eq!(page.messages[0].seq, 1);
-        assert_eq!(page.messages[1].seq, 2);
+        assert_eq!(page.messages[0].seq, 0);
+        assert_eq!(page.messages[1].seq, 1);
         assert_eq!(page.older_cursor, None);
         let fetched = store
             .get_bot(&act, &bot.id)
@@ -3032,10 +3051,10 @@ mod pg_tests {
             .expect("get after messages");
         assert_eq!(fetched.preview, "hi there");
 
-        // markRead: unread row at seq 0 of 2; displayed cap 1 keeps unread.
+        // markRead: unread row before seq 0 of 1; displayed cap 0 keeps unread.
         sqlx::query(
             "INSERT INTO \"thread_reads\" (\"threadId\", \"userId\", \"spaceId\", \"unread\", \"lastReadSeq\") \
-             VALUES ($1, $2, $3, TRUE, 0)",
+             VALUES ($1, $2, $3, TRUE, -1)",
         )
         .bind(&bot.thread_id)
         .bind(&user)
@@ -3051,9 +3070,21 @@ mod pg_tests {
             displayed_seq: Some(displayed),
         };
         let out = store
-            .mark_read(&act, &mark(1))
+            .mark_read(&act, &mark(0))
             .await
             .expect("mark_read cap");
+        assert_eq!(out.unread_after_seq, Some(-1));
+        let state = store
+            .read_state(&bot.thread_id, &user)
+            .await
+            .expect("read_state")
+            .expect("row");
+        assert_eq!(state.last_read_seq, 0);
+        assert!(state.unread, "cap below latest keeps unread");
+        let out = store
+            .mark_read(&act, &mark(99))
+            .await
+            .expect("mark_read all");
         assert_eq!(out.unread_after_seq, Some(0));
         let state = store
             .read_state(&bot.thread_id, &user)
@@ -3061,18 +3092,6 @@ mod pg_tests {
             .expect("read_state")
             .expect("row");
         assert_eq!(state.last_read_seq, 1);
-        assert!(state.unread, "cap below latest keeps unread");
-        let out = store
-            .mark_read(&act, &mark(99))
-            .await
-            .expect("mark_read all");
-        assert_eq!(out.unread_after_seq, Some(1));
-        let state = store
-            .read_state(&bot.thread_id, &user)
-            .await
-            .expect("read_state")
-            .expect("row");
-        assert_eq!(state.last_read_seq, 2);
         assert!(!state.unread, "caught up clears unread");
 
         cleanup(pool.clone(), space.clone()).await;

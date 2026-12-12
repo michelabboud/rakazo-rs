@@ -1145,7 +1145,7 @@ impl InMemoryStore {
     }
 
     /// Append a message under the store lock; seq is latest+1 (TS
-    /// `nextMessageSeq`, messages here are contiguous from 1).
+    /// `nextMessageSeq`, messages here are contiguous from 0).
     fn append_message(
         inner: &mut Inner,
         thread_id: &str,
@@ -1159,7 +1159,7 @@ impl InMemoryStore {
             .get(thread_id)
             .and_then(|t| t.messages.last())
             .map(|m| m.seq + 1)
-            .unwrap_or(1);
+            .unwrap_or(0);
         let message = ThreadMessage {
             id: inner.next_id("msg"),
             thread_id: thread_id.to_owned(),
