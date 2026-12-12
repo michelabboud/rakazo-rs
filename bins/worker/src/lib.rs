@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+pub mod bot_message;
 pub mod cleanup;
 pub mod config;
 pub mod dispatch;

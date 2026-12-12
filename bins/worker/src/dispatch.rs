@@ -770,11 +770,38 @@ async fn handle_run_continue(
                                 false => lease_lost.store(true, Ordering::SeqCst),
                             }
                         } else {
-                            match store
-                                .transition_fenced(&run_id, RunStatus::Completed, fence)
-                                .await
-                                .map_err(err_string)?
-                            {
+                            // H8 remainder: in PG mode the final text
+                            // persists as the bot's message + creation
+                            // event in the same fenced transaction that
+                            // settles the run (TS persistMessage on
+                            // completion). Empty text and memory mode
+                            // keep the plain transition.
+                            let completed = match &**store {
+                                RunStore::Pg(pg_store) => {
+                                    let trimmed = text.as_deref().filter(|t| !t.trim().is_empty());
+                                    match trimmed {
+                                        Some(final_text) => crate::bot_message::persist_bot_completion(
+                                            pg_store.pool(),
+                                            content_ring.as_ref(),
+                                            &run_id,
+                                            &record.bot_id,
+                                            &record.thread_id,
+                                            fence,
+                                            final_text,
+                                        )
+                                        .await?,
+                                        None => store
+                                            .transition_fenced(&run_id, RunStatus::Completed, fence)
+                                            .await
+                                            .map_err(err_string)?,
+                                    }
+                                }
+                                RunStore::Memory(_) => store
+                                    .transition_fenced(&run_id, RunStatus::Completed, fence)
+                                    .await
+                                    .map_err(err_string)?,
+                            };
+                            match completed {
                                 true => {
                                     fence += 1;
                                     fence_shared.store(fence, Ordering::SeqCst);
