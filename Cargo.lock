@@ -1934,6 +1934,7 @@ dependencies = [
  "rakazo-core",
  "rakazo-db",
  "rakazo-logging",
+ "rakazo-memory",
  "reqwest",
  "serde",
  "serde_json",

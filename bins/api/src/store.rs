@@ -20,7 +20,10 @@
 //! - Avatar-set resolution against the owner's default set (bot-details /
 //!   create) is skipped: created bots carry `avatarSet: null`.
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use chrono::Utc;
 use rakazo_contracts::{
@@ -30,11 +33,18 @@ use rakazo_contracts::{
         validate_update_model_pair,
     },
     bots_avatar::{BotAvatarSet, validate_bot_avatar_value},
-    bots_rpc::{RemoveBotInput, RemoveBotOutput},
-    ids::{Actor, Id},
+    bots_email::{BOT_EMAIL_NAME_TAKEN, BotEmailAddresses, parse_bot_email_name},
+    bots_rpc::{RemoveBotInput, RemoveBotOutput, RemovePreviewEntry, RestoreInstructionsInput},
+    bots_template::{
+        BotTemplate, BotTemplateContent, BotTemplateShare, BotTemplateShareStatus,
+        BotTemplateSharing, ReviewBotTemplateShareInput,
+    },
+    computers::BrowserEgressSettings,
+    ids::{Actor, ConversationMode, Id},
     spaces::{
-        CreateSpaceInput, Group, GroupMember, Space, SpaceBot, SpaceGroup, SpaceIdInput,
-        SpaceNavigation, SpaceNavigationCurrent,
+        CreateSpaceInput, GROUP_MEMBER_MAX, GROUP_MEMBER_MIN, GROUP_NAME_MAX_LENGTH, Group,
+        GroupMember, Space, SpaceBot, SpaceGroup, SpaceIdInput, SpaceNavigation,
+        SpaceNavigationCurrent,
     },
     threads::{
         MessageAuthor, ThreadMessage, ThreadSendOutput, send_has_content, thread_target_problem,
@@ -151,7 +161,61 @@ struct SpaceRecord {
 struct BotRecord {
     bot: Bot,
     position: i64,
+    /// Saved browser-routing setting (TS `bots.browserEgress` column).
+    browser_egress: Option<BrowserEgressSettings>,
+    /// Webhook key plaintext (in-memory only; Postgres swap seals it).
+    /// Never serialized on `Bot`; only webhook handlers read it.
+    webhook_secret: Option<String>,
+    /// Claimed email local-part for this bot (mirrors `email_names`).
+    email_name: Option<String>,
 }
+
+/// One `bot_template_shares` row (TS `bot-template-shares.ts`).
+struct TemplateShareRecord {
+    id: String,
+    bot_id: String,
+    user_id: String,
+    template_id: String,
+    version: i64,
+    status: BotTemplateShareStatus,
+    reason: Option<String>,
+    template: BotTemplateContent,
+    created_at: String,
+    reviewed_at: Option<String>,
+}
+
+/// One agent-import record keyed by (space, user, importKey) — the
+/// idempotency seam behind `importCreate`/`importMany`/`createFromTemplate`.
+struct ImportRecord {
+    digest: String,
+    bot_id: String,
+}
+
+fn template_share_dto(record: &TemplateShareRecord) -> BotTemplateShare {
+    BotTemplateShare {
+        id: record.id.clone(),
+        status: record.status,
+        reason: record.reason.clone(),
+        template: record.template.clone(),
+        created_at: record.created_at.clone(),
+    }
+}
+
+/// Deterministic FNV-1a hex digest. Offline stand-in for TS's sha256
+/// template fingerprint: clients only echo it back, so internal
+/// consistency (sharing reads, share compares) is what matters.
+pub fn fnv_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// TS `import_reused` refusal message marker (agent-import.ts). The
+/// handler maps this exact store message to the per-item `data.reason`.
+pub const IMPORT_REUSED_MESSAGE: &str = "This import key was already used for a different bot.";
 
 struct GroupRecord {
     id: String,
@@ -185,6 +249,22 @@ struct Inner {
     threads: BTreeMap<String, ThreadRecord>,
     /// (threadId, userId) -> read state.
     reads: BTreeMap<(String, String), ReadState>,
+    /// Claimed email name -> bot id. Names are never reissued, even
+    /// after the bot is deleted (TS `claimBotEmailName`), so rows stay.
+    email_names: BTreeMap<String, String>,
+    /// Template-share requests/listings, oldest first.
+    template_shares: Vec<TemplateShareRecord>,
+    /// (spaceId, userId, importKey) -> import record.
+    imports: BTreeMap<(String, String, String), ImportRecord>,
+    /// Device ids paired for browser routing (seed seam; TS reads
+    /// `user_devices` rows).
+    paired_devices: BTreeSet<String>,
+    /// Inbound email domain (`RAKAZO_INBOUND_EMAIL_DOMAIN` seam).
+    inbound_email_domain: Option<String>,
+    /// Published webhook origin (`publishedInboundOrigin` seam).
+    published_inbound_origin: Option<String>,
+    /// Admin emails, lowercased (`RAKAZO_ADMIN_EMAILS` seam).
+    admin_emails: BTreeSet<String>,
     counter: u64,
 }
 
@@ -542,7 +622,7 @@ impl InMemoryStore {
         get_bot_record(&inner, actor.space_id.as_str(), bot_id, false).map(|r| r.bot.clone())
     }
 
-    fn get_bot_including_archived(&self, actor: &Actor, bot_id: &str) -> StoreResult<Bot> {
+    pub fn get_bot_including_archived(&self, actor: &Actor, bot_id: &str) -> StoreResult<Bot> {
         let inner = self.lock();
         get_bot_record(&inner, actor.space_id.as_str(), bot_id, true).map(|r| r.bot.clone())
     }
@@ -709,6 +789,9 @@ impl InMemoryStore {
             BotRecord {
                 bot: bot.clone(),
                 position,
+                browser_egress: None,
+                webhook_secret: None,
+                email_name: None,
             },
         );
         Ok(bot)
@@ -1350,6 +1433,963 @@ impl InMemoryStore {
             .reads
             .get(&(thread_id.to_owned(), user_id.to_owned()))
             .copied()
+    }
+}
+
+// -- Wave 9 bots2 seams -----------------------------------------------------
+// Extensions for rpc_bots2 (archive/restore, duplicate, template shares,
+// imports, email, webhooks, browser egress). Forbidden checks live in the
+// handlers (they need typed 403s the shared StoreError has no variant for);
+// these methods expose the bot rows and state transitions they guard.
+// Simplifications vs TS, all behind these seams for the Postgres swap:
+// space-owner roles (creator-only checks), identity confirmation on
+// webhook reveal (no-op), published inbound origin (seeded, default off).
+
+/// Whether the actor may change this bot's settings (TS `assertCanChangeBot`):
+/// shared bots by any member; private bots only by their creator (the
+/// Space-owner half needs roles the memory store does not carry).
+pub fn can_change_bot(actor: &Actor, bot: &Bot) -> bool {
+    if bot.conversation_mode == ConversationMode::Shared {
+        return true;
+    }
+    bot.owner_id.as_deref() == Some(actor.user_id.as_str())
+}
+
+impl InMemoryStore {
+    // -- configuration seams ------------------------------------------------
+
+    pub fn set_inbound_email_domain(&self, domain: Option<&str>) {
+        self.lock().inbound_email_domain = domain.map(str::to_owned);
+    }
+
+    pub fn inbound_email_domain(&self) -> Option<String> {
+        self.lock().inbound_email_domain.clone()
+    }
+
+    pub fn set_published_inbound_origin(&self, origin: Option<&str>) {
+        self.lock().published_inbound_origin = origin.map(str::to_owned);
+    }
+
+    pub fn published_inbound_origin(&self) -> Option<String> {
+        self.lock().published_inbound_origin.clone()
+    }
+
+    pub fn seed_admin_emails(&self, emails: &[&str]) {
+        let mut inner = self.lock();
+        for email in emails {
+            inner.admin_emails.insert(email.to_lowercase());
+        }
+    }
+
+    /// TS `isAdmin`: the account's verified email is listed. The guard's
+    /// actor email stands in for the verified address here.
+    pub fn is_admin(&self, actor: &Actor) -> bool {
+        self.lock()
+            .admin_emails
+            .contains(&actor.email.to_lowercase())
+    }
+
+    pub fn has_admins(&self) -> bool {
+        !self.lock().admin_emails.is_empty()
+    }
+
+    pub fn seed_paired_device(&self, device_id: &str) {
+        self.lock().paired_devices.insert(device_id.to_owned());
+    }
+
+    pub fn seed_browser_egress(&self, bot_id: &str, device_id: &str, hosts: &[&str]) {
+        let mut inner = self.lock();
+        if let Some(record) = inner.bots.get_mut(bot_id) {
+            record.browser_egress = Some(BrowserEgressSettings {
+                device_id: id_of(device_id),
+                hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+            });
+        }
+    }
+
+    // -- archive / restore ----------------------------------------------------
+
+    /// `bots.listArchived`: archived bots of the actor's space, TS order,
+    /// instruction history stripped (TS `ListedBot`).
+    pub fn list_archived_bots(&self, actor: &Actor) -> Vec<Bot> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let mut rows: Vec<&BotRecord> = inner
+            .bots
+            .values()
+            .filter(|r| r.bot.space_id == actor.space_id.as_str())
+            .filter(|r| r.bot.archived_at.is_some())
+            .collect();
+        rows.sort_by(|a, b| {
+            b.bot
+                .pinned
+                .cmp(&a.bot.pinned)
+                .then(a.position.cmp(&b.position))
+                .then(a.bot.created_at.cmp(&b.bot.created_at))
+                .then(a.bot.id.cmp(&b.bot.id))
+        });
+        rows.iter()
+            .map(|r| {
+                let mut bot = r.bot.clone();
+                bot.instruction_history = None;
+                bot
+            })
+            .collect()
+    }
+
+    /// `bots.archive` state change (TS `archiveBot`): stamp `archivedAt`.
+    /// Archiving an archived bot is a no-op.
+    pub fn archive_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        let found_id = get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?
+            .bot
+            .id
+            .clone();
+        let record = inner.bots.get_mut(&found_id).expect("bot present");
+        if record.bot.archived_at.is_none() {
+            let now = now_iso();
+            record.bot.archived_at = Some(now.clone());
+            record.bot.updated_at = now;
+        }
+        Ok(())
+    }
+
+    /// `bots.restore` state change (TS `restoreBotAndRoutines`): clear
+    /// `archivedAt`. Restoring a live bot is a no-op.
+    pub fn restore_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        let found_id = get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?
+            .bot
+            .id
+            .clone();
+        let record = inner.bots.get_mut(&found_id).expect("bot present");
+        if record.bot.archived_at.is_some() {
+            record.bot.archived_at = None;
+            record.bot.updated_at = now_iso();
+        }
+        Ok(())
+    }
+
+    // -- duplicate --------------------------------------------------------------
+
+    /// `bots.duplicate` (routes/bots.ts): a fresh bot carrying the
+    /// source's profile, named "<name> copy" (75-char label + " copy").
+    pub fn duplicate_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<Bot> {
+        let source = self.get_bot(actor, bot_id)?;
+        let label = source.name.trim();
+        let name = if label.is_empty() {
+            String::new()
+        } else {
+            let cut: String = label.chars().take(75).collect();
+            format!("{cut} copy")
+        };
+        self.create_bot(
+            actor,
+            &CreateBotInput {
+                name,
+                description: source.description.clone(),
+                instructions: source.instructions.clone(),
+                notify_on_finish: source.notify_on_finish,
+                daily_check_ins: source.daily_check_ins,
+                fleet_management: Some(source.fleet_management),
+                color: Some(source.color.clone()),
+                computer_mode: Some(source.computer_mode),
+                conversation_mode: Some(source.conversation_mode),
+                ..CreateBotInput::default()
+            },
+        )
+        .map(|mut dup| {
+            // create_bot applies the defaults; carry the source's pins the
+            // create input cannot express, then re-read via update path.
+            let mut inner = self.lock();
+            if let Some(record) = inner.bots.get_mut(&dup.id) {
+                record.bot.model_provider = source.model_provider.clone();
+                record.bot.model_id = source.model_id.clone();
+                record.bot.model_credential_id = source.model_credential_id.clone();
+                record.bot.disabled_builtin_tools = source.disabled_builtin_tools.clone();
+                record.bot.reply_mode = source.reply_mode;
+                record.bot.avatar_set = source.avatar_set;
+                record.bot.avatar_set_pinned = source.avatar_set_pinned;
+                dup = record.bot.clone();
+            }
+            dup
+        })
+    }
+
+    // -- remove preview -----------------------------------------------------------
+
+    /// `bots.removePreview` (TS `groupsRemovedByDeletingBot`): groups left
+    /// with fewer than two *active* members once this bot is gone, name order.
+    pub fn groups_removed_by_deleting_bot(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+    ) -> StoreResult<Vec<RemovePreviewEntry>> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        // loadBotForRemoval reads the bot first (archived included).
+        get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?;
+        let mut groups: Vec<&GroupRecord> = inner
+            .groups
+            .values()
+            .filter(|g| {
+                g.space_id == actor.space_id.as_str()
+                    && g.member_bot_ids.iter().any(|m| m == bot_id)
+            })
+            .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        let mut out = Vec::new();
+        for group in groups {
+            let active_after = group
+                .member_bot_ids
+                .iter()
+                .filter(|member_id| {
+                    *member_id != bot_id
+                        && inner
+                            .bots
+                            .get(member_id.as_str())
+                            .is_some_and(|r| r.bot.archived_at.is_none())
+                })
+                .count();
+            if active_after < GROUP_MEMBER_MIN {
+                out.push(RemovePreviewEntry {
+                    id: group.id.clone(),
+                    name: group.name.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    // -- restore instructions -------------------------------------------------------
+
+    /// `bots.restoreInstructions` (TS `writeBotInstructions` via
+    /// bot-update.ts): expected-instructions lock, optional undo pin to
+    /// the newest version, then the chosen version becomes current and
+    /// the displaced text is kept as a new "Restore" history entry.
+    /// History here appends (newest last), matching `update_bot`.
+    pub fn restore_instructions(
+        &self,
+        actor: &Actor,
+        input: &RestoreInstructionsInput,
+    ) -> StoreResult<Bot> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        let version_id = inner.next_id("instr");
+        let record = inner
+            .bots
+            .get_mut(&input.bot_id)
+            .filter(|r| r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none())
+            .ok_or(StoreError::NotFound)?;
+        let bot = &mut record.bot;
+        if bot.instructions != input.expected_instructions {
+            return Err(StoreError::Conflict(
+                "Instructions changed; review the current instructions first.".into(),
+            ));
+        }
+        let history = bot.instruction_history.clone().unwrap_or_default();
+        if input.undo == Some(true)
+            && history.last().map(|v| v.id.as_str()) != Some(input.version_id.as_str())
+        {
+            return Err(StoreError::Conflict(
+                "Instructions changed; review the current instructions first.".into(),
+            ));
+        }
+        let restored = history
+            .iter()
+            .find(|v| v.id == input.version_id)
+            .map(|v| v.instructions.clone())
+            .filter(|text| text.chars().count() <= 20_000)
+            .ok_or_else(|| {
+                StoreError::Conflict("Instruction version is unavailable or too large.".into())
+            })?;
+        if restored == bot.instructions {
+            return Ok(bot.clone());
+        }
+        let version = InstructionVersion {
+            id: version_id,
+            instructions: bot.instructions.clone(),
+            reason: "Restore".into(),
+            created_at: now_iso(),
+        };
+        let history_mut = bot.instruction_history.get_or_insert_with(Vec::new);
+        history_mut.push(version);
+        while history_mut.len() > 20 {
+            history_mut.remove(0);
+        }
+        bot.instructions = restored;
+        bot.updated_at = now_iso();
+        Ok(bot.clone())
+    }
+
+    // -- computer -------------------------------------------------------------------
+
+    /// `bots.setComputer` (TS `switchBotComputer`, idle path): set the
+    /// mode and return the bot. Same-mode switches are no-ops.
+    pub fn set_computer(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        mode: ComputerMode,
+    ) -> StoreResult<Bot> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        let record = inner
+            .bots
+            .get_mut(bot_id)
+            .filter(|r| r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none())
+            .ok_or(StoreError::NotFound)?;
+        record.bot.computer_mode = mode;
+        record.bot.updated_at = now_iso();
+        Ok(record.bot.clone())
+    }
+
+    // -- browser egress ---------------------------------------------------------------
+
+    /// `bots.browserEgress` read for the owner (handler gates ownership):
+    /// available only when a setting exists for a paired device; the
+    /// setting itself is handed back only while paired (TS bot-details.ts).
+    pub fn browser_egress_for(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+    ) -> StoreResult<(bool, Option<BrowserEgressSettings>)> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let record = get_bot_record(&inner, actor.space_id.as_str(), bot_id, false)?;
+        let Some(setting) = &record.browser_egress else {
+            return Ok((false, None));
+        };
+        if inner.paired_devices.contains(setting.device_id.as_str()) {
+            Ok((true, Some(setting.clone())))
+        } else {
+            Ok((false, None))
+        }
+    }
+
+    /// `bots.clearBrowserEgress` state change: drop the saved setting.
+    pub fn clear_browser_egress(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        let record = inner
+            .bots
+            .get_mut(bot_id)
+            .filter(|r| r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none())
+            .ok_or(StoreError::NotFound)?;
+        record.browser_egress = None;
+        record.bot.updated_at = now_iso();
+        Ok(())
+    }
+
+    // -- email ------------------------------------------------------------------------
+
+    /// The bot's claimed email local-part, if any.
+    pub fn bot_email_name(&self, bot_id: &str) -> Option<String> {
+        self.lock()
+            .bots
+            .get(bot_id)
+            .and_then(|r| r.email_name.clone())
+    }
+
+    /// `bots.emailAddresses`: the owner's non-archived bots' addresses in
+    /// this space, name order; `None` when the server receives no mail.
+    pub fn email_addresses_for(
+        &self,
+        actor: &Actor,
+    ) -> Option<rakazo_contracts::bots_email::BotEmailAddresses> {
+        let domain = self.inbound_email_domain()?;
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let mut rows: Vec<&BotRecord> = inner
+            .bots
+            .values()
+            .filter(|r| {
+                r.bot.space_id == actor.space_id.as_str()
+                    && r.bot.owner_id.as_deref() == Some(actor.user_id.as_str())
+                    && r.bot.archived_at.is_none()
+                    && r.email_name.is_some()
+            })
+            .collect();
+        rows.sort_by(|a, b| a.email_name.cmp(&b.email_name));
+        Some(BotEmailAddresses {
+            domain: domain.clone(),
+            addresses: rows
+                .iter()
+                .map(|r| rakazo_contracts::bots_email::BotEmailAddressEntry {
+                    bot_id: r.bot.id.clone(),
+                    bot_name: r.bot.name.clone(),
+                    address: format!("{}@{domain}", r.email_name.clone().expect("checked")),
+                })
+                .collect(),
+        })
+    }
+
+    /// `bots.claimEmailAddress` (TS `claimBotEmailName`): global name
+    /// uniqueness, never reissued; re-claiming the same name is a no-op.
+    /// Returns the full address. Handler checks ownership first.
+    pub fn claim_email_address(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        raw_name: &str,
+    ) -> StoreResult<String> {
+        let name = parse_bot_email_name(raw_name)
+            .map_err(|_| StoreError::BadRequest("That address isn't available".into()))?;
+        self.ensure_actor_space(actor);
+        let no_domain = || StoreError::BadRequest("This server doesn't receive email.".into());
+        let (existing_name, domain, taken) = {
+            let inner = self.lock();
+            let record = inner
+                .bots
+                .get(bot_id)
+                .filter(|r| {
+                    r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none()
+                })
+                .ok_or(StoreError::NotFound)?;
+            (
+                record.email_name.clone(),
+                inner.inbound_email_domain.clone(),
+                inner.email_names.contains_key(&name),
+            )
+        };
+        if let Some(existing) = &existing_name {
+            if *existing == name {
+                let domain = domain.ok_or_else(no_domain)?;
+                return Ok(format!("{name}@{domain}"));
+            }
+            return Err(StoreError::Conflict(
+                "This bot already has an address.".into(),
+            ));
+        }
+        if taken {
+            return Err(StoreError::Conflict(BOT_EMAIL_NAME_TAKEN.into()));
+        }
+        let domain = domain.ok_or_else(no_domain)?;
+        let mut inner = self.lock();
+        inner.email_names.insert(name.clone(), bot_id.to_owned());
+        let record = inner.bots.get_mut(bot_id).ok_or(StoreError::NotFound)?;
+        record.email_name = Some(name.clone());
+        record.bot.updated_at = now_iso();
+        Ok(format!("{name}@{domain}"))
+    }
+
+    // -- webhook secrets ---------------------------------------------------------------
+
+    fn next_webhook_secret(inner: &mut Inner, bot_id: &str) -> String {
+        inner.counter += 1;
+        let seed = format!("{bot_id}:{}:{}", inner.counter, now_iso());
+        format!("whsec_{}", fnv_hex(&seed))
+    }
+
+    /// The bot's current webhook secret (handler gates the creator).
+    pub fn webhook_secret_of(&self, bot_id: &str) -> Option<String> {
+        self.lock()
+            .bots
+            .get(bot_id)
+            .and_then(|r| r.webhook_secret.clone())
+    }
+
+    /// `bots.ensureWebhookSecret` write half: makes a key only when the
+    /// bot has none. Returns the created secret (`None` = kept existing).
+    pub fn ensure_webhook_secret(&self, bot_id: &str) -> StoreResult<Option<String>> {
+        let mut inner = self.lock();
+        let secret = Self::next_webhook_secret(&mut inner, bot_id);
+        let record = inner.bots.get_mut(bot_id).ok_or(StoreError::NotFound)?;
+        if record.webhook_secret.is_some() {
+            return Ok(None);
+        }
+        record.webhook_secret = Some(secret.clone());
+        record.bot.webhook_configured = true;
+        record.bot.updated_at = now_iso();
+        Ok(Some(secret))
+    }
+
+    /// `bots.rotateWebhookSecret` write half: always replaces the key.
+    pub fn rotate_webhook_secret(&self, bot_id: &str) -> StoreResult<String> {
+        let mut inner = self.lock();
+        let secret = Self::next_webhook_secret(&mut inner, bot_id);
+        let record = inner.bots.get_mut(bot_id).ok_or(StoreError::NotFound)?;
+        record.webhook_secret = Some(secret.clone());
+        record.bot.webhook_configured = true;
+        record.bot.updated_at = now_iso();
+        Ok(secret)
+    }
+
+    // -- agent imports -------------------------------------------------------------------
+
+    /// The import record for (space, user, key): (digest, bot id).
+    pub fn import_record(&self, actor: &Actor, key: &str) -> Option<(String, String)> {
+        let inner = self.lock();
+        inner
+            .imports
+            .get(&(
+                actor.space_id.to_string(),
+                actor.user_id.to_string(),
+                key.to_owned(),
+            ))
+            .map(|r| (r.digest.clone(), r.bot_id.clone()))
+    }
+
+    /// Idempotent imported-bot create (`importCreate`/`importMany`):
+    /// a replayed key with the same digest returns its bot; a different
+    /// digest conflicts with [`IMPORT_REUSED_MESSAGE`].
+    pub fn import_bot(
+        &self,
+        actor: &Actor,
+        key: Option<&str>,
+        digest: &str,
+        input: &CreateBotInput,
+    ) -> StoreResult<Bot> {
+        if let Some(key) = key
+            && let Some((existing_digest, bot_id)) = self.import_record(actor, key)
+        {
+            if existing_digest != digest {
+                return Err(StoreError::Conflict(IMPORT_REUSED_MESSAGE.into()));
+            }
+            if let Ok(bot) = self.get_bot_including_archived(actor, &bot_id) {
+                return Ok(bot);
+            }
+        }
+        let bot = self.create_bot(actor, input)?;
+        if let Some(key) = key {
+            self.lock().imports.insert(
+                (
+                    actor.space_id.to_string(),
+                    actor.user_id.to_string(),
+                    key.to_owned(),
+                ),
+                ImportRecord {
+                    digest: digest.to_owned(),
+                    bot_id: bot.id.clone(),
+                },
+            );
+        }
+        Ok(bot)
+    }
+
+    /// Validated group create for `importGroups`: 2..=10 distinct active
+    /// member bots of the actor's space (TS `createGroup` path).
+    pub fn create_group_validated(
+        &self,
+        actor: &Actor,
+        name: &str,
+        bot_ids: &[String],
+    ) -> StoreResult<Group> {
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > GROUP_NAME_MAX_LENGTH {
+            return Err(StoreError::BadRequest(
+                "Group name must be 1 to 80 characters".into(),
+            ));
+        }
+        let unique: BTreeSet<&str> = bot_ids.iter().map(String::as_str).collect();
+        if unique.len() != bot_ids.len() {
+            return Err(StoreError::BadRequest(
+                "Group members must be distinct".into(),
+            ));
+        }
+        if bot_ids.len() < GROUP_MEMBER_MIN {
+            return Err(StoreError::BadRequest(
+                "A group needs at least 2 imported bots.".into(),
+            ));
+        }
+        if bot_ids.len() > GROUP_MEMBER_MAX {
+            return Err(StoreError::BadRequest(format!(
+                "A group can have at most {GROUP_MEMBER_MAX} bots."
+            )));
+        }
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        for bot_id in bot_ids {
+            get_bot_record(&inner, actor.space_id.as_str(), bot_id, false)?;
+        }
+        let thread_id = inner.next_id("thread");
+        let now = now_iso();
+        let group = GroupRecord {
+            id: inner.next_id("group"),
+            space_id: actor.space_id.as_str().to_owned(),
+            name: trimmed.to_owned(),
+            pinned: false,
+            section_id: None,
+            archived_at: None,
+            member_bot_ids: bot_ids.to_vec(),
+            thread_id: thread_id.clone(),
+            preview: String::new(),
+            unread: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let dto = inner.full_group_dto(&group);
+        inner.threads.insert(
+            thread_id,
+            ThreadRecord {
+                messages: Vec::new(),
+                nonces: BTreeMap::new(),
+            },
+        );
+        inner.groups.insert(group.id.clone(), group);
+        Ok(dto)
+    }
+
+    /// Active groups of the actor's space (importGroups dedupe reads).
+    pub fn list_groups_active(&self, actor: &Actor) -> Vec<Group> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let mut groups: Vec<&GroupRecord> = inner
+            .groups
+            .values()
+            .filter(|g| g.space_id == actor.space_id.as_str() && g.archived_at.is_none())
+            .collect();
+        groups.sort_by(|a, b| a.id.cmp(&b.id));
+        groups.iter().map(|g| inner.full_group_dto(g)).collect()
+    }
+
+    // -- templates ------------------------------------------------------------------------
+
+    /// The approved listing for a community template id, as the template
+    /// people create bots from (TS `findApprovedBotTemplate`): the source
+    /// bot must exist and not be archived.
+    pub fn find_approved_template(&self, template_id: &str) -> Option<BotTemplate> {
+        let inner = self.lock();
+        let record = inner.template_shares.iter().find(|s| {
+            s.template_id == template_id
+                && s.status == BotTemplateShareStatus::Approved
+                && s.version >= 1
+        })?;
+        let bot = inner.bots.get(&record.bot_id)?;
+        if bot.bot.archived_at.is_some() {
+            return None;
+        }
+        let content = &record.template;
+        Some(BotTemplate {
+            id: record.template_id.clone(),
+            version: record.version,
+            name: content.name.clone(),
+            summary: content.summary.clone(),
+            sample: content.sample.clone(),
+            description: content.description.clone(),
+            instructions: content.instructions.clone(),
+            skills: content.skills.clone(),
+            routines: content.routines.clone(),
+            apps: content.apps.clone(),
+        })
+    }
+
+    /// Every listed community template, newest approval first, capped at
+    /// 100 (TS `approvedBotTemplates`; the `bots.templates` listing seam).
+    pub fn list_approved_templates(&self) -> Vec<BotTemplate> {
+        let inner = self.lock();
+        let mut rows: Vec<&TemplateShareRecord> = inner
+            .template_shares
+            .iter()
+            .filter(|s| s.status == BotTemplateShareStatus::Approved && s.version >= 1)
+            .filter(|s| {
+                inner
+                    .bots
+                    .get(&s.bot_id)
+                    .is_some_and(|b| b.bot.archived_at.is_none())
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let a_key = a.reviewed_at.as_deref().unwrap_or(&a.created_at);
+            let b_key = b.reviewed_at.as_deref().unwrap_or(&b.created_at);
+            b_key.cmp(a_key)
+        });
+        rows.truncate(100);
+        rows.iter()
+            .map(|s| BotTemplate {
+                id: s.template_id.clone(),
+                version: s.version,
+                name: s.template.name.clone(),
+                summary: s.template.summary.clone(),
+                sample: s.template.sample.clone(),
+                description: s.template.description.clone(),
+                instructions: s.template.instructions.clone(),
+                skills: s.template.skills.clone(),
+                routines: s.template.routines.clone(),
+                apps: s.template.apps.clone(),
+            })
+            .collect()
+    }
+
+    /// `createFromTemplate` write half: one bot per (user, template) —
+    /// a replay returns the bot it made while that bot is not archived;
+    /// an archived one makes way for a fresh bot (TS bot-templates.ts).
+    /// Returns (bot, created).
+    pub fn create_from_template_bot(
+        &self,
+        actor: &Actor,
+        template: &BotTemplate,
+        name: &str,
+    ) -> StoreResult<(Bot, bool)> {
+        let key = format!("template:{}", template.id);
+        if let Some((_, bot_id)) = self.import_record(actor, &key) {
+            let existing = self
+                .lock()
+                .bots
+                .get(&bot_id)
+                .filter(|r| r.bot.archived_at.is_none())
+                .map(|r| r.bot.clone());
+            if let Some(bot) = existing {
+                return Ok((bot, false));
+            }
+            self.lock().imports.remove(&(
+                actor.space_id.to_string(),
+                actor.user_id.to_string(),
+                key.clone(),
+            ));
+        }
+        let bot = self.create_bot(
+            actor,
+            &CreateBotInput {
+                name: name.to_owned(),
+                description: template.description.clone(),
+                instructions: template.instructions.clone(),
+                ..CreateBotInput::default()
+            },
+        )?;
+        self.lock().imports.insert(
+            (actor.space_id.to_string(), actor.user_id.to_string(), key),
+            ImportRecord {
+                digest: format!("template:{}", template.id),
+                bot_id: bot.id.clone(),
+            },
+        );
+        Ok((bot, true))
+    }
+
+    /// What sharing this bot would list (TS `botTemplateDraft`): profile
+    /// text only — skills/routines live outside this store, so they list
+    /// empty here. Archived bots allowed when `include_archived`.
+    pub fn template_draft(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        include_archived: bool,
+    ) -> StoreResult<BotTemplateContent> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let record = get_bot_record(&inner, actor.space_id.as_str(), bot_id, include_archived)?;
+        Ok(BotTemplateContent {
+            name: record.bot.name.clone(),
+            summary: String::new(),
+            sample: None,
+            description: record.bot.description.clone(),
+            instructions: record.bot.instructions.clone(),
+            skills: Vec::new(),
+            routines: Vec::new(),
+            apps: Vec::new(),
+        })
+    }
+
+    /// Fingerprint naming the draft (TS `draftFingerprint`, FNV here).
+    pub fn template_fingerprint(&self, draft: &BotTemplateContent) -> String {
+        fnv_hex(&serde_json::to_string(draft).expect("draft serializes"))
+    }
+
+    /// `bots.templateSharing` read (handler gates ownership): fingerprint,
+    /// the latest visible request (pending first, then newest decision),
+    /// and whether any version is listed.
+    pub fn template_sharing(&self, actor: &Actor, bot_id: &str) -> StoreResult<BotTemplateSharing> {
+        let draft = self.template_draft(actor, bot_id, true)?;
+        let fingerprint = self.template_fingerprint(&draft);
+        let inner = self.lock();
+        let mut rows: Vec<&TemplateShareRecord> = inner
+            .template_shares
+            .iter()
+            .filter(|s| s.bot_id == bot_id)
+            .collect();
+        let listed = rows
+            .iter()
+            .any(|s| s.status == BotTemplateShareStatus::Approved);
+        rows.sort_by(|a, b| {
+            let waiting = (b.status == BotTemplateShareStatus::Pending)
+                .cmp(&(a.status == BotTemplateShareStatus::Pending));
+            waiting.then_with(|| {
+                let a_key = a.reviewed_at.as_deref().unwrap_or(&a.created_at);
+                let b_key = b.reviewed_at.as_deref().unwrap_or(&b.created_at);
+                b_key.cmp(a_key)
+            })
+        });
+        let latest = rows
+            .iter()
+            .filter(|s| {
+                s.user_id == actor.user_id.as_str() || s.status == BotTemplateShareStatus::Approved
+            })
+            .map(|s| template_share_dto(s))
+            .next();
+        Ok(BotTemplateSharing {
+            fingerprint,
+            latest,
+            listed,
+        })
+    }
+
+    /// `bots.shareTemplate` write half (handler checks admins, ownership,
+    /// fingerprint and empty name/instructions first): a new request
+    /// replaces pending/rejected ones; a listed version keeps its id.
+    pub fn share_template(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        summary: &str,
+    ) -> StoreResult<BotTemplateShare> {
+        let draft = self.template_draft(actor, bot_id, false)?;
+        let mut inner = self.lock();
+        inner.template_shares.retain(|s| {
+            !(s.bot_id == bot_id
+                && matches!(
+                    s.status,
+                    BotTemplateShareStatus::Pending | BotTemplateShareStatus::Rejected
+                ))
+        });
+        let template_id = inner
+            .template_shares
+            .iter()
+            .find(|s| s.bot_id == bot_id && s.status == BotTemplateShareStatus::Approved)
+            .map(|s| s.template_id.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "shared-{}",
+                    fnv_hex(&format!("{bot_id}:{}", inner.counter + 1))
+                )
+            });
+        let mut template = draft;
+        template.summary = summary.to_owned();
+        let record = TemplateShareRecord {
+            id: inner.next_id("share"),
+            bot_id: bot_id.to_owned(),
+            user_id: actor.user_id.as_str().to_owned(),
+            template_id,
+            version: 0,
+            status: BotTemplateShareStatus::Pending,
+            reason: None,
+            template,
+            created_at: now_iso(),
+            reviewed_at: None,
+        };
+        let dto = template_share_dto(&record);
+        inner.template_shares.push(record);
+        Ok(dto)
+    }
+
+    /// `bots.unshareTemplate` write half: withdraw every request/listing.
+    pub fn unshare_template(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
+        // Archived bots allowed (TS ownBot with archived) — existence only.
+        self.ensure_actor_space(actor);
+        {
+            let inner = self.lock();
+            get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?;
+        }
+        let mut inner = self.lock();
+        inner.template_shares.retain(|s| s.bot_id != bot_id);
+        Ok(())
+    }
+
+    /// `bots.templateShares` read (handler gates admins): pending oldest
+    /// first; reviewed newest decision first; capped at 200 (TS).
+    pub fn list_template_shares(&self, status: BotTemplateShareStatus) -> Vec<BotTemplateShare> {
+        let inner = self.lock();
+        let mut rows: Vec<&TemplateShareRecord> = inner
+            .template_shares
+            .iter()
+            .filter(|s| s.status == status)
+            .collect();
+        match status {
+            BotTemplateShareStatus::Pending => {
+                rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+            }
+            _ => {
+                rows.sort_by(|a, b| {
+                    let a_key = a.reviewed_at.as_deref().unwrap_or(&a.created_at);
+                    let b_key = b.reviewed_at.as_deref().unwrap_or(&b.created_at);
+                    b_key.cmp(a_key).then(a.id.cmp(&b.id))
+                });
+            }
+        }
+        rows.truncate(200);
+        rows.iter().map(|s| template_share_dto(s)).collect()
+    }
+
+    /// `bots.reviewTemplateShare` write half (handler gates admins):
+    /// approve lists the next version and retires the previous listing;
+    /// reject turns down a waiting request or takes a listing down.
+    pub fn review_template_share(
+        &self,
+        input: &ReviewBotTemplateShareInput,
+    ) -> StoreResult<BotTemplateShare> {
+        let (share_id, decision, reason) = match input {
+            ReviewBotTemplateShareInput::Approve { id } => (id.clone(), true, None),
+            ReviewBotTemplateShareInput::Reject { id, reason } => {
+                (id.clone(), false, Some(reason.clone()))
+            }
+        };
+        let mut inner = self.lock();
+        let Some(index) = inner.template_shares.iter().position(|s| s.id == share_id) else {
+            return not_found();
+        };
+        let status = inner.template_shares[index].status;
+        if status == BotTemplateShareStatus::Rejected
+            || (decision && status != BotTemplateShareStatus::Pending)
+        {
+            return Err(StoreError::Conflict(
+                "That request was already reviewed.".into(),
+            ));
+        }
+        if decision {
+            let share_user = inner.template_shares[index].user_id.clone();
+            let share_bot = inner.template_shares[index].bot_id.clone();
+            let owner = inner
+                .bots
+                .get(&share_bot)
+                .and_then(|r| r.bot.owner_id.clone());
+            if owner.as_deref() != Some(share_user.as_str()) {
+                return Err(StoreError::Conflict(
+                    "This bot changed hands since it was sent.".into(),
+                ));
+            }
+            let template_id = inner.template_shares[index].template_id.clone();
+            let listed_version = inner
+                .template_shares
+                .iter()
+                .filter(|s| {
+                    s.template_id == template_id && s.status == BotTemplateShareStatus::Approved
+                })
+                .map(|s| s.version)
+                .max();
+            inner.template_shares.retain(|s| {
+                !(s.template_id == template_id && s.status == BotTemplateShareStatus::Approved)
+            });
+            let index = inner
+                .template_shares
+                .iter()
+                .position(|s| s.id == share_id)
+                .expect("share survives retire");
+            let fresh_template_id = format!(
+                "shared-{}",
+                fnv_hex(&format!(
+                    "{}:{}",
+                    inner.template_shares[index].id,
+                    inner.counter + 1
+                ))
+            );
+            let record = &mut inner.template_shares[index];
+            if listed_version.is_none() {
+                record.template_id = fresh_template_id;
+            }
+            record.version = listed_version.unwrap_or(0) + 1;
+            record.status = BotTemplateShareStatus::Approved;
+            record.reason = None;
+            record.reviewed_at = Some(now_iso());
+            return Ok(template_share_dto(record));
+        }
+        let record = &mut inner.template_shares[index];
+        record.status = BotTemplateShareStatus::Rejected;
+        record.reason = reason;
+        record.reviewed_at = Some(now_iso());
+        Ok(template_share_dto(record))
     }
 }
 

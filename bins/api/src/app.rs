@@ -112,9 +112,13 @@ pub fn router_with_bts(
     store: std::sync::Arc<crate::store::InMemoryStore>,
     guard: Option<crate::auth_guard::SignedInGuard>,
 ) -> Router {
+    let bots2_router = match &guard {
+        Some(guard) => crate::rpc_bots2::router_with_guard(store.clone(), guard.clone()),
+        None => crate::rpc_bots2::router(store.clone()),
+    };
     let bts_router = match guard {
-        Some(guard) => rpc_bts::router_with_guard(store, guard),
-        None => rpc_bts::router(store),
+        Some(guard) => rpc_bts::router_with_guard(store.clone(), guard),
+        None => rpc_bts::router(store.clone()),
     };
     // The subscribe router carries its own state, so merge only after both
     // routers are fully built (Router<()>), then layer the shared middleware.
@@ -135,11 +139,22 @@ pub fn router_with_bts(
         "/api/auth",
         crate::auth_routes::auth_router(crate::auth_routes::AuthStore::new_in_memory()),
     ))
+    .merge(crate::rpc_account::router())
     .merge(crate::rpc_rrsm::router())
+    .merge(crate::rpc_memory2::router())
+    .merge(crate::rpc_mcp2::router())
+    .merge(crate::rpc_threads2::router(std::sync::Arc::new(
+        crate::rpc_threads2::Threads2Store::new(),
+    )))
+    .merge(crate::rpc_computer2::router())
+    .merge(crate::rpc_orgs::router())
+    .merge(crate::rpc_models2::router())
+    .merge(crate::rpc_messaging2::router())
     .merge(crate::monitoring::router(
         crate::monitoring::MonitorState::from_env(),
     ))
     .merge(bts_router)
+    .merge(bots2_router)
     .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
     .layer(middleware::from_fn(request_id_and_tracing))
 }

@@ -15,6 +15,7 @@ in the API binary), mailer wiring for OTP/reset, Axiom/Sentry builders
 and monitoring routes, worker telemetry constants, backup/restore
 scripts, topology and perf-budget tests, [RUNBOOK.md](RUNBOOK.md), and
 the Wave 8 status addendum in [docs/02-workflows.md](docs/02-workflows.md).
+Scope honesty: this completes the original eight-wave plan, not the migration itself — 362 of 388 client-called procedures remain unimplemented (see docs/wave7-contract-gaps.md), and later breadth waves continue from there.
 Gate verified live: disposable Postgres 18 ran the gated migrate,
 queue, topology, and Postgres-store tests, plus a 182-table
 dump/restore round-trip.

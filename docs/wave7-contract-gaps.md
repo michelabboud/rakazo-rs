@@ -35,7 +35,7 @@ tree. Re-run the extraction before relying on counts after further merges.
   `auth_routes.rs` (`/api/auth/*`) and `public_api.rs` (`/api/v1/*`, not
   RPC procedures). Shape tests: `bins/api/tests/contract_shapes.rs`.
 
-Counts: implemented 25, partial 1 (`threads/subscribe`), missing 362.
+Counts: implemented 216, partial 1 (`threads/subscribe`), missing 171.
 
 ## Findings — envelope mismatches (integrator-owned, `bins/api/src`)
 
@@ -141,24 +141,24 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `aiConsent/allow` | `packages/contracts/src/account/account-rpc.ts:52`; web `components/pages/PageReviewComments.tsx`; mobile `lib/api/api.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `aiConsent/decline` | `packages/contracts/src/account/account-rpc.ts:65`; mobile `lib/api/api.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `aiConsent/status` | `packages/contracts/src/account/account-rpc.ts:51`; web `components/pages/PageReviewComments.tsx`; mobile `lib/api/api.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `aiConsent/allow` | `packages/contracts/src/account/account-rpc.ts:52`; web `components/pages/PageReviewComments.tsx`; mobile `lib/api/api.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `aiConsent/decline` | `packages/contracts/src/account/account-rpc.ts:65`; mobile `lib/api/api.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `aiConsent/status` | `packages/contracts/src/account/account-rpc.ts:51`; web `components/pages/PageReviewComments.tsx`; mobile `lib/api/api.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `analytics` (2)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `analytics/modelSignInStep` | `packages/contracts/src/account/account-rpc.ts:46`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `analytics/screen` | `packages/contracts/src/account/account-rpc.ts:44`; web `App.tsx`; mobile `app/_layout.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `analytics/modelSignInStep` | `packages/contracts/src/account/account-rpc.ts:46`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `analytics/screen` | `packages/contracts/src/account/account-rpc.ts:44`; web `App.tsx`; mobile `app/_layout.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `apiKeys` (3)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `apiKeys/create` | `packages/contracts/src/account/account-rpc.ts:40`; web `components/settings/ApiKeysSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `apiKeys/list` | `packages/contracts/src/account/account-rpc.ts:37`; web `components/settings/ApiKeysSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `apiKeys/revoke` | `packages/contracts/src/account/account-rpc.ts:41`; web `components/settings/ApiKeysSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `apiKeys/create` | `packages/contracts/src/account/account-rpc.ts:40`; web `components/settings/ApiKeysSettings.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `apiKeys/list` | `packages/contracts/src/account/account-rpc.ts:37`; web `components/settings/ApiKeysSettings.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `apiKeys/revoke` | `packages/contracts/src/account/account-rpc.ts:41`; web `components/settings/ApiKeysSettings.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `approvalRules` (4)
 
@@ -185,7 +185,7 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `audit/events` | `packages/contracts/src/account/account-rpc.ts:123`; web `components/audit/AuditLog.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `audit/events` | `packages/contracts/src/account/account-rpc.ts:123`; web `components/audit/AuditLog.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `autoReview` (2)
 
@@ -222,7 +222,7 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `bootstrap` | `packages/contracts/src/account/account-rpc.ts:114`; web `lib/bootstrap.test.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bootstrap` | `packages/contracts/src/account/account-rpc.ts:114`; web `lib/bootstrap.test.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `botAvatars` (2)
 
@@ -243,35 +243,35 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `bots/archive` | `packages/contracts/src/bots/bots-rpc.ts:135`; web `pages/shell/chat/chat-context-menu.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/browserEgress` | `packages/contracts/src/bots/bots-rpc.ts:131`; web `pages/shell/bots/bot-panel.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/claimEmailAddress` | `packages/contracts/src/bots/bots-rpc.ts:151`; web `components/BotEmailAddressField.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/clearBrowserEgress` | `packages/contracts/src/bots/bots-rpc.ts:134`; web `pages/shell/bots/bot-panel.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bots/archive` | `packages/contracts/src/bots/bots-rpc.ts:135`; web `pages/shell/chat/chat-context-menu.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/browserEgress` | `packages/contracts/src/bots/bots-rpc.ts:131`; web `pages/shell/bots/bot-panel.test.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/claimEmailAddress` | `packages/contracts/src/bots/bots-rpc.ts:151`; web `components/BotEmailAddressField.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/clearBrowserEgress` | `packages/contracts/src/bots/bots-rpc.ts:134`; web `pages/shell/bots/bot-panel.test.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
 | `bots/create` | `packages/contracts/src/bots/bots-rpc.ts:79`; web `pages/shell/bots/create-bot-in-space.ts`; mobile `lib/api/api.test.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `bots/createFromTemplate` | `packages/contracts/src/bots/bots-rpc.ts:105`; web `components/bot-templates/bot-templates-dialog.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/duplicate` | `packages/contracts/src/bots/bots-rpc.ts:117`; web `pages/shell/chat/chat-context-menu.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/emailAddress` | `packages/contracts/src/bots/bots-rpc.ts:149`; web `pages/routines/RoutineEditor.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/emailAddresses` | `packages/contracts/src/bots/bots-rpc.ts:150`; web `components/vault/BotEmailAddresses.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/ensureWebhookSecret` | `packages/contracts/src/bots/bots-rpc.ts:162`; web `pages/shell/use-routine-editor.ts`; mobile `lib/routines/routine-store.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bots/createFromTemplate` | `packages/contracts/src/bots/bots-rpc.ts:105`; web `components/bot-templates/bot-templates-dialog.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/duplicate` | `packages/contracts/src/bots/bots-rpc.ts:117`; web `pages/shell/chat/chat-context-menu.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/emailAddress` | `packages/contracts/src/bots/bots-rpc.ts:149`; web `pages/routines/RoutineEditor.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/emailAddresses` | `packages/contracts/src/bots/bots-rpc.ts:150`; web `components/vault/BotEmailAddresses.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/ensureWebhookSecret` | `packages/contracts/src/bots/bots-rpc.ts:162`; web `pages/shell/use-routine-editor.ts`; mobile `lib/routines/routine-store.ts` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
 | `bots/get` | `packages/contracts/src/bots/bots-rpc.ts:78`; web `components/bot-templates/bot-templates-dialog.tsx`; mobile `lib/api/api.test.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `bots/importCreate` | `packages/contracts/src/bots/bots-rpc.ts:81`; web `pages/shell/bots/agent-import.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/importGroups` | `packages/contracts/src/bots/bots-rpc.ts:93`; web `pages/shell/bots/bot-export-picker.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/importMany` | `packages/contracts/src/bots/bots-rpc.ts:83`; web `pages/shell/bots/bot-export-picker.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/importPreview` | `packages/contracts/src/bots/bots-rpc.ts:80`; web `pages/shell/bots/use-agent-import-source.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bots/importCreate` | `packages/contracts/src/bots/bots-rpc.ts:81`; web `pages/shell/bots/agent-import.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/importGroups` | `packages/contracts/src/bots/bots-rpc.ts:93`; web `pages/shell/bots/bot-export-picker.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/importMany` | `packages/contracts/src/bots/bots-rpc.ts:83`; web `pages/shell/bots/bot-export-picker.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/importPreview` | `packages/contracts/src/bots/bots-rpc.ts:80`; web `pages/shell/bots/use-agent-import-source.ts` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
 | `bots/list` | `packages/contracts/src/bots/bots-rpc.ts:76`; web `components/bot-templates/bot-templates-dialog.test.tsx`; mobile `app/(settings)/vault.tsx` | Implemented — rpc_bts in-memory store (fixture fallback unguarded) | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `bots/listArchived` | `packages/contracts/src/bots/bots-rpc.ts:77`; web `pages/shell/sidebar/use-space-roster.ts`; mobile `app/(settings)/vault.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bots/listArchived` | `packages/contracts/src/bots/bots-rpc.ts:77`; web `pages/shell/sidebar/use-space-roster.ts`; mobile `app/(settings)/vault.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
 | `bots/remove` | `packages/contracts/src/bots/bots-rpc.ts:137`; web `pages/shell/bots/delete-bot-dialog.test.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `bots/removePreview` | `packages/contracts/src/bots/bots-rpc.ts:148`; web `pages/shell/bots/delete-bot-dialog.test.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bots/removePreview` | `packages/contracts/src/bots/bots-rpc.ts:148`; web `pages/shell/bots/delete-bot-dialog.test.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
 | `bots/reorder` | `packages/contracts/src/bots/bots-rpc.ts:118`; web `pages/shell/sidebar/use-space-roster.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `bots/restore` | `packages/contracts/src/bots/bots-rpc.ts:136`; web `pages/shell/sidebar/archived-chats.tsx`; mobile `app/(settings)/archived-bots.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/restoreInstructions` | `packages/contracts/src/bots/bots-rpc.ts:120`; web `components/messages/AskCard.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/revealWebhookSecret` | `packages/contracts/src/bots/bots-rpc.ts:169`; web `pages/shell/chat/routine-event-row.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/reviewTemplateShare` | `packages/contracts/src/bots/bots-rpc.ts:116`; web `pages/bot-templates/SharedBotsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/rotateWebhookSecret` | `packages/contracts/src/bots/bots-rpc.ts:154`; web `pages/shell/use-routine-editor.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/setComputer` | `packages/contracts/src/bots/bots-rpc.ts:130`; web `pages/shell/side-panel.tsx`; mobile `app/computer.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/shareTemplate` | `packages/contracts/src/bots/bots-rpc.ts:108`; web `components/bot-templates/share-bot-template-dialog.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/templateShares` | `packages/contracts/src/bots/bots-rpc.ts:112`; web `pages/bot-templates/SharedBotsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `bots/unshareTemplate` | `packages/contracts/src/bots/bots-rpc.ts:110`; web `components/bot-templates/share-bot-template-dialog.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `bots/restore` | `packages/contracts/src/bots/bots-rpc.ts:136`; web `pages/shell/sidebar/archived-chats.tsx`; mobile `app/(settings)/archived-bots.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/restoreInstructions` | `packages/contracts/src/bots/bots-rpc.ts:120`; web `components/messages/AskCard.test.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/revealWebhookSecret` | `packages/contracts/src/bots/bots-rpc.ts:169`; web `pages/shell/chat/routine-event-row.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/reviewTemplateShare` | `packages/contracts/src/bots/bots-rpc.ts:116`; web `pages/bot-templates/SharedBotsPanel.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/rotateWebhookSecret` | `packages/contracts/src/bots/bots-rpc.ts:154`; web `pages/shell/use-routine-editor.ts` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/setComputer` | `packages/contracts/src/bots/bots-rpc.ts:130`; web `pages/shell/side-panel.tsx`; mobile `app/computer.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/shareTemplate` | `packages/contracts/src/bots/bots-rpc.ts:108`; web `components/bot-templates/share-bot-template-dialog.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/templateShares` | `packages/contracts/src/bots/bots-rpc.ts:112`; web `pages/bot-templates/SharedBotsPanel.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
+| `bots/unshareTemplate` | `packages/contracts/src/bots/bots-rpc.ts:110`; web `components/bot-templates/share-bot-template-dialog.tsx` | Implemented — rpc_bots2 (Wave 9 batch 1) | Wave 7 |
 | `bots/update` | `packages/contracts/src/bots/bots-rpc.ts:119`; web `components/messages/AskCard.test.tsx` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
 
 ### `calendar` (3)
@@ -299,8 +299,8 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `cloudComputers/size/get` | `packages/contracts/src/computers/computers-rpc.ts:44`; web `components/computers/CloudComputerSizes.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `cloudComputers/size/set` | `packages/contracts/src/computers/computers-rpc.ts:48`; web `components/computers/CloudComputerSizes.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `cloudComputers/size/get` | `packages/contracts/src/computers/computers-rpc.ts:44`; web `components/computers/CloudComputerSizes.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `cloudComputers/size/set` | `packages/contracts/src/computers/computers-rpc.ts:48`; web `components/computers/CloudComputerSizes.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `collections` (7)
 
@@ -318,41 +318,41 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `computer/boot` | `packages/contracts/src/computers/computers-rpc.ts:59`; web `components/teach/TeachComputerOverlay.tsx`; mobile `lib/api/api.test.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/dismissDiskWarning` | `packages/contracts/src/computers/computers-rpc.ts:69`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `app/computer.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/dismissUpdate` | `packages/contracts/src/computers/computers-rpc.ts:68`; web `lib/computers/computer-updates.ts`; mobile `lib/computers/computer-updates.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/heartbeat` | `packages/contracts/src/computers/computers-rpc.ts:146`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `app/computer.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/homeVersions` | `packages/contracts/src/computers/computers-rpc.ts:71`; web `components/computers/ComputerHomeVersions.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/input` | `packages/contracts/src/computers/computers-rpc.ts:91`; web `components/teach/TeachCaptureOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/preview` | `packages/contracts/src/computers/computers-rpc.ts:137`; web `components/computers/SaveScreenshotButton.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/recover` | `packages/contracts/src/computers/computers-rpc.ts:61`; web `components/computers/ComputerMaintenanceActions.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/release` | `packages/contracts/src/computers/computers-rpc.ts:79`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `app/computer.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/reset` | `packages/contracts/src/computers/computers-rpc.ts:62`; web `components/computers/ComputerMaintenanceActions.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/restoreHomeVersion` | `packages/contracts/src/computers/computers-rpc.ts:73`; web `components/computers/ComputerHomeVersions.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/screenUrl` | `packages/contracts/src/computers/computers-rpc.ts:125`; web `pages/shell/computers/use-computer.test.tsx`; mobile `lib/computers/use-computer-boot.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/status` | `packages/contracts/src/computers/computers-rpc.ts:58`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `lib/api/api.test.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/takeover` | `packages/contracts/src/computers/computers-rpc.ts:76`; mobile `lib/computers/use-computer-boot.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computer/updates` | `packages/contracts/src/computers/computers-rpc.ts:64`; web `lib/computers/computer-updates.ts`; mobile `lib/computers/computer-updates.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/boot` | `packages/contracts/src/computers/computers-rpc.ts:59`; web `components/teach/TeachComputerOverlay.tsx`; mobile `lib/api/api.test.ts` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/dismissDiskWarning` | `packages/contracts/src/computers/computers-rpc.ts:69`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `app/computer.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/dismissUpdate` | `packages/contracts/src/computers/computers-rpc.ts:68`; web `lib/computers/computer-updates.ts`; mobile `lib/computers/computer-updates.ts` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/heartbeat` | `packages/contracts/src/computers/computers-rpc.ts:146`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `app/computer.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/homeVersions` | `packages/contracts/src/computers/computers-rpc.ts:71`; web `components/computers/ComputerHomeVersions.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/input` | `packages/contracts/src/computers/computers-rpc.ts:91`; web `components/teach/TeachCaptureOverlay.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/preview` | `packages/contracts/src/computers/computers-rpc.ts:137`; web `components/computers/SaveScreenshotButton.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/recover` | `packages/contracts/src/computers/computers-rpc.ts:61`; web `components/computers/ComputerMaintenanceActions.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/release` | `packages/contracts/src/computers/computers-rpc.ts:79`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `app/computer.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/reset` | `packages/contracts/src/computers/computers-rpc.ts:62`; web `components/computers/ComputerMaintenanceActions.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/restoreHomeVersion` | `packages/contracts/src/computers/computers-rpc.ts:73`; web `components/computers/ComputerHomeVersions.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/screenUrl` | `packages/contracts/src/computers/computers-rpc.ts:125`; web `pages/shell/computers/use-computer.test.tsx`; mobile `lib/computers/use-computer-boot.ts` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/status` | `packages/contracts/src/computers/computers-rpc.ts:58`; web `pages/shell/computers/use-computer-controls.tsx`; mobile `lib/api/api.test.ts` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/takeover` | `packages/contracts/src/computers/computers-rpc.ts:76`; mobile `lib/computers/use-computer-boot.ts` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computer/updates` | `packages/contracts/src/computers/computers-rpc.ts:64`; web `lib/computers/computer-updates.ts`; mobile `lib/computers/computer-updates.ts` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `computerProvider` (2)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `computerProvider/account/signIn/begin` | `packages/contracts/src/computers/computers-rpc.ts:33`; web `components/computers/ComputerProviderSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `computerProvider/account/signIn/complete` | `packages/contracts/src/computers/computers-rpc.ts:36`; web `pages/settings/ComputerSignInCallback.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `computerProvider/account/signIn/begin` | `packages/contracts/src/computers/computers-rpc.ts:33`; web `components/computers/ComputerProviderSettings.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `computerProvider/account/signIn/complete` | `packages/contracts/src/computers/computers-rpc.ts:36`; web `pages/settings/ComputerSignInCallback.tsx` | Implemented — rpc_computer2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `connections` (8)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `connections/begin` | `packages/contracts/src/integrations/integrations-rpc.ts:296`; web `pages/shell/chat/message-cards.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/catalog` | `packages/contracts/src/integrations/integrations-rpc.ts:292`; web `pages/plugins/use-plugin-connections.ts`; mobile `lib/thread/thread-mention-catalog.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/complete` | `packages/contracts/src/integrations/integrations-rpc.ts:299`; web `pages/plugins/use-plugin-connections.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/list` | `packages/contracts/src/integrations/integrations-rpc.ts:295`; web `pages/plugins/use-plugin-connections.ts`; mobile `lib/thread/thread-mention-catalog.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/reconnectOrganization` | `packages/contracts/src/integrations/integrations-rpc.ts:298`; web `pages/shell/chat/message-cards.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/rename` | `packages/contracts/src/integrations/integrations-rpc.ts:302`; web `pages/plugins/use-plugin-connections.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/revoke` | `packages/contracts/src/integrations/integrations-rpc.ts:310`; web `pages/plugins/use-plugin-connections.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `connections/tools` | `packages/contracts/src/integrations/integrations-rpc.ts:312`; web `pages/plugins/use-plugin-connections.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/begin` | `packages/contracts/src/integrations/integrations-rpc.ts:296`; web `pages/shell/chat/message-cards.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/catalog` | `packages/contracts/src/integrations/integrations-rpc.ts:292`; web `pages/plugins/use-plugin-connections.ts`; mobile `lib/thread/thread-mention-catalog.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/complete` | `packages/contracts/src/integrations/integrations-rpc.ts:299`; web `pages/plugins/use-plugin-connections.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/list` | `packages/contracts/src/integrations/integrations-rpc.ts:295`; web `pages/plugins/use-plugin-connections.ts`; mobile `lib/thread/thread-mention-catalog.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/reconnectOrganization` | `packages/contracts/src/integrations/integrations-rpc.ts:298`; web `pages/shell/chat/message-cards.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/rename` | `packages/contracts/src/integrations/integrations-rpc.ts:302`; web `pages/plugins/use-plugin-connections.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/revoke` | `packages/contracts/src/integrations/integrations-rpc.ts:310`; web `pages/plugins/use-plugin-connections.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `connections/tools` | `packages/contracts/src/integrations/integrations-rpc.ts:312`; web `pages/plugins/use-plugin-connections.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `devices` (3)
 
@@ -366,8 +366,8 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `export/accountToken` | `packages/contracts/src/account/account-rpc.ts:170`; web `components/settings/AccountDataSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `export/bot` | `packages/contracts/src/account/account-rpc.ts:164`; web `pages/shell/side-panel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `export/accountToken` | `packages/contracts/src/account/account-rpc.ts:170`; web `components/settings/AccountDataSettings.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `export/bot` | `packages/contracts/src/account/account-rpc.ts:164`; web `pages/shell/side-panel.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `externalConversations` (3)
 
@@ -394,7 +394,7 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `health` | `packages/contracts/src/account/account-rpc.ts:79`; web `lib/computers/computer-sandbox.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `health` | `packages/contracts/src/account/account-rpc.ts:79`; web `lib/computers/computer-sandbox.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `links` (1)
 
@@ -426,47 +426,47 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `mcp/assignments/all` | `packages/contracts/src/integrations/integrations-rpc.ts:251`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/assignments/approve` | `packages/contracts/src/integrations/integrations-rpc.ts:252`; web `components/integrations/plugin-marketplace.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/assignments/dismiss` | `packages/contracts/src/integrations/integrations-rpc.ts:253`; web `pages/shell/chat/message-cards.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/assignments/list` | `packages/contracts/src/integrations/integrations-rpc.ts:250`; web `pages/plugins/use-plugin-connections.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/defaultClients/get` | `packages/contracts/src/integrations/integrations-rpc.ts:243`; web `components/integrations/McpDefaultClientsSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/defaultClients/remove` | `packages/contracts/src/integrations/integrations-rpc.ts:245`; web `components/integrations/McpDefaultClientsSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/defaultClients/save` | `packages/contracts/src/integrations/integrations-rpc.ts:244`; web `components/integrations/McpDefaultClientsSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/oauth/begin` | `packages/contracts/src/integrations/integrations-rpc.ts:270`; web `lib/integrations/mcp-connect.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/oauth/complete` | `packages/contracts/src/integrations/integrations-rpc.ts:281`; web `lib/integrations/mcp-connect.test.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/oauth/disconnect` | `packages/contracts/src/integrations/integrations-rpc.ts:284`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/addAccount` | `packages/contracts/src/integrations/integrations-rpc.ts:221`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/agents` | `packages/contracts/src/integrations/integrations-rpc.ts:237`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/connect` | `packages/contracts/src/integrations/integrations-rpc.ts:208`; web `lib/integrations/mcp-connect.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/create` | `packages/contracts/src/integrations/integrations-rpc.ts:195`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/createForBots` | `packages/contracts/src/integrations/integrations-rpc.ts:198`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/createForOrganization` | `packages/contracts/src/integrations/integrations-rpc.ts:205`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/list` | `packages/contracts/src/integrations/integrations-rpc.ts:194`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/remove` | `packages/contracts/src/integrations/integrations-rpc.ts:231`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/save` | `packages/contracts/src/integrations/integrations-rpc.ts:228`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/test` | `packages/contracts/src/integrations/integrations-rpc.ts:233`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/tools` | `packages/contracts/src/integrations/integrations-rpc.ts:235`; web `pages/integrations/McpServersOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `mcp/servers/update` | `packages/contracts/src/integrations/integrations-rpc.ts:222`; web `components/integrations/McpOAuthClientSetup.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/assignments/all` | `packages/contracts/src/integrations/integrations-rpc.ts:251`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/assignments/approve` | `packages/contracts/src/integrations/integrations-rpc.ts:252`; web `components/integrations/plugin-marketplace.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/assignments/dismiss` | `packages/contracts/src/integrations/integrations-rpc.ts:253`; web `pages/shell/chat/message-cards.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/assignments/list` | `packages/contracts/src/integrations/integrations-rpc.ts:250`; web `pages/plugins/use-plugin-connections.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/defaultClients/get` | `packages/contracts/src/integrations/integrations-rpc.ts:243`; web `components/integrations/McpDefaultClientsSettings.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/defaultClients/remove` | `packages/contracts/src/integrations/integrations-rpc.ts:245`; web `components/integrations/McpDefaultClientsSettings.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/defaultClients/save` | `packages/contracts/src/integrations/integrations-rpc.ts:244`; web `components/integrations/McpDefaultClientsSettings.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/oauth/begin` | `packages/contracts/src/integrations/integrations-rpc.ts:270`; web `lib/integrations/mcp-connect.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/oauth/complete` | `packages/contracts/src/integrations/integrations-rpc.ts:281`; web `lib/integrations/mcp-connect.test.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/oauth/disconnect` | `packages/contracts/src/integrations/integrations-rpc.ts:284`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/addAccount` | `packages/contracts/src/integrations/integrations-rpc.ts:221`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/agents` | `packages/contracts/src/integrations/integrations-rpc.ts:237`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/connect` | `packages/contracts/src/integrations/integrations-rpc.ts:208`; web `lib/integrations/mcp-connect.ts` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/create` | `packages/contracts/src/integrations/integrations-rpc.ts:195`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/createForBots` | `packages/contracts/src/integrations/integrations-rpc.ts:198`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/createForOrganization` | `packages/contracts/src/integrations/integrations-rpc.ts:205`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/list` | `packages/contracts/src/integrations/integrations-rpc.ts:194`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/remove` | `packages/contracts/src/integrations/integrations-rpc.ts:231`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/save` | `packages/contracts/src/integrations/integrations-rpc.ts:228`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/test` | `packages/contracts/src/integrations/integrations-rpc.ts:233`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/tools` | `packages/contracts/src/integrations/integrations-rpc.ts:235`; web `pages/integrations/McpServersOverlay.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `mcp/servers/update` | `packages/contracts/src/integrations/integrations-rpc.ts:222`; web `components/integrations/McpOAuthClientSetup.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `mcpClients` (2)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `mcpClients/disconnect` | `packages/contracts/src/account/account-rpc.ts:33`; web `components/settings/McpClientsSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `mcpClients/list` | `packages/contracts/src/account/account-rpc.ts:32`; web `components/settings/McpClientsSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `mcpClients/disconnect` | `packages/contracts/src/account/account-rpc.ts:33`; web `components/settings/McpClientsSettings.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 |
+| `mcpClients/list` | `packages/contracts/src/account/account-rpc.ts:32`; web `components/settings/McpClientsSettings.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 |
 
 ### `mcpConsent` (1)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `mcpConsent` | `packages/contracts/src/account/account-rpc.ts:28`; web `pages/auth/McpConsent.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `mcpConsent` | `packages/contracts/src/account/account-rpc.ts:28`; web `pages/auth/McpConsent.tsx` | Implemented — rpc_mcp2 (Wave 9 batch 1) | Wave 7 |
 
 ### `me` (1)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `me` | `packages/contracts/src/account/account-rpc.ts:80`; web `components/account/SignupSurvey.tsx`; mobile `app/(settings)/account.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `me` | `packages/contracts/src/account/account-rpc.ts:80`; web `components/account/SignupSurvey.tsx`; mobile `app/(settings)/account.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `meetingCalendar` (8)
 
@@ -496,64 +496,64 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `memory/budget` | `packages/contracts/src/bots/bots-rpc.ts:208`; web `pages/space/KnowledgeSection.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/connectProvider` | `packages/contracts/src/bots/bots-rpc.ts:231`; web `pages/settings/MemorySettingsOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/disconnectProvider` | `packages/contracts/src/bots/bots-rpc.ts:260`; web `pages/settings/MemorySettingsOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/list` | `packages/contracts/src/bots/bots-rpc.ts:205`; web `pages/settings/SharedNotesSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/providerConfig` | `packages/contracts/src/bots/bots-rpc.ts:226`; web `pages/settings/MemorySettingsOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/providers` | `packages/contracts/src/bots/bots-rpc.ts:230`; web `pages/settings/MemorySettingsOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/remove` | `packages/contracts/src/bots/bots-rpc.ts:218`; web `pages/settings/SharedNotesSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/reviewSuggestion` | `packages/contracts/src/bots/bots-rpc.ts:222`; web `pages/shell/bots/memory-suggestions-section.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/setDefaultScope` | `packages/contracts/src/bots/bots-rpc.ts:242`; web `pages/settings/MemorySettingsOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/suggestions` | `packages/contracts/src/bots/bots-rpc.ts:220`; web `pages/shell/bots/memory-suggestions-section.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/update` | `packages/contracts/src/bots/bots-rpc.ts:209`; web `pages/settings/SharedNotesSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `memory/updateProvider` | `packages/contracts/src/bots/bots-rpc.ts:251`; web `pages/settings/MemorySettingsOverlay.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `memory/budget` | `packages/contracts/src/bots/bots-rpc.ts:208`; web `pages/space/KnowledgeSection.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/connectProvider` | `packages/contracts/src/bots/bots-rpc.ts:231`; web `pages/settings/MemorySettingsOverlay.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/disconnectProvider` | `packages/contracts/src/bots/bots-rpc.ts:260`; web `pages/settings/MemorySettingsOverlay.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/list` | `packages/contracts/src/bots/bots-rpc.ts:205`; web `pages/settings/SharedNotesSettings.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/providerConfig` | `packages/contracts/src/bots/bots-rpc.ts:226`; web `pages/settings/MemorySettingsOverlay.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/providers` | `packages/contracts/src/bots/bots-rpc.ts:230`; web `pages/settings/MemorySettingsOverlay.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/remove` | `packages/contracts/src/bots/bots-rpc.ts:218`; web `pages/settings/SharedNotesSettings.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/reviewSuggestion` | `packages/contracts/src/bots/bots-rpc.ts:222`; web `pages/shell/bots/memory-suggestions-section.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/setDefaultScope` | `packages/contracts/src/bots/bots-rpc.ts:242`; web `pages/settings/MemorySettingsOverlay.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/suggestions` | `packages/contracts/src/bots/bots-rpc.ts:220`; web `pages/shell/bots/memory-suggestions-section.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/update` | `packages/contracts/src/bots/bots-rpc.ts:209`; web `pages/settings/SharedNotesSettings.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
+| `memory/updateProvider` | `packages/contracts/src/bots/bots-rpc.ts:251`; web `pages/settings/MemorySettingsOverlay.tsx` | Implemented — rpc_memory2 (Wave 9 batch 1) | Wave 7 |
 
 ### `messaging` (14)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `messaging/channels/leave` | `packages/contracts/src/integrations/integrations-rpc.ts:356`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/channels/list` | `packages/contracts/src/integrations/integrations-rpc.ts:350`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/channels/respond` | `packages/contracts/src/integrations/integrations-rpc.ts:353`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/connections/list` | `packages/contracts/src/integrations/integrations-rpc.ts:359`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/connections/respond` | `packages/contracts/src/integrations/integrations-rpc.ts:360`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/connections/revoke` | `packages/contracts/src/integrations/integrations-rpc.ts:363`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/identities/unlink` | `packages/contracts/src/integrations/integrations-rpc.ts:347`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/installations/complete` | `packages/contracts/src/integrations/integrations-rpc.ts:322`; web `pages/integrations/SlackInstallCallback.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/installations/list` | `packages/contracts/src/integrations/integrations-rpc.ts:319`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/installations/remove` | `packages/contracts/src/integrations/integrations-rpc.ts:325`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/installations/setBot` | `packages/contracts/src/integrations/integrations-rpc.ts:327`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/installations/start` | `packages/contracts/src/integrations/integrations-rpc.ts:321`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/link/start` | `packages/contracts/src/integrations/integrations-rpc.ts:334`; web `pages/settings/MessagingSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `messaging/status` | `packages/contracts/src/integrations/integrations-rpc.ts:329`; web `pages/settings/MessagingSettingsPanel.tsx`; mobile `app/(settings)/account.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/channels/leave` | `packages/contracts/src/integrations/integrations-rpc.ts:356`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/channels/list` | `packages/contracts/src/integrations/integrations-rpc.ts:350`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/channels/respond` | `packages/contracts/src/integrations/integrations-rpc.ts:353`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/connections/list` | `packages/contracts/src/integrations/integrations-rpc.ts:359`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/connections/respond` | `packages/contracts/src/integrations/integrations-rpc.ts:360`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/connections/revoke` | `packages/contracts/src/integrations/integrations-rpc.ts:363`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/identities/unlink` | `packages/contracts/src/integrations/integrations-rpc.ts:347`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/installations/complete` | `packages/contracts/src/integrations/integrations-rpc.ts:322`; web `pages/integrations/SlackInstallCallback.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/installations/list` | `packages/contracts/src/integrations/integrations-rpc.ts:319`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/installations/remove` | `packages/contracts/src/integrations/integrations-rpc.ts:325`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/installations/setBot` | `packages/contracts/src/integrations/integrations-rpc.ts:327`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/installations/start` | `packages/contracts/src/integrations/integrations-rpc.ts:321`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/link/start` | `packages/contracts/src/integrations/integrations-rpc.ts:334`; web `pages/settings/MessagingSettingsPanel.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `messaging/status` | `packages/contracts/src/integrations/integrations-rpc.ts:329`; web `pages/settings/MessagingSettingsPanel.tsx`; mobile `app/(settings)/account.tsx` | Implemented — rpc_messaging2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `models` (22)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `models/beginOAuth` | `packages/contracts/src/models/models-rpc.ts:161`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/cancelOAuth` | `packages/contracts/src/models/models-rpc.ts:192`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/completeOAuth` | `packages/contracts/src/models/models-rpc.ts:182`; web `lib/models/model-auth.test.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/connect` | `packages/contracts/src/models/models-rpc.ts:126`; web `pages/model-settings/use-model-settings.ts`; mobile `app/(settings)/model-connection.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/beginOAuth` | `packages/contracts/src/models/models-rpc.ts:161`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/cancelOAuth` | `packages/contracts/src/models/models-rpc.ts:192`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/completeOAuth` | `packages/contracts/src/models/models-rpc.ts:182`; web `lib/models/model-auth.test.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/connect` | `packages/contracts/src/models/models-rpc.ts:126`; web `pages/model-settings/use-model-settings.ts`; mobile `app/(settings)/model-connection.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 | `models/credentials` | `packages/contracts/src/models/models-rpc.ts:121`; web `pages/model-settings/model-settings-panel.test.tsx`; mobile `app/(settings)/model-connection.tsx` | Implemented — rpc_rrsm seeded in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `models/deployment/get` | `packages/contracts/src/models/models-rpc.ts:218`; web `pages/model-settings/deployment-model-settings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/deployment/update` | `packages/contracts/src/models/models-rpc.ts:219`; web `pages/model-settings/deployment-model-settings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/disconnect` | `packages/contracts/src/models/models-rpc.ts:213`; web `pages/model-settings/use-model-settings.ts`; mobile `app/(settings)/model-connection.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/disconnectPreview` | `packages/contracts/src/models/models-rpc.ts:209`; mobile `lib/models/model-disconnect.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/finishOAuth` | `packages/contracts/src/models/models-rpc.ts:191`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/deployment/get` | `packages/contracts/src/models/models-rpc.ts:218`; web `pages/model-settings/deployment-model-settings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/deployment/update` | `packages/contracts/src/models/models-rpc.ts:219`; web `pages/model-settings/deployment-model-settings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/disconnect` | `packages/contracts/src/models/models-rpc.ts:213`; web `pages/model-settings/use-model-settings.ts`; mobile `app/(settings)/model-connection.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/disconnectPreview` | `packages/contracts/src/models/models-rpc.ts:209`; mobile `lib/models/model-disconnect.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/finishOAuth` | `packages/contracts/src/models/models-rpc.ts:191`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 | `models/forRole` | `packages/contracts/src/models/models-rpc.ts:75`; web `pages/model-settings/ModelRoleSettings.tsx` | Implemented — rpc_rrsm seeded in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
 | `models/list` | `packages/contracts/src/models/models-rpc.ts:120`; web `pages/model-settings/use-model-settings.ts`; mobile `app/(settings)/model-connection.tsx` | Implemented — rpc_rrsm seeded in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `models/media` | `packages/contracts/src/models/models-rpc.ts:107`; web `pages/model-settings/media-model-settings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/organizationConnections/select` | `packages/contracts/src/models/models-rpc.ts:66`; web `pages/model-settings/ModelRoleSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/probeCli` | `packages/contracts/src/models/models-rpc.ts:155`; web `pages/model-settings/use-model-connection-form.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/probeOpenAiCompatible` | `packages/contracts/src/models/models-rpc.ts:136`; web `pages/model-settings/use-model-connection-form.ts`; mobile `app/(settings)/model-connection.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/rename` | `packages/contracts/src/models/models-rpc.ts:204`; web `pages/model-settings/providers-section.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/role` | `packages/contracts/src/models/models-rpc.ts:78`; web `pages/model-settings/ModelRoleSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/saveModelSettings` | `packages/contracts/src/models/models-rpc.ts:207`; web `pages/model-settings/model-settings-panel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/setMedia` | `packages/contracts/src/models/models-rpc.ts:110`; web `pages/model-settings/media-model-settings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/setRole` | `packages/contracts/src/models/models-rpc.ts:87`; web `pages/model-settings/ModelRoleSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
-| `models/submitOAuthCode` | `packages/contracts/src/models/models-rpc.ts:179`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/media` | `packages/contracts/src/models/models-rpc.ts:107`; web `pages/model-settings/media-model-settings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/organizationConnections/select` | `packages/contracts/src/models/models-rpc.ts:66`; web `pages/model-settings/ModelRoleSettings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/probeCli` | `packages/contracts/src/models/models-rpc.ts:155`; web `pages/model-settings/use-model-connection-form.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/probeOpenAiCompatible` | `packages/contracts/src/models/models-rpc.ts:136`; web `pages/model-settings/use-model-connection-form.ts`; mobile `app/(settings)/model-connection.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/rename` | `packages/contracts/src/models/models-rpc.ts:204`; web `pages/model-settings/providers-section.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/role` | `packages/contracts/src/models/models-rpc.ts:78`; web `pages/model-settings/ModelRoleSettings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/saveModelSettings` | `packages/contracts/src/models/models-rpc.ts:207`; web `pages/model-settings/model-settings-panel.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/setMedia` | `packages/contracts/src/models/models-rpc.ts:110`; web `pages/model-settings/media-model-settings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/setRole` | `packages/contracts/src/models/models-rpc.ts:87`; web `pages/model-settings/ModelRoleSettings.tsx` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
+| `models/submitOAuthCode` | `packages/contracts/src/models/models-rpc.ts:179`; web `lib/models/use-model-oauth-signin.ts`; mobile `lib/auth/use-subscription-sign-in.ts` | Implemented — rpc_models2 (Wave 9 batch 1) | Wave 7 (handler; adapters landed Wave 6) |
 
 ### `notifications` (7)
 
@@ -571,36 +571,36 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `onboarding/appConnected` | `packages/contracts/src/account/account-rpc.ts:148`; web `pages/plugins/use-plugin-connections.ts`; mobile `components/integrations/use-connection-actions.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `onboarding/choose` | `packages/contracts/src/account/account-rpc.ts:142`; web `pages/shell/chat/message-cards.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `onboarding/dismissFocus` | `packages/contracts/src/account/account-rpc.ts:146`; web `pages/shell/chat/message-cards.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `onboarding/firstBot` | `packages/contracts/src/account/account-rpc.ts:134`; web `pages/onboarding/Onboarding.test.tsx`; mobile `lib/inbox/use-inbox.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `onboarding/promptFocus` | `packages/contracts/src/account/account-rpc.ts:140`; web `pages/shell/composer/use-composer-actions.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `onboarding/signupSurvey` | `packages/contracts/src/account/account-rpc.ts:127`; web `components/account/SignupSurvey.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `onboarding/start` | `packages/contracts/src/account/account-rpc.ts:136`; web `pages/shell/composer/use-composer-actions.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `onboarding/appConnected` | `packages/contracts/src/account/account-rpc.ts:148`; web `pages/plugins/use-plugin-connections.ts`; mobile `components/integrations/use-connection-actions.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `onboarding/choose` | `packages/contracts/src/account/account-rpc.ts:142`; web `pages/shell/chat/message-cards.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `onboarding/dismissFocus` | `packages/contracts/src/account/account-rpc.ts:146`; web `pages/shell/chat/message-cards.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `onboarding/firstBot` | `packages/contracts/src/account/account-rpc.ts:134`; web `pages/onboarding/Onboarding.test.tsx`; mobile `lib/inbox/use-inbox.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `onboarding/promptFocus` | `packages/contracts/src/account/account-rpc.ts:140`; web `pages/shell/composer/use-composer-actions.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `onboarding/signupSurvey` | `packages/contracts/src/account/account-rpc.ts:127`; web `components/account/SignupSurvey.tsx` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `onboarding/start` | `packages/contracts/src/account/account-rpc.ts:136`; web `pages/shell/composer/use-composer-actions.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `organizations` (18)
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `organizations/create` | `packages/contracts/src/spaces/spaces-rpc.ts:74`; web `components/spaces/CreateOrganizationDialog.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/invitations/accept` | `packages/contracts/src/spaces/spaces-rpc.ts:118`; web `pages/auth/JoinOrganization.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/invitations/cancel` | `packages/contracts/src/spaces/spaces-rpc.ts:113`; web `components/spaces/OrganizationMembersSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/invitations/create` | `packages/contracts/src/spaces/spaces-rpc.ts:110`; web `components/spaces/OrganizationMembersSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/list` | `packages/contracts/src/spaces/spaces-rpc.ts:73`; web `lib/query/rpc.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/members/addAllowedDomain` | `packages/contracts/src/spaces/spaces-rpc.ts:100`; web `components/spaces/OrganizationMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/members/list` | `packages/contracts/src/spaces/spaces-rpc.ts:84`; web `components/spaces/OrganizationMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/members/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:96`; web `components/spaces/OrganizationMembersSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/members/removeAllowedDomain` | `packages/contracts/src/spaces/spaces-rpc.ts:104`; web `components/spaces/OrganizationMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/members/setRole` | `packages/contracts/src/spaces/spaces-rpc.ts:86`; web `components/spaces/OrganizationMembersSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:80`; web `pages/settings/OrganizationSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/rename` | `packages/contracts/src/spaces/spaces-rpc.ts:77`; web `pages/settings/OrganizationSettingsPanel.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/vault/create` | `packages/contracts/src/integrations/organization-vault.ts:62`; web `pages/settings/OrganizationVaultSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/vault/remove` | `packages/contracts/src/integrations/organization-vault.ts:66`; web `pages/settings/OrganizationVaultSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/vault/revokeSession` | `packages/contracts/src/integrations/organization-vault.ts:60`; web `pages/settings/OrganizationVaultSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/vault/setAgents` | `packages/contracts/src/integrations/organization-vault.ts:65`; web `pages/settings/OrganizationVaultSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/vault/settings` | `packages/contracts/src/integrations/organization-vault.ts:38`; web `pages/settings/OrganizationVaultSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `organizations/vault/signIn` | `packages/contracts/src/integrations/organization-vault.ts:45`; web `pages/settings/OrganizationVaultSettings.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `organizations/create` | `packages/contracts/src/spaces/spaces-rpc.ts:74`; web `components/spaces/CreateOrganizationDialog.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/invitations/accept` | `packages/contracts/src/spaces/spaces-rpc.ts:118`; web `pages/auth/JoinOrganization.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/invitations/cancel` | `packages/contracts/src/spaces/spaces-rpc.ts:113`; web `components/spaces/OrganizationMembersSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/invitations/create` | `packages/contracts/src/spaces/spaces-rpc.ts:110`; web `components/spaces/OrganizationMembersSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/list` | `packages/contracts/src/spaces/spaces-rpc.ts:73`; web `lib/query/rpc.ts` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/members/addAllowedDomain` | `packages/contracts/src/spaces/spaces-rpc.ts:100`; web `components/spaces/OrganizationMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/members/list` | `packages/contracts/src/spaces/spaces-rpc.ts:84`; web `components/spaces/OrganizationMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/members/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:96`; web `components/spaces/OrganizationMembersSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/members/removeAllowedDomain` | `packages/contracts/src/spaces/spaces-rpc.ts:104`; web `components/spaces/OrganizationMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/members/setRole` | `packages/contracts/src/spaces/spaces-rpc.ts:86`; web `components/spaces/OrganizationMembersSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:80`; web `pages/settings/OrganizationSettingsPanel.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/rename` | `packages/contracts/src/spaces/spaces-rpc.ts:77`; web `pages/settings/OrganizationSettingsPanel.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/vault/create` | `packages/contracts/src/integrations/organization-vault.ts:62`; web `pages/settings/OrganizationVaultSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/vault/remove` | `packages/contracts/src/integrations/organization-vault.ts:66`; web `pages/settings/OrganizationVaultSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/vault/revokeSession` | `packages/contracts/src/integrations/organization-vault.ts:60`; web `pages/settings/OrganizationVaultSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/vault/setAgents` | `packages/contracts/src/integrations/organization-vault.ts:65`; web `pages/settings/OrganizationVaultSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/vault/settings` | `packages/contracts/src/integrations/organization-vault.ts:38`; web `pages/settings/OrganizationVaultSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `organizations/vault/signIn` | `packages/contracts/src/integrations/organization-vault.ts:45`; web `pages/settings/OrganizationVaultSettings.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
 
 ### `pageApps` (1)
 
@@ -662,8 +662,8 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `preferences/adoptTimezone` | `packages/contracts/src/account/account-rpc.ts:112`; web `pages/shell/timezone-prompt.test.tsx`; mobile `lib/i18n/device-timezone.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `preferences/update` | `packages/contracts/src/account/account-rpc.ts:82`; web `pages/settings/AccountSettingsOverlay.tsx`; mobile `lib/i18n/device-timezone.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `preferences/adoptTimezone` | `packages/contracts/src/account/account-rpc.ts:112`; web `pages/shell/timezone-prompt.test.tsx`; mobile `lib/i18n/device-timezone.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
+| `preferences/update` | `packages/contracts/src/account/account-rpc.ts:82`; web `pages/settings/AccountSettingsOverlay.tsx`; mobile `lib/i18n/device-timezone.ts` | Implemented — rpc_account (Wave 9 batch 1) | Wave 7 |
 
 ### `routines` (6)
 
@@ -727,16 +727,16 @@ plus the first web/mobile call site found.
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
 | `spaces/create` | `packages/contracts/src/spaces/spaces-rpc.ts:31`; web `pages/shell/shell-dialogs.tsx` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `spaces/invites/accept` | `packages/contracts/src/spaces/spaces-rpc.ts:64`; web `pages/auth/Invite.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/invites/cancel` | `packages/contracts/src/spaces/spaces-rpc.ts:68`; web `components/spaces/SpaceMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/invites/create` | `packages/contracts/src/spaces/spaces-rpc.ts:58`; web `components/spaces/SpaceMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `spaces/invites/accept` | `packages/contracts/src/spaces/spaces-rpc.ts:64`; web `pages/auth/Invite.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/invites/cancel` | `packages/contracts/src/spaces/spaces-rpc.ts:68`; web `components/spaces/SpaceMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/invites/create` | `packages/contracts/src/spaces/spaces-rpc.ts:58`; web `components/spaces/SpaceMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
 | `spaces/list` | `packages/contracts/src/spaces/spaces-rpc.ts:28`; web `components/integrations/space-availability.tsx`; mobile `app/(settings)/vault.tsx` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `spaces/members/add` | `packages/contracts/src/spaces/spaces-rpc.ts:41`; web `components/spaces/SpaceMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/members/leave` | `packages/contracts/src/spaces/spaces-rpc.ts:49`; web `components/spaces/SpaceMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/members/list` | `packages/contracts/src/spaces/spaces-rpc.ts:39`; web `components/spaces/SpaceMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/members/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:45`; web `components/spaces/SpaceMembersSettings.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:35`; web `pages/shell/use-space-actions.ts`; mobile `lib/inbox/inbox-spaces.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `spaces/rename` | `packages/contracts/src/spaces/spaces-rpc.ts:32`; web `lib/query/query-save.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `spaces/members/add` | `packages/contracts/src/spaces/spaces-rpc.ts:41`; web `components/spaces/SpaceMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/members/leave` | `packages/contracts/src/spaces/spaces-rpc.ts:49`; web `components/spaces/SpaceMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/members/list` | `packages/contracts/src/spaces/spaces-rpc.ts:39`; web `components/spaces/SpaceMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/members/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:45`; web `components/spaces/SpaceMembersSettings.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/remove` | `packages/contracts/src/spaces/spaces-rpc.ts:35`; web `pages/shell/use-space-actions.ts`; mobile `lib/inbox/inbox-spaces.ts` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
+| `spaces/rename` | `packages/contracts/src/spaces/spaces-rpc.ts:32`; web `lib/query/query-save.test.tsx` | Implemented — rpc_orgs (Wave 9 batch 1) | Wave 7 |
 
 ### `spendingLimit` (2)
 
@@ -749,30 +749,30 @@ plus the first web/mobile call site found.
 
 | Procedure | TS source | Rust state | Owner wave |
 |---|---|---|---|
-| `threads/answer` | `packages/contracts/src/threads/threads-rpc.ts:218`; web `components/messages/OutgoingDraftCard.tsx`; mobile `lib/calls/call-deps.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/answerCall` | `packages/contracts/src/threads/threads-rpc.ts:182`; web `components/call/IncomingCall.test.tsx`; mobile `lib/calls/incoming-calls.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/answerToolQuestion` | `packages/contracts/src/threads/threads-rpc.ts:231`; web `components/messages/ToolQuestionCard.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/clear` | `packages/contracts/src/threads/threads-rpc.ts:217`; web `pages/shell/shell-dialogs.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/endCall` | `packages/contracts/src/threads/threads-rpc.ts:162`; web `components/call/IncomingCall.test.tsx`; mobile `lib/calls/call-deps.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/followUp` | `packages/contracts/src/threads/threads-rpc.ts:150`; web `lib/calls/call-session.test.ts`; mobile `lib/calls/call-deps.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/get` | `packages/contracts/src/threads/threads-rpc.ts:77`; web `lib/calls/call-session.test.ts`; mobile `app/(settings)/archived-bots.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/head` | `packages/contracts/src/threads/threads-rpc.ts:71`; web `lib/calls/call-session.test.ts`; mobile `lib/thread/thread-live.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `threads/answer` | `packages/contracts/src/threads/threads-rpc.ts:218`; web `components/messages/OutgoingDraftCard.tsx`; mobile `lib/calls/call-deps.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/answerCall` | `packages/contracts/src/threads/threads-rpc.ts:182`; web `components/call/IncomingCall.test.tsx`; mobile `lib/calls/incoming-calls.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/answerToolQuestion` | `packages/contracts/src/threads/threads-rpc.ts:231`; web `components/messages/ToolQuestionCard.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/clear` | `packages/contracts/src/threads/threads-rpc.ts:217`; web `pages/shell/shell-dialogs.tsx`; mobile `lib/bots/bot-lifecycle.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/endCall` | `packages/contracts/src/threads/threads-rpc.ts:162`; web `components/call/IncomingCall.test.tsx`; mobile `lib/calls/call-deps.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/followUp` | `packages/contracts/src/threads/threads-rpc.ts:150`; web `lib/calls/call-session.test.ts`; mobile `lib/calls/call-deps.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/get` | `packages/contracts/src/threads/threads-rpc.ts:77`; web `lib/calls/call-session.test.ts`; mobile `app/(settings)/archived-bots.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/head` | `packages/contracts/src/threads/threads-rpc.ts:71`; web `lib/calls/call-session.test.ts`; mobile `lib/thread/thread-live.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
 | `threads/markRead` | `packages/contracts/src/threads/threads-rpc.ts:244`; web `pages/shell/chat/use-chat-read.ts`; mobile `lib/thread/thread-read.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
 | `threads/markUnread` | `packages/contracts/src/threads/threads-rpc.ts:254`; web `pages/shell/chat/use-chat-read.ts`; mobile `lib/thread/thread-read.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
 | `threads/messages` | `packages/contracts/src/threads/threads-rpc.ts:78`; web `pages/settings/PeerMessagesOverlay.tsx`; mobile `lib/thread/thread-paging.ts` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `threads/nativeCalendarClaim` | `packages/contracts/src/threads/threads-rpc.ts:112`; mobile `lib/personal-calendar/use-device-calendar.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/nativeCalendarPending` | `packages/contracts/src/threads/threads-rpc.ts:109`; mobile `lib/personal-calendar/use-device-calendar.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/nativeCalendarResult` | `packages/contracts/src/threads/threads-rpc.ts:119`; mobile `lib/personal-calendar/use-device-calendar.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/pins` | `packages/contracts/src/threads/threads-rpc.ts:127`; web `pages/shell/chat/message-pins.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/react` | `packages/contracts/src/threads/threads-rpc.ts:131`; web `pages/shell/composer/use-composer-actions.ts`; mobile `lib/thread/send/thread-send.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/retry` | `packages/contracts/src/threads/threads-rpc.ts:145`; web `pages/shell/composer/use-composer-actions.test.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `threads/nativeCalendarClaim` | `packages/contracts/src/threads/threads-rpc.ts:112`; mobile `lib/personal-calendar/use-device-calendar.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/nativeCalendarPending` | `packages/contracts/src/threads/threads-rpc.ts:109`; mobile `lib/personal-calendar/use-device-calendar.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/nativeCalendarResult` | `packages/contracts/src/threads/threads-rpc.ts:119`; mobile `lib/personal-calendar/use-device-calendar.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/pins` | `packages/contracts/src/threads/threads-rpc.ts:127`; web `pages/shell/chat/message-pins.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/react` | `packages/contracts/src/threads/threads-rpc.ts:131`; web `pages/shell/composer/use-composer-actions.ts`; mobile `lib/thread/send/thread-send.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/retry` | `packages/contracts/src/threads/threads-rpc.ts:145`; web `pages/shell/composer/use-composer-actions.test.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
 | `threads/send` | `packages/contracts/src/threads/threads-rpc.ts:100`; web `lib/calls/call-session.test.ts`; mobile `app/computer.tsx` | Implemented — rpc_bts in-memory store | — done (Wave 7, in-memory; Postgres swap Wave 8) |
-| `threads/sendWithRoutines` | `packages/contracts/src/threads/threads-rpc.ts:106`; web `pages/shell/composer/use-composer-actions.test.tsx`; mobile `lib/api/api.test.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/setPin` | `packages/contracts/src/threads/threads-rpc.ts:128`; web `pages/shell/chat/message-pins.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/skipImage` | `packages/contracts/src/threads/threads-rpc.ts:140`; web `pages/shell/chat/message-hover-actions.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/snooze` | `packages/contracts/src/threads/threads-rpc.ts:258`; web `pages/shell/sidebar/use-chat-snooze.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/stop` | `packages/contracts/src/threads/threads-rpc.ts:143`; web `pages/shell/composer/use-composer-actions.ts` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
-| `threads/stopHelper` | `packages/contracts/src/threads/threads-rpc.ts:147`; web `pages/shell/chat/message-view.tsx` | Missing — typed 404 (rpc.rs dispatch) | Wave 7 |
+| `threads/sendWithRoutines` | `packages/contracts/src/threads/threads-rpc.ts:106`; web `pages/shell/composer/use-composer-actions.test.tsx`; mobile `lib/api/api.test.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/setPin` | `packages/contracts/src/threads/threads-rpc.ts:128`; web `pages/shell/chat/message-pins.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/skipImage` | `packages/contracts/src/threads/threads-rpc.ts:140`; web `pages/shell/chat/message-hover-actions.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/snooze` | `packages/contracts/src/threads/threads-rpc.ts:258`; web `pages/shell/sidebar/use-chat-snooze.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/stop` | `packages/contracts/src/threads/threads-rpc.ts:143`; web `pages/shell/composer/use-composer-actions.ts` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
+| `threads/stopHelper` | `packages/contracts/src/threads/threads-rpc.ts:147`; web `pages/shell/chat/message-view.tsx` | Implemented — rpc_threads2 (Wave 9 batch 1) | Wave 7 |
 | `threads/subscribe` | `packages/contracts/src/threads/threads-rpc.ts:97`; web `lib/calls/call-session.test.ts`; mobile `lib/api/api-live.ts` | Partial — SSE route mounted (threads_stream, in-memory); envelope findings F1–F3 | Integrator now (envelope fix); Wave 7 (Postgres follow) |
 
 ### `tickets` (5)

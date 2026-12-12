@@ -22,5 +22,6 @@ rakazo-core = { path = "../../crates/core" }
 rakazo-db = { path = "../../crates/db" }
 rakazo-auth = { path = "../../crates/auth", features = ["passkey-real"] }
 rakazo-adapters = { path = "../../crates/adapters" }
+rakazo-memory = { path = "../../crates/memory" }
 rakazo-logging = { path = "../../crates/logging" }
 reqwest = { workspace = true }
