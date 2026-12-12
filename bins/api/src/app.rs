@@ -432,13 +432,17 @@ fn build_router(
 ) -> Router {
     let bots2_router = match (&bots2_store, &guard) {
         (crate::rpc_bots2::Bots2Store::Postgres(pg_bots2), Some(guard)) => {
-            crate::rpc_bots2::router_with_guard_pg(pg_bots2.clone(), guard.clone())
+            crate::rpc_bots2::router_with_guard_pg(
+                pg_bots2.clone(),
+                guard.clone(),
+                auth_store.clone(),
+            )
         }
         (crate::rpc_bots2::Bots2Store::Postgres(pg_bots2), None) => {
             crate::rpc_bots2::router_pg(pg_bots2.clone())
         }
         (crate::rpc_bots2::Bots2Store::Memory(_), Some(guard)) => {
-            crate::rpc_bots2::router_with_guard(store.clone(), guard.clone())
+            crate::rpc_bots2::router_with_guard(store.clone(), guard.clone(), auth_store.clone())
         }
         (crate::rpc_bots2::Bots2Store::Memory(_), None) => crate::rpc_bots2::router(store.clone()),
     };
@@ -473,6 +477,13 @@ fn build_router(
     };
     // The subscribe router carries its own state, so merge only after both
     // routers are fully built (Router<()>), then layer the shared middleware.
+    // One shared billing store: account preference writes feed its
+    // spending-window timezone (review M4).
+    let billing_store = std::sync::Arc::new(crate::rpc_billing2::Billing2Store::new_seeded());
+    let account_store = std::sync::Arc::new(
+        crate::rpc_account::AccountStore::new_seeded()
+            .with_billing_timezones(std::sync::Arc::clone(&billing_store)),
+    );
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -481,7 +492,7 @@ fn build_router(
     main.merge(threads_stream::threads_subscribe_router(threads_state))
         .merge(public_api::public_api_router(public_state))
         .merge(Router::new().nest("/api/auth", crate::auth_routes::auth_router(auth_store)))
-        .merge(crate::rpc_account::router())
+        .merge(crate::rpc_account::router_with_store(account_store))
         .merge(crate::rpc_rrsm::router())
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router())
@@ -501,7 +512,7 @@ fn build_router(
         .merge(crate::rpc_vault2::router())
         .merge(crate::rpc_voice2::router())
         .merge(crate::rpc_artifacts2::router())
-        .merge(crate::rpc_billing2::router())
+        .merge(crate::rpc_billing2::router_with_store(billing_store))
         .merge(crate::monitoring::router(
             crate::monitoring::MonitorState::from_env(),
         ))

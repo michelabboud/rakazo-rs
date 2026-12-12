@@ -308,6 +308,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         body["json"].get("secret").is_none(),
         "kept key returns no secret: {body}"
     );
+    // Reveal requires fresh identity confirmation (review H10).
     let (status, body) = rpc(
         &client,
         &base,
@@ -316,7 +317,28 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         serde_json::json!({"json": {"botId": bot_id}}),
     )
     .await;
-    assert_eq!(status, 200, "reveal: {body}");
+    assert_eq!(status, 403, "unconfirmed reveal refused: {body}");
+    assert_eq!(
+        body["json"]["code"], "IDENTITY_CONFIRMATION_REQUIRED",
+        "{body}"
+    );
+    let confirmed = client
+        .post(format!("{base}/api/auth/confirm-identity"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status(), 200, "confirm-identity accepts");
+    let (status, body) = rpc(
+        &client,
+        &base,
+        &cookie,
+        "/rpc/bots/revealWebhookSecret",
+        serde_json::json!({"json": {"botId": bot_id}}),
+    )
+    .await;
+    assert_eq!(status, 200, "confirmed reveal: {body}");
     assert_eq!(body["json"]["secret"], secret);
     let (status, rotated) = rpc(
         &client,

@@ -14,27 +14,54 @@
 //! recipient-rejected semantics mirror resend-email.ts), exact SMTP
 //! settings parsing (TLS guards and timeout injection mirror
 //! `secureSmtpUrl`), and the `EmulatorEmail` recording twin blocked in
-//! production. Live SMTP transport (nodemailer) is not ported in this
-//! slice: `SmtpEmailProvider::send` fails typed instead of dropping mail
-//! silently. `ConsoleEmailProvider` is the dev default sink wired by the
+//! production. Live SMTP delivery uses Lettre with required TLS and
+//! retries safe failures before or during delivery. `ConsoleEmailProvider` is the dev default sink wired by the
 //! API auth routes when no provider is configured; it logs subject and
 //! recipient only, never body content (codes and tokens stay out of logs).
 
 use std::{
     collections::BTreeMap,
     fmt,
+    future::Future,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use chrono::{DateTime, Utc};
+use lettre::{
+    Message,
+    message::{
+        Mailbox, MultiPart, SinglePart,
+        header::{HeaderName, HeaderValue},
+    },
+    transport::smtp::{
+        Error as SmtpError,
+        authentication::{Credentials, DEFAULT_MECHANISMS},
+        client::{AsyncSmtpConnection, Tls, TlsParameters},
+        commands::{Data, Mail, Rcpt},
+        extension::{ClientId, Extension, MailBodyParameter, MailParameter},
+        response::Severity,
+    },
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::{
+    net::TcpStream,
+    sync::{RwLock, watch},
+    time::{timeout, timeout_at},
+};
 
 use crate::types::{AdapterDescriptor, BoxFuture};
+
+// Billing uses the timezone database declared in the adapters manifest.
+// Keep the exposure here until the API can declare its own dependency.
+#[doc(hidden)]
+pub mod billing_time {
+    pub use jiff::{Span, Timestamp, tz::TimeZone};
+}
 
 // ---------------------------------------------------------------------------
 // Message shape (adapter-kit notifications.ts)
@@ -108,7 +135,7 @@ pub enum EmailError {
     ShuttingDown(String),
     /// Missing or unsafe provider configuration (e.g. no `EMAIL_FROM`).
     Config(String),
-    /// The delivery transport failed or is unavailable in this build.
+    /// The delivery transport failed.
     Transport(String),
     /// The single delivery deadline (requests, bodies, retry waits) passed.
     TimedOut,
@@ -765,6 +792,9 @@ impl EmailProvider for ResendEmailProvider {
 pub const SMTP_CONNECTION_TIMEOUT_MS: u64 = 10_000;
 pub const SMTP_GREETING_TIMEOUT_MS: u64 = 10_000;
 pub const SMTP_SOCKET_TIMEOUT_MS: u64 = 30_000;
+const SMTP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+const SMTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const SMTP_QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtpEmailConfig {
@@ -943,22 +973,36 @@ pub fn parse_smtp_settings(config: &SmtpEmailConfig) -> Result<SmtpSettings, Ema
     })
 }
 
-/// SMTP provider shell (TS `SmtpEmailProvider`): settings are exact, but
-/// no live nodemailer transport is wired in this Rust build, so `send`
-/// fails typed rather than silently dropping the message.
+/// Live SMTP delivery with per-attempt connections and bounded shutdown.
 pub struct SmtpEmailProvider {
     config: SmtpEmailConfig,
     settings: SmtpSettings,
-    accepting: AtomicBool,
+    tls: Tls,
+    in_flight: RwLock<()>,
+    drain_deadline: OnceLock<tokio::time::Instant>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl SmtpEmailProvider {
     pub fn new(config: SmtpEmailConfig) -> Result<Self, EmailError> {
         let settings = parse_smtp_settings(&config)?;
+        if settings.host.is_empty() {
+            return Err(EmailError::Config("SMTP_URL must name an SMTP host".into()));
+        }
+        let params = TlsParameters::new(smtp_hostname(&settings.host).to_owned())
+            .map_err(|_| EmailError::Config("SMTP TLS configuration failed".into()))?;
+        let tls = if settings.protocol == "smtps:" {
+            Tls::Wrapper(params)
+        } else {
+            Tls::Required(params)
+        };
         Ok(Self {
             config,
             settings,
-            accepting: AtomicBool::new(true),
+            tls,
+            in_flight: RwLock::new(()),
+            drain_deadline: OnceLock::new(),
+            shutdown: watch::channel(false).0,
         })
     }
 
@@ -969,6 +1013,265 @@ impl SmtpEmailProvider {
     pub fn settings(&self) -> &SmtpSettings {
         &self.settings
     }
+
+    fn build_message(&self, message: TransactionalEmail) -> Result<Message, EmailError> {
+        let from = smtp_mailbox(message.from.as_deref().unwrap_or(&self.config.from))?;
+        let mut builder = Message::builder().from(from).subject(message.subject);
+        for recipient in &message.to {
+            builder = builder.to(smtp_mailbox(recipient)?);
+        }
+        for recipient in &message.cc {
+            builder = builder.cc(smtp_mailbox(recipient)?);
+        }
+        if let Some(reply_to) = message.reply_to.as_ref().or(self.config.reply_to.as_ref()) {
+            builder = builder.reply_to(smtp_mailbox(reply_to)?);
+        }
+        for (name, value) in message.headers {
+            let name = HeaderName::new_from_ascii(name)
+                .map_err(|_| EmailError::Config("Invalid SMTP message header name".into()))?;
+            builder = builder.raw_header(HeaderValue::new(name, value));
+        }
+        let built = match message.html {
+            Some(html) => builder.multipart(MultiPart::alternative_plain_html(message.text, html)),
+            None => builder.singlepart(SinglePart::plain(message.text)),
+        };
+        built.map_err(|_| EmailError::Config("Invalid SMTP message envelope".into()))
+    }
+
+    async fn connect(&self) -> Result<AsyncSmtpConnection, SmtpFailure> {
+        let host = smtp_hostname(&self.settings.host);
+        let implied_port = if self.settings.protocol == "smtps:" {
+            465
+        } else {
+            587
+        };
+        let server = (host, self.settings.port.unwrap_or(implied_port));
+        let connection_timeout = Duration::from_millis(self.settings.connection_timeout_ms);
+        let greeting_timeout = Duration::from_millis(self.settings.greeting_timeout_ms);
+        let socket_timeout = Duration::from_millis(self.settings.socket_timeout_ms);
+        let hello = ClientId::default();
+        let mut connection = if let Tls::Wrapper(params) = &self.tls {
+            // Lettre's implicit TLS connector owns the TCP and TLS handshake.
+            smtp_step(
+                connection_timeout + greeting_timeout,
+                "connection/greeting",
+                true,
+                AsyncSmtpConnection::connect_tokio1(
+                    server,
+                    Some(connection_timeout),
+                    &hello,
+                    Some(params.clone()),
+                    None,
+                ),
+            )
+            .await?
+        } else {
+            let stream = timeout(connection_timeout, TcpStream::connect(server))
+                .await
+                .map_err(|_| SmtpFailure::timeout("connection", true))?
+                .map_err(|_| SmtpFailure::transport("SMTP connection failed", true))?;
+            smtp_step(
+                greeting_timeout,
+                "greeting",
+                true,
+                AsyncSmtpConnection::connect_with_transport(Box::new(stream), &hello),
+            )
+            .await?
+        };
+        if let Tls::Required(params) = &self.tls {
+            smtp_step(
+                socket_timeout,
+                "STARTTLS",
+                false,
+                connection.starttls(params.clone(), &hello),
+            )
+            .await?;
+        }
+        if let Some(user) = &self.settings.username {
+            let credentials = Credentials::new(
+                user.clone(),
+                self.settings.password.clone().unwrap_or_default(),
+            );
+            smtp_step(
+                socket_timeout,
+                "authentication",
+                false,
+                connection.auth(DEFAULT_MECHANISMS, &credentials),
+            )
+            .await?;
+        }
+        Ok(connection)
+    }
+
+    async fn send_once(&self, message: &Message, body: &[u8]) -> Result<(), SmtpFailure> {
+        let mut connection = self.connect().await?;
+        let deadline = Duration::from_millis(self.settings.socket_timeout_ms);
+        let envelope = message.envelope();
+        let international = envelope
+            .from()
+            .into_iter()
+            .chain(envelope.to())
+            .any(|address| !address.user().is_ascii() || !address.domain().is_ascii());
+        let mut options = Vec::new();
+        if international {
+            if !connection
+                .server_info()
+                .supports_feature(Extension::SmtpUtfEight)
+            {
+                return Err(SmtpFailure::transport(
+                    "SMTP server does not support SMTPUTF8",
+                    false,
+                ));
+            }
+            options.push(MailParameter::SmtpUtfEight);
+        }
+        if !body.is_ascii() {
+            if !connection
+                .server_info()
+                .supports_feature(Extension::EightBitMime)
+            {
+                return Err(SmtpFailure::transport(
+                    "SMTP server does not support 8BITMIME",
+                    false,
+                ));
+            }
+            options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+        }
+        let mail = smtp_step(
+            deadline,
+            "MAIL FROM",
+            false,
+            connection.command(Mail::new(envelope.from().cloned(), options)),
+        )
+        .await?;
+        if mail.code().severity != Severity::PositiveCompletion {
+            return Err(SmtpFailure::transport(
+                "Unexpected SMTP MAIL FROM reply",
+                false,
+            ));
+        }
+
+        let mut accepted = false;
+        let mut rejected = None;
+        for recipient in envelope.to() {
+            let response = timeout(
+                deadline,
+                connection.command(Rcpt::new(recipient.clone(), vec![])),
+            )
+            .await
+            .map_err(|_| SmtpFailure::timeout("RCPT TO", false))?;
+            match response {
+                Ok(reply) if reply.code().severity == Severity::PositiveCompletion => {
+                    accepted = true
+                }
+                Ok(_) => {
+                    return Err(SmtpFailure::transport(
+                        "Unexpected SMTP RCPT TO reply",
+                        false,
+                    ));
+                }
+                Err(err) if err.status().is_some() => rejected = Some(err),
+                Err(err) => return Err(SmtpFailure::reply("RCPT TO", false, &err)),
+            }
+        }
+        if !accepted {
+            let err = rejected.expect("Lettre requires a nonempty recipient envelope");
+            if let Some(code) = err.status().filter(|_| err.is_permanent()) {
+                return Err(SmtpFailure {
+                    error: EmailError::RecipientRejected(format!(
+                        "SMTP server rejected the recipient ({code})"
+                    )),
+                    retryable: false,
+                });
+            }
+            return Err(SmtpFailure::reply("RCPT TO", false, &err));
+        }
+
+        let data = smtp_step(deadline, "DATA", false, connection.command(Data)).await?;
+        if data.code().severity != Severity::PositiveIntermediate {
+            return Err(SmtpFailure::transport(
+                "SMTP server did not accept DATA",
+                false,
+            ));
+        }
+        let reply = smtp_step(deadline, "delivery", false, connection.message(body)).await?;
+        if reply.code().severity != Severity::PositiveCompletion {
+            return Err(SmtpFailure::transport(
+                "SMTP server did not acknowledge delivery",
+                false,
+            ));
+        }
+        // The server has accepted the message. A failed QUIT must not cause a retry.
+        let _ = timeout(deadline.min(SMTP_QUIT_TIMEOUT), connection.quit()).await;
+        Ok(())
+    }
+
+    async fn deliver(&self, message: TransactionalEmail) -> Result<(), EmailError> {
+        let message = self.build_message(message)?;
+        let body = message.formatted();
+        let mut delays = SMTP_RETRY_DELAYS.into_iter();
+        loop {
+            match self.send_once(&message, &body).await {
+                Ok(()) => return Ok(()),
+                Err(failure) => match delays.next().filter(|_| failure.retryable) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(failure.error),
+                },
+            }
+        }
+    }
+}
+
+fn smtp_hostname(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn smtp_mailbox(address: &str) -> Result<Mailbox, EmailError> {
+    address
+        .parse()
+        .map_err(|_| EmailError::Config("Invalid SMTP message address".into()))
+}
+
+struct SmtpFailure {
+    error: EmailError,
+    retryable: bool,
+}
+
+impl SmtpFailure {
+    fn transport(message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            error: EmailError::Transport(message.into()),
+            retryable,
+        }
+    }
+
+    fn timeout(stage: &str, setup: bool) -> Self {
+        Self::transport(format!("SMTP {stage} timed out"), setup)
+    }
+
+    fn reply(stage: &str, setup: bool, err: &SmtpError) -> Self {
+        if let Some(code) = err.status() {
+            return Self::transport(format!("SMTP {stage} failed ({code})"), err.is_transient());
+        }
+        // A network failure after DATA can mean the server got the message.
+        // Never retry an ambiguous delivery or a permanent TLS/protocol failure.
+        let retryable = setup && !err.is_client() && !err.is_tls() && !err.is_response();
+        Self::transport(format!("SMTP {stage} failed"), retryable)
+    }
+}
+
+async fn smtp_step<T>(
+    deadline: Duration,
+    stage: &str,
+    setup: bool,
+    operation: impl Future<Output = Result<T, SmtpError>>,
+) -> Result<T, SmtpFailure> {
+    timeout(deadline, operation)
+        .await
+        .map_err(|_| SmtpFailure::timeout(stage, setup))?
+        .map_err(|err| SmtpFailure::reply(stage, setup, &err))
 }
 
 impl EmailProvider for SmtpEmailProvider {
@@ -976,23 +1279,32 @@ impl EmailProvider for SmtpEmailProvider {
         email_descriptor("smtp")
     }
 
-    fn send<'a>(&'a self, _message: TransactionalEmail) -> BoxFuture<'a, Result<(), EmailError>> {
+    fn send<'a>(&'a self, message: TransactionalEmail) -> BoxFuture<'a, Result<(), EmailError>> {
         Box::pin(async move {
-            if !self.accepting.load(Ordering::SeqCst) {
+            let accepted = self.in_flight.try_read();
+            if self.drain_deadline.get().is_some() || accepted.is_err() {
                 return Err(EmailError::ShuttingDown(
                     "SMTP provider is shutting down".to_string(),
                 ));
             }
-            Err(EmailError::Transport(
-                "SMTP delivery is not available in this build; SMTP_URL settings are parsed but no transport is wired"
-                    .to_string(),
-            ))
+            let mut shutdown = self.shutdown.subscribe();
+            tokio::select! {
+                result = self.deliver(message) => result,
+                _ = shutdown.wait_for(|stopped| *stopped) => Err(EmailError::ShuttingDown(
+                    "SMTP delivery stopped during shutdown".into(),
+                )),
+            }
         })
     }
 
     fn drain<'a>(&'a self) -> BoxFuture<'a, Result<(), EmailError>> {
         Box::pin(async move {
-            self.accepting.store(false, Ordering::SeqCst);
+            let deadline = *self
+                .drain_deadline
+                .get_or_init(|| tokio::time::Instant::now() + SMTP_DRAIN_TIMEOUT);
+            if timeout_at(deadline, self.in_flight.write()).await.is_err() {
+                self.shutdown.send_replace(true);
+            }
             Ok(())
         })
     }
@@ -1216,6 +1528,10 @@ impl EmailProvider for ConsoleEmailProvider {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpSocket},
+    };
 
     fn resend_config() -> ResendEmailConfig {
         ResendEmailConfig {
@@ -1457,6 +1773,225 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, EmailError::Config(expected.to_string()), "url={url}");
         }
+    }
+
+    fn smtp_at(addr: std::net::SocketAddr) -> SmtpEmailProvider {
+        SmtpEmailProvider::new(SmtpEmailConfig {
+            url: format!("smtp://{addr}"),
+            from: "Rakazo <no-reply@example.test>".into(),
+            reply_to: Some("reply@example.test".into()),
+        })
+        .unwrap()
+    }
+
+    async fn smtp_test_sink() -> (TcpListener, SmtpEmailProvider) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = smtp_at(listener.local_addr().unwrap());
+        // The local protocol fixture speaks plaintext. The provider cannot
+        // select this mode through SMTP_URL.
+        provider.tls = Tls::None;
+        (listener, provider)
+    }
+
+    async fn smtp_read(stream: &mut BufReader<TcpStream>) -> String {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        line
+    }
+
+    async fn smtp_reply(stream: &mut BufReader<TcpStream>, line: &str) {
+        stream.get_mut().write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn smtp_greet(listener: &TcpListener) -> BufReader<TcpStream> {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        smtp_reply(&mut stream, "220 localhost test sink\r\n").await;
+        assert!(smtp_read(&mut stream).await.starts_with("EHLO "));
+        smtp_reply(&mut stream, "250 localhost\r\n").await;
+        stream
+    }
+
+    async fn smtp_receive_to_data(stream: &mut BufReader<TcpStream>) -> String {
+        assert_eq!(
+            smtp_read(stream).await,
+            "MAIL FROM:<no-reply@example.test>\r\n"
+        );
+        smtp_reply(stream, "250 sender accepted\r\n").await;
+        assert_eq!(smtp_read(stream).await, "RCPT TO:<user@example.test>\r\n");
+        smtp_reply(stream, "250 recipient accepted\r\n").await;
+        assert_eq!(smtp_read(stream).await, "DATA\r\n");
+        smtp_reply(stream, "354 end with dot\r\n").await;
+        let mut body = String::new();
+        loop {
+            let line = smtp_read(stream).await;
+            assert!(!line.is_empty(), "client closed before completing DATA");
+            if line == ".\r\n" {
+                return body;
+            }
+            body.push_str(&line);
+        }
+    }
+
+    async fn smtp_accept(stream: &mut BufReader<TcpStream>) {
+        smtp_reply(stream, "250 queued\r\n").await;
+        assert_eq!(smtp_read(stream).await, "QUIT\r\n");
+        smtp_reply(stream, "221 closing\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn smtp_delivers_multipart_mail_and_closes_the_connection() {
+        let (listener, provider) = smtp_test_sink().await;
+        let mut email = message();
+        email.html = Some("<p>Reset link</p>".into());
+        email
+            .headers
+            .insert("X-Trace-Test".into(), "example".into());
+        timeout(Duration::from_secs(5), async {
+            let sink = async {
+                let mut stream = smtp_greet(&listener).await;
+                let body = smtp_receive_to_data(&mut stream).await;
+                assert!(body.contains("Subject: Reset password\r\n"), "{body:?}");
+                assert!(
+                    body.contains("Reply-To: reply@example.test\r\n"),
+                    "{body:?}"
+                );
+                assert!(body.contains("X-Trace-Test: example\r\n"), "{body:?}");
+                assert!(body.contains("multipart/alternative"), "{body:?}");
+                assert!(body.contains("<p>Reset link</p>"), "{body:?}");
+                smtp_accept(&mut stream).await;
+            };
+            let (sent, ()) = tokio::join!(provider.send(email), sink);
+            sent.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn smtp_reports_permanent_recipient_refusal_without_retry() {
+        let (listener, provider) = smtp_test_sink().await;
+        let sink = async {
+            let mut stream = smtp_greet(&listener).await;
+            assert!(smtp_read(&mut stream).await.starts_with("MAIL FROM:"));
+            smtp_reply(&mut stream, "250 sender accepted\r\n").await;
+            assert!(smtp_read(&mut stream).await.starts_with("RCPT TO:"));
+            smtp_reply(&mut stream, "550 user@example.test unavailable\r\n").await;
+            assert_eq!(smtp_read(&mut stream).await, "");
+        };
+        let (sent, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(provider.send(message()), sink)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sent,
+            Err(EmailError::RecipientRejected(
+                "SMTP server rejected the recipient (550)".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_retries_temporary_setup_refusal() {
+        let (listener, provider) = smtp_test_sink().await;
+        let sink = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"421 try again later\r\n").await.unwrap();
+            drop(first);
+            let mut stream = smtp_greet(&listener).await;
+            smtp_receive_to_data(&mut stream).await;
+            smtp_accept(&mut stream).await;
+        };
+        let (sent, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(provider.send(message()), sink)
+        })
+        .await
+        .unwrap();
+        sent.unwrap();
+    }
+
+    #[tokio::test]
+    async fn smtp_reports_connection_failure_as_transport_error() {
+        // Reserve the port without listening so connecting always fails.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let provider = smtp_at(socket.local_addr().unwrap());
+        let result = timeout(Duration::from_secs(5), provider.send(message()))
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            Err(EmailError::Transport("SMTP connection failed".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_requires_starttls_before_sending_the_envelope() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = smtp_at(listener.local_addr().unwrap());
+        let sink = async {
+            assert_eq!(smtp_read(&mut smtp_greet(&listener).await).await, "");
+        };
+        let (sent, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(provider.send(message()), sink)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sent,
+            Err(EmailError::Transport("SMTP STARTTLS failed".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_does_not_retry_after_losing_the_delivery_reply() {
+        let (listener, provider) = smtp_test_sink().await;
+        let sink = async {
+            smtp_receive_to_data(&mut smtp_greet(&listener).await).await;
+        };
+        let (sent, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(provider.send(message()), sink)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sent,
+            Err(EmailError::Transport("SMTP delivery failed".into()))
+        );
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_drain_bounds_in_flight_delivery_and_refuses_new_sends() {
+        let (listener, provider) = smtp_test_sink().await;
+        timeout(Duration::from_secs(5), async {
+            let sink = async {
+                let mut stream = smtp_greet(&listener).await;
+                smtp_receive_to_data(&mut stream).await;
+                // Leave the delivery waiting for a reply past the drain deadline.
+                provider
+                    .drain_deadline
+                    .set(tokio::time::Instant::now() + Duration::from_millis(30))
+                    .unwrap();
+                let (first, second) = tokio::join!(provider.drain(), provider.drain());
+                first.unwrap();
+                second.unwrap();
+                assert_eq!(smtp_read(&mut stream).await, "");
+            };
+            let (sent, ()) = tokio::join!(provider.send(message()), sink);
+            assert!(matches!(sent, Err(EmailError::ShuttingDown(_))));
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            provider.send(message()).await,
+            Err(EmailError::ShuttingDown(_))
+        ));
     }
 
     #[test]

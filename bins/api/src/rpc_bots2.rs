@@ -14,8 +14,7 @@
 //! All procedures are `signedIn` in TS: mount with [`router_with_guard`].
 //!
 //! Offline simplifications (seams in `store.rs` for the Postgres swap):
-//! creator-only ownership checks (no Space-owner roles in memory),
-//! identity confirmation on webhook reveal is a no-op, template drafts
+//! creator-only ownership checks (no Space-owner roles in memory), template drafts
 //! carry no skills/routines (those tables live outside this store), and
 //! the agent-import planner covers rakazo/grok exports, single documents
 //! and folder layouts at plan level — skills/routines/MCP/memory from an
@@ -55,6 +54,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use rakazo_contracts::{
+    account::IDENTITY_CONFIRMATION_REQUIRED,
     bots::{Bot, CreateBotInput, InstructionVersion},
     bots_avatar::resolve_bot_avatar_set,
     bots_email::{BOT_EMAIL_NAME_TAKEN, BotEmailAddress, BotEmailAddresses, parse_bot_email_name},
@@ -88,6 +88,7 @@ use sqlx::{PgPool, Row};
 
 use crate::{
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
+    auth_routes::AuthStore,
     rpc::RpcError,
     store::{IMPORT_REUSED_MESSAGE, InMemoryStore, StoreError, can_change_bot, fnv_hex},
     store_pg::{PgStore, PgStoreError, iso_of},
@@ -155,6 +156,7 @@ pub enum Bots2Store {
 #[derive(Clone)]
 pub struct Bots2State {
     pub store: Bots2Store,
+    auth: AuthStore,
 }
 
 macro_rules! proc_route {
@@ -169,16 +171,22 @@ pub fn router(store: Arc<InMemoryStore>) -> Router {
     build_router(
         Bots2State {
             store: Bots2Store::Memory(store),
+            auth: AuthStore::new_in_memory(),
         },
         None,
     )
 }
 
 /// Router with the `signedIn` guard over these procedures only.
-pub fn router_with_guard(store: Arc<InMemoryStore>, guard: SignedInGuard) -> Router {
+pub fn router_with_guard(
+    store: Arc<InMemoryStore>,
+    guard: SignedInGuard,
+    auth: AuthStore,
+) -> Router {
     build_router(
         Bots2State {
             store: Bots2Store::Memory(store),
+            auth,
         },
         Some(guard),
     )
@@ -189,16 +197,22 @@ pub fn router_pg(store: Arc<PgBots2Store>) -> Router {
     build_router(
         Bots2State {
             store: Bots2Store::Postgres(store),
+            auth: AuthStore::new_in_memory(),
         },
         None,
     )
 }
 
 /// Postgres-backend twin of [`router_with_guard`].
-pub fn router_with_guard_pg(store: Arc<PgBots2Store>, guard: SignedInGuard) -> Router {
+pub fn router_with_guard_pg(
+    store: Arc<PgBots2Store>,
+    guard: SignedInGuard,
+    auth: AuthStore,
+) -> Router {
     build_router(
         Bots2State {
             store: Bots2Store::Postgres(store),
+            auth,
         },
         Some(guard),
     )
@@ -769,21 +783,47 @@ async fn bots_reveal_webhook_secret(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(async {
+    let result: RpcResult = async {
         let ctx = require_actor(&actor)?;
         let input: BotIdInput = parse(&body, "bots.revealWebhookSecret")?;
-        let bot = load_bot(&state, &ctx, &input.bot_id, false).await?;
+        let bot = state
+            .store
+            .get_bot(&ctx.actor, &input.bot_id)
+            .await
+            .map_err(|err| match err {
+                Bots2Err::Store(StoreError::NotFound) => not_found_message("Resource not found"),
+                err => bots2_error(err),
+            })?;
         if !is_creator(&ctx, &bot) {
             return Err(forbidden("Forbidden"));
         }
-        // TS requireIdentityConfirmation gates here; the memory store has
-        // no confirmation seam yet, so the check is a documented no-op.
-        let secret = state
-            .store
-            .webhook_secret_of(&input.bot_id)
-            .await
-            .map_err(bots2_error)?
-            .ok_or_else(|| not_found_message("Webhook key not found"))?;
+        let confirmed = match &ctx.session_id {
+            Some(session_id) => state
+                .auth
+                .has_recent_identity_confirmation(
+                    session_id,
+                    ctx.actor.user_id.as_str(),
+                    Utc::now().timestamp_millis(),
+                )
+                .await
+                .map_err(|err| bots2_error(Bots2Err::Db(err.message)))?,
+            None => false,
+        };
+        if !confirmed {
+            return Err(RpcError {
+                code: IDENTITY_CONFIRMATION_REQUIRED,
+                message: "Confirm it's you".into(),
+                status: 403,
+            });
+        }
+
+        let secret = match &state.store {
+            Bots2Store::Memory(store) => store
+                .webhook_secret_of(&bot.id)
+                .ok_or_else(|| not_found_message("Webhook key not found"))?,
+            Bots2Store::Postgres(store) => store.reveal_webhook_secret(&ctx.actor, &bot.id).await?,
+        };
+        record_webhook_reveal(&state.store, &ctx.actor, &bot.id).await;
         let url = state.store.published_inbound_origin().map(|origin| {
             format!(
                 "{}{}",
@@ -792,8 +832,34 @@ async fn bots_reveal_webhook_secret(
             )
         });
         respond(RevealWebhookSecretOutput { secret, url })
-    })
-    .await
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(err) => (
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({ "defined": false, "code": err.code, "message": err.message, "status": err.status })),
+        ).into_response(),
+    }
+}
+
+async fn record_webhook_reveal(store: &Bots2Store, actor: &Actor, bot_id: &str) {
+    let event_type = "credential.revealed";
+    let metadata = json!({
+        "procedure": "bots.revealWebhookSecret", "kind": "webhook", "botId": bot_id,
+    });
+    tracing::info!(
+        security.event.type = event_type,
+        user.id = %actor.user_id,
+        space.id = %actor.space_id,
+        security.event.metadata = %metadata,
+        "security.event"
+    );
+    if let Bots2Store::Postgres(store) = store {
+        store
+            .record_webhook_reveal(actor, event_type, &metadata)
+            .await;
+    }
 }
 
 // -- templates ------------------------------------------------------------------
@@ -2639,6 +2705,71 @@ impl PgBots2Store {
         }
     }
 
+    async fn reveal_webhook_secret(&self, actor: &Actor, bot_id: &str) -> Result<String, RpcError> {
+        let stored: Option<(String, String)> = sqlx::query_as(
+            r#"SELECT s."id", s."ciphertext" FROM "bots" b
+               JOIN "secrets" s ON s."id" = b."webhookSecretId"
+               WHERE b."id" = $1 AND b."userId" = $2 AND b."spaceId" = $3
+                 AND s."userId" = $2 AND s."spaceId" = $3 AND s."kind" = 'webhook'"#,
+        )
+        .bind(bot_id)
+        .bind(actor.user_id.as_str())
+        .bind(actor.space_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| bots2_error(err.into()))?;
+        let (secret_id, secret) =
+            stored.ok_or_else(|| not_found_message("Webhook key not found"))?;
+
+        // The key can rotate while the secret is being loaded. Compare version IDs.
+        let current = self.bot_webhook_row(bot_id).await.map_err(bots2_error)?;
+        if !current.is_some_and(|(space, owner, id)| {
+            space == actor.space_id.as_str()
+                && owner == actor.user_id.as_str()
+                && id.as_deref() == Some(secret_id.as_str())
+        }) {
+            return Err(conflict("The webhook key just changed"));
+        }
+        Ok(secret)
+    }
+
+    async fn record_webhook_reveal(&self, actor: &Actor, event_type: &str, metadata: &Value) {
+        // As in recordSecurityEvent, a failed event write is logged and the
+        // organization audit still gets its own attempt.
+        let security = sqlx::query(
+            r#"INSERT INTO "security_events" ("id", "type", "userId", "spaceId", "metadata")
+               VALUES ($1, $2, $3, $4, $5)"#,
+        )
+        .bind(self.new_id("security"))
+        .bind(event_type)
+        .bind(actor.user_id.as_str())
+        .bind(actor.space_id.as_str())
+        .bind(metadata)
+        .execute(&self.pool)
+        .await;
+        if let Err(err) = security {
+            tracing::error!(error = %err, "security.event.write_failed");
+        }
+
+        let audit = sqlx::query(
+            r#"INSERT INTO "audit_events" ("id", "organizationId", "spaceId", "spaceName",
+                   "actorType", "actorId", "actorLabel", "action", "targetType", "outcome", "metadata")
+               SELECT $1, s."organizationId", s."id", LEFT(s."name", 200),
+                   'user', $2, LEFT(u."email", 200), $3, 'webhook', 'success', $4
+               FROM "spaces" s LEFT JOIN "user" u ON u."id" = $2 WHERE s."id" = $5"#,
+        )
+        .bind(self.new_id("audit"))
+        .bind(actor.user_id.as_str())
+        .bind(event_type)
+        .bind(metadata)
+        .bind(actor.space_id.as_str())
+        .execute(&self.pool)
+        .await;
+        if let Err(err) = audit {
+            tracing::error!(error = %err, "audit.event.write_failed");
+        }
+    }
+
     async fn store_webhook_secret(
         &self,
         bot_id: &str,
@@ -3692,6 +3823,10 @@ mod tests {
     /// Guarded app: tok1=user_1 + tok3=user_3 share space_1; tok2=user_2
     /// is alone in space_2 (tests seed user_2@example.com as the admin).
     fn guarded_app() -> (Router, Arc<InMemoryStore>) {
+        guarded_app_with_auth(AuthStore::new_in_memory())
+    }
+
+    fn guarded_app_with_auth(auth: AuthStore) -> (Router, Arc<InMemoryStore>) {
         let store = Arc::new(InMemoryStore::new());
         store.seed_space("space_1", "Work", &["user_1", "user_3"], true);
         store.seed_space("space_2", "Home", &["user_2"], true);
@@ -3700,7 +3835,7 @@ mod tests {
         tokens.insert("tok3".to_owned(), context("user_3", "space_1"));
         tokens.insert("tok2".to_owned(), context("user_2", "space_2"));
         let guard = SignedInGuard::new(ActorResolver::static_map(tokens));
-        (router_with_guard(store.clone(), guard), store)
+        (router_with_guard(store.clone(), guard, auth), store)
     }
 
     async fn call(
@@ -4145,18 +4280,22 @@ mod tests {
 
     #[tokio::test]
     async fn webhook_secret_lifecycle() {
-        let (app, store) = guarded_app();
+        let auth = AuthStore::new_in_memory();
+        let (app, store) = guarded_app_with_auth(auth.clone());
         let a = make_bot(&store, "user_1", "space_1", "Alpha");
         let b = make_bot(&store, "user_1", "space_1", "Beta");
 
-        // Nothing to reveal yet.
         let (status, body) = call1(
             &app,
             "/rpc/bots/revealWebhookSecret",
-            json!({"json": {"botId": a}}),
+            json!({"json": {"botId": "bot_missing"}}),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body,
+            json!({"defined": false, "code": "NOT_FOUND", "status": 404, "message": "Resource not found"})
+        );
 
         // Non-creator cannot make the first key.
         let (status, body) = call3(
@@ -4198,7 +4337,29 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["json"].get("secret").is_none(), "{body}");
 
-        // Reveal returns the kept secret to the creator only.
+        // A member cannot reveal the key even with the creator's live session proof.
+        let now = Utc::now().timestamp_millis();
+        auth.create_verification(
+            &rakazo_auth::identity_confirmation_key("session_1"),
+            "user_1",
+            now + rakazo_auth::IDENTITY_CONFIRMATION_MS,
+            now,
+        )
+        .await
+        .unwrap();
+        let (status, body) = call1(
+            &app,
+            "/rpc/bots/revealWebhookSecret",
+            json!({"json": {"botId": b}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body,
+            json!({"defined": false, "code": "NOT_FOUND", "status": 404, "message": "Webhook key not found"})
+        );
+
+        // Reveal returns the kept secret to the confirmed creator only.
         let (status, body) = call1(
             &app,
             "/rpc/bots/revealWebhookSecret",
@@ -4214,6 +4375,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body,
+            json!({"defined": false, "code": "FORBIDDEN", "status": 403, "message": "Forbidden"})
+        );
 
         // Rotate replaces; non-creators cannot rotate.
         let (status, body) = call3(
@@ -4254,6 +4419,165 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    async fn exercise_webhook_confirmation(pool: Option<PgPool>) {
+        use crate::{app, auth_routes::auth_router, auth_store_pg::PgAuthStore};
+
+        let in_memory = Arc::new(InMemoryStore::new());
+        let auth = AuthStore::new_in_memory().with_secret(None);
+        let (auth, pg) = match &pool {
+            Some(pool) => {
+                let pg_auth = Arc::new(PgAuthStore::new(pool.clone()));
+                let pg_store = Arc::new(PgStore::new(pool.clone()));
+                (
+                    auth.with_pg_backend(pg_auth.clone()),
+                    Some((pg_store, pg_auth)),
+                )
+            }
+            None => (auth, None),
+        };
+        let now = Utc::now();
+        let email = format!(
+            "webhook-{}-{}@example.test",
+            std::process::id(),
+            now.timestamp_nanos_opt().unwrap()
+        );
+        let password = "webhook test password";
+        let (user, token, session) = auth
+            .sign_up(&email, password, None, now.timestamp())
+            .await
+            .unwrap();
+        let (other_token, _) = auth
+            .create_session_for_user(&user.id, now.timestamp())
+            .await
+            .unwrap();
+        let space = format!("space_{}", user.id);
+        let guard = SignedInGuard::new(app::session_actor_resolver_with_pg(
+            auth.clone(),
+            in_memory.clone(),
+            pg.clone(),
+        ));
+        let (router, bot_id) = match pg {
+            Some((store, _)) => {
+                let pool = store.pool();
+                let org = format!("org_{}", user.id);
+                sqlx::query(r#"INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES ($1, 'Test', $1, now())"#)
+                    .bind(&org).execute(pool).await.unwrap();
+                sqlx::query(r#"INSERT INTO "spaces" ("id", "organizationId", "name", "createdByUserId") VALUES ($1, $2, 'Test', $3)"#)
+                    .bind(&space).bind(&org).bind(&user.id).execute(pool).await.unwrap();
+                sqlx::query(r#"INSERT INTO "space_members" ("id", "spaceId", "organizationId", "userId", "role", "createdAt") VALUES ($1, $1, $2, $3, 'owner', now())"#)
+                    .bind(&space).bind(&org).bind(&user.id).execute(pool).await.unwrap();
+                let bot = store
+                    .create_bot(
+                        &actor(&user.id, &space),
+                        &CreateBotInput {
+                            name: "Confirm".into(),
+                            ..CreateBotInput::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                (
+                    router_with_guard_pg(Arc::new(PgBots2Store::new(store)), guard, auth.clone()),
+                    bot.id,
+                )
+            }
+            None => {
+                in_memory.seed_space(&space, "Test", &[&user.id], true);
+                let bot_id = make_bot(&in_memory, &user.id, &space, "Confirm");
+                (router_with_guard(in_memory, guard, auth.clone()), bot_id)
+            }
+        };
+        let router = router.nest("/api/auth", auth_router(auth.clone()));
+        let body = json!({"json": {"botId": bot_id}});
+        let (status, created) = call(
+            &router,
+            "/rpc/bots/ensureWebhookSecret",
+            Some(&token),
+            Some(&space),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let secret = created["json"]["secret"].as_str().unwrap();
+        let path = "/rpc/bots/revealWebhookSecret";
+        let error = json!({
+            "defined": false, "code": "IDENTITY_CONFIRMATION_REQUIRED", "status": 403,
+            "message": "Confirm it's you",
+        });
+        assert_eq!(
+            call(&router, path, Some(&token), Some(&space), body.clone()).await,
+            (StatusCode::FORBIDDEN, error.clone())
+        );
+
+        // An expired proof also refuses, even with the right account and session.
+        auth.create_verification(
+            &rakazo_auth::identity_confirmation_key(&session.id),
+            &user.id,
+            now.timestamp_millis() - 1,
+            now.timestamp_millis() - 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&router, path, Some(&token), Some(&space), body.clone()).await,
+            (StatusCode::FORBIDDEN, error.clone())
+        );
+
+        let (status, _) = call(
+            &router,
+            "/api/auth/confirm-identity",
+            Some(&token),
+            None,
+            json!({"password": password}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            call(
+                &router,
+                path,
+                Some(&other_token),
+                Some(&space),
+                body.clone()
+            )
+            .await,
+            (StatusCode::FORBIDDEN, error)
+        );
+        let (status, shown) = call(&router, path, Some(&token), Some(&space), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(shown["json"]["secret"].as_str() == Some(secret));
+
+        if let Some(pool) = &pool {
+            let expected = json!({"procedure": "bots.revealWebhookSecret", "kind": "webhook", "botId": bot_id});
+            let security: Vec<Value> = sqlx::query_scalar(r#"SELECT "metadata" FROM "security_events" WHERE "type" = 'credential.revealed' AND "userId" = $1 AND "spaceId" = $2"#)
+                .bind(&user.id).bind(&space).fetch_all(pool).await.unwrap();
+            let audit: Vec<Value> = sqlx::query_scalar(r#"SELECT "metadata" FROM "audit_events" WHERE "action" = 'credential.revealed' AND "actorId" = $1 AND "spaceId" = $2"#)
+                .bind(&user.id).bind(&space).fetch_all(pool).await.unwrap();
+            assert_eq!(security, vec![expected.clone()]);
+            assert_eq!(audit, vec![expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_reveal_requires_confirmation_on_the_active_session() {
+        exercise_webhook_confirmation(None).await;
+    }
+
+    #[tokio::test]
+    async fn pg_webhook_reveal_requires_confirmation_and_records_audit() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("skipping: TEST_DATABASE_URL unset");
+            return;
+        };
+        if url.trim().is_empty() {
+            eprintln!("skipping: TEST_DATABASE_URL empty");
+            return;
+        }
+        let pool = PgPool::connect(&url).await.unwrap();
+        rakazo_db::migrate::migrate_all(&pool).await.unwrap();
+        exercise_webhook_confirmation(Some(pool)).await;
     }
 
     #[tokio::test]

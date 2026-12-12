@@ -33,9 +33,8 @@
 //! (`user_fixture` owns `org_fixture`; `user_member` is a non-owner
 //! member). Membership/owner/admin facts are seeded sets because the
 //! Postgres membership + `RAKAZO_ADMIN_EMAILS` reads have no offline
-//! table yet — see the `seed_*` methods. Spending periods are
-//! computed in UTC; the user's timezone column swaps in with the
-//! Postgres store. Checkout completions land on `billing/refresh`
+//! table yet — see the `seed_*` methods. Spending periods use the
+//! timezone stored for the user, defaulting to UTC. Checkout completions land on `billing/refresh`
 //! (the TS webhook/`syncForActor` seam), never on `status`.
 //!
 //! Wire shapes are `rakazo-contracts` structs in the oRPC
@@ -59,6 +58,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, post},
 };
+use rakazo_adapters::mailer::billing_time::{Span, TimeZone, Timestamp};
 use rakazo_contracts::{
     billing::{
         AccessGrant, AccessGrantInput, AccessGrantStatus, BillingClientInput, BillingFunding,
@@ -796,9 +796,7 @@ struct Inner {
     bots: BTreeMap<String, (String, bool)>,
     limits: HashMap<String, StoredLimit>,
     payments: HashMap<String, Vec<StoredPayment>>,
-    /// User timezone for spending periods; UTC offline today, the
-    /// Postgres `users.timezone` column swaps in with the store.
-    #[allow(dead_code)]
+    /// User timezone for spending periods.
     timezones: HashMap<String, String>,
     has_card: HashSet<String>,
     wallets: HashMap<String, WalletRow>,
@@ -1453,6 +1451,21 @@ impl Billing2Store {
     /// Mark a user as holding a saved card (the spending limit shows).
     pub fn seed_saved_card(&self, user_id: &str) {
         self.lock().has_card.insert(user_id.to_owned());
+    }
+
+    /// Store the user's timezone preference for spending calculations.
+    pub fn set_user_timezone(&self, user_id: &str, timezone: Option<&str>) {
+        let mut inner = self.lock();
+        match timezone {
+            Some(timezone) => {
+                inner
+                    .timezones
+                    .insert(user_id.to_owned(), timezone.to_owned());
+            }
+            None => {
+                inner.timezones.remove(user_id);
+            }
+        }
     }
 
     /// Seed a connected payment wallet for a user.
@@ -3084,7 +3097,7 @@ fn add_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
-/// UTC day key `YYYY-MM-DD` (the offline timezone; see module doc).
+/// UTC day key `YYYY-MM-DD` for the usage chart.
 fn day_key(ms: i64) -> String {
     iso_ms(ms)[..10].to_owned()
 }
@@ -3115,27 +3128,36 @@ fn day_range(first_day: &str, last_day: &str) -> Vec<String> {
     days
 }
 
-/// TS `spendingPeriodStart` in UTC: today, this week's Monday, or
-/// the first of the month at local (offline UTC) midnight; a limit
-/// that never resets counts from when it was set.
-fn spending_period_start_ms(period: SpendingPeriod, starts_at_ms: i64, now: i64) -> i64 {
+/// TS `spendingPeriodStart`: pick the first wall date, then resolve midnight
+/// on that date. Its offset can differ from the current offset across DST.
+fn spending_period_start_ms(
+    period: SpendingPeriod,
+    starts_at_ms: i64,
+    timezone: Option<&str>,
+    now: i64,
+) -> i64 {
     if period == SpendingPeriod::None_ {
         return starts_at_ms;
     }
-    let today = day_key(now);
+    let zone = timezone
+        .and_then(|name| TimeZone::get(name).ok())
+        .unwrap_or(TimeZone::UTC);
+    let Ok(now) = Timestamp::from_millisecond(now) else {
+        return starts_at_ms;
+    };
+    let today = zone.to_datetime(now).date();
     let first = match period {
-        SpendingPeriod::Day => today.clone(),
-        SpendingPeriod::Week => {
-            use chrono::Datelike;
-            let weekday = chrono::DateTime::from_timestamp_millis(day_start_ms(&today))
-                .map(|dt| dt.weekday().num_days_from_monday() as i64)
-                .unwrap_or(0);
-            day_offset(&today, -weekday)
-        }
-        SpendingPeriod::Month => format!("{}-01", &today[..7]),
+        SpendingPeriod::Day => today,
+        SpendingPeriod::Week => today
+            .checked_sub(Span::new().days(today.weekday().to_monday_zero_offset()))
+            .unwrap_or(today),
+        SpendingPeriod::Month => today.first_of_month(),
         SpendingPeriod::None_ => unreachable!("handled above"),
     };
-    day_start_ms(&first)
+    let midnight = first.at(0, 0, 0, 0);
+    zone.to_timestamp(midnight)
+        .or_else(|_| TimeZone::UTC.to_timestamp(midnight))
+        .map_or(starts_at_ms, |start| start.as_millisecond())
 }
 
 /// TS `spendingStatus`: spent counts the limit's currency since the
@@ -3145,7 +3167,12 @@ fn spending_status_of(inner: &Inner, user: &str, now: i64) -> SpendingStatus {
     let limit = stored.map(|stored| stored.limit.clone());
     let spent = match stored {
         Some(stored) => {
-            let since = spending_period_start_ms(stored.limit.period, stored.starts_at_ms, now);
+            let since = spending_period_start_ms(
+                stored.limit.period,
+                stored.starts_at_ms,
+                inner.timezones.get(user).map(String::as_str),
+                now,
+            );
             inner
                 .payments
                 .get(user)
@@ -4310,24 +4337,131 @@ mod tests {
 
     #[test]
     fn spending_period_starts_utc() {
+        for zone in [None, Some(""), Some("UTC"), Some("Mars/Olympus")] {
+            assert_spending_boundaries(
+                zone,
+                "2026-11-05T02:30:00Z",
+                [
+                    "2026-11-05T00:00:00Z",
+                    "2026-11-02T00:00:00Z",
+                    "2026-11-01T00:00:00Z",
+                ],
+            );
+        }
+    }
+
+    fn assert_spending_boundaries(zone: Option<&str>, now: &str, starts: [&str; 3]) {
         let set = parse_ms("2026-01-01T00:00:00.000Z");
-        let now = parse_ms("2026-11-05T02:30:00.000Z");
+        for (period, expected) in [
+            SpendingPeriod::Day,
+            SpendingPeriod::Week,
+            SpendingPeriod::Month,
+        ]
+        .into_iter()
+        .zip(starts)
+        {
+            assert_eq!(
+                spending_period_start_ms(period, set, zone, parse_ms(now)),
+                parse_ms(expected),
+                "{period:?} at {now} in {zone:?}",
+            );
+        }
         assert_eq!(
-            iso_ms(spending_period_start_ms(SpendingPeriod::Day, set, now)),
-            "2026-11-05T00:00:00.000Z"
-        );
-        assert_eq!(
-            iso_ms(spending_period_start_ms(SpendingPeriod::Week, set, now)),
-            "2026-11-02T00:00:00.000Z"
-        );
-        assert_eq!(
-            iso_ms(spending_period_start_ms(SpendingPeriod::Month, set, now)),
-            "2026-11-01T00:00:00.000Z"
-        );
-        assert_eq!(
-            spending_period_start_ms(SpendingPeriod::None_, set, now),
+            spending_period_start_ms(SpendingPeriod::None_, set, zone, parse_ms(now)),
             set
         );
+    }
+
+    #[test]
+    fn spending_period_starts_at_kathmandu_midnight() {
+        let zone = Some("Asia/Kathmandu");
+        // Local midnight starts a new day, Monday, and June at the same instant.
+        assert_spending_boundaries(
+            zone,
+            "2026-05-31T18:14:59.999Z",
+            [
+                "2026-05-30T18:15:00Z",
+                "2026-05-24T18:15:00Z",
+                "2026-04-30T18:15:00Z",
+            ],
+        );
+        assert_spending_boundaries(zone, "2026-05-31T18:15:00Z", ["2026-05-31T18:15:00Z"; 3]);
+    }
+
+    #[test]
+    fn spending_boundaries_use_the_offset_on_the_boundary_date() {
+        let zone = Some("America/New_York");
+        assert_spending_boundaries(
+            zone,
+            "2026-03-09T03:59:59.999Z",
+            [
+                "2026-03-08T05:00:00Z",
+                "2026-03-02T05:00:00Z",
+                "2026-03-01T05:00:00Z",
+            ],
+        );
+        assert_spending_boundaries(
+            zone,
+            "2026-03-09T04:00:00Z",
+            [
+                "2026-03-09T04:00:00Z",
+                "2026-03-09T04:00:00Z",
+                "2026-03-01T05:00:00Z",
+            ],
+        );
+        assert_spending_boundaries(
+            zone,
+            "2026-11-02T04:59:59.999Z",
+            [
+                "2026-11-01T04:00:00Z",
+                "2026-10-26T04:00:00Z",
+                "2026-11-01T04:00:00Z",
+            ],
+        );
+        assert_spending_boundaries(
+            zone,
+            "2026-11-02T05:00:00Z",
+            [
+                "2026-11-02T05:00:00Z",
+                "2026-11-02T05:00:00Z",
+                "2026-11-01T04:00:00Z",
+            ],
+        );
+    }
+
+    #[test]
+    fn spending_status_filters_payments_by_stored_timezone() {
+        let store = Billing2Store::new_seeded();
+        let user = "user_spend";
+        call(
+            &store,
+            &actor(user, FIXTURE_SPACE, "spend@example.com"),
+            "spendingLimit",
+            "set",
+            json!({"limit": {"amount": 5000, "currency": "usd", "period": "month"}}),
+        );
+        store.seed_payment(
+            user,
+            "shop.example",
+            100,
+            "usd",
+            "bot_fixture_chief",
+            "2026-05-31T18:14:59.999Z",
+        );
+        store.seed_payment(
+            user,
+            "shop.example",
+            200,
+            "usd",
+            "bot_fixture_chief",
+            "2026-05-31T18:15:00Z",
+        );
+        let now = parse_ms("2026-05-31T20:00:00Z");
+        assert_eq!(spending_status_of(&store.lock(), user, now).spent, 300);
+        store.set_user_timezone(user, Some("Asia/Kathmandu"));
+        assert_eq!(spending_status_of(&store.lock(), user, now).spent, 200);
+        store.set_user_timezone(user, None);
+        assert_eq!(spending_status_of(&store.lock(), user, now).spent, 300);
     }
 
     #[test]

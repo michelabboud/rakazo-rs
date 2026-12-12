@@ -433,6 +433,11 @@ fn forward_analytics_event(event: Value) {
 /// In-memory account store (see the module doc for the Postgres swap seam).
 pub struct AccountStore {
     inner: Mutex<Inner>,
+    /// Optional billing store whose spending-window timezone follows
+    /// this store's preference writes (review M4): the served router
+    /// attaches it so a preference change is live for spending reads
+    /// without a second source of truth.
+    billing_timezones: Option<Arc<crate::rpc_billing2::Billing2Store>>,
 }
 
 impl Default for AccountStore {
@@ -633,6 +638,26 @@ impl AccountStore {
                 captured: Vec::new(),
                 next_counter: 1,
             }),
+            billing_timezones: None,
+        }
+    }
+
+    /// Attach the billing store so preference timezone writes feed its
+    /// spending windows (review M4). Builder: call before wrapping in
+    /// `Arc` for the served router.
+    pub fn with_billing_timezones(
+        mut self,
+        billing: Arc<crate::rpc_billing2::Billing2Store>,
+    ) -> Self {
+        self.billing_timezones = Some(billing);
+        self
+    }
+
+    /// Push the authoritative preference timezone into billing (called
+    /// with no account lock held).
+    fn sync_billing_timezone(&self, user_id: &str, timezone: Option<&str>) {
+        if let Some(billing) = &self.billing_timezones {
+            billing.set_user_timezone(user_id, timezone);
         }
     }
 
@@ -1799,7 +1824,11 @@ impl AccountStore {
             }
         }
         let user = ensure_user_locked(&mut inner, actor);
-        Ok(me_dto(&user, actor))
+        let dto = me_dto(&user, actor);
+        let synced_timezone = user.timezone.clone();
+        drop(inner);
+        self.sync_billing_timezone(&user_id, synced_timezone.as_deref());
+        Ok(dto)
     }
 
     fn bootstrap(&self, actor: &Actor, input: &BootstrapInput) -> Result<AppBootstrap, RpcError> {
@@ -2095,7 +2124,11 @@ impl AccountStore {
                 };
                 let _ = adopt;
                 let user = ensure_user_locked(&mut inner, actor);
-                out(me_dto(&user, actor))
+                let dto = me_dto(&user, actor);
+                let synced_timezone = user.timezone.clone();
+                drop(inner);
+                self.sync_billing_timezone(actor.user_id.as_str(), synced_timezone.as_deref());
+                out(dto)
             }
             ("onboarding", "signupSurvey") => {
                 let parsed: SignupSurvey = parse(input, "onboarding.signupSurvey")?;
@@ -2565,6 +2598,82 @@ mod tests {
             json!({"timezone": null}),
         );
         assert_eq!(me["timezone"], Value::Null);
+    }
+
+    #[test]
+    fn timezone_preference_syncs_billing_spending_window() {
+        use chrono::Datelike as _;
+
+        use crate::rpc_billing2::Billing2Store;
+
+        let billing = std::sync::Arc::new(Billing2Store::new_seeded());
+        let store = AccountStore::new_seeded()
+            .with_billing_timezones(std::sync::Arc::clone(&billing));
+        let who = actor("user_tzsync", "space_tzsync");
+
+        // Kathmandu month boundary relative to real now (fixed +05:45,
+        // no DST): payments 1ms before and exactly at the boundary.
+        let offset_ms = (5 * 60 + 45) * 60_000i64;
+        let shifted =
+            chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis() + offset_ms)
+                .unwrap();
+        let boundary_ms = chrono::NaiveDate::from_ymd_opt(shifted.year(), shifted.month(), 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+            - offset_ms;
+        let fmt = |ms: i64| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string()
+        };
+        billing
+            .dispatch(
+                &who,
+                "spendingLimit",
+                "set",
+                &json!({"limit": {"amount": 5000, "currency": "usd", "period": "month"}}),
+            )
+            .unwrap();
+        billing.seed_payment(
+            who.user_id.as_str(),
+            "shop.example",
+            100,
+            "usd",
+            "bot_tz",
+            &fmt(boundary_ms - 1),
+        );
+        billing.seed_payment(
+            who.user_id.as_str(),
+            "shop.example",
+            200,
+            "usd",
+            "bot_tz",
+            &fmt(boundary_ms),
+        );
+        let spent = |billing: &Billing2Store| {
+            billing
+                .dispatch(&who, "spendingLimit", "get", &json!({}))
+                .unwrap()["spent"]
+                .as_i64()
+                .unwrap()
+        };
+        assert_eq!(spent(&billing), 0, "UTC window excludes both payments");
+        call(
+            &store,
+            &who,
+            "preferences",
+            "update",
+            json!({"timezone": "Asia/Kathmandu"}),
+        );
+        assert_eq!(
+            spent(&billing),
+            200,
+            "pref sync moves the window: at-boundary payment counts"
+        );
     }
 
     #[test]
