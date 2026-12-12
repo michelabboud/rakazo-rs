@@ -14,6 +14,8 @@ pub enum DbError {
     InvalidUrl(sqlx::Error),
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
+    #[error("content key error: {0}")]
+    KeyError(String),
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;

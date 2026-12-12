@@ -197,19 +197,62 @@ pub fn next_run_at_ms(
 }
 
 /// Postgres-backed routines, shared by the API router (writes) today and the
-/// worker scheduler (due claims) in H7 slice 2.
+/// worker scheduler (due claims) in H7 slice 2. With a key ring attached
+/// (H1b), task prompts seal under the space key (TS `Task.prompt` spec)
+/// and the `rakazo_runs` mirror prompt seals under the mirror scheme.
 #[derive(Clone)]
 pub struct RoutineRepository {
     pool: PgPool,
+    ring: Option<crate::space_keys::SharedKeyRing>,
 }
 
 impl RoutineRepository {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, ring: None }
+    }
+
+    pub fn with_keyring(mut self, ring: crate::space_keys::SharedKeyRing) -> Self {
+        self.ring = Some(ring);
+        self
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Space key for sealing writes (loads/mints on demand); `None` in
+    /// plaintext mode (no ring wired).
+    async fn sealing_key(
+        &self,
+        space_id: &str,
+    ) -> Result<Option<rakazo_auth::content_crypto::DataKey>> {
+        match &self.ring {
+            Some(ring) => crate::space_keys::ensure_current_key(&self.pool, ring, space_id).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Seal one `tasks.prompt` value (TS Task spec location).
+    async fn seal_task_prompt(
+        &self,
+        space_id: &str,
+        task_id: &str,
+        thread_id: &str,
+        prompt: &str,
+    ) -> Result<String> {
+        Ok(match self.sealing_key(space_id).await? {
+            Some(key) => rakazo_auth::content_crypto::seal_text(
+                &key,
+                &rakazo_auth::content_crypto::ContentLocation {
+                    table: "tasks".to_string(),
+                    column: "prompt".to_string(),
+                    row_id: task_id.to_string(),
+                    owner: thread_id.to_string(),
+                },
+                prompt,
+            ),
+            None => prompt.to_owned(),
+        })
     }
 
     /// INSERT one routine row; the caller supplies ids and timestamps.
@@ -535,6 +578,10 @@ impl RoutineRepository {
         {
             return Ok((existing, group, false));
         }
+        // Seal before the transaction (key minting commits independently).
+        let sealed_prompt = self
+            .seal_task_prompt(space_id, task_id, thread_id, prompt)
+            .await?;
         let mut tx = self.pool.begin().await.map_err(DbError::from)?;
         sqlx::query(
             r#"INSERT INTO tasks (id, "spaceId", "botId", "threadId", "userId", prompt, status, "createdAt", "updatedAt")
@@ -545,7 +592,7 @@ impl RoutineRepository {
         .bind(bot_id)
         .bind(thread_id)
         .bind(user_id)
-        .bind(prompt)
+        .bind(&sealed_prompt)
         .bind(ts_to_dt(now_ms))
         .bind(ts_to_dt(now_ms))
         .execute(&mut *tx)
@@ -698,6 +745,9 @@ impl RoutineRepository {
             let run_id = format!("run-routine-{routine_id}-{scheduled_ms}");
             let task_id = format!("task-{run_id}");
             let prompt: String = row.try_get("prompt").unwrap_or_default();
+            let sealed_task_prompt = self
+                .seal_task_prompt(&space_id, &task_id, &thread_id, &prompt)
+                .await?;
             let model_provider: Option<String> = row.try_get("modelProvider").ok().flatten();
             let model_id: Option<String> = row.try_get("modelId").ok().flatten();
             let thinking_level: Option<String> = row.try_get("thinkingLevel").ok().flatten();
@@ -711,7 +761,7 @@ impl RoutineRepository {
             .bind(&bot_id)
             .bind(&thread_id)
             .bind(row.try_get::<String, _>("userId").unwrap_or_default())
-            .bind(&prompt)
+            .bind(&sealed_task_prompt)
             .bind(now_dt)
             .bind(now_dt)
             .execute(&mut *tx)
@@ -755,6 +805,19 @@ impl RoutineRepository {
                     .unwrap_or(run_id.clone())
             };
             if has_runs_mirror {
+                let sealed_mirror_prompt = match self.sealing_key(&space_id).await? {
+                    Some(key) => rakazo_auth::content_rows::seal_mirror_prompt(
+                        &key,
+                        &rakazo_auth::content_crypto::ContentLocation {
+                            table: "rakazo_runs".to_string(),
+                            column: "prompt".to_string(),
+                            row_id: fired_run_id.clone(),
+                            owner: thread_id.clone(),
+                        },
+                        &prompt,
+                    ),
+                    None => prompt.clone(),
+                };
                 sqlx::query(
                     r#"INSERT INTO public.rakazo_runs
                        (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events)
@@ -764,7 +827,7 @@ impl RoutineRepository {
                 .bind(&fired_run_id)
                 .bind(&bot_id)
                 .bind(&thread_id)
-                .bind(&prompt)
+                .bind(&sealed_mirror_prompt)
                 .bind(&model_provider)
                 .bind(&model_id)
                 .execute(&mut *tx)

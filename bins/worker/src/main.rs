@@ -80,6 +80,30 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if let Some(warning) = &config.queue_warning {
         warn!("{warning}");
     }
+    // H1b one-shot ops mode: RAKAZO_CONTENT_MIGRATION=encrypt|reencrypt|decrypt
+    // runs the content backfill against DATABASE_URL and exits (no loops
+    // start). TS twin: `migrateContent` in packages/db encryption.
+    if let Ok(mode_value) = std::env::var("RAKAZO_CONTENT_MIGRATION") {
+        let Some(mode) = rakazo_db::ContentMigrationMode::parse(&mode_value) else {
+            eprintln!("RAKAZO_CONTENT_MIGRATION must be encrypt, reencrypt, or decrypt");
+            return Ok(ExitCode::from(2));
+        };
+        let Some(ring) = rakazo_auth::content_rows::ContentKeyRing::from_process_env() else {
+            eprintln!("content migration needs ENCRYPTION_KEY configured");
+            return Ok(ExitCode::from(2));
+        };
+        let url = config.database_url.as_deref().unwrap_or_default();
+        let pool = rakazo_worker::queue::connect_pool(url, config.pool_max).await?;
+        let report = rakazo_db::migrate_content(&pool, &ring, mode, 200).await?;
+        for progress in &report {
+            println!(
+                "{} scanned={} updated={}",
+                progress.table, progress.scanned, progress.updated
+            );
+        }
+        pool.close().await;
+        return Ok(ExitCode::SUCCESS);
+    }
     // OTel spans (rakazo.agent.run / pi.ai.request / pi.agent.tool) are
     // generic and operator-configured: nothing is sent anywhere unless
     // OTEL_EXPORTER_OTLP_ENDPOINT is set (TS gate); no fixed destination

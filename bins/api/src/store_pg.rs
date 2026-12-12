@@ -2494,6 +2494,25 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
+            // H1b: the mirror prompt seals under the mirror scheme (the
+            // worker opens it by ciphertext key id; the space key was
+            // already ensured above for the message seal).
+            let sealed_mirror_prompt = match &self.content_ring
+                .as_ref()
+                .and_then(|ring| ring.current_for_space(actor.space_id.as_str()))
+            {
+                Some(key) => rakazo_auth::content_rows::seal_mirror_prompt(
+                    key,
+                    &rakazo_auth::content_crypto::ContentLocation {
+                        table: "rakazo_runs".to_string(),
+                        column: "prompt".to_string(),
+                        row_id: run_id.clone(),
+                        owner: thread_id.clone(),
+                    },
+                    &prompt,
+                ),
+                None => prompt.clone(),
+            };
             sqlx::query(
                 "INSERT INTO public.rakazo_runs \
                  (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events) \
@@ -2502,7 +2521,7 @@ impl PgStore {
             .bind(&run_id)
             .bind(bot_id)
             .bind(&thread_id)
-            .bind(&prompt)
+            .bind(&sealed_mirror_prompt)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;

@@ -13,6 +13,7 @@
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
 pub mod branch_db;
+pub mod content_migration;
 pub mod deferred;
 pub mod effect_receipts;
 pub mod error;
@@ -24,6 +25,7 @@ pub mod queue_pg;
 pub mod routines;
 pub mod row_security;
 pub mod schema_export;
+pub mod space_keys;
 
 pub use branch_db::{
     BRANCH_DATABASE_COMMENT, CatalogDatabase, PrunePlan, branch_data_dir, branch_data_root,
@@ -33,6 +35,9 @@ pub use branch_db::{
 pub use deferred::{
     CREATE_DEFERRED_MIGRATIONS_TABLE_SQL, DEFERRED_MIGRATION_MARKER, FORGET_DEFERRED_SQL,
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
+};
+pub use content_migration::{
+    ContentMigrationMode, TableProgress, migrate_content,
 };
 pub use effect_receipts::{CREATE_EFFECT_RECEIPTS_TABLE_SQL, EffectReceiptRepository};
 pub use error::{DbError, Result};
@@ -64,6 +69,7 @@ pub use row_security::{
     is_row_security_model, restore_rls_params, rls_bypass_key, settings_for,
 };
 pub use schema_export::{BASE_SCHEMA_SQL, BASE_TABLE_COUNT};
+pub use space_keys::{SharedKeyRing, ensure_current_key, load_space_keys};
 
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/db/src/index.ts";

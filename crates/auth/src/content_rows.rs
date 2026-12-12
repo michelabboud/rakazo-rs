@@ -596,6 +596,66 @@ pub fn open_json_located(
     })
 }
 
+/// Open a sealed text column (`tasks.prompt`): legacy plaintext passes
+/// through; sealed values must name a key of `space_id` (TS `decryptText`
+/// under the encrypting client).
+pub fn open_prompt_text(
+    ring: &ContentKeyRing,
+    location: &ContentLocation,
+    space_id: &str,
+    value: &str,
+) -> ContentResult<String> {
+    if !crate::content_crypto::is_ciphertext(value) {
+        return Ok(value.to_owned());
+    }
+    let key_id = crate::content_crypto::ciphertext_key_id(value)
+        .ok_or_else(ContentDecryptionError::default)?;
+    let key = ring
+        .key_by_id(key_id)
+        .ok_or_else(ContentDecryptionError::default)?;
+    if key.space_id != space_id {
+        return Err(ContentDecryptionError(
+            "Encrypted content belongs to another space".to_string(),
+        ));
+    }
+    open_text(&key, location, value)
+}
+
+/// The worker's `rakazo_runs` mirror is Rust-private (no TS twin table):
+/// its prompt seals under the space key's bytes with an empty AAD space
+/// slot, because the worker loads runs without a space column. The
+/// ciphertext still names the real key id, and `tasks.prompt` itself
+/// always uses the TS scheme above with the real space.
+fn mirror_key(key: &DataKey) -> DataKey {
+    DataKey {
+        space_id: String::new(),
+        ..key.clone()
+    }
+}
+
+/// Seal a mirror prompt for `rakazo_runs` (see [`mirror_key`]).
+pub fn seal_mirror_prompt(key: &DataKey, location: &ContentLocation, plaintext: &str) -> String {
+    seal_text(&mirror_key(key), location, plaintext)
+}
+
+/// Open a mirror prompt: legacy plaintext passes through; sealed values
+/// resolve by the key id in the ciphertext header.
+pub fn open_mirror_prompt(
+    ring: &ContentKeyRing,
+    location: &ContentLocation,
+    value: &str,
+) -> ContentResult<String> {
+    if !crate::content_crypto::is_ciphertext(value) {
+        return Ok(value.to_owned());
+    }
+    let key_id = crate::content_crypto::ciphertext_key_id(value)
+        .ok_or_else(ContentDecryptionError::default)?;
+    let key = ring
+        .key_by_id(key_id)
+        .ok_or_else(ContentDecryptionError::default)?;
+    open_text(&mirror_key(&key), location, value)
+}
+
 /// Query terms for history search: lowercase alphanumeric words.
 pub fn search_terms(query: &str) -> Vec<String> {
     query

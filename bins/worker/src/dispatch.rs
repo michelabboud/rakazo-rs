@@ -190,7 +190,11 @@ pub async fn pg_routine_repository(
             let pool = crate::queue::connect_pool(url, config.pool_max)
                 .await
                 .map_err(|e| format!("routine repository unreachable: {e}"))?;
-            Ok(Some(rakazo_db::RoutineRepository::new(pool)))
+            let mut repo = rakazo_db::RoutineRepository::new(pool);
+            if let Some(ring) = rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
+                repo = repo.with_keyring(Arc::new(ring));
+            }
+            Ok(Some(repo))
         }
     }
 }
@@ -273,12 +277,17 @@ pub fn run_continue_handler_with_tools(
     // Memory-store receipts live for the process; PG receipts are durable
     // per run (see `receipts_for_run`).
     let memory_receipts = Arc::new(MemoryEffectReceipts::new());
+    // H1b: sealed mirror prompts open under the env-derived ring when
+    // encryption is configured; plaintext mode passes values through.
+    let content_ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+        .map(std::sync::Arc::new);
     Arc::new(move |ctx: JobContext, job: ClaimedJob| {
         let store = Arc::clone(&store);
         let runtime = runtime.clone();
         let exporter = Arc::clone(&exporter);
         let tools = Arc::clone(&tools);
         let memory_receipts = Arc::clone(&memory_receipts);
+        let content_ring = content_ring.clone();
         Box::pin(async move {
             handle_run_continue(
                 &store,
@@ -288,6 +297,7 @@ pub fn run_continue_handler_with_tools(
                 &job,
                 &tools,
                 &memory_receipts,
+                &content_ring,
             )
             .await
         })
@@ -432,6 +442,7 @@ pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
 /// executor loads the durable run row and a missing row cannot be fixed
 /// by retrying, and the Postgres run store that replaces the in-memory
 /// one keeps that rule.
+#[allow(clippy::too_many_arguments)]
 async fn handle_run_continue(
     store: &Arc<RunStore>,
     runtime: &WorkerRuntime,
@@ -440,6 +451,7 @@ async fn handle_run_continue(
     job: &ClaimedJob,
     tools: &Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
     memory_receipts: &Arc<MemoryEffectReceipts>,
+    content_ring: &Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
 ) -> Result<HandlerOutcome, String> {
     let run_id = job
         .payload
@@ -558,11 +570,28 @@ async fn handle_run_continue(
         })
     };
 
+    // H1b: open the sealed mirror prompt (legacy plaintext passes
+    // through). A sealed value naming an unknown key fails the delivery
+    // loudly instead of running with ciphertext as the prompt.
+    let prompt_text = match content_ring {
+        Some(ring) => rakazo_auth::content_rows::open_mirror_prompt(
+            ring,
+            &rakazo_auth::content_crypto::ContentLocation {
+                table: "rakazo_runs".to_string(),
+                column: "prompt".to_string(),
+                row_id: run_id.clone(),
+                owner: record.thread_id.clone(),
+            },
+            &record.prompt,
+        )
+        .map_err(|e| e.to_string())?,
+        None => record.prompt.clone(),
+    };
     let mut request = AgentRunRequest {
         run_id: run_id.clone(),
         bot_id: record.bot_id.clone(),
         thread_id: record.thread_id.clone(),
-        prompt: record.prompt.clone(),
+        prompt: prompt_text,
         script: record.script.clone(),
         ..Default::default()
     };

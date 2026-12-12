@@ -540,8 +540,12 @@ fn build_router(
                 .pool
                 .clone()
                 .expect("Postgres bts store implies a pool");
+            let mut routine_repo = rakazo_db::RoutineRepository::new(pool.clone());
+            if let Some(ring) = rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
+                routine_repo = routine_repo.with_keyring(std::sync::Arc::new(ring));
+            }
             let store = std::sync::Arc::new(crate::rpc_rrsm::RrsmStore::new_seeded().with_pg(
-                rakazo_db::RoutineRepository::new(pool.clone()),
+                routine_repo,
                 std::sync::Arc::new(rakazo_db::PgJobQueue::new(pool)),
             ));
             match &guard {

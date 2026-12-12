@@ -2350,6 +2350,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jiff",
+ "rakazo-auth",
  "rakazo-core",
  "serde",
  "serde_json",
@@ -2449,6 +2450,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "rakazo-adapters",
+ "rakazo-auth",
  "rakazo-contracts",
  "rakazo-core",
  "rakazo-db",

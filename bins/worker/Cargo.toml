@@ -22,3 +22,4 @@ rakazo-core = { path = "../../crates/core" }
 rakazo-db = { path = "../../crates/db" }
 rakazo-adapters = { path = "../../crates/adapters" }
 rakazo-logging = { path = "../../crates/logging" }
+rakazo-auth = { path = "../../crates/auth" }
