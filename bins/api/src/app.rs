@@ -621,6 +621,28 @@ fn build_router(
         }
         rpc_bts::BtsStore::Memory(_) => crate::rpc_account::router_with_store(account_store),
     };
+    // H13: Postgres mode serves computers from PgComputerStore
+    // (reserved rows + control leases + computer_runs); memory mode
+    // keeps the seeded store.
+    let computer_router = match (&state.pool, &guard) {
+        (Some(pool), Some(guard)) => {
+            let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
+                match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
+                    Some(supervisor) => std::sync::Arc::new(supervisor),
+                    None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
+                };
+            crate::rpc_computer2::router_with_guard_pg(pool.clone(), supervisor, guard.clone())
+        }
+        (Some(pool), None) => {
+            let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
+                match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
+                    Some(supervisor) => std::sync::Arc::new(supervisor),
+                    None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
+                };
+            crate::rpc_computer2::router_pg(pool.clone(), supervisor)
+        }
+        (None, _) => crate::rpc_computer2::router(),
+    };
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -634,7 +656,7 @@ fn build_router(
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router())
         .merge(threads2_router)
-        .merge(crate::rpc_computer2::router())
+        .merge(computer_router)
         .merge(crate::rpc_orgs::router())
         .merge(crate::rpc_models2::router())
         .merge(crate::rpc_messaging2::router())

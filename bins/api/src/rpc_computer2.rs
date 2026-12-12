@@ -31,7 +31,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
+    extract::{Extension, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{MethodRouter, post},
@@ -51,7 +51,7 @@ use rakazo_contracts::{
         SignInBeginInput, TakeoverInput, TakeoverOutput, TerminalUrlOutput, UploadFileInput,
         UrlOutput, fold_computer_commands,
     },
-    ids::{Id, SandboxKind},
+    ids::{Actor, Id, SandboxKind},
     models::ProviderSettingsField,
     spaces::SettingsScope,
 };
@@ -764,7 +764,7 @@ struct WaitingRun {
 }
 
 #[derive(Clone)]
-struct ComputerRecord {
+pub(crate) struct ComputerRecord {
     bot_id: Id,
     bot_name: String,
     computer_id: Id,
@@ -854,12 +854,12 @@ impl ComputerStore {
         Arc::clone(&self.supervisor)
     }
 
-    fn supervisor_call(&self, snapshot: &ComputerRecord) -> SupervisorCall {
+    fn supervisor_call(&self, snapshot: &ComputerRecord, viewer: &str) -> SupervisorCall {
         SupervisorCall {
             bot_id: snapshot.bot_id.as_str().to_string(),
             computer_id: snapshot.computer_id.as_str().to_string(),
             space_id: snapshot.space_id.clone(),
-            user_id: SEEDED_USER_ID.to_string(),
+            user_id: viewer.to_string(),
             kind: snapshot.kind.as_str().to_string(),
             provider_ref: snapshot.provider_ref.clone(),
             home_path: snapshot.home_path.clone(),
@@ -882,13 +882,24 @@ impl ComputerStore {
         procedure: &str,
         input: &Value,
     ) -> Result<Value, RpcError> {
+        self.dispatch_as(domain, procedure, input, SEEDED_USER_ID)
+            .await
+    }
+
+    pub async fn dispatch_as(
+        &self,
+        domain: &str,
+        procedure: &str,
+        input: &Value,
+        viewer: &str,
+    ) -> Result<Value, RpcError> {
         match (domain, procedure) {
-            ("computer", "status") => self.computer_status(input).await,
-            ("computer", "boot") => self.computer_boot(input).await,
-            ("computer", "stop") => self.computer_stop(input).await,
-            ("computer", "recover") => self.computer_repair(input, ComputerUpdateAction::Recover),
-            ("computer", "reset") => self.computer_reset(input).await,
-            ("computer", "update") => self.computer_repair(input, ComputerUpdateAction::Update),
+            ("computer", "status") => self.computer_status(input, viewer).await,
+            ("computer", "boot") => self.computer_boot(input, viewer).await,
+            ("computer", "stop") => self.computer_stop(input, viewer).await,
+            ("computer", "recover") => self.computer_repair(input, ComputerUpdateAction::Recover, viewer),
+            ("computer", "reset") => self.computer_reset(input, viewer).await,
+            ("computer", "update") => self.computer_repair(input, ComputerUpdateAction::Update, viewer),
             ("computer", "updates") => self.computer_updates(),
             ("computer", "releaseInterrupted") => self.computer_release_interrupted(input),
             ("computer", "dismissUpdate") => self.computer_dismiss_update(input),
@@ -901,15 +912,15 @@ impl ComputerStore {
                     Ok(to_value(&r.home_versions))
                 })
             }
-            ("computer", "restoreHomeVersion") => self.computer_restore_home(input),
-            ("computer", "takeover") => self.computer_takeover(input),
-            ("computer", "release") => self.computer_release(input),
-            ("computer", "input") => self.computer_input(input).await,
-            ("computer", "files") => self.computer_files(input).await,
-            ("computer", "readFile") => self.computer_read_file(input).await,
-            ("computer", "downloadFile") => self.computer_download_file(input).await,
-            ("computer", "uploadFile") => self.computer_upload_file(input).await,
-            ("computer", "terminalUrl") => self.computer_terminal_url(input).await,
+            ("computer", "restoreHomeVersion") => self.computer_restore_home(input, viewer),
+            ("computer", "takeover") => self.computer_takeover(input, viewer),
+            ("computer", "release") => self.computer_release(input, viewer),
+            ("computer", "input") => self.computer_input(input, viewer).await,
+            ("computer", "files") => self.computer_files(input, viewer).await,
+            ("computer", "readFile") => self.computer_read_file(input, viewer).await,
+            ("computer", "downloadFile") => self.computer_download_file(input, viewer).await,
+            ("computer", "uploadFile") => self.computer_upload_file(input, viewer).await,
+            ("computer", "terminalUrl") => self.computer_terminal_url(input, viewer).await,
             ("computer", "commands") => self.with_bot(input, "computer.commands", |_, r| {
                 let events: Vec<ComputerCommand> =
                     r.commands.iter().map(|c| c.command.clone()).collect();
@@ -934,9 +945,9 @@ impl ComputerStore {
                     .collect();
                 Ok(to_value(&out))
             }),
-            ("computer", "screenUrl") => self.computer_screen_url(input).await,
+            ("computer", "screenUrl") => self.computer_screen_url(input, viewer).await,
             ("computer", "preview") => self.computer_preview(input).await,
-            ("computer", "heartbeat") => self.computer_heartbeat(input),
+            ("computer", "heartbeat") => self.computer_heartbeat(input, viewer),
             ("cloudComputers/size", "get") => self.size_get(input),
             ("cloudComputers/size", "set") => self.size_set(input),
             ("computerProvider", "get") => self.provider_get(false),
@@ -964,7 +975,7 @@ impl ComputerStore {
     }
 
     /// TS `toComputerStatus` over one record (computer-status.ts).
-    fn status_of(&self, record: &ComputerRecord) -> ComputerStatus {
+    fn status_of(&self, record: &ComputerRecord, viewer: &str) -> ComputerStatus {
         let caps = kind_capabilities(record.kind.as_str());
         let state = match record.state {
             ComputerState::Quarantined => ComputerStatusState::Error,
@@ -984,9 +995,9 @@ impl ComputerStore {
                 && *percent > record.disk_dismissed_percent.unwrap_or(0)
         });
         let controlled_by_other = record.control_holder == ComputerControlHolder::User
-            && record.control_user_id.as_deref() != Some(SEEDED_USER_ID);
+            && record.control_user_id.as_deref() != Some(viewer);
         let own_lease = if record.control_holder == ComputerControlHolder::User
-            && record.control_user_id.as_deref() == Some(SEEDED_USER_ID)
+            && record.control_user_id.as_deref() == Some(viewer)
         {
             record.control_lease_id.clone()
         } else {
@@ -1004,7 +1015,7 @@ impl ComputerStore {
                 && record
                     .waiting_run
                     .as_ref()
-                    .is_none_or(|w| w.user_id == SEEDED_USER_ID),
+                    .is_none_or(|w| w.user_id == viewer),
             screen_available,
             screen_width: caps.screen_width,
             screen_height: caps.screen_height,
@@ -1053,7 +1064,7 @@ fn kind_capabilities(kind: &str) -> KindCapabilities {
     }
 }
 
-fn holds_control(record: &ComputerRecord) -> bool {
+fn holds_control(record: &ComputerRecord, viewer: &str) -> bool {
     // A lapsed lease is being revoked, so it no longer holds (TS
     // renewComputerControl / hasActiveComputerControl).
     let live = match &record.control_lease_expires_at {
@@ -1062,20 +1073,20 @@ fn holds_control(record: &ComputerRecord) -> bool {
     };
     live && record.control_holder == ComputerControlHolder::User
         && record.control_bot_id.as_ref() == Some(&record.bot_id)
-        && record.control_user_id.as_deref() == Some(SEEDED_USER_ID)
+        && record.control_user_id.as_deref() == Some(viewer)
 }
 
-fn another_person_holds(record: &ComputerRecord) -> bool {
+fn another_person_holds(record: &ComputerRecord, viewer: &str) -> bool {
     record.control_holder == ComputerControlHolder::User
-        && record.control_user_id.as_deref() != Some(SEEDED_USER_ID)
+        && record.control_user_id.as_deref() != Some(viewer)
         && record
             .control_lease_expires_at
             .as_deref()
             .is_none_or(|expires| expires > now_string().as_str())
 }
 
-fn assert_not_another_persons_control(record: &ComputerRecord) -> Result<(), RpcError> {
-    if another_person_holds(record) {
+fn assert_not_another_persons_control(record: &ComputerRecord, viewer: &str) -> Result<(), RpcError> {
+    if another_person_holds(record, viewer) {
         return Err(conflict("Someone else is using this computer"));
     }
     Ok(())
@@ -1103,6 +1114,29 @@ fn clear_control(record: &mut ComputerRecord) {
 const COMPUTER_CONTROL_ALREADY_HELD: &str = "COMPUTER_CONTROL_ALREADY_HELD";
 
 impl ComputerStore {
+    /// Mirror seam for the Postgres store: replace-or-insert one
+    /// record by bot id (delegation syncs PG state in and out).
+    pub(crate) fn upsert_record(&self, record: ComputerRecord) {
+        let mut inner = self.lock();
+        if let Some(existing) = inner
+            .computers
+            .iter_mut()
+            .find(|r| r.bot_id == record.bot_id)
+        {
+            *existing = record;
+        } else {
+            inner.computers.push(record);
+        }
+    }
+
+    pub(crate) fn record_snapshot(&self, bot_id: &Id) -> Option<ComputerRecord> {
+        self.lock()
+            .computers
+            .iter()
+            .find(|r| &r.bot_id == bot_id)
+            .cloned()
+    }
+
     fn find_snapshot(&self, procedure: &str, bot_id: &Id) -> Result<ComputerRecord, RpcError> {
         let inner = self.lock();
         inner
@@ -1113,10 +1147,10 @@ impl ComputerStore {
             .ok_or_else(|| entity_not_found(procedure, "bot", bot_id.as_str()))
     }
 
-    async fn computer_status(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_status(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.status")?;
         let snapshot = self.find_snapshot("computer.status", &parsed.bot_id)?;
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, viewer);
         if let Ok(Some(running)) = self.supervisor.probe_running(&call).await {
             let mut inner = self.lock();
             if let Some(record) = inner
@@ -1135,19 +1169,19 @@ impl ComputerStore {
                     }
                     _ => {}
                 }
-                return Ok(to_value(&self.status_of(record)));
+                return Ok(to_value(&self.status_of(record, viewer)));
             }
         }
         self.with_bot(input, "computer.status", |s, r| {
-            Ok(to_value(&s.status_of(r)))
+            Ok(to_value(&s.status_of(r, viewer)))
         })
     }
 
-    async fn computer_boot(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_boot(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.boot")?;
         let snapshot = self.find_snapshot("computer.boot", &parsed.bot_id)?;
         // Already running: ensure layout, then answer status (TS boot).
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, viewer);
         let new_provider_ref = self
             .supervisor
             .boot(&call)
@@ -1165,20 +1199,20 @@ impl ComputerStore {
         if record.state != ComputerState::Running {
             record.state = ComputerState::Running;
         }
-        Ok(to_value(&self.status_of(record)))
+        Ok(to_value(&self.status_of(record, viewer)))
     }
 
-    async fn computer_stop(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_stop(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.stop")?;
         let snapshot = self.find_snapshot("computer.stop", &parsed.bot_id)?;
-        assert_not_another_persons_control(&snapshot)?;
+        assert_not_another_persons_control(&snapshot, viewer)?;
         if matches!(
             snapshot.state,
             ComputerState::Booting | ComputerState::Suspending
         ) {
             return Err(conflict("Computer is busy"));
         }
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, viewer);
         self.supervisor
             .stop(&call)
             .await
@@ -1193,13 +1227,14 @@ impl ComputerStore {
             record.state = ComputerState::Stopped;
             clear_control(record);
         }
-        Ok(to_value(&self.status_of(record)))
+        Ok(to_value(&self.status_of(record, viewer)))
     }
 
     fn computer_repair(
         &self,
         input: &Value,
         action: ComputerUpdateAction,
+        viewer: &str,
     ) -> Result<Value, RpcError> {
         let procedure = match action {
             ComputerUpdateAction::Recover => "computer.recover",
@@ -1208,7 +1243,7 @@ impl ComputerStore {
         let parsed: RepairTargetInput = parse(input, procedure)?;
         let snapshot = self.find_snapshot(procedure, &parsed.bot_id)?;
         assert_repair_target(&snapshot, parsed.expected_computer_id.as_ref())?;
-        assert_not_another_persons_control(&snapshot)?;
+        assert_not_another_persons_control(&snapshot, viewer)?;
         if !kind_capabilities(snapshot.kind.as_str()).in_place_update {
             let what = match action {
                 ComputerUpdateAction::Recover => "recovery",
@@ -1234,12 +1269,12 @@ impl ComputerStore {
         Ok(to_value(&update))
     }
 
-    async fn computer_reset(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_reset(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: RepairTargetInput = parse(input, "computer.reset")?;
         let snapshot = self.find_snapshot("computer.reset", &parsed.bot_id)?;
         assert_repair_target(&snapshot, parsed.expected_computer_id.as_ref())?;
-        assert_not_another_persons_control(&snapshot)?;
-        let call = self.supervisor_call(&snapshot);
+        assert_not_another_persons_control(&snapshot, viewer)?;
+        let call = self.supervisor_call(&snapshot, viewer);
         self.supervisor
             .stop(&call)
             .await
@@ -1262,7 +1297,7 @@ impl ComputerStore {
         clear_control(record);
         record.waiting_run = None;
         record.takeover_requested = false;
-        Ok(to_value(&self.status_of(record)))
+        Ok(to_value(&self.status_of(record, viewer)))
     }
 
     fn computer_updates(&self) -> Result<Value, RpcError> {
@@ -1325,10 +1360,10 @@ impl ComputerStore {
         Ok(ok())
     }
 
-    fn computer_restore_home(&self, input: &Value) -> Result<Value, RpcError> {
+    fn computer_restore_home(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: RestoreHomeVersionInput = parse(input, "computer.restoreHomeVersion")?;
         let snapshot = self.find_snapshot("computer.restoreHomeVersion", &parsed.bot_id)?;
-        assert_not_another_persons_control(&snapshot)?;
+        assert_not_another_persons_control(&snapshot, viewer)?;
         if snapshot.kind.as_str() == "desktop" {
             return Err(RpcError::bad_request(
                 "Earlier versions are not kept for this computer",
@@ -1355,14 +1390,14 @@ impl ComputerStore {
         Ok(ok())
     }
 
-    fn computer_takeover(&self, input: &Value) -> Result<Value, RpcError> {
+    fn computer_takeover(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: TakeoverInput = parse(input, "computer.takeover")?;
         let snapshot = self.find_snapshot("computer.takeover", &parsed.bot_id)?;
         if snapshot.provider_ref.is_none() || snapshot.state != ComputerState::Running {
             return Err(RpcError::bad_request("computer must be running"));
         }
-        assert_not_another_persons_control(&snapshot)?;
-        let already = holds_control(&snapshot);
+        assert_not_another_persons_control(&snapshot, viewer)?;
+        let already = holds_control(&snapshot, viewer);
         if parsed.existing_lease == Some(ExistingLease::Reject) && already {
             return Err(RpcError {
                 code: "CONFLICT",
@@ -1397,7 +1432,7 @@ impl ComputerStore {
             .expect("snapshot existed");
         record.control_holder = ComputerControlHolder::User;
         record.control_bot_id = Some(record.bot_id.clone());
-        record.control_user_id = Some(SEEDED_USER_ID.to_owned());
+        record.control_user_id = Some(viewer.to_owned());
         record.control_lease_id = Some(lease.clone());
         record.control_lease_expires_at = Some(expires.clone());
         Ok(to_value(&TakeoverOutput {
@@ -1406,7 +1441,7 @@ impl ComputerStore {
         }))
     }
 
-    fn computer_release(&self, input: &Value) -> Result<Value, RpcError> {
+    fn computer_release(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: ReleaseComputerInput = parse(input, "computer.release")?;
         let snapshot = self.find_snapshot("computer.release", &parsed.bot_id)?;
         let hand_back = |store: &ComputerStore, parsed: &ReleaseComputerInput| {
@@ -1416,7 +1451,7 @@ impl ComputerStore {
                 .iter_mut()
                 .find(|r| r.bot_id == parsed.bot_id)
                 && (parsed.lease_id.is_none() || parsed.lease_id == record.control_lease_id)
-                && record.control_user_id.as_deref() == Some(SEEDED_USER_ID)
+                && record.control_user_id.as_deref() == Some(viewer)
             {
                 clear_control(record);
             }
@@ -1430,7 +1465,7 @@ impl ComputerStore {
             Some(waiting)
                 if parsed.run_id.is_none() || parsed.run_id.as_ref() == Some(&waiting.run_id) =>
             {
-                if waiting.user_id != SEEDED_USER_ID {
+                if waiting.user_id != viewer {
                     return Err(conflict("The bot is waiting for someone else"));
                 }
                 hand_back(self, &parsed);
@@ -1454,15 +1489,15 @@ impl ComputerStore {
         Ok(ok())
     }
 
-    fn computer_heartbeat(&self, input: &Value) -> Result<Value, RpcError> {
+    fn computer_heartbeat(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: HeartbeatInput = parse(input, "computer.heartbeat")?;
         let snapshot = self.find_snapshot("computer.heartbeat", &parsed.bot_id)?;
         if let Some(expected) = &parsed.control_lease_id
-            && (!holds_control(&snapshot) || snapshot.control_lease_id.as_ref() != Some(expected))
+            && (!holds_control(&snapshot, viewer) || snapshot.control_lease_id.as_ref() != Some(expected))
         {
             return Err(conflict("Computer control ended."));
         }
-        if holds_control(&snapshot) {
+        if holds_control(&snapshot, viewer) {
             let mut inner = self.lock();
             if let Some(record) = inner
                 .computers
@@ -1475,17 +1510,17 @@ impl ComputerStore {
         Ok(ok())
     }
 
-    async fn computer_input(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_input(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: ComputerPointerInput = parse(input, "computer.input")?;
         let snapshot = self.find_snapshot("computer.input", &parsed.bot_id)?;
-        if !holds_control(&snapshot) {
+        if !holds_control(&snapshot, viewer) {
             return Err(forbidden("Take control first."));
         }
         if snapshot.provider_ref.is_none() {
             return Ok(ok());
         }
         let mapped = map_pointer_input(&parsed);
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, viewer);
         self.supervisor
             .apply_input(&call, &mapped)
             .await
@@ -1493,10 +1528,10 @@ impl ComputerStore {
         Ok(ok())
     }
 
-    async fn computer_screen_url(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_screen_url(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: ScreenUrlInput = parse(input, "computer.screenUrl")?;
         let snapshot = self.find_snapshot("computer.screenUrl", &parsed.bot_id)?;
-        let holder = holds_control(&snapshot);
+        let holder = holds_control(&snapshot, viewer);
         if let Some(expected) = &parsed.control_lease_id
             && (!holder || snapshot.control_lease_id.as_ref() != Some(expected))
         {
@@ -1515,7 +1550,7 @@ impl ComputerStore {
             }));
         }
         let interactive = holder && parsed.view_only != Some(true);
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, viewer);
         let session = self
             .supervisor
             .connect_screen(&call, interactive)
@@ -1554,7 +1589,7 @@ impl ComputerStore {
                 return Ok(to_value(&PreviewOutput { image: None }));
             }
         }
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, SEEDED_USER_ID);
         let image = self
             .supervisor
             .observe(&call)
@@ -1571,7 +1606,7 @@ impl ComputerStore {
         Ok(to_value(&PreviewOutput { image }))
     }
 
-    async fn computer_terminal_url(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_terminal_url(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.terminalUrl")?;
         let snapshot = self.find_snapshot("computer.terminalUrl", &parsed.bot_id)?;
         let caps = kind_capabilities(snapshot.kind.as_str());
@@ -1581,10 +1616,10 @@ impl ComputerStore {
         {
             return Ok(to_value(&TerminalUrlOutput { url: None }));
         }
-        if !holds_control(&snapshot) || snapshot.control_lease_id.is_none() {
+        if !holds_control(&snapshot, viewer) || snapshot.control_lease_id.is_none() {
             return Err(forbidden("Take control first."));
         }
-        let call = self.supervisor_call(&snapshot);
+        let call = self.supervisor_call(&snapshot, viewer);
         let url = self
             .supervisor
             .connect_terminal(&call)
@@ -1593,6 +1628,754 @@ impl ComputerStore {
         Ok(to_value(&TerminalUrlOutput {
             url: url.map(|u| with_view_only(&u, false)),
         }))
+    }
+}
+
+/// Postgres twin of [`ComputerStore`] (H13): reserved computer
+/// state + control lease live in `computers` (locked per mutation),
+/// boots/stops record `computer_runs`, and the seeded store remains
+/// the delegation mirror for settings-shaped procedures (and for
+/// fixture bots with no PG row). The supervisor seam is shared.
+pub struct PgComputerStore {
+    pool: sqlx::PgPool,
+    supervisor: Arc<dyn ComputerSupervisor>,
+    inner: ComputerStore,
+}
+
+fn pg_db_err(err: sqlx::Error) -> RpcError {
+    tracing::error!(error = %err, "computer postgres store failed");
+    RpcError {
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Internal Server Error".into(),
+        status: 500,
+    }
+}
+
+/// TS `resolveMaxComputersPerUser` (computers.ts).
+fn computer_user_limit() -> Result<i64, RpcError> {
+    let raw = std::env::var("SANDBOX_MAX_COMPUTERS_PER_USER").ok();
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(0),
+        Some(value) => match value.parse::<i64>() {
+            Ok(n) if n >= 0 => Ok(n),
+            _ => Err(RpcError {
+                code: "INTERNAL_SERVER_ERROR",
+                message: "SANDBOX_MAX_COMPUTERS_PER_USER must be a positive integer, or 0 for no configured cap".into(),
+                status: 500,
+            }),
+        },
+    }
+}
+
+pub fn dedicated_scope_key(bot_id: &str) -> String {
+    format!("bot:{bot_id}")
+}
+
+fn computers_home_path(bot_id: &str) -> String {
+    let data_dir = std::env::var("DATA_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "./data".to_string());
+    format!("{}/homes/{bot_id}", data_dir.trim_end_matches('/'))
+}
+
+fn parse_computer_state(text: &str) -> ComputerState {
+    match text {
+        "quarantined" => ComputerState::Quarantined,
+        "suspending" => ComputerState::Suspending,
+        "booting" => ComputerState::Booting,
+        "running" => ComputerState::Running,
+        "suspended" => ComputerState::Suspended,
+        "error" => ComputerState::Error,
+        _ => ComputerState::Stopped,
+    }
+}
+
+fn computer_state_text(state: ComputerState) -> &'static str {
+    match state {
+        ComputerState::Quarantined => "quarantined",
+        ComputerState::Suspending => "suspending",
+        ComputerState::Stopped => "stopped",
+        ComputerState::Booting => "booting",
+        ComputerState::Running => "running",
+        ComputerState::Suspended => "suspended",
+        ComputerState::Error => "error",
+    }
+}
+
+fn unique_pg_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 12];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("{prefix}_{hex}");
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}_fallback{nanos:x}")
+}
+
+const COMPUTER_ROW_COLUMNS: &str = r#""id", "spaceId", "userId", "scope", "scopeKey", "homeKey",
+  "memberBotId", "kind", "providerRef", "state", "controlHolder", "controlBotId",
+  "controlUserId", "controlLeaseId", "controlLeaseExpiresAt", "homeRevision",
+  "diskUsedBytes", "diskFreeBytes", "diskDismissedPercent""#;
+
+impl PgComputerStore {
+    pub fn new(pool: sqlx::PgPool, supervisor: Arc<dyn ComputerSupervisor>) -> Self {
+        let inner = ComputerStore::with_supervisor(Arc::clone(&supervisor));
+        Self {
+            pool,
+            supervisor,
+            inner,
+        }
+    }
+
+    fn call_for(&self, snapshot: &ComputerRecord, viewer: &str) -> SupervisorCall {
+        self.inner.supervisor_call(snapshot, viewer)
+    }
+
+    /// Maps one `computers` row (+ joined bot name, busy/waiting
+    /// extras) to the shared record snapshot.
+    fn row_to_record(
+        &self,
+        row: &sqlx::postgres::PgRow,
+        bot_id: &str,
+        bot_name: &str,
+        busy_bot_name: Option<String>,
+        waiting_run: Option<WaitingRun>,
+    ) -> Result<ComputerRecord, RpcError> {
+        use sqlx::Row as _;
+        let get = |name: &str| row.try_get::<Option<String>, _>(name).map_err(pg_db_err).ok().flatten();
+        let scope: String = row.try_get("scope").map_err(pg_db_err)?;
+        let kind_text: String = row.try_get("kind").map_err(pg_db_err)?;
+        let used: Option<i64> = row.try_get("diskUsedBytes").ok().flatten();
+        let free: Option<i64> = row.try_get("diskFreeBytes").ok().flatten();
+        let disk_percent = match (used, free) {
+            (Some(u), Some(f)) if u + f > 0 => Some(u * 100 / (u + f)),
+            _ => None,
+        };
+        let home_key: String = row.try_get("homeKey").map_err(pg_db_err)?;
+        let provider_ref = get("providerRef");
+        Ok(ComputerRecord {
+            bot_id: id(bot_id),
+            bot_name: bot_name.to_owned(),
+            // No machine-id column: the provider ref carries the
+            // supervisor's computer id once provisioned.
+            computer_id: match &provider_ref {
+                Some(machine) if !machine.is_empty() => id(machine),
+                _ => id(&row.try_get::<String, _>("id").map_err(pg_db_err)?),
+            },
+            mode: if scope == "team" {
+                ComputerMode::Team
+            } else {
+                ComputerMode::Dedicated
+            },
+            kind: SandboxKind::new(kind_text).unwrap_or_else(|_| SandboxKind::new("docker").unwrap()),
+            state: parse_computer_state(&row.try_get::<String, _>("state").map_err(pg_db_err)?),
+            provider_ref: provider_ref.clone(),
+            control_holder: match get("controlHolder").as_deref() {
+                Some("user") => ComputerControlHolder::User,
+                Some("bot") => ComputerControlHolder::Bot,
+                _ => ComputerControlHolder::None,
+            },
+            control_bot_id: get("controlBotId").map(|v| id(&v)),
+            control_user_id: get("controlUserId"),
+            control_lease_id: get("controlLeaseId").map(|v| id(&v)),
+            control_lease_expires_at: row
+                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("controlLeaseExpiresAt")
+                .map_err(pg_db_err)?
+                .map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
+            home_revision: row.try_get::<Option<String>, _>("homeRevision").ok().flatten(),
+            busy_bot_name,
+            takeover_requested: waiting_run.is_some(),
+            waiting_run,
+            disk_percent,
+            disk_dismissed_percent: row
+                .try_get::<Option<i32>, _>("diskDismissedPercent")
+                .ok()
+                .flatten()
+                .map(i64::from),
+            shared: scope == "team",
+            repair_blocked: false,
+            space_id: row.try_get::<String, _>("spaceId").map_err(pg_db_err)?,
+            home_path: Some(computers_home_path(&home_key)),
+            files: Default::default(),
+            home_versions: Vec::new(),
+            commands: Vec::new(),
+        })
+    }
+
+    async fn busy_and_waiting(
+        &self,
+        exec: &mut sqlx::PgConnection,
+        row_id: &str,
+        bot_id: &str,
+        control_user_id: Option<&str>,
+    ) -> Result<(Option<String>, Option<WaitingRun>), RpcError> {
+        use sqlx::Row as _;
+        let busy: Option<String> = sqlx::query_scalar(
+            r#"SELECT b."name" FROM "computer_runs" r JOIN "bots" b ON b."computerId" = r."computerId"
+               WHERE r."computerId" = $1 AND r."endedAt" IS NULL AND b."id" <> $2
+               ORDER BY r."startedAt" DESC LIMIT 1"#,
+        )
+        .bind(row_id)
+        .bind(bot_id)
+        .fetch_optional(&mut *exec)
+        .await
+        .map_err(pg_db_err)?;
+        let waiting_row = sqlx::query(
+            r#"SELECT "runId" FROM "computer_execution_leases"
+               WHERE "computerId" = $1 AND "botId" = $2 AND "expiresAt" > now()"#,
+        )
+        .bind(row_id)
+        .bind(bot_id)
+        .fetch_optional(&mut *exec)
+        .await
+        .map_err(pg_db_err)?;
+        let waiting = waiting_row.map(|r| WaitingRun {
+            run_id: id(&r.try_get::<String, _>("runId").unwrap_or_default()),
+            user_id: control_user_id.unwrap_or_default().to_owned(),
+        });
+        Ok((busy, waiting))
+    }
+
+    /// Resolves the bot's reserved computer (dedicated by homeKey,
+    /// then member, then the actor's team computer in this space).
+    async fn load_record(
+        &self,
+        exec: &mut sqlx::PgConnection,
+        actor: &Actor,
+        bot_id: &str,
+        lock: bool,
+    ) -> Result<Option<(String, ComputerRecord)>, RpcError> {
+        use sqlx::Row as _;
+        let lock_suffix = if lock { " FOR UPDATE" } else { "" };
+        let team_key = format!("team:{}:{}", actor.space_id.as_str(), actor.user_id.as_str());
+        let row = sqlx::query(sqlx::AssertSqlSafe(
+            format!(
+                r#"SELECT {COMPUTER_ROW_COLUMNS} FROM "computers"
+                   WHERE ("homeKey" = $1 AND "scope" = 'dedicated')
+                      OR "memberBotId" = $1
+                      OR "scopeKey" = $2
+                   ORDER BY CASE WHEN "homeKey" = $1 THEN 0 WHEN "memberBotId" = $1 THEN 1 ELSE 2 END,
+                            "updatedAt" DESC
+                   LIMIT 1{lock_suffix}"#
+            )
+            .as_str(),
+        ))
+        .bind(bot_id)
+        .bind(&team_key)
+        .fetch_optional(&mut *exec)
+        .await
+        .map_err(pg_db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let row_id: String = row.try_get("id").map_err(pg_db_err)?;
+        let bot_name: String = sqlx::query_scalar(r#"SELECT "name" FROM "bots" WHERE "id" = $1"#)
+            .bind(bot_id)
+            .fetch_optional(&mut *exec)
+            .await
+            .map_err(pg_db_err)?
+            .unwrap_or_else(|| bot_id.to_owned());
+        let control_user: Option<String> = row.try_get("controlUserId").ok().flatten();
+        let (busy, waiting) = self
+            .busy_and_waiting(&mut *exec, &row_id, bot_id, control_user.as_deref())
+            .await?;
+        let record = self.row_to_record(&row, bot_id, &bot_name, busy, waiting)?;
+        Ok(Some((row_id, record)))
+    }
+
+    async fn save_record(
+        &self,
+        exec: &mut sqlx::PgConnection,
+        row_id: &str,
+        record: &ComputerRecord,
+        fence_bump: bool,
+    ) -> Result<(), RpcError> {
+        let holder = match record.control_holder {
+            ComputerControlHolder::User => "user",
+            ComputerControlHolder::Bot => "bot",
+            ComputerControlHolder::None => "none",
+        };
+        let expires: Option<chrono::DateTime<chrono::Utc>> = record
+            .control_lease_expires_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        sqlx::query(
+            r#"UPDATE "computers" SET "state" = $2, "controlHolder" = $3, "controlBotId" = $4,
+                 "controlUserId" = $5, "controlLeaseId" = $6, "controlLeaseExpiresAt" = $7,
+                 "controlFence" = "controlFence" + $8, "providerRef" = $9,
+                 "homeRevision" = COALESCE($10, "homeRevision"),
+                 "diskDismissedPercent" = $11, "updatedAt" = now()
+               WHERE "id" = $1"#,
+        )
+        .bind(row_id)
+        .bind(computer_state_text(record.state))
+        .bind(holder)
+        .bind(record.control_bot_id.as_ref().map(|v| v.as_str()))
+        .bind(record.control_user_id.as_deref())
+        .bind(record.control_lease_id.as_ref().map(|v| v.as_str()))
+        .bind(expires)
+        .bind(if fence_bump { 1i32 } else { 0i32 })
+        .bind(record.provider_ref.as_deref())
+        .bind(record.home_revision.as_deref())
+        .bind(record.disk_dismissed_percent.map(|v| v as i32))
+        .execute(&mut *exec)
+        .await
+        .map_err(pg_db_err)?;
+        Ok(())
+    }
+
+    /// TS `countInUseComputersForUser` (computers.ts).
+    async fn count_in_use(
+        &self,
+        exec: &mut sqlx::PgConnection,
+        user_id: &str,
+        exclude_bot_id: &str,
+    ) -> Result<i64, RpcError> {
+        let count: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*) FROM "computers" c
+               WHERE c."userId" = $1 AND (
+                 EXISTS (SELECT 1 FROM "bots" b
+                         WHERE b."computerId" = c."id" AND b."archivedAt" IS NULL AND b."id" <> $2)
+                 OR (c."scope" = 'member' AND EXISTS (
+                         SELECT 1 FROM "bots" mb
+                         WHERE mb."id" = c."memberBotId" AND mb."archivedAt" IS NULL
+                           AND mb."conversationMode" = 'private'))
+               )"#,
+        )
+        .bind(user_id)
+        .bind(exclude_bot_id)
+        .fetch_one(&mut *exec)
+        .await
+        .map_err(pg_db_err)?;
+        Ok(count)
+    }
+
+    /// TS `ensureComputerRecord` dedicated path: reserve the bot's
+    /// row under the per-user quota advisory lock when a cap is set.
+    async fn ensure_record(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        bot_space_id: &str,
+    ) -> Result<String, RpcError> {
+        let limit = computer_user_limit()?;
+        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        if limit > 0 {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))")
+                .bind(actor.user_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(pg_db_err)?;
+        }
+        let scope_key = dedicated_scope_key(bot_id);
+        let existing: Option<String> =
+            sqlx::query_scalar(r#"SELECT "id" FROM "computers" WHERE "scopeKey" = $1"#)
+                .bind(&scope_key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(pg_db_err)?;
+        if let Some(id) = existing {
+            tx.rollback().await.ok();
+            return Ok(id);
+        }
+        if limit > 0 {
+            let in_use = self
+                .count_in_use(&mut tx, actor.user_id.as_str(), bot_id)
+                .await?;
+            if in_use + 1 > limit {
+                tx.rollback().await.ok();
+                return Err(RpcError::bad_request(format!(
+                    "User computer limit ({limit}) reached"
+                )));
+            }
+        }
+        let row_id = unique_pg_id("computer");
+        sqlx::query(
+            r#"INSERT INTO "computers"
+                 ("id", "spaceId", "userId", "scope", "scopeKey", "homeKey", "kind",
+                  "state", "createdAt", "updatedAt")
+               VALUES ($1, $2, $3, 'dedicated', $4, $5, 'docker', 'stopped', now(), now())
+               ON CONFLICT ("scopeKey") DO NOTHING"#,
+        )
+        .bind(&row_id)
+        .bind(bot_space_id)
+        .bind(actor.user_id.as_str())
+        .bind(&scope_key)
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_db_err)?;
+        let id: String = sqlx::query_scalar(r#"SELECT "id" FROM "computers" WHERE "scopeKey" = $1"#)
+            .bind(&scope_key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg_db_err)?;
+        tx.commit().await.map_err(pg_db_err)?;
+        Ok(id)
+    }
+
+    async fn bot_space(&self, bot_id: &str, fallback: &str) -> Result<String, RpcError> {
+        let space: Option<String> =
+            sqlx::query_scalar(r#"SELECT "spaceId" FROM "bots" WHERE "id" = $1"#)
+                .bind(bot_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(pg_db_err)?;
+        Ok(space.unwrap_or_else(|| fallback.to_owned()))
+    }
+
+    fn status_value(&self, record: &ComputerRecord, viewer: &str) -> Value {
+        to_value(&self.inner.status_of(record, viewer))
+    }
+
+    async fn pg_status(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: BotIdInput = parse(input, "computer.status")?;
+        let viewer = actor.user_id.as_str();
+        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let Some((row_id, mut record)) = self
+            .load_record(&mut tx, actor, parsed.bot_id.as_str(), false)
+            .await?
+        else {
+            tx.rollback().await.ok();
+            return Err(entity_not_found(
+                "computer.status",
+                "bot",
+                parsed.bot_id.as_str(),
+            ));
+        };
+        let call = self.call_for(&record, viewer);
+        if let Ok(Some(running)) = self.supervisor.probe_running(&call).await {
+            let next = match (running, record.state) {
+                (true, ComputerState::Running)
+                | (true, ComputerState::Stopped)
+                | (true, ComputerState::Suspended) => Some(ComputerState::Running),
+                (false, ComputerState::Running) | (false, ComputerState::Suspended) => {
+                    Some(ComputerState::Stopped)
+                }
+                _ => None,
+            };
+            if let Some(next) = next.filter(|next| *next != record.state) {
+                record.state = next;
+                self.save_record(&mut tx, &row_id, &record, false).await?;
+                tx.commit().await.map_err(pg_db_err)?;
+            } else {
+                tx.rollback().await.ok();
+            }
+        } else {
+            tx.rollback().await.ok();
+        }
+        Ok(self.status_value(&record, viewer))
+    }
+
+    async fn pg_boot(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: BotIdInput = parse(input, "computer.boot")?;
+        let viewer = actor.user_id.as_str();
+        let bot_exists: Option<String> =
+            sqlx::query_scalar(r#"SELECT "id" FROM "bots" WHERE "id" = $1"#)
+                .bind(parsed.bot_id.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(pg_db_err)?;
+        if bot_exists.is_none() {
+            // Fixture/seeded bots keep working through delegation.
+            return self.inner.dispatch_as("computer", "boot", input, viewer).await;
+        }
+        let bot_space = self
+            .bot_space(parsed.bot_id.as_str(), actor.space_id.as_str())
+            .await?;
+        self.ensure_record(actor, parsed.bot_id.as_str(), &bot_space)
+            .await?;
+        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let (row_id, snapshot) = self
+            .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
+            .await?
+            .ok_or_else(|| entity_not_found("computer.boot", "bot", parsed.bot_id.as_str()))?;
+        let call = self.call_for(&snapshot, viewer);
+        let new_provider_ref = self
+            .supervisor
+            .boot(&call)
+            .await
+            .map_err(|e| machine_error(&e))?;
+        let mut record = snapshot;
+        let was_running = record.state == ComputerState::Running;
+        if let Some(provider_ref) = new_provider_ref {
+            record.computer_id = id(&provider_ref);
+            record.provider_ref = Some(provider_ref);
+        }
+        record.state = ComputerState::Running;
+        self.save_record(&mut tx, &row_id, &record, false).await?;
+        // Link the bot to its reserved computer (TS setBotComputer on
+        // boot): the per-user quota counts linked computers.
+        sqlx::query(r#"UPDATE "bots" SET "computerId" = $2 WHERE "id" = $1"#)
+            .bind(parsed.bot_id.as_str())
+            .bind(&row_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_db_err)?;
+        if !was_running {
+            sqlx::query(
+                r#"INSERT INTO "computer_runs"
+                     ("id", "computerId", "spaceId", "userId", "kind", "size",
+                      "providerRef", "startedAt")
+                   VALUES ($1, $2, $3, $4, $5, 'standard', $6, now())
+                   ON CONFLICT ("computerId", "startedAt") DO NOTHING"#,
+            )
+            .bind(unique_pg_id("crun"))
+            .bind(&row_id)
+            .bind(&bot_space)
+            .bind(viewer)
+            .bind(record.kind.as_str())
+            .bind(record.provider_ref.as_deref())
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_db_err)?;
+        }
+        tx.commit().await.map_err(pg_db_err)?;
+        Ok(self.status_value(&record, viewer))
+    }
+
+    async fn pg_stop(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: BotIdInput = parse(input, "computer.stop")?;
+        let viewer = actor.user_id.as_str();
+        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let Some((row_id, snapshot)) = self
+            .load_record(&mut tx, actor, parsed.bot_id.as_str(), false)
+            .await?
+        else {
+            tx.rollback().await.ok();
+            return Err(entity_not_found("computer.stop", "bot", parsed.bot_id.as_str()));
+        };
+        assert_not_another_persons_control(&snapshot, viewer)?;
+        if matches!(snapshot.state, ComputerState::Booting | ComputerState::Suspending) {
+            tx.rollback().await.ok();
+            return Err(conflict("Computer is busy"));
+        }
+        let call = self.call_for(&snapshot, viewer);
+        self.supervisor
+            .stop(&call)
+            .await
+            .map_err(|e| machine_error(&e))?;
+        let mut record = snapshot;
+        if record.state != ComputerState::Quarantined {
+            record.state = ComputerState::Stopped;
+            clear_control(&mut record);
+        }
+        self.save_record(&mut tx, &row_id, &record, false).await?;
+        sqlx::query(
+            r#"UPDATE "computer_runs" SET "endedAt" = now(), "endReason" = 'stopped'
+               WHERE "computerId" = $1 AND "endedAt" IS NULL"#,
+        )
+        .bind(&row_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_db_err)?;
+        tx.commit().await.map_err(pg_db_err)?;
+        Ok(self.status_value(&record, viewer))
+    }
+
+    async fn pg_takeover(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        {
+            let parsed: TakeoverInput = parse(input, "computer.takeover")?;
+            let viewer = actor.user_id.as_str().to_owned();
+            let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+            let Some((row_id, mut record)) = self
+                .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
+                .await?
+            else {
+                tx.rollback().await.ok();
+                return Err(entity_not_found(
+                    "computer.takeover",
+                    "bot",
+                    parsed.bot_id.as_str(),
+                ));
+            };
+            if record.provider_ref.is_none() || record.state != ComputerState::Running {
+                tx.rollback().await.ok();
+                return Err(RpcError::bad_request("computer must be running"));
+            }
+            assert_not_another_persons_control(&record, &viewer)?;
+            let already = holds_control(&record, &viewer);
+            if parsed.existing_lease == Some(ExistingLease::Reject) && already {
+                tx.rollback().await.ok();
+                return Err(RpcError {
+                    code: "CONFLICT",
+                    message: format!(
+                        "You already control this computer. ({COMPUTER_CONTROL_ALREADY_HELD})"
+                    ),
+                    status: client_error_status(ClientErrorKind::Conflict),
+                });
+            }
+            let mut fence_bump = false;
+            let lease = if already && parsed.existing_lease != Some(ExistingLease::Replace) {
+                record.control_lease_id.clone().expect("holder has a lease")
+            } else {
+                fence_bump = true;
+                let lease = id(&unique_pg_id("lease"));
+                record.control_holder = ComputerControlHolder::User;
+                record.control_bot_id = Some(record.bot_id.clone());
+                record.control_user_id = Some(viewer.clone());
+                record.control_lease_id = Some(lease.clone());
+                lease
+            };
+            let expires = lease_expires_at();
+            record.control_lease_expires_at = Some(expires.clone());
+            self.save_record(&mut tx, &row_id, &record, fence_bump).await?;
+            tx.commit().await.map_err(pg_db_err)?;
+            Ok(to_value(&TakeoverOutput {
+                lease_id: lease,
+                expires_at: expires,
+            }))
+        }
+    }
+
+    async fn pg_release(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: ReleaseComputerInput = parse(input, "computer.release")?;
+        let viewer = actor.user_id.as_str();
+        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let Some((row_id, mut record)) = self
+            .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
+            .await?
+        else {
+            tx.rollback().await.ok();
+            return Err(entity_not_found(
+                "computer.release",
+                "bot",
+                parsed.bot_id.as_str(),
+            ));
+        };
+        let hand_back = parsed.lease_id.is_none()
+            || parsed.lease_id == record.control_lease_id;
+        let mine = record.control_user_id.as_deref() == Some(viewer);
+        if parsed.reason.is_none() && parsed.run_id.is_none() {
+            if hand_back && mine {
+                clear_control(&mut record);
+                self.save_record(&mut tx, &row_id, &record, false).await?;
+            }
+            tx.commit().await.map_err(pg_db_err)?;
+            return Ok(ok());
+        }
+        match &record.waiting_run {
+            Some(waiting)
+                if parsed.run_id.is_none() || parsed.run_id.as_ref() == Some(&waiting.run_id) =>
+            {
+                if waiting.user_id != viewer {
+                    tx.rollback().await.ok();
+                    return Err(conflict("The bot is waiting for someone else"));
+                }
+                if hand_back && mine {
+                    clear_control(&mut record);
+                }
+                record.waiting_run = None;
+                record.takeover_requested = false;
+                self.save_record(&mut tx, &row_id, &record, false).await?;
+                tx.commit().await.map_err(pg_db_err)?;
+                return Ok(ok());
+            }
+            _ => {}
+        }
+        if parsed.run_id.is_some() {
+            tx.rollback().await.ok();
+            return Err(conflict("The bot is no longer waiting"));
+        }
+        if hand_back && mine {
+            clear_control(&mut record);
+            self.save_record(&mut tx, &row_id, &record, false).await?;
+        }
+        tx.commit().await.map_err(pg_db_err)?;
+        Ok(ok())
+    }
+
+    async fn pg_heartbeat(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: HeartbeatInput = parse(input, "computer.heartbeat")?;
+        let viewer = actor.user_id.as_str();
+        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let Some((row_id, mut record)) = self
+            .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
+            .await?
+        else {
+            tx.rollback().await.ok();
+            return Err(entity_not_found(
+                "computer.heartbeat",
+                "bot",
+                parsed.bot_id.as_str(),
+            ));
+        };
+        if let Some(expected) = &parsed.control_lease_id
+            && (!holds_control(&record, viewer)
+                || record.control_lease_id.as_ref() != Some(expected))
+        {
+            tx.rollback().await.ok();
+            return Err(conflict("Computer control ended."));
+        }
+        if holds_control(&record, viewer) {
+            record.control_lease_expires_at = Some(lease_expires_at());
+            self.save_record(&mut tx, &row_id, &record, false).await?;
+        }
+        tx.commit().await.map_err(pg_db_err)?;
+        Ok(ok())
+    }
+
+    /// Mirror-sync delegation for procedures the PG store does not
+    /// own yet: PG state in, seeded logic, PG state back out.
+    async fn delegate(
+        &self,
+        domain: &str,
+        procedure: &str,
+        input: &Value,
+        actor: &Actor,
+    ) -> Result<Value, RpcError> {
+        let viewer = actor.user_id.as_str();
+        let bot_id: Option<Id> = input
+            .get("botId")
+            .and_then(Value::as_str)
+            .and_then(|v| Id::new(v.to_owned()).ok());
+        let mut mirrored_row: Option<String> = None;
+        if let Some(bot_id) = &bot_id {
+            let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+            if let Some((row_id, record)) = self
+                .load_record(&mut tx, actor, bot_id.as_str(), false)
+                .await?
+            {
+                self.inner.upsert_record(record);
+                mirrored_row = Some(row_id);
+            }
+            tx.rollback().await.ok();
+        }
+        let outcome = self
+            .inner
+            .dispatch_as(domain, procedure, input, viewer)
+            .await;
+        if let (Some(row_id), Some(bot_id)) = (mirrored_row, bot_id)
+            && let Some(record) = self.inner.record_snapshot(&bot_id)
+        {
+            let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+            self.save_record(&mut tx, &row_id, &record, false).await?;
+            tx.commit().await.map_err(pg_db_err)?;
+        }
+        outcome
+    }
+
+    pub async fn dispatch_pg(
+        &self,
+        domain: &str,
+        procedure: &str,
+        input: &Value,
+        actor: &Actor,
+    ) -> Result<Value, RpcError> {
+        match (domain, procedure) {
+            ("computer", "status") => self.pg_status(actor, input).await,
+            ("computer", "boot") => self.pg_boot(actor, input).await,
+            ("computer", "stop") => self.pg_stop(actor, input).await,
+            ("computer", "takeover") => self.pg_takeover(actor, input).await,
+            ("computer", "release") => self.pg_release(actor, input).await,
+            ("computer", "heartbeat") => self.pg_heartbeat(actor, input).await,
+            _ => self.delegate(domain, procedure, input, actor).await,
+        }
     }
 }
 
@@ -1700,12 +2483,12 @@ struct SizeGetInput {
 const SIZE_AVAILABLE: [ComputerSize; 2] = [ComputerSize::Standard, ComputerSize::Large];
 
 impl ComputerStore {
-    async fn computer_files(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_files(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: ComputerFilesInput = parse(input, "computer.files")?;
         let path = normalize_workspace_path(&parsed.path)?;
         let snapshot = self.find_snapshot("computer.files", &parsed.bot_id)?;
         if self.supervisor.files_live() {
-            let call = self.supervisor_call(&snapshot);
+            let call = self.supervisor_call(&snapshot, viewer);
             let entries = self
                 .supervisor
                 .list_files(&call, &path)
@@ -1764,12 +2547,12 @@ impl ComputerStore {
         }
     }
 
-    async fn computer_read_file(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_read_file(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: rakazo_contracts::computers::ComputerFilePathInput =
             parse(input, "computer.readFile")?;
         let snapshot = self.find_snapshot("computer.readFile", &parsed.bot_id)?;
         let content_bytes = if self.supervisor.files_live() {
-            let call = self.supervisor_call(&snapshot);
+            let call = self.supervisor_call(&snapshot, viewer);
             let path = normalize_workspace_path(&parsed.path)?;
             self.supervisor
                 .read_file(&call, &path)
@@ -1798,7 +2581,7 @@ impl ComputerStore {
         }))
     }
 
-    async fn computer_download_file(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_download_file(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: rakazo_contracts::computers::ComputerFilePathInput =
             parse(input, "computer.downloadFile")?;
         if parsed.path.trim().is_empty() {
@@ -1811,7 +2594,7 @@ impl ComputerStore {
             return Err(conflict("Start the computer first."));
         }
         let content = if self.supervisor.files_live() {
-            let call = self.supervisor_call(&snapshot);
+            let call = self.supervisor_call(&snapshot, viewer);
             let path = normalize_workspace_path(&parsed.path)?;
             self.supervisor
                 .read_file(&call, &path)
@@ -1836,7 +2619,7 @@ impl ComputerStore {
         }))
     }
 
-    async fn computer_upload_file(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_upload_file(&self, input: &Value, viewer: &str) -> Result<Value, RpcError> {
         let parsed: UploadFileInput = parse(input, "computer.uploadFile")?;
         if parsed.path.trim().is_empty() {
             return Err(RpcError::bad_request(
@@ -1847,7 +2630,7 @@ impl ComputerStore {
         if snapshot.provider_ref.is_none() || snapshot.state != ComputerState::Running {
             return Err(conflict("Start the computer first."));
         }
-        if !holds_control(&snapshot) {
+        if !holds_control(&snapshot, viewer) {
             return Err(forbidden("Take control first."));
         }
         let content = decode_base64(&parsed.content_base64)
@@ -1857,7 +2640,7 @@ impl ComputerStore {
         }
         let path = normalize_workspace_path(&parsed.path)?;
         if self.supervisor.files_live() {
-            let call = self.supervisor_call(&snapshot);
+            let call = self.supervisor_call(&snapshot, viewer);
             self.supervisor
                 .write_file(
                     &call,
@@ -2680,6 +3463,201 @@ pub fn router_with_store(store: Arc<ComputerStore>) -> Router {
         .route(
             "/rpc/computerProvider/account/signIn/complete",
             procedure_route("computerProvider/account/signIn", "complete"),
+        )
+        .with_state(store)
+}
+
+
+/// One static PG procedure route with the signed-in actor.
+fn procedure_route_pg(
+    domain: &'static str,
+    procedure: &'static str,
+) -> MethodRouter<Arc<PgComputerStore>> {
+    post(
+        move |State(store): State<Arc<PgComputerStore>>,
+              actor: Option<Extension<crate::auth_guard::ActorContext>>,
+              body: Bytes| async move {
+            handle_envelope_pg(store, actor, domain, procedure, body).await
+        },
+    )
+}
+
+async fn handle_envelope_pg(
+    store: Arc<PgComputerStore>,
+    actor: Option<Extension<crate::auth_guard::ActorContext>>,
+    domain: &str,
+    procedure: &str,
+    body: Bytes,
+) -> Response {
+    let Some(Extension(ctx)) = actor else {
+        return error_response(RpcError {
+            code: "UNAUTHORIZED",
+            message: "Unauthorized".into(),
+            status: 401,
+        });
+    };
+    let input: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value.get("json").cloned().unwrap_or(value),
+            Err(err) => {
+                return error_response(RpcError::bad_request(format!(
+                    "Request body is not valid JSON: {err}"
+                )));
+            }
+        }
+    };
+    match store.dispatch_pg(domain, procedure, &input, &ctx.actor).await {
+        Ok(output) => Json(json!({ "json": output })).into_response(),
+        Err(err) => error_response(err),
+    }
+}
+
+/// Unguarded PG router (tests call with explicit actor headers via
+/// the guard-free mount in `router_pg` below; production mounts the
+/// guarded twin).
+pub fn router_pg(pool: sqlx::PgPool, supervisor: Arc<dyn ComputerSupervisor>) -> Router {
+    build_router_pg(Arc::new(PgComputerStore::new(pool, supervisor)), None)
+}
+
+/// Guarded PG router (production in Postgres mode).
+pub fn router_with_guard_pg(
+    pool: sqlx::PgPool,
+    supervisor: Arc<dyn ComputerSupervisor>,
+    guard: crate::auth_guard::SignedInGuard,
+) -> Router {
+    build_router_pg(
+        Arc::new(PgComputerStore::new(pool, supervisor)),
+        Some(guard),
+    )
+}
+
+fn build_router_pg(store: Arc<PgComputerStore>, guard: Option<crate::auth_guard::SignedInGuard>) -> Router {
+    let router = router_pg_with_store(store);
+    match guard {
+        Some(guard) => router.layer(axum::middleware::from_fn_with_state(
+            guard,
+            crate::auth_guard::signed_in_guard,
+        )),
+        None => router,
+    }
+}
+
+pub fn router_pg_with_store(store: Arc<PgComputerStore>) -> Router {
+    Router::new()
+        .route(
+            "/rpc/computer/status",
+            procedure_route_pg("computer", "status"),
+        )
+        .route("/rpc/computer/boot", procedure_route_pg("computer", "boot"))
+        .route("/rpc/computer/stop", procedure_route_pg("computer", "stop"))
+        .route(
+            "/rpc/computer/recover",
+            procedure_route_pg("computer", "recover"),
+        )
+        .route("/rpc/computer/reset", procedure_route_pg("computer", "reset"))
+        .route(
+            "/rpc/computer/update",
+            procedure_route_pg("computer", "update"),
+        )
+        .route(
+            "/rpc/computer/updates",
+            procedure_route_pg("computer", "updates"),
+        )
+        .route(
+            "/rpc/computer/releaseInterrupted",
+            procedure_route_pg("computer", "releaseInterrupted"),
+        )
+        .route(
+            "/rpc/computer/dismissUpdate",
+            procedure_route_pg("computer", "dismissUpdate"),
+        )
+        .route(
+            "/rpc/computer/dismissDiskWarning",
+            procedure_route_pg("computer", "dismissDiskWarning"),
+        )
+        .route(
+            "/rpc/computer/homeVersions",
+            procedure_route_pg("computer", "homeVersions"),
+        )
+        .route(
+            "/rpc/computer/restoreHomeVersion",
+            procedure_route_pg("computer", "restoreHomeVersion"),
+        )
+        .route(
+            "/rpc/computer/takeover",
+            procedure_route_pg("computer", "takeover"),
+        )
+        .route(
+            "/rpc/computer/release",
+            procedure_route_pg("computer", "release"),
+        )
+        .route("/rpc/computer/input", procedure_route_pg("computer", "input"))
+        .route("/rpc/computer/files", procedure_route_pg("computer", "files"))
+        .route(
+            "/rpc/computer/readFile",
+            procedure_route_pg("computer", "readFile"),
+        )
+        .route(
+            "/rpc/computer/downloadFile",
+            procedure_route_pg("computer", "downloadFile"),
+        )
+        .route(
+            "/rpc/computer/uploadFile",
+            procedure_route_pg("computer", "uploadFile"),
+        )
+        .route(
+            "/rpc/computer/terminalUrl",
+            procedure_route_pg("computer", "terminalUrl"),
+        )
+        .route(
+            "/rpc/computer/commands",
+            procedure_route_pg("computer", "commands"),
+        )
+        .route(
+            "/rpc/computer/screenUrl",
+            procedure_route_pg("computer", "screenUrl"),
+        )
+        .route(
+            "/rpc/computer/preview",
+            procedure_route_pg("computer", "preview"),
+        )
+        .route(
+            "/rpc/computer/heartbeat",
+            procedure_route_pg("computer", "heartbeat"),
+        )
+        .route(
+            "/rpc/cloudComputers/size/get",
+            procedure_route_pg("cloudComputers/size", "get"),
+        )
+        .route(
+            "/rpc/cloudComputers/size/set",
+            procedure_route_pg("cloudComputers/size", "set"),
+        )
+        .route(
+            "/rpc/computerProvider/get",
+            procedure_route_pg("computerProvider", "get"),
+        )
+        .route(
+            "/rpc/computerProvider/update",
+            procedure_route_pg("computerProvider", "update"),
+        )
+        .route(
+            "/rpc/computerProvider/account/get",
+            procedure_route_pg("computerProvider/account", "get"),
+        )
+        .route(
+            "/rpc/computerProvider/account/update",
+            procedure_route_pg("computerProvider/account", "update"),
+        )
+        .route(
+            "/rpc/computerProvider/account/signIn/begin",
+            procedure_route_pg("computerProvider/account/signIn", "begin"),
+        )
+        .route(
+            "/rpc/computerProvider/account/signIn/complete",
+            procedure_route_pg("computerProvider/account/signIn", "complete"),
         )
         .with_state(store)
 }
