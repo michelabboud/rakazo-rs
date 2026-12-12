@@ -87,9 +87,10 @@ pub fn message_text_fits(text: &str) -> bool {
 pub fn truncate_reply_quote(value: &str) -> String {
     let mut units: Vec<u16> = value.encode_utf16().take(REPLY_QUOTE_MAX_LENGTH).collect();
     if let Some(last) = units.last()
-        && (0xD800..=0xDBFF).contains(last) {
-            units.pop();
-        }
+        && (0xD800..=0xDBFF).contains(last)
+    {
+        units.pop();
+    }
     String::from_utf16_lossy(&units)
 }
 

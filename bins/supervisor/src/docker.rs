@@ -2297,36 +2297,26 @@ mod tests {
     async fn docker_screen_paths_drive_the_daemon_not_501() {
         // No daemon is assumed at 127.0.0.1:2375 and no container "any"
         // exists: every screen/browser path must reach the daemon layer
-        // (connection error or a typed lookup error), never the old
-        // typed NotYetPorted refusal.
+        // and fail there (connection error or a typed lookup error).
         let backend = DockerBackend::connect_http("http://127.0.0.1:2375").unwrap();
         let who = identity();
         let observe = backend.observe("any", &who).await;
-        assert!(
-            !matches!(observe, Err(BackendError::NotYetPorted(_))),
-            "{observe:?}"
-        );
+        assert!(observe.is_err(), "expected daemon-layer error: {observe:?}");
         let screen = backend.get_screen("any", &who).await;
-        assert!(
-            !matches!(screen, Err(BackendError::NotYetPorted(_))),
-            "{screen:?}"
-        );
+        assert!(screen.is_err(), "expected daemon-layer error: {screen:?}");
         let mode = backend
             .set_screen_mode("any", &who, false, None, None)
             .await;
-        assert!(
-            !matches!(mode, Err(BackendError::NotYetPorted(_))),
-            "{mode:?}"
-        );
+        assert!(mode.is_err(), "expected daemon-layer error: {mode:?}");
         let released = backend.release_screen("any", &who, false, false).await;
         assert!(
-            !matches!(released, Err(BackendError::NotYetPorted(_))),
-            "{released:?}"
+            released.is_err(),
+            "expected daemon-layer error: {released:?}"
         );
         let terminal = backend.terminal("any", &who, "tok-1", "").await;
         assert!(
-            !matches!(terminal, Err(BackendError::NotYetPorted(_))),
-            "{terminal:?}"
+            terminal.is_err(),
+            "expected daemon-layer error: {terminal:?}"
         );
         let browser = backend
             .browser(
@@ -2341,10 +2331,7 @@ mod tests {
                 },
             )
             .await;
-        assert!(
-            !matches!(browser, Err(BackendError::NotYetPorted(_))),
-            "{browser:?}"
-        );
+        assert!(browser.is_err(), "expected daemon-layer error: {browser:?}");
     }
 
     #[test]

@@ -1,13 +1,12 @@
 //! TS source: ~/projects/rakazo/packages/auth/src/index.ts
 //!
-//! Rakazo auth + content-crypto crate. Ported now: the AES-256-GCM sealed-box
+//! Rakazo auth + content-crypto crate: the AES-256-GCM sealed-box
 //! format (`rkz1:`) from `packages/db/src/encryption/content-crypto.ts`, the
-//! HKDF skeleton over `ENCRYPTION_KEY`, and the `rkz_` API-key constants from
-//! `packages/auth/src/api-keys.ts`. Live Better Auth parity (passkey/SCIM/
-//! sessions/MCP OAuth) is Wave 4 — see `better_auth_stub`.
+//! HKDF skeleton over `ENCRYPTION_KEY`, the `rkz_` API-key constants from
+//! `packages/auth/src/api-keys.ts`, and the live Better Auth parity surfaces
+//! (passkey, SCIM, sessions, MCP OAuth) in their own modules.
 
 pub mod api_keys;
-pub mod better_auth_stub;
 pub mod content_crypto;
 pub mod kdf;
 pub mod mcp_oauth;

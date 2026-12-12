@@ -414,9 +414,10 @@ pub fn validate_destination(
             ));
         }
         if dest.auth.type_str() == "command"
-            && let Some(issue) = command_variable_name_issue(&dest.name) {
-                return Err(issue);
-            }
+            && let Some(issue) = command_variable_name_issue(&dest.name)
+        {
+            return Err(issue);
+        }
         return Ok(());
     }
     if dest.origin.is_empty() {
@@ -696,7 +697,6 @@ pub struct LoginSecretValue {
     pub otp: Option<String>,
 }
 
-
 /// TS `encodeLoginSecret` (assumes a valid value, as TS `parse`d it).
 pub fn encode_login_secret(value: &LoginSecretValue) -> String {
     serde_json::to_string(value).unwrap_or_default()
@@ -711,24 +711,27 @@ pub fn decode_login_secret(plaintext: &str) -> Result<LoginSecretValue, String> 
     if let (Some(u), Some(p)) = (
         parsed.get("username").and_then(|v| v.as_str()),
         parsed.get("password").and_then(|v| v.as_str()),
-    )
-        && !u.is_empty() && u.chars().count() <= 512 && !p.is_empty() && p.chars().count() <= 4096 {
-            return Ok(LoginSecretValue {
-                fields: vec![
-                    LoginField {
-                        label: DEFAULT_LOGIN_FIELD_LABELS[0].into(),
-                        value: u.into(),
-                        hidden: false,
-                    },
-                    LoginField {
-                        label: DEFAULT_LOGIN_FIELD_LABELS[1].into(),
-                        value: p.into(),
-                        hidden: true,
-                    },
-                ],
-                otp: None,
-            });
-        }
+    ) && !u.is_empty()
+        && u.chars().count() <= 512
+        && !p.is_empty()
+        && p.chars().count() <= 4096
+    {
+        return Ok(LoginSecretValue {
+            fields: vec![
+                LoginField {
+                    label: DEFAULT_LOGIN_FIELD_LABELS[0].into(),
+                    value: u.into(),
+                    hidden: false,
+                },
+                LoginField {
+                    label: DEFAULT_LOGIN_FIELD_LABELS[1].into(),
+                    value: p.into(),
+                    hidden: true,
+                },
+            ],
+            otp: None,
+        });
+    }
     let value: LoginSecretValue = serde_json::from_value(parsed).map_err(|e| e.to_string())?;
     value.validate().map_err(|e| e.to_string())?;
     Ok(value)
@@ -1045,7 +1048,6 @@ pub enum VaultPolicy {
     Off,
     Ask,
 }
-
 
 /// TS `VaultPutInput`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
@@ -1531,10 +1533,8 @@ pub enum SecretHttpMethod {
     Head,
 }
 
-
 /// TS `SecretHttpRequest.contentType` (default application/json).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SecretHttpContentType {
     #[serde(rename = "application/json")]
     #[default]
@@ -1544,7 +1544,6 @@ pub enum SecretHttpContentType {
     #[serde(rename = "text/plain")]
     TextPlain,
 }
-
 
 /// validator schema fn for `SecretHttpRequest` (GET/HEAD cannot have a body).
 pub fn validate_secret_http_request_schema(r: &SecretHttpRequest) -> Result<(), ValidationError> {

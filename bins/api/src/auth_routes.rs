@@ -474,15 +474,6 @@ impl AuthError {
         Self::new("NOT_FOUND", "Not found", 404)
     }
 
-    /// Wave-8 deferred surface (social/SCIM).
-    pub fn not_implemented(what: &str, ts_source: &str) -> Self {
-        Self::new(
-            "NOT_IMPLEMENTED",
-            format!("{what} is not available yet; see {ts_source} (Wave 8)"),
-            501,
-        )
-    }
-
     pub fn internal(detail: impl Into<String>) -> Self {
         Self::new("INTERNAL_SERVER_ERROR", detail.into(), 500)
     }

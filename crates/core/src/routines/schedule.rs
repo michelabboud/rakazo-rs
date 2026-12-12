@@ -188,10 +188,12 @@ pub fn cron_interval_amounts(unit: CronUnit, current: Option<i64>) -> Vec<i64> {
         .filter(|n| *n <= max)
         .collect();
     if let Some(current) = current
-        && current <= max && !amounts.contains(&current) {
-            amounts.push(current);
-            amounts.sort_unstable();
-        }
+        && current <= max
+        && !amounts.contains(&current)
+    {
+        amounts.push(current);
+        amounts.sort_unstable();
+    }
     amounts
 }
 
@@ -739,13 +741,15 @@ fn describe_cron_fields<L: CronLabels>(cron: &str, labels: &L) -> Option<String>
     }
     // Only steps that divide the day repeat evenly; "*/5" restarts at midnight after four hours.
     if let Some(step) = step_value(hour)
-        && day == "*" && dow == "*" {
-            return if (2..24).contains(&step) && 24 % step == 0 && m >= 1 {
-                labels.hours_at_minute(step, m)
-            } else {
-                None
-            };
-        }
+        && day == "*"
+        && dow == "*"
+    {
+        return if (2..24).contains(&step) && 24 % step == 0 && m >= 1 {
+            labels.hours_at_minute(step, m)
+        } else {
+            None
+        };
+    }
     if day == "*" {
         let hours = cron_hours(hour)?;
         let first_hour = *hours.first()?;
@@ -920,9 +924,10 @@ fn field_value(token: &str, names: NameLookup<'_>) -> Result<i64, String> {
         return Ok(n);
     }
     if let Some(names) = names
-        && let Some(n) = names(token) {
-            return Ok(n);
-        }
+        && let Some(n) = names(token)
+    {
+        return Ok(n);
+    }
     Err(format!("invalid cron field value: {token}"))
 }
 

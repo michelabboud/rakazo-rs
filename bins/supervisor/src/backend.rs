@@ -17,9 +17,7 @@
 //! (the TS python scripts) and drives the screen/browser paths through the
 //! screens.ts desktop runtime port (ensure-screen shell commands, the
 //! screen registry with lease fences, published screen/control URLs, and
-//! the computer-control HTTP endpoint) in docker.rs. The
-//! `BackendError::NotYetPorted` variant remains for routes.rs's 501
-//! `{error, todo}` mapping, but no current backend path returns it.
+//! the computer-control HTTP endpoint) in docker.rs.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -288,12 +286,6 @@ pub enum BackendError {
     MissingIdentity,
     #[error("computer is not running")]
     NotRunning,
-    /// Screen/browser path the backend cannot serve yet. Routes answer
-    /// 501 {error, todo} with this text. No current backend returns it:
-    /// the Docker screen/browser paths are ported (docker.rs), kept so a
-    /// future partial backend maps to the same 501 shape.
-    #[error("{0}")]
-    NotYetPorted(String),
     /// Screen lease fence refused the caller (supervisor-logic.ts
     /// `nextScreenIndex` messages: newer execution owns the screen, or the
     /// screen is still being released).

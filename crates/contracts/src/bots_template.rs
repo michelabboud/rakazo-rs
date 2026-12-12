@@ -203,7 +203,6 @@ pub enum BotTemplateShareStatus {
     Rejected,
 }
 
-
 /// TS `BotTemplateShareSchema`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

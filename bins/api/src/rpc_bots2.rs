@@ -95,13 +95,11 @@ use crate::{
 
 /// Errors from either bots2 backend. `Store` keeps the memory store's
 /// wire semantics (handlers map it through [`store_error`]); `Db` is a
-/// Postgres failure the wire answers as 500; `NotImplemented` is the
-/// typed 501 for procedures with no PG twin yet (module doc).
+/// Postgres failure the wire answers as 500.
 #[derive(Debug)]
 pub enum Bots2Err {
     Store(StoreError),
     Db(String),
-    NotImplemented(&'static str),
 }
 
 impl From<StoreError> for Bots2Err {
@@ -139,11 +137,6 @@ fn bots2_error(err: Bots2Err) -> RpcError {
                 status: 500,
             }
         }
-        Bots2Err::NotImplemented(procedure) => RpcError {
-            code: "NOT_IMPLEMENTED",
-            message: format!("{procedure} is not available on the Postgres store yet"),
-            status: 501,
-        },
     }
 }
 

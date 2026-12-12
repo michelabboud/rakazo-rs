@@ -106,8 +106,7 @@ pub fn parse_retry_after(value: Option<&str>, now_ms: i64) -> Option<i64> {
 fn parse_http_date_ms(text: &str) -> Option<i64> {
     // IMF-fixdate: <wkday>, DD Mon YYYY HH:MM:SS GMT
     let (_weekday, rest) = text.split_once(", ")?;
-    
-    
+
     let mut fields = rest.split_whitespace();
     let day: i64 = fields.next()?.parse().ok()?;
     let month_name = fields.next()?;
@@ -133,7 +132,11 @@ fn parse_hms(text: &str) -> Option<(i64, i64, i64)> {
     let h = it.next()?.parse().ok()?;
     let m = it.next()?.parse().ok()?;
     let s = it.next()?.parse().ok()?;
-    if it.next().is_some() || !(0..60).contains(&s) || !(0..60).contains(&m) || !(0..=23).contains(&h) {
+    if it.next().is_some()
+        || !(0..60).contains(&s)
+        || !(0..60).contains(&m)
+        || !(0..=23).contains(&h)
+    {
         return None;
     }
     Some((h, m, s))

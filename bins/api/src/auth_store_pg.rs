@@ -2,10 +2,10 @@
 //! base tables (`"user"`, `"session"`, `"account"` from
 //! `crates/db/migrations/0001_base.sql`) for the hot paths: user by email,
 //! sign-up/sign-in (credential account), and session create / lookup /
-//! delete. Method names and return shapes mirror the in-memory store so
-//! the integrator can swap it behind `auth_routes` handlers; those
-//! handlers still take the concrete in-memory `AuthStore`, so this twin
-//! is not wired into the router yet (selection lives in `app.rs`).
+//! delete. Method names and return shapes mirror the in-memory store;
+//! `AuthStore` delegates to this twin when the Postgres backend is
+//! installed by `live_router` (`RAKAZO_STORE=postgres`, selection in
+//! `app.rs`), otherwise the in-memory store serves.
 //!
 //! Semantics kept from the in-memory twin:
 //! - Passwords are Argon2id PHC strings (`rakazo-auth`), stored on the

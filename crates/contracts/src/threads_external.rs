@@ -98,9 +98,10 @@ where
 {
     let v = Option::<String>::deserialize(d)?;
     if let Some(s) = &v
-        && s.chars().count() > TEAM_CHAT_RULES_MAX_LENGTH {
-            return Err(serde::de::Error::custom("teamChatRules too long"));
-        }
+        && s.chars().count() > TEAM_CHAT_RULES_MAX_LENGTH
+    {
+        return Err(serde::de::Error::custom("teamChatRules too long"));
+    }
     Ok(v)
 }
 

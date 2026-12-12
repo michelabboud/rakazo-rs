@@ -1,5 +1,14 @@
 # Changelog
 
+## checkpoint/0.2.10 — dead stub removal (backup branch: backup/pre-stub-removal-0.2.9)
+
+- Removed code superseded by working in-tree implementations: `crates/auth/src/better_auth_stub.rs` (whole Wave-4 placeholder module; real passkey/SCIM/sessions/MCP-OAuth modules exist), dead `Bots2Err::NotImplemented` 501 variant + mapping (zero construction sites), dead `AuthError::not_implemented` (zero callers), and the supervisor `BackendError::NotYetPorted` seam + 501 response + 11 dead match arms (shipped Docker/fake backends never constructed it; docker screen/browser tests now assert daemon-layer errors directly).
+- Fixed one stale doc claiming the PG auth twin was unwired; selection via `live_router` landed in wave 3-4.
+- Zero `todo!`/`unimplemented!`/`unreachable!` macros exist in the workspace (sweep-verified). Reachable seams remain documented at their sites (messaging live send, SMTP transport, webhook-reveal confirmation, skills execution, 15 cloud provider kinds, eight typed-503 procedures) — those need implementations, not deletions.
+- Tests: 1285 passed, 0 failed, 0 ignored; clippy clean.
+
+# Changelog
+
 ## checkpoint/0.2.9 — generic, consent-gated telemetry and analytics
 
 - Telemetry is generic and operator-configured, never hardcoded to a fixed destination: the worker now exports real OTLP/HTTP spans (`rakazo.agent.run`, `pi.ai.request` on usage events, `pi.agent.tool` on tool events) only when the operator sets `OTEL_EXPORTER_OTLP_ENDPOINT` (plus optional `OTEL_EXPORTER_OTLP_HEADERS`), exactly the TS gate. Unset means the no-op exporter and nothing is sent anywhere. Attributes stay allowlist-sanitized with content attributes off; failures are logged and dropped, never failing a run. Exporter replaces the Wave-8 no-op stub; producers are wired in dispatch (Usage/Tool events + run span) and flushed at shutdown.

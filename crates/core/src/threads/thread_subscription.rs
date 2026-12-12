@@ -240,13 +240,14 @@ impl SubscriptionMachine {
             Some((_, suppress_through)) => seq > suppress_through,
         };
         if let Some((floor, suppress)) = replay
-            && snapshot.is_some_and(|s| s.thread_id == self.head.thread_id) {
-                let floor = floor.max(snapshot.map(|s| s.cursor).unwrap_or(floor));
-                self.recovery = SnapshotRecovery::Replay {
-                    projection_floor: floor,
-                    suppress_effects_through: suppress,
-                };
-            }
+            && snapshot.is_some_and(|s| s.thread_id == self.head.thread_id)
+        {
+            let floor = floor.max(snapshot.map(|s| s.cursor).unwrap_or(floor));
+            self.recovery = SnapshotRecovery::Replay {
+                projection_floor: floor,
+                suppress_effects_through: suppress,
+            };
+        }
         let (projection_floor, suppress_through) = match self.recovery {
             SnapshotRecovery::Replay {
                 projection_floor,
@@ -265,10 +266,11 @@ impl SubscriptionMachine {
         }
         let mut became_live = false;
         if let (Some(floor), Some(suppress)) = (projection_floor, suppress_through)
-            && seq >= floor.max(suppress) {
-                self.recovery = SnapshotRecovery::Live;
-                became_live = true;
-            }
+            && seq >= floor.max(suppress)
+        {
+            self.recovery = SnapshotRecovery::Live;
+            became_live = true;
+        }
         FrameDecision {
             is_heartbeat: false,
             deliver_before: deliver_effects,

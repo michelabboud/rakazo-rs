@@ -443,15 +443,6 @@ async fn exec_computer(
         .expect("static response parts")
 }
 
-/// 501 shape for a backend `NotYetPorted` (Docker screen/browser paths).
-fn not_yet_ported_response(message: &str) -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({ "error": "not implemented", "todo": message })),
-    )
-        .into_response()
-}
-
 fn header_is(headers: &HeaderMap, name: &str, value: &str) -> bool {
     headers
         .get(name)
@@ -754,7 +745,6 @@ async fn browser_computer(
     let uncertain = request.command == "act";
     match state.backend.browser(&id, &identity, request).await {
         Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         // TS catch: 200 fallback reply; only the unavailable sentinel is
         // replaced by the inspect-the-screen sentence.
         Err(e) => {
@@ -792,7 +782,6 @@ async fn observe_computer(
     let identity = identity_headers(&headers);
     match state.backend.observe(&id, &identity).await {
         Ok(observation) => (StatusCode::OK, Json(observation)).into_response(),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.message()),
     }
 }
@@ -839,7 +828,6 @@ async fn actions_computer(
             }
             (StatusCode::OK, Json(reply)).into_response()
         }
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.message()),
     }
 }
@@ -898,7 +886,6 @@ async fn files_computer(
                 error_json(StatusCode::PAYLOAD_TOO_LARGE, &message)
             }
             Err(BackendError::FileNotFound(message)) => error_json(StatusCode::NOT_FOUND, &message),
-            Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
             // TS catch-all for this route is 400 {error}.
             Err(e) => error_json(StatusCode::BAD_REQUEST, &e.message()),
         };
@@ -906,7 +893,6 @@ async fn files_computer(
     match state.backend.list_files(&id, &identity, &path).await {
         Ok(entries) => (StatusCode::OK, Json(entries)).into_response(),
         Err(BackendError::FileNotFound(message)) => error_json(StatusCode::NOT_FOUND, &message),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => error_json(StatusCode::BAD_REQUEST, &e.message()),
     }
 }
@@ -950,7 +936,6 @@ async fn write_file_computer(
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => error_json(StatusCode::BAD_REQUEST, &e.message()),
     }
 }
@@ -969,7 +954,6 @@ async fn get_screen(
             .header(header::LOCATION, url)
             .body(Body::empty())
             .expect("static response parts"),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         // TS catch-all: every screen failure reads as not found.
         Err(_) => error_json(StatusCode::NOT_FOUND, "computer not found"),
     }
@@ -1015,7 +999,6 @@ async fn screen_mode_computer(
         .await
     {
         Ok(url) => (StatusCode::OK, Json(json!({ "screenUrl": url }))).into_response(),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => error_json(StatusCode::BAD_REQUEST, &e.message()),
     }
 }
@@ -1054,7 +1037,6 @@ async fn terminal_computer(
         Err(BackendError::ControlReleased) => {
             error_json(StatusCode::CONFLICT, "screen control is not active")
         }
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => error_json(StatusCode::BAD_REQUEST, &e.message()),
     }
 }
@@ -1135,7 +1117,6 @@ async fn input_computer(
             Json(json!({ "ok": true, "leaseId": body.lease_id })),
         )
             .into_response(),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.message() })),
@@ -1158,7 +1139,6 @@ async fn release_screen(
         .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
-        Err(BackendError::NotYetPorted(message)) => not_yet_ported_response(&message),
         Err(BackendError::IdentityMismatch | BackendError::MissingIdentity) => {
             error_json(StatusCode::FORBIDDEN, "invalid computer identity")
         }
