@@ -574,6 +574,7 @@ mod tests {
             worker_id: "worker-a".to_string(),
             stopping: rakazo_adapters::AbortSignal::new(),
             drain: rakazo_adapters::AbortSignal::new(),
+            queue: Arc::clone(&queue),
         };
         let claimed_job = rakazo_db::ClaimedJob {
             id: 1,

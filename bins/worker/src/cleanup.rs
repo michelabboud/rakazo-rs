@@ -461,6 +461,7 @@ mod tests {
             worker_id: "worker-a".to_string(),
             stopping: AbortSignal::new(),
             drain: AbortSignal::new(),
+            queue: Arc::new(crate::queue::WorkerQueue::memory()),
         }
     }
 

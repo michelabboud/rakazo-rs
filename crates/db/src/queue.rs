@@ -68,7 +68,9 @@ WHERE j.id = (\
 ) RETURNING j.id, j.task, j.payload, j.queue_name, j.run_at, j.attempts, j.max_attempts, j.key";
 
 /// Enqueue with Graphile replace-key semantics: an existing keyed row is
-/// reset (attempts/run_at/payload replaced), never duplicated.
+/// reset (attempts/run_at/payload replaced), never duplicated — except a
+/// row under a live claim, whose lease an identical wake must never clear
+/// (the wake coalesces into the claimed row instead).
 pub const ENQUEUE_JOB_SQL: &str = "\
 INSERT INTO public.rakazo_jobs (task, payload, queue_name, run_at, max_attempts, key) \
 VALUES ($1, $2, $3, COALESCE($4, now()), COALESCE($5, 25), $6) \
@@ -76,7 +78,7 @@ ON CONFLICT (key) DO UPDATE SET \
   task = EXCLUDED.task, payload = EXCLUDED.payload, queue_name = EXCLUDED.queue_name, \
   run_at = EXCLUDED.run_at, max_attempts = EXCLUDED.max_attempts, \
   attempts = 0, locked_at = NULL, locked_by = NULL, updated_at = now() \
-WHERE public.rakazo_jobs.key IS NOT NULL";
+WHERE public.rakazo_jobs.key IS NOT NULL AND public.rakazo_jobs.locked_by IS NULL";
 
 /// Ack: delete only when the claimant still owns the lease (owner fence).
 pub const ACK_JOB_SQL: &str = "DELETE FROM public.rakazo_jobs WHERE id = $1 AND locked_by = $2";
@@ -89,6 +91,12 @@ pub const NACK_JOB_SQL: &str = "\
 UPDATE public.rakazo_jobs \
 SET locked_at = NULL, locked_by = NULL, run_at = GREATEST(run_at, now() + ($3 || ' seconds')::interval), updated_at = now() \
 WHERE id = $1 AND locked_by = $2";
+/// Renew a live lease (owner-fenced, unexpired only): a heartbeat keeps
+/// `locked_at` fresh so a long handler is never reclaimed mid-flight.
+pub const RENEW_JOB_SQL: &str = "\
+UPDATE public.rakazo_jobs \
+SET locked_at = now(), updated_at = now() \
+WHERE id = $1 AND locked_by = $2 AND locked_at > now() - ($3 || ' seconds')::interval";
 /// Cancel by replace key (Graphile remove_job twin).
 pub const CANCEL_JOB_SQL: &str = "DELETE FROM public.rakazo_jobs WHERE key = $1";
 
@@ -198,6 +206,18 @@ impl PgJobQueue {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Renew the caller's lease while it is still live and owned.
+    /// False means the lease was lost (expired or taken over).
+    pub async fn renew(&self, claimed: &ClaimedJob) -> Result<bool> {
+        let done = sqlx::query(RENEW_JOB_SQL)
+            .bind(claimed.id)
+            .bind(&claimed.locked_by)
+            .bind(LEASE_SECS.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Free leases older than 5 minutes (worker died mid-job). Returns count.
     pub async fn expire_leases(&self) -> Result<u64> {
         let done = sqlx::query(EXPIRE_LEASES_SQL)
@@ -237,5 +257,11 @@ mod tests {
         assert!(ACK_JOB_SQL.contains("locked_by = $2"));
         assert!(ENQUEUE_JOB_SQL.contains("ON CONFLICT (key) DO UPDATE"));
         assert!(GRANT_JOB_QUEUE_SQL.contains(JOB_QUEUE_POLICY));
+    }
+    #[test]
+    fn renew_is_owner_fenced_and_enqueue_never_clears_a_live_claim() {
+        assert!(RENEW_JOB_SQL.contains("locked_by = $2"));
+        assert!(RENEW_JOB_SQL.contains("locked_at > now()"));
+        assert!(ENQUEUE_JOB_SQL.contains("locked_by IS NULL"));
     }
 }

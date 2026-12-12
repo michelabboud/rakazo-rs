@@ -117,6 +117,14 @@ impl WorkerQueue {
             Self::Pg(q) => Ok(q.nack(claimed, delay_secs).await?),
         }
     }
+
+    /// Renew the claim's lease (heartbeat). False = lease lost.
+    pub async fn renew(&self, claimed: &ClaimedJob) -> QueueResult<bool> {
+        match self {
+            Self::Memory(q) => Ok(q.renew(claimed, Utc::now())),
+            Self::Pg(q) => Ok(q.renew(claimed).await?),
+        }
+    }
 }
 
 #[cfg(test)]

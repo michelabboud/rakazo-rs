@@ -52,12 +52,17 @@ impl MemoryJobQueue {
     }
 
     /// Enqueue; a replace key swaps the existing row (place kept), as in TS.
+    /// A row under a live claim is never reset: the wake coalesces into the
+    /// claimed row (Postgres twin: `ENQUEUE_JOB_SQL`'s locked_by guard).
     pub fn enqueue(&self, job: Job) -> i64 {
         let mut st = self.state.lock().expect("queue mutex poisoned");
         if let Some(key) = &job.replace_key
             && let Some(id) = st.keyed.get(key).copied()
             && let Some(row) = st.rows.iter_mut().find(|r| r.id == id)
         {
+            if row.locked_by.is_some() {
+                return id;
+            }
             row.job = job;
             row.attempts = 0;
             row.locked_by = None;
@@ -142,6 +147,23 @@ impl MemoryJobQueue {
         } else {
             false
         }
+    }
+
+    /// Renew a still-live, still-owned lease. False once the lease expired
+    /// or was taken over — the caller must stop and not settle the job.
+    pub fn renew(&self, claimed: &ClaimedJob, now: DateTime<Utc>) -> bool {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        let cutoff = now - Duration::seconds(self.lease_secs);
+        let Some(row) = st.rows.iter_mut().find(|r| {
+            r.id == claimed.id && r.locked_by.as_deref() == Some(claimed.locked_by.as_str())
+        }) else {
+            return false;
+        };
+        if row.locked_at.is_none_or(|t| t <= cutoff) {
+            return false;
+        }
+        row.locked_at = Some(now);
+        true
     }
 
     /// Free leases expired at `now`; returns how many were freed.
@@ -233,12 +255,34 @@ mod tests {
         let mut j = job("a");
         j.replace_key = Some("k".into());
         let id1 = q.enqueue(j.clone());
-        q.claim("w", None, t0());
-        let id2 = q.enqueue(j);
-        assert_eq!(id1, id2);
-        assert_eq!(q.len(), 1);
         let c = q.claim("w", None, t0()).unwrap();
         assert_eq!(c.attempts, 1);
+        // An identical wake while claimed coalesces: the live lease and its
+        // attempt count survive (H4: never clear a live claim).
+        let id2 = q.enqueue(j.clone());
+        assert_eq!(id1, id2);
+        assert_eq!(q.len(), 1);
+        assert!(q.claim("w2", None, t0()).is_none());
+        assert!(q.ack(&c));
+        // Unclaimed, the same key replaces and resets as before.
+        let id3 = q.enqueue(j);
+        assert_ne!(id3, id1);
+        let c2 = q.claim("w", None, t0()).unwrap();
+        assert_eq!(c2.attempts, 1);
+    }
+    #[test]
+    fn renew_extends_only_a_live_owned_lease() {
+        let q = MemoryJobQueue::new();
+        q.enqueue(job("run.continue"));
+        let c = q.claim("w1", None, t0()).unwrap();
+        // Owner renews at +240s; the lease now runs to +540s.
+        assert!(q.renew(&c, t0() + Duration::seconds(240)));
+        assert!(q.claim("w2", None, t0() + Duration::seconds(400)).is_none());
+        // A stale claimant cannot renew, and after expiry nobody can.
+        let mut stale = c.clone();
+        stale.locked_by = "w2".into();
+        assert!(!q.renew(&stale, t0() + Duration::seconds(250)));
+        assert!(!q.renew(&c, t0() + Duration::seconds(541)));
     }
     #[test]
     fn nack_delays_and_attempts_cap() {

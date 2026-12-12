@@ -89,6 +89,26 @@ async fn enqueue_claim_ack_and_lease_reclaim() {
             .is_none(),
         "locked job is not claimable"
     );
+    // An identical wake for the same key while claimed coalesces: the
+    // live lease is not cleared and attempts are not reset (H4).
+    queue
+        .enqueue(&job(&qname, &key("a"), "pg-test-1"))
+        .await
+        .expect("coalescing enqueue while claimed");
+    let attempts: i32 = sqlx::query_scalar("SELECT attempts FROM public.rakazo_jobs WHERE key = $1")
+        .bind(key("a"))
+        .fetch_one(&pool)
+        .await
+        .expect("read attempts after coalesced enqueue");
+    assert_eq!(attempts, 1, "coalesced wake keeps the live claim's attempts");
+    assert!(
+        queue
+            .claim("w2", Some(&qname))
+            .await
+            .expect("claim after coalesced enqueue")
+            .is_none(),
+        "coalesced wake does not free the locked job"
+    );
     let mut thief = claimed.clone();
     thief.locked_by = "thief".into();
     assert!(
@@ -98,6 +118,14 @@ async fn enqueue_claim_ack_and_lease_reclaim() {
     assert!(
         !queue.nack(&thief, 0).await.expect("thief nack"),
         "nack is owner-fenced"
+    );
+    assert!(
+        !queue.renew(&thief).await.expect("thief renew"),
+        "renew is owner-fenced"
+    );
+    assert!(
+        queue.renew(&claimed).await.expect("owner renew"),
+        "owner renew extends the live lease"
     );
     assert!(
         queue.ack(&claimed).await.expect("owner ack"),

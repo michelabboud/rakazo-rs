@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -77,6 +78,32 @@ pub struct JobContext {
     pub worker_id: String,
     pub stopping: AbortSignal,
     pub drain: AbortSignal,
+    /// The queue this job was claimed from, so long handlers can
+    /// heartbeat their lease (`H4`): renew the lease and touch the
+    /// fenced run, aborting the turn when either is lost.
+    pub queue: Arc<WorkerQueue>,
+}
+
+/// Lease-renewal cadence for long handlers: a quarter of the 5-minute
+/// queue lease, so several renewals land before expiry.
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Per-claim owner token (`H4`): the PID-based worker id collides
+/// across containers, so each claim carries random entropy. Stale
+/// claims then fail ack/nack/renew instead of settling a job their
+/// replacement now owns.
+fn claim_token(worker_id: &str) -> String {
+    let mut buf = [0u8; 16];
+    if getrandom::fill(&mut buf).is_ok() {
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        format!("{worker_id}:{hex}")
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{worker_id}:t{nanos:x}")
+    }
 }
 
 #[derive(Default)]
@@ -283,7 +310,7 @@ pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
 /// by retrying, and the Postgres run store that replaces the in-memory
 /// one keeps that rule.
 async fn handle_run_continue(
-    store: &RunStore,
+    store: &Arc<RunStore>,
     runtime: &WorkerRuntime,
     exporter: &Arc<dyn SpanExporter>,
     ctx: &JobContext,
@@ -308,6 +335,12 @@ async fn handle_run_continue(
     // Claim the run: queued -> leased -> running (exact core table). A
     // reclaimed lease may find the run already leased or running; a
     // paused/terminal run has nothing to do for this delivery.
+    // The attempt fence (`H4`): every write below carries it, so once a
+    // replacement lease bumps the row fence this worker affects zero rows
+    // and stops. A fresh claim captures the post-transition fence; a
+    // reclaim of a still-running run bumps it explicitly (the status
+    // alone would not move it).
+    let mut fence: i64;
     match store.status(&run_id).await.map_err(err_string)? {
         Some(RunStatus::Queued) => {
             store
@@ -318,20 +351,87 @@ async fn handle_run_continue(
                 .transition(&run_id, RunStatus::Running)
                 .await
                 .map_err(err_string)?;
+            fence = store
+                .get(&run_id)
+                .await
+                .map_err(err_string)?
+                .map(|r| r.fence)
+                .unwrap_or(record.fence);
         }
         Some(RunStatus::Leased) => {
             store
                 .transition(&run_id, RunStatus::Running)
                 .await
                 .map_err(err_string)?;
+            fence = store
+                .get(&run_id)
+                .await
+                .map_err(err_string)?
+                .map(|r| r.fence)
+                .unwrap_or(record.fence);
         }
-        Some(RunStatus::Running) => {}
+        Some(RunStatus::Running) => {
+            match store
+                .bump_fence(&run_id, record.fence)
+                .await
+                .map_err(err_string)?
+            {
+                Some(new_fence) => fence = new_fence,
+                None => {
+                    tracing::debug!(%run_id, "run.continue reclaim lost the fence race; dropping job");
+                    return Ok(HandlerOutcome::Ack);
+                }
+            }
+        }
         Some(other) => {
             tracing::debug!(%run_id, status = ?other, "run.continue for non-working run; no-op");
             return Ok(HandlerOutcome::Ack);
         }
         None => return Ok(HandlerOutcome::Ack),
     }
+    let fence_shared = Arc::new(AtomicI64::new(fence));
+    let lease_lost = Arc::new(AtomicBool::new(false));
+    let run_signal = AbortSignal::new();
+    // Heartbeat (`H4`): renew the queue lease and touch the fenced run
+    // every LEASE_RENEW_INTERVAL; losing either aborts the turn. The
+    // drain signal forwards into the same runtime signal, preserving
+    // the shutdown hand-back.
+    let heartbeat = {
+        let store_hb = Arc::clone(store);
+        let queue_hb = Arc::clone(&ctx.queue);
+        let job_hb = job.clone();
+        let lost_hb = Arc::clone(&lease_lost);
+        let fence_hb = Arc::clone(&fence_shared);
+        let signal_hb = run_signal.clone();
+        let drain_hb = ctx.drain.clone();
+        let run_id_hb = run_id.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let mut last_renew = tokio::time::Instant::now();
+            loop {
+                tick.tick().await;
+                if drain_hb.is_aborted() || lost_hb.load(Ordering::SeqCst) {
+                    signal_hb.abort();
+                    break;
+                }
+                if last_renew.elapsed() >= LEASE_RENEW_INTERVAL {
+                    last_renew = tokio::time::Instant::now();
+                    let current = fence_hb.load(Ordering::SeqCst);
+                    let touched = store_hb
+                        .touch_fenced(&run_id_hb, current)
+                        .await
+                        .unwrap_or(false);
+                    let renewed = touched && queue_hb.renew(&job_hb).await.unwrap_or(false);
+                    if !renewed {
+                        tracing::warn!(run_id = %run_id_hb, "lease heartbeat lost; aborting turn");
+                        lost_hb.store(true, Ordering::SeqCst);
+                        signal_hb.abort();
+                        break;
+                    }
+                }
+            }
+        })
+    };
 
     let mut request = AgentRunRequest {
         run_id: run_id.clone(),
@@ -349,16 +449,21 @@ async fn handle_run_continue(
     }
     // The drain signal is the runtime's yield signal: past the drain
     // deadline the turn ends at its next step boundary as `stopped`.
-    let mut stream = runtime.run(request, Some(ctx.drain.clone().into()));
+    let mut stream = runtime.run(request, Some(run_signal.into()));
     let mut outcome = HandlerOutcome::Ack;
 
     while let Some(item) = stream.next().await {
         match item {
             Ok(event) => {
-                store
-                    .record_event(&run_id, &event)
+                let recorded = store
+                    .record_event_fenced(&run_id, &event, fence)
                     .await
                     .map_err(err_string)?;
+                if !recorded {
+                    tracing::warn!(%run_id, "run fence moved; lease lost, stopping turn");
+                    lease_lost.store(true, Ordering::SeqCst);
+                    break;
+                }
                 // Telemetry spans (allowlist-sanitized inside the
                 // exporter; dropped locally when no endpoint is
                 // configured by the operator).
@@ -392,33 +497,61 @@ async fn handle_run_continue(
                 }
                 match &event {
                     AgentRuntimeEvent::Ask { .. } => {
-                        store
-                            .transition(&run_id, RunStatus::WaitingInput)
+                        match store
+                            .transition_fenced(&run_id, RunStatus::WaitingInput, fence)
                             .await
-                            .map_err(err_string)?;
+                            .map_err(err_string)?
+                        {
+                            true => {
+                                fence += 1;
+                                fence_shared.store(fence, Ordering::SeqCst);
+                            }
+                            false => lease_lost.store(true, Ordering::SeqCst),
+                        }
                         break;
                     }
                     AgentRuntimeEvent::Takeover { .. } => {
-                        store
-                            .transition(&run_id, RunStatus::WaitingTakeover)
+                        match store
+                            .transition_fenced(&run_id, RunStatus::WaitingTakeover, fence)
                             .await
-                            .map_err(err_string)?;
+                            .map_err(err_string)?
+                        {
+                            true => {
+                                fence += 1;
+                                fence_shared.store(fence, Ordering::SeqCst);
+                            }
+                            false => lease_lost.store(true, Ordering::SeqCst),
+                        }
                         break;
                     }
                     AgentRuntimeEvent::Done { text } => {
                         if ctx.drain.is_aborted() && text.as_deref() == Some("stopped") {
                             // Shutdown hand-back: the turn ended cleanly at
                             // a step boundary; requeue for another worker.
-                            store
-                                .transition(&run_id, RunStatus::Queued)
+                            match store
+                                .transition_fenced(&run_id, RunStatus::Queued, fence)
                                 .await
-                                .map_err(err_string)?;
-                            outcome = HandlerOutcome::Retry { delay_secs: 0 };
+                                .map_err(err_string)?
+                            {
+                                true => {
+                                    fence += 1;
+                                    fence_shared.store(fence, Ordering::SeqCst);
+                                    outcome = HandlerOutcome::Retry { delay_secs: 0 };
+                                }
+                                false => lease_lost.store(true, Ordering::SeqCst),
+                            }
                         } else {
-                            store
-                                .transition(&run_id, RunStatus::Completed)
+                            match store
+                                .transition_fenced(&run_id, RunStatus::Completed, fence)
                                 .await
-                                .map_err(err_string)?;
+                                .map_err(err_string)?
+                            {
+                                true => {
+                                    fence += 1;
+                                    fence_shared.store(fence, Ordering::SeqCst);
+                                }
+                                false => lease_lost.store(true, Ordering::SeqCst),
+                            }
                         }
                         break;
                     }
@@ -427,13 +560,39 @@ async fn handle_run_continue(
             }
             Err(error) => {
                 let message = error.to_string();
-                let _ = store.record_error(&run_id, &message).await;
-                if let Err(e) = store.transition(&run_id, RunStatus::Failed).await {
-                    tracing::warn!(%run_id, error = %e, "could not mark run failed");
+                let recorded = store
+                    .record_error_fenced(&run_id, &message, fence)
+                    .await
+                    .unwrap_or(false);
+                if recorded {
+                    match store
+                        .transition_fenced(&run_id, RunStatus::Failed, fence)
+                        .await
+                    {
+                        Ok(true) => {
+                            fence += 1;
+                            fence_shared.store(fence, Ordering::SeqCst);
+                        }
+                        Ok(false) => lease_lost.store(true, Ordering::SeqCst),
+                        Err(e) => {
+                            tracing::warn!(%run_id, error = %e, "could not mark run failed");
+                        }
+                    }
+                } else {
+                    lease_lost.store(true, Ordering::SeqCst);
                 }
                 break;
             }
         }
+    }
+
+    heartbeat.abort();
+    if lease_lost.load(Ordering::SeqCst) {
+        // The replacement lease owns the run now: settle nothing here.
+        // The Err nacks our (stale) claim, which affects zero rows.
+        return Err(format!(
+            "run {run_id} lease lost; replacement owns the run"
+        ));
     }
 
     // The scripted runtime always ends with done/ask/takeover; anything
@@ -441,7 +600,13 @@ async fn handle_run_continue(
     // rather than stranding it in `running` until lease expiry.
     if matches!(store.status(&run_id).await, Ok(Some(RunStatus::Running))) {
         tracing::warn!(%run_id, "runtime stream ended without a terminal event; completing run");
-        let _ = store.transition(&run_id, RunStatus::Completed).await;
+        if !store
+            .transition_fenced(&run_id, RunStatus::Completed, fence)
+            .await
+            .unwrap_or(false)
+        {
+            tracing::warn!(%run_id, "settle lost the fence race; replacement owns the run");
+        }
     }
     exporter.export_span(
         &SpanRecord::new(
@@ -504,7 +669,7 @@ pub async fn run_dispatch_loop(
             break;
         }
         health.set_reconciled(now_ms());
-        let claimed = match queue.claim(&config.worker_id).await {
+        let claimed = match queue.claim(&claim_token(&config.worker_id)).await {
             Ok(claimed) => {
                 health.mark_jobs_up();
                 claimed
@@ -523,8 +688,9 @@ pub async fn run_dispatch_loop(
 
         let Some(handler) = registry.get(&job.name) else {
             tracing::warn!(task = %job.name, job_id = job.id, "no handler registered; dropping job");
-            if let Err(error) = queue.ack(&job).await {
-                tracing::warn!(%error, "ack of dropped job failed");
+            match queue.ack(&job).await {
+                Ok(true) | Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "ack of dropped job failed"),
             }
             continue;
         };
@@ -533,22 +699,35 @@ pub async fn run_dispatch_loop(
             worker_id: config.worker_id.clone(),
             stopping: stopping.clone(),
             drain: drain_signal.clone(),
+            queue: Arc::clone(&queue),
         };
         match handler(ctx, job.clone()).await {
-            Ok(HandlerOutcome::Ack) => {
-                if let Err(error) = queue.ack(&job).await {
-                    tracing::warn!(%error, job_id = job.id, "job ack failed; lease expiry will reclaim");
+            Ok(HandlerOutcome::Ack) => match queue.ack(&job).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(job_id = job.id, "stale claim ack affected no rows; replacement owns the job")
                 }
-            }
-            Ok(HandlerOutcome::Retry { delay_secs }) => {
-                if let Err(error) = queue.nack(&job, delay_secs).await {
-                    tracing::warn!(%error, job_id = job.id, "job nack failed");
+                Err(error) => {
+                    tracing::warn!(%error, job_id = job.id, "job ack failed; lease expiry will reclaim")
                 }
-            }
+            },
+            Ok(HandlerOutcome::Retry { delay_secs }) => match queue.nack(&job, delay_secs).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(job_id = job.id, "stale claim nack affected no rows; replacement owns the job")
+                }
+                Err(error) => tracing::warn!(%error, job_id = job.id, "job nack failed"),
+            },
             Err(message) => {
                 tracing::warn!(%message, task = %job.name, job_id = job.id, "job handler failed; nacking for retry");
-                if let Err(error) = queue.nack(&job, config.retry_delay_secs).await {
-                    tracing::warn!(%error, job_id = job.id, "job nack after handler failure failed");
+                match queue.nack(&job, config.retry_delay_secs).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(job_id = job.id, "stale claim nack affected no rows; replacement owns the job")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, job_id = job.id, "job nack after handler failure failed")
+                    }
                 }
             }
         }
@@ -567,6 +746,15 @@ mod tests {
             retry_delay_secs: 1,
             worker_id: "test-worker".to_string(),
         }
+    }
+
+    #[test]
+    fn claim_tokens_are_unique_per_claim() {
+        let a = claim_token("w1");
+        let b = claim_token("w1");
+        assert_ne!(a, b);
+        assert!(a.starts_with("w1:"));
+        assert_eq!(a.len(), "w1:".len() + 32);
     }
 
     /// Run the dispatch loop until `done` holds (or the deadline), then

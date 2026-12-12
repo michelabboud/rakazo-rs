@@ -269,6 +269,96 @@ impl MemoryRunStore {
         });
         Ok(())
     }
+
+    // -- Fenced variants (`H4`): refuse once the row's fence has moved past
+    // the caller's lease. False = lease lost; the caller must stop.
+
+    pub fn transition_fenced(
+        &self,
+        run_id: &str,
+        to: RunStatus,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        let mut runs = self.runs.lock().expect("run store lock poisoned");
+        let record = runs
+            .get_mut(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(false);
+        }
+        assert_transition(record.status, to)?;
+        record.status = to;
+        record.status_history.push(to);
+        record.fence = next_fence(record.fence);
+        Ok(true)
+    }
+
+    pub fn record_event_fenced(
+        &self,
+        run_id: &str,
+        event: &AgentRuntimeEvent,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        let payload = serde_json::to_value(event).unwrap_or(Value::Null);
+        self.record_raw_fenced(run_id, event_kind(event), payload, expected_fence)
+    }
+
+    pub fn record_error_fenced(
+        &self,
+        run_id: &str,
+        message: &str,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        self.record_raw_fenced(
+            run_id,
+            "error",
+            serde_json::json!({"type": "error", "message": message}),
+            expected_fence,
+        )
+    }
+
+    fn record_raw_fenced(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: Value,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        let mut runs = self.runs.lock().expect("run store lock poisoned");
+        let record = runs
+            .get_mut(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(false);
+        }
+        let seq = record.events.len() as u64;
+        record.events.push(RecordedRunEvent {
+            seq,
+            kind: kind.to_string(),
+            payload,
+        });
+        Ok(true)
+    }
+
+    /// Heartbeat probe: true while the caller's fence is still current.
+    pub fn touch_fenced(&self, run_id: &str, expected_fence: i64) -> StoreResult<bool> {
+        let runs = self.runs.lock().expect("run store lock poisoned");
+        Ok(runs.get(run_id).is_some_and(|r| r.fence == expected_fence))
+    }
+
+    /// Advance the fence for a reclaiming lease. The new fence is the
+    /// attempt fence; None when `expected` is already stale.
+    pub fn bump_fence(&self, run_id: &str, expected_fence: i64) -> StoreResult<Option<i64>> {
+        let mut runs = self.runs.lock().expect("run store lock poisoned");
+        let record = runs
+            .get_mut(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(None);
+        }
+        record.fence = next_fence(record.fence);
+        Ok(Some(record.fence))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +533,148 @@ impl PgRunStore {
             .map_err(db_err)?;
         Ok(())
     }
+
+    // -- Fenced variants (`H4`): every write carries the lease's fence in
+    // its WHERE clause, so a superseded worker affects zero rows.
+
+    pub async fn transition_fenced(
+        &self,
+        run_id: &str,
+        to: RunStatus,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        let mut record = self
+            .get(run_id)
+            .await?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(false);
+        }
+        assert_transition(record.status, to)?;
+        record.status = to;
+        record.status_history.push(to);
+        record.fence = next_fence(record.fence);
+        let history = serde_json::json!(
+            record
+                .status_history
+                .iter()
+                .map(|s| status_str(*s))
+                .collect::<Vec<_>>()
+        );
+        let done = sqlx::query(
+            "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, updated_at=now() \
+             WHERE run_id=$1 AND fence=$5",
+        )
+        .bind(run_id)
+        .bind(status_str(to))
+        .bind(&history)
+        .bind(record.fence)
+        .bind(expected_fence)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn record_event_fenced(
+        &self,
+        run_id: &str,
+        event: &AgentRuntimeEvent,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        let payload = serde_json::to_value(event).unwrap_or(Value::Null);
+        self.record_raw_fenced(run_id, event_kind(event), payload, expected_fence)
+            .await
+    }
+
+    pub async fn record_error_fenced(
+        &self,
+        run_id: &str,
+        message: &str,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        self.record_raw_fenced(
+            run_id,
+            "error",
+            serde_json::json!({"type": "error", "message": message}),
+            expected_fence,
+        )
+        .await
+    }
+
+    async fn record_raw_fenced(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: Value,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        let mut record = self
+            .get(run_id)
+            .await?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(false);
+        }
+        let seq = record.events.len() as u64;
+        record.events.push(RecordedRunEvent {
+            seq,
+            kind: kind.to_string(),
+            payload,
+        });
+        let events = serde_json::to_value(&record.events).unwrap_or(Value::Null);
+        let done = sqlx::query(
+            "UPDATE public.rakazo_runs SET events=$2, updated_at=now() \
+             WHERE run_id=$1 AND fence=$3",
+        )
+        .bind(run_id)
+        .bind(events)
+        .bind(expected_fence)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Heartbeat: refresh `updated_at` only while the fence is current.
+    pub async fn touch_fenced(&self, run_id: &str, expected_fence: i64) -> StoreResult<bool> {
+        let done = sqlx::query(
+            "UPDATE public.rakazo_runs SET updated_at=now() WHERE run_id=$1 AND fence=$2",
+        )
+        .bind(run_id)
+        .bind(expected_fence)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Advance the fence for a reclaiming lease, returning the new fence.
+    pub async fn bump_fence(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+    ) -> StoreResult<Option<i64>> {
+        let record = self
+            .get(run_id)
+            .await?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(None);
+        }
+        let new_fence = next_fence(record.fence);
+        let done = sqlx::query(
+            "UPDATE public.rakazo_runs SET fence=$3, updated_at=now() \
+             WHERE run_id=$1 AND fence=$2",
+        )
+        .bind(run_id)
+        .bind(expected_fence)
+        .bind(new_fence)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok((done.rows_affected() > 0).then_some(new_fence))
+    }
 }
 
 fn decode_record(row: &sqlx::postgres::PgRow) -> StoreResult<RunRecord> {
@@ -607,6 +839,74 @@ impl RunStore {
             Self::Pg(store) => store.record_error(run_id, message).await,
         }
     }
+
+    // -- Fenced variants (`H4`): false = the lease's fence is stale.
+
+    pub async fn transition_fenced(
+        &self,
+        run_id: &str,
+        to: RunStatus,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        match self {
+            Self::Memory(store) => store.transition_fenced(run_id, to, expected_fence),
+            Self::Pg(store) => {
+                store
+                    .transition_fenced(run_id, to, expected_fence)
+                    .await
+            }
+        }
+    }
+
+    pub async fn record_event_fenced(
+        &self,
+        run_id: &str,
+        event: &AgentRuntimeEvent,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        match self {
+            Self::Memory(store) => store.record_event_fenced(run_id, event, expected_fence),
+            Self::Pg(store) => {
+                store
+                    .record_event_fenced(run_id, event, expected_fence)
+                    .await
+            }
+        }
+    }
+
+    pub async fn record_error_fenced(
+        &self,
+        run_id: &str,
+        message: &str,
+        expected_fence: i64,
+    ) -> StoreResult<bool> {
+        match self {
+            Self::Memory(store) => store.record_error_fenced(run_id, message, expected_fence),
+            Self::Pg(store) => {
+                store
+                    .record_error_fenced(run_id, message, expected_fence)
+                    .await
+            }
+        }
+    }
+
+    pub async fn touch_fenced(&self, run_id: &str, expected_fence: i64) -> StoreResult<bool> {
+        match self {
+            Self::Memory(store) => store.touch_fenced(run_id, expected_fence),
+            Self::Pg(store) => store.touch_fenced(run_id, expected_fence).await,
+        }
+    }
+
+    pub async fn bump_fence(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+    ) -> StoreResult<Option<i64>> {
+        match self {
+            Self::Memory(store) => store.bump_fence(run_id, expected_fence),
+            Self::Pg(store) => store.bump_fence(run_id, expected_fence).await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -640,6 +940,61 @@ mod tests {
             ]
         );
         assert_eq!(store.get("run-1").await.unwrap().unwrap().fence, 3);
+    }
+
+    #[tokio::test]
+    async fn fenced_writes_reject_a_stale_lease() {
+        let store = RunStore::new();
+        seed(&store).await;
+        store.transition("run-1", RunStatus::Leased).await.unwrap();
+        store.transition("run-1", RunStatus::Running).await.unwrap();
+        let fence = store.get("run-1").await.unwrap().unwrap().fence;
+        assert!(fence > 0);
+        // The current lease may write and touch.
+        let event = AgentRuntimeEvent::Text {
+            text: "hi".into(),
+        };
+        assert!(
+            store
+                .record_event_fenced("run-1", &event, fence)
+                .await
+                .unwrap()
+        );
+        assert!(store.touch_fenced("run-1", fence).await.unwrap());
+        // A reclaim bumps the fence (next_fence advances by one); the
+        // superseded lease can no longer write anything.
+        let new_fence = store.bump_fence("run-1", fence).await.unwrap().unwrap();
+        assert_eq!(new_fence, fence + 1);
+        assert!(
+            !store
+                .record_event_fenced("run-1", &event, fence)
+                .await
+                .unwrap()
+        );
+        assert!(!store.touch_fenced("run-1", fence).await.unwrap());
+        assert!(
+            !store
+                .record_error_fenced("run-1", "late", fence)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .transition_fenced("run-1", RunStatus::Completed, fence)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.bump_fence("run-1", fence).await.unwrap(), None);
+        let record = store.get("run-1").await.unwrap().unwrap();
+        assert_eq!(record.events.len(), 1);
+        assert_eq!(record.status, RunStatus::Running);
+        // The new lease transitions with its fence.
+        assert!(
+            store
+                .transition_fenced("run-1", RunStatus::Completed, new_fence)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
