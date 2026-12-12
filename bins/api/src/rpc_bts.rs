@@ -55,6 +55,10 @@ use crate::{
 #[derive(Clone)]
 pub struct BtsState {
     pub store: Arc<InMemoryStore>,
+    /// Live event source `threads.send` publishes
+    /// `thread.message.created` into (TS `appendEventInTransaction` +
+    /// `events.notify`); `None` on the legacy/test mounts.
+    pub event_source: Option<Arc<crate::threads_stream::InMemoryEventSource>>,
 }
 
 /// Add one static-route procedure to `router` (path is the full
@@ -71,13 +75,42 @@ macro_rules! proc_route {
 /// served binary should use [`router_with_guard`] once a real resolver
 /// is wired (`app.rs::router_with_bts`).
 pub fn router(store: Arc<InMemoryStore>) -> Router {
-    build_router(BtsState { store }, None)
+    build_router(
+        BtsState {
+            store,
+            event_source: None,
+        },
+        None,
+    )
 }
 
 /// Router with the `signedIn` guard layered over these procedures only
 /// (health and the `rpc.rs` procedures keep their existing auth posture).
 pub fn router_with_guard(store: Arc<InMemoryStore>, guard: SignedInGuard) -> Router {
-    build_router(BtsState { store }, Some(guard))
+    build_router(
+        BtsState {
+            store,
+            event_source: None,
+        },
+        Some(guard),
+    )
+}
+
+/// Guarded router whose `threads.send` also publishes the
+/// `thread.message.created` product event subscribers replay (the
+/// served binary's mount; see `app::live_router`).
+pub fn router_with_guard_and_events(
+    store: Arc<InMemoryStore>,
+    guard: SignedInGuard,
+    event_source: Arc<crate::threads_stream::InMemoryEventSource>,
+) -> Router {
+    build_router(
+        BtsState {
+            store,
+            event_source: Some(event_source),
+        },
+        Some(guard),
+    )
 }
 
 fn build_router(state: BtsState, guard: Option<SignedInGuard>) -> Router {
@@ -383,16 +416,51 @@ async fn threads_send(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    let result = (|| -> Result<(ActorContext, ThreadSendInput, rakazo_contracts::threads::ThreadSendOutput, Option<rakazo_contracts::threads::ThreadMessage>), RpcError> {
         let ctx = require_actor(&actor)?;
         let input: ThreadSendInput = parse(&body, "threads.send")?;
-        let output = state
+        let (output, message) = state
             .store
-            .send_message(&ctx.actor, &input)
+            .send_message_detailed(&ctx.actor, &input)
             .map_err(store_error)?;
-        respond(output)
-    })
-    .await
+        Ok((ctx, input, output, message))
+    })();
+    let (ctx, input, output, message) = match result {
+        Ok(parts) => parts,
+        Err(err) => return error_response(err),
+    };
+    // TS send appends the `thread.message.created` event in the send
+    // transaction and notifies subscribers; a nonce replay appended
+    // nothing, so it publishes nothing.
+    if let (Some(source), Some(message)) = (&state.event_source, &message) {
+        use rakazo_contracts::threads_events::{ProductEvent, ProductEventType};
+        source
+            .publish(ProductEvent {
+                id: format!("event_{}", message.id),
+                space_id: ctx.actor.space_id.as_str().to_owned(),
+                thread_id: message.thread_id.clone(),
+                bot_id: input
+                    .target
+                    .bot_id
+                    .clone()
+                    .unwrap_or_else(|| message.thread_id.clone()),
+                seq: output.seq,
+                type_: ProductEventType::ThreadMessageCreated,
+                run_id: Some(output.run_id.clone()),
+                created_at: message.created_at.clone(),
+                payload: json!({
+                    "messageId": message.id,
+                    "role": "user",
+                    "blocks": message.blocks,
+                    "author": message.author,
+                }),
+            })
+            .await;
+    }
+    match respond(output) {
+        Ok(response) => response,
+        Err(err) => error_response(err),
+    }
 }
 
 async fn threads_mark_read(

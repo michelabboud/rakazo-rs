@@ -154,6 +154,35 @@ pub fn cap_tools_default<T>(tools: Vec<T>) -> Vec<T> {
     cap_tools(tools, MAX_TOOLS)
 }
 
+/// TS `connectorActorId` (integrations/connector-accounts.ts): the stateless
+/// `rkz_<hmac-sha256 hex>` id a provider keys a person's connections by —
+/// over `organization:<org>` when an organization is present (non-empty,
+/// mirroring JS truthiness), else `<space>:<user>`. Changing it orphans
+/// the person's provider connections, so the bytes must match TS exactly.
+pub fn connector_actor_id(
+    identity_secret: &str,
+    organization_id: Option<&str>,
+    space_id: &str,
+    user_id: &str,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let message = match organization_id.filter(|org| !org.is_empty()) {
+        Some(org) => format!("organization:{org}"),
+        None => format!("{space_id}:{user_id}"),
+    };
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(identity_secret.as_bytes())
+        .expect("HMAC accepts keys of any length");
+    mac.update(message.as_bytes());
+    let hex: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("rkz_{hex}")
+}
+
 /// Stdio launch timings (mcp-connector.ts `mcpStdioOptionsFromEnv`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct McpStdioTimings {
@@ -1092,6 +1121,25 @@ mod tests {
                 .collect(),
         );
         assert_eq!(big.discover().len(), MAX_TOOLS);
+    }
+
+    #[test]
+    fn connector_actor_id_matches_ts() {
+        // node:crypto vectors for TS `connectorActorId`
+        // (integrations/connector-accounts.ts:94).
+        assert_eq!(
+            connector_actor_id("identity-secret-1", Some("org-1"), "space-1", "user-1"),
+            "rkz_a95862193a7302fecf029534164c0c9158439853a86cd0ad9bc638dc39da2cbb"
+        );
+        assert_eq!(
+            connector_actor_id("identity-secret-1", None, "space-1", "user-1"),
+            "rkz_8f9d8217e79a2546c8eb0bf60d64d7645ef2f2c0ea3b344d5f4dc7addc6714c2"
+        );
+        // An empty organization id is falsy in JS and falls back to space:user.
+        assert_eq!(
+            connector_actor_id("identity-secret-1", Some(""), "space-1", "user-1"),
+            "rkz_8f9d8217e79a2546c8eb0bf60d64d7645ef2f2c0ea3b344d5f4dc7addc6714c2"
+        );
     }
 
     #[test]

@@ -540,9 +540,17 @@ pub async fn subscribe(
     State(state): State<ThreadsStreamState>,
     Query(query): Query<SubscribeQuery>,
     headers: HeaderMap,
-    body: Option<Json<SubscribeBody>>,
+    body: Option<Json<serde_json::Value>>,
 ) -> Result<Response, SubscribeError> {
-    let body = body.map(|Json(body)| body).unwrap_or_default();
+    // The oRPC client posts the shared `{"json": ...}` envelope (and
+    // GET form presents bare fields); unwrap it like every other RPC
+    // procedure, else a POSTed subscription reads as an empty target.
+    let body = body
+        .map(|Json(value)| {
+            let inner = value.get("json").cloned().unwrap_or(value);
+            serde_json::from_value::<SubscribeBody>(inner).unwrap_or_default()
+        })
+        .unwrap_or_default();
     let body_target = body.target();
     let target = SubscribeTarget {
         bot_id: body_target.bot_id.clone().or(query.bot_id.clone()),

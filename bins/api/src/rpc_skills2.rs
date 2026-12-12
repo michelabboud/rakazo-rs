@@ -1423,10 +1423,12 @@ impl Skills2Store {
         if renamed && builtin_name_taken(&inner, &resolved.name, organization) {
             return Err(conflict("A skill with that name already exists."));
         }
-        if renamed && !organization
-            && let Some(availability) = &existing.availability {
-                assert_skill_name_free(&inner, &resolved.name, availability, Some(&existing.id))?;
-            }
+        if renamed
+            && !organization
+            && let Some(availability) = &existing.availability
+        {
+            assert_skill_name_free(&inner, &resolved.name, availability, Some(&existing.id))?;
+        }
         let skill = &mut inner.agent_skills[index];
         skill.name = resolved.name;
         skill.description = resolved.description;

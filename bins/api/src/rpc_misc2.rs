@@ -246,9 +246,11 @@ fn parse_origin(origin: &str) -> Option<String> {
         return None;
     }
     if let Some((_, port)) = hostport.rsplit_once(':')
-        && !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
+        && !port.is_empty()
+        && !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let host = if hostport.starts_with('[') {
         hostport.split(']').next()?
     } else {
@@ -1357,9 +1359,10 @@ impl Misc2Store {
             }
         }
         if let Some(prev) = &previous
-            && &inner.ext_conversations[idx].policy != prev {
-                return Err(conflict("This conversation changed. Reload its settings."));
-            }
+            && &inner.ext_conversations[idx].policy != prev
+        {
+            return Err(conflict("This conversation changed. Reload its settings."));
+        }
         inner.ext_conversations[idx].policy = policy.clone();
         if let Some(want) = bot_id {
             inner.ext_conversations[idx].bot_id = want;
@@ -1467,9 +1470,10 @@ impl Misc2Store {
             return Err(isolation_not_found());
         };
         if let Some(mode) = parsed.conversation_mode
-            && mode != bot.bot.conversation_mode {
-                return Err(conflict("This chat moved. Reload and try again."));
-            }
+            && mode != bot.bot.conversation_mode
+        {
+            return Err(conflict("This chat moved. Reload and try again."));
+        }
         inner.next_scratch += 1;
         let ts = now_iso();
         let item = ScratchpadItem {
@@ -1597,9 +1601,10 @@ impl Misc2Store {
         let mut inner = self.lock();
         let space = actor.space_id.as_str();
         if let Some(bot_id) = &parsed.bot_id
-            && Self::visible_bot(&inner, actor, bot_id).is_none() {
-                return Err(isolation_not_found());
-            }
+            && Self::visible_bot(&inner, actor, bot_id).is_none()
+        {
+            return Err(isolation_not_found());
+        }
         if let Some(group_id) = &parsed.group_id {
             let ok = inner
                 .groups
@@ -1645,13 +1650,15 @@ impl Misc2Store {
             }
         };
         if let Some(bot_id) = &parsed.bot_id
-            && let Some(rec) = inner.bots.get_mut(bot_id) {
-                rec.bot.section_id = Some(section.id.clone());
-            }
+            && let Some(rec) = inner.bots.get_mut(bot_id)
+        {
+            rec.bot.section_id = Some(section.id.clone());
+        }
         if let Some(group_id) = &parsed.group_id
-            && let Some(rec) = inner.groups.get_mut(group_id) {
-                rec.section_id = Some(section.id.clone());
-            }
+            && let Some(rec) = inner.groups.get_mut(group_id)
+        {
+            rec.section_id = Some(section.id.clone());
+        }
         Ok(json!(section))
     }
 

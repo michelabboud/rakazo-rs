@@ -5,7 +5,11 @@
 //!
 //! Wire shape (oRPC standard serializer): requests are a JSON envelope
 //! `{"json": <input>}`; success answers `{"json": <output>}`; errors answer
-//! a typed envelope `{code, message, status}` at the mapped HTTP status.
+//! `{"json": {code, message, status}}` at the mapped HTTP status (plus
+//! `data` when the error carries a payload — TS `router.test.ts` error
+//! assertions, mobile `api.ts` `parsed.json` error read). The merged
+//! router additionally normalizes every other module's bare error body
+//! into this envelope in `app.rs` (`wrap_rpc_error_envelope`).
 //! Unknown procedures are `NOT_FOUND` (404), as oRPC answers an unmatched
 //! procedure path.
 //!
@@ -44,6 +48,37 @@ pub enum ClientErrorKind {
     ServiceUnavailable,
 }
 
+/// The oRPC code string for a kind (TS `ClientErrorKind` names).
+pub fn kind_code(kind: ClientErrorKind) -> &'static str {
+    match kind {
+        ClientErrorKind::BadRequest => "BAD_REQUEST",
+        ClientErrorKind::Unauthorized => "UNAUTHORIZED",
+        ClientErrorKind::Forbidden => "FORBIDDEN",
+        ClientErrorKind::NotFound => "NOT_FOUND",
+        ClientErrorKind::Conflict => "CONFLICT",
+        ClientErrorKind::UnprocessableContent => "UNPROCESSABLE_CONTENT",
+        ClientErrorKind::TooManyRequests => "TOO_MANY_REQUESTS",
+        ClientErrorKind::ServiceUnavailable => "SERVICE_UNAVAILABLE",
+    }
+}
+
+/// HTTP status for a standard oRPC code string, if it is one of the
+/// `client-error-status.ts` kinds. Custom codes (`SPACE_PAUSED`,
+/// `CHAT_MOVED`, …) are not in the table and return `None`.
+pub fn code_status(code: &str) -> Option<u16> {
+    Some(client_error_status(match code {
+        "BAD_REQUEST" => ClientErrorKind::BadRequest,
+        "UNAUTHORIZED" => ClientErrorKind::Unauthorized,
+        "FORBIDDEN" => ClientErrorKind::Forbidden,
+        "NOT_FOUND" => ClientErrorKind::NotFound,
+        "CONFLICT" => ClientErrorKind::Conflict,
+        "UNPROCESSABLE_CONTENT" => ClientErrorKind::UnprocessableContent,
+        "TOO_MANY_REQUESTS" => ClientErrorKind::TooManyRequests,
+        "SERVICE_UNAVAILABLE" => ClientErrorKind::ServiceUnavailable,
+        _ => return None,
+    }))
+}
+
 /// TS `clientErrorStatus(kind)`.
 pub fn client_error_status(kind: ClientErrorKind) -> u16 {
     match kind {
@@ -66,21 +101,60 @@ pub struct RpcError {
     pub status: u16,
 }
 
+/// Client-visible message for input-validation failures. TS oRPC answers
+/// validation with this generic text and keeps the issues server-side
+/// (`rpc-errors.ts` validation logging; core `user-error` treats the
+/// string as technical copy) — serde detail must not leak into it.
+pub const VALIDATION_FAILED_MESSAGE: &str = "Input validation failed";
+
 impl RpcError {
-    pub fn not_found(procedure: &str) -> Self {
+    fn of(kind: ClientErrorKind, message: impl Into<String>) -> Self {
         Self {
-            code: "NOT_FOUND",
-            message: format!("Procedure {procedure} not found"),
-            status: client_error_status(ClientErrorKind::NotFound),
+            code: kind_code(kind),
+            message: message.into(),
+            status: client_error_status(kind),
         }
     }
 
+    pub fn not_found(procedure: &str) -> Self {
+        Self::of(
+            ClientErrorKind::NotFound,
+            format!("Procedure {procedure} not found"),
+        )
+    }
+
     pub fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            code: "BAD_REQUEST",
-            message: message.into(),
-            status: client_error_status(ClientErrorKind::BadRequest),
-        }
+        Self::of(ClientErrorKind::BadRequest, message)
+    }
+
+    /// Generic validation failure (see [`VALIDATION_FAILED_MESSAGE`]);
+    /// callers log the serde detail server-side instead of embedding it.
+    pub fn validation_failed() -> Self {
+        Self::of(ClientErrorKind::BadRequest, VALIDATION_FAILED_MESSAGE)
+    }
+
+    pub fn unauthorized() -> Self {
+        Self::of(ClientErrorKind::Unauthorized, "Unauthorized")
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::of(ClientErrorKind::Forbidden, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::of(ClientErrorKind::Conflict, message)
+    }
+
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        Self::of(ClientErrorKind::UnprocessableContent, message)
+    }
+
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::of(ClientErrorKind::TooManyRequests, message)
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::of(ClientErrorKind::ServiceUnavailable, message)
     }
 }
 
@@ -98,9 +172,10 @@ pub async fn handle_rpc(
         match serde_json::from_slice::<Value>(&body) {
             Ok(value) => value.get("json").cloned().unwrap_or(value),
             Err(err) => {
-                return error_response(RpcError::bad_request(format!(
-                    "Request body is not valid JSON: {err}"
-                )));
+                // Serde detail stays server-side (TS keeps validation
+                // issues in the log, never in the client message).
+                tracing::warn!(error = %err, "rpc request body is not valid JSON");
+                return error_response(RpcError::validation_failed());
             }
         }
     };
@@ -114,17 +189,33 @@ pub async fn handle_rpc(
     }
 }
 
-fn error_response(err: RpcError) -> Response {
+/// The TS oRPC error body object (before the `json` envelope): exactly
+/// `{code, message, status}`, plus `data` when a payload is carried
+/// (mobile reads `error.data`, `api.ts` httpError call site).
+pub fn error_body(err: &RpcError, data: Option<Value>) -> Value {
+    let mut body = json!({
+        "code": err.code,
+        "message": err.message,
+        "status": err.status,
+    });
+    if let Some(data) = data {
+        body["data"] = data;
+    }
+    body
+}
+
+/// Answers an RPC error in the TS wire shape: HTTP status from the error,
+/// body `{"json": {code, message, status}}`.
+pub fn error_response(err: RpcError) -> Response {
+    error_response_with_data(err, None)
+}
+
+/// [`error_response`] with an optional `data` payload on the error object
+/// (wave7 F4: TS `ORPCError` may carry `data`; mobile surfaces it).
+pub fn error_response_with_data(err: RpcError, data: Option<Value>) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
-        Json(json!({
-            "code": err.code,
-            "message": err.message,
-            "status": err.status,
-        })),
-    )
-        .into_response()
+    let body = error_body(&err, data);
+    (status, Json(json!({ "json": body }))).into_response()
 }
 
 /// The procedure registry. Only `runs.list` and `bots.list` are implemented
@@ -138,8 +229,10 @@ fn dispatch(domain: &str, procedure: &str, input: &Value) -> Result<Value, RpcEr
 }
 
 fn runs_list(input: &Value) -> Result<Value, RpcError> {
-    let parsed: RunsListInput = serde_json::from_value(input.clone())
-        .map_err(|err| RpcError::bad_request(format!("runs.list input is invalid: {err}")))?;
+    let parsed: RunsListInput = serde_json::from_value(input.clone()).map_err(|err| {
+        tracing::warn!(error = %err, "runs.list input is invalid");
+        RpcError::validation_failed()
+    })?;
     let runs: Vec<RunActivityRow> = fixture_runs()
         .into_iter()
         .filter(|run| match parsed.filter {
@@ -299,5 +392,51 @@ mod tests {
         let err = runs_list(&json!({})).unwrap_err();
         assert_eq!(err.code, "BAD_REQUEST");
         assert_eq!(err.status, 400);
+        // Generic client message; serde detail stays in the log (F5).
+        assert_eq!(err.message, VALIDATION_FAILED_MESSAGE);
+    }
+
+    #[test]
+    fn error_body_wraps_in_json_envelope() {
+        let err = RpcError::validation_failed();
+        assert_eq!(
+            error_body(&err, None),
+            json!({"code": "BAD_REQUEST", "message": "Input validation failed", "status": 400})
+        );
+        let with_data = error_body(&err, Some(json!({"reason": "stale"})));
+        assert_eq!(with_data["data"], json!({"reason": "stale"}));
+        let mut keys: Vec<&str> = with_data
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["code", "data", "message", "status"]);
+    }
+
+    #[test]
+    fn kind_constructors_match_status_table() {
+        for (err, code, status) in [
+            (RpcError::unauthorized(), "UNAUTHORIZED", 401),
+            (RpcError::forbidden("no"), "FORBIDDEN", 403),
+            (RpcError::conflict("dup"), "CONFLICT", 409),
+            (RpcError::unprocessable("bad"), "UNPROCESSABLE_CONTENT", 422),
+            (
+                RpcError::too_many_requests("slow"),
+                "TOO_MANY_REQUESTS",
+                429,
+            ),
+            (
+                RpcError::service_unavailable("down"),
+                "SERVICE_UNAVAILABLE",
+                503,
+            ),
+        ] {
+            assert_eq!(err.code, code);
+            assert_eq!(err.status, status);
+            assert_eq!(code_status(code), Some(status));
+        }
+        assert_eq!(code_status("SPACE_PAUSED"), None);
     }
 }

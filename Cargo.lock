@@ -1911,6 +1911,7 @@ dependencies = [
  "chrono",
  "futures-channel",
  "futures-util",
+ "hmac 0.12.1",
  "rakazo-core",
  "reqwest",
  "serde",
@@ -1963,6 +1964,8 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tracing",
+ "unicode-normalization",
+ "unicode-properties",
  "webauthn-rs",
 ]
 

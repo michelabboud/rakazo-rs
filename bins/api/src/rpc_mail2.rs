@@ -1125,9 +1125,10 @@ impl Mail2Store {
             seen
         };
         if let Some(label) = label_id
-            && !label_ids.iter().any(|l| l == label) {
-                return None;
-            }
+            && !label_ids.iter().any(|l| l == label)
+        {
+            return None;
+        }
         let has_active_inbound = group.iter().any(|m| !m.sent && m.archived_at.is_none());
         let has_unread = group
             .iter()
@@ -1188,9 +1189,10 @@ impl Mail2Store {
         const PROC: &str = "mail/threads";
         let parsed: ListMailThreadsInput = parse(input, PROC)?;
         if let Some(limit) = parsed.limit
-            && !(1..=100).contains(&limit) {
-                return Err(bad_input(PROC, "limit must be between 1 and 100"));
-            }
+            && !(1..=100).contains(&limit)
+        {
+            return Err(bad_input(PROC, "limit must be between 1 and 100"));
+        }
         let limit = parsed.limit.unwrap_or(DEFAULT_THREAD_LIMIT);
         let inner = self.lock();
         let bot_ids: Vec<String> = match &parsed.mailbox_id {
@@ -1405,9 +1407,10 @@ impl Mail2Store {
             ));
         }
         if let Some(subject) = &parsed.subject
-            && char_len(subject.trim()) > 500 {
-                return Err(bad_input(PROC, "subject too long"));
-            }
+            && char_len(subject.trim()) > 500
+        {
+            return Err(bad_input(PROC, "subject too long"));
+        }
         let mut inner = self.lock();
         let bot = Self::require_owned_bot(&inner, actor, parsed.mailbox_id.as_str())?;
         let address = bot
@@ -1674,13 +1677,15 @@ impl Mail2Store {
                     return false;
                 }
                 if let Some(status) = parsed.status
-                    && t.status != status {
-                        return false;
-                    }
+                    && t.status != status
+                {
+                    return false;
+                }
                 if let Some(assignee) = &parsed.assignee_bot_id
-                    && t.assignee_bot_id.as_deref() != Some(assignee.as_str()) {
-                        return false;
-                    }
+                    && t.assignee_bot_id.as_deref() != Some(assignee.as_str())
+                {
+                    return false;
+                }
                 if let Some(query) = q {
                     let needle = query.to_lowercase();
                     let in_title = t.title.to_lowercase().contains(&needle);
@@ -1806,18 +1811,21 @@ impl Mail2Store {
     ) -> Result<Ticket, RpcError> {
         const PROC: &str = "tickets/update";
         if let Some(title) = &parsed.title
-            && !trimmed_len_ok(title, 1, 200) {
-                return Err(bad_input(PROC, "title must be 1..200 characters"));
-            }
+            && !trimmed_len_ok(title, 1, 200)
+        {
+            return Err(bad_input(PROC, "title must be 1..200 characters"));
+        }
         if let Some(Some(desc)) = &parsed.description
-            && char_len(desc) > 20_000 {
-                return Err(bad_input(PROC, "description too long"));
-            }
+            && char_len(desc) > 20_000
+        {
+            return Err(bad_input(PROC, "description too long"));
+        }
         let mut inner = self.lock();
         if let Some(assignee) = &parsed.assignee_bot_id
-            && !Self::own_bot(&inner, actor, assignee.as_str()) {
-                return Err(bad_request("Unknown bot."));
-            }
+            && !Self::own_bot(&inner, actor, assignee.as_str())
+        {
+            return Err(bad_request("Unknown bot."));
+        }
         let space_id = actor.space_id.as_str();
         let board = Self::ensure_board(&mut inner, space_id);
         let index = inner.tickets.iter().position(|t| {
@@ -2047,13 +2055,15 @@ impl Mail2Store {
             return Err(bad_input(PROC, "deviceId must be a uuid"));
         }
         if let Some(token) = &parsed.expo_token
-            && !no_whitespace_len(token, 8, 512) {
-                return Err(bad_input(PROC, "expoToken is invalid"));
-            }
+            && !no_whitespace_len(token, 8, 512)
+        {
+            return Err(bad_input(PROC, "expoToken is invalid"));
+        }
         if let Some(token) = &parsed.voip_token
-            && !is_hex_token(token, 64, 200) {
-                return Err(bad_input(PROC, "voipToken is invalid"));
-            }
+            && !is_hex_token(token, 64, 200)
+        {
+            return Err(bad_input(PROC, "voipToken is invalid"));
+        }
         let has_token = parsed.expo_token.is_some()
             || (parsed.platform == CallPushPlatform::Ios && parsed.voip_token.is_some());
         if !has_token {
@@ -2085,9 +2095,10 @@ impl Mail2Store {
             return Err(bad_input(PROC, "token is invalid"));
         }
         if let Some(presentation) = &parsed.presentation
-            && presentation != "android_sender" {
-                return Err(bad_input(PROC, "presentation is invalid"));
-            }
+            && presentation != "android_sender"
+        {
+            return Err(bad_input(PROC, "presentation is invalid"));
+        }
         let mut inner = self.lock();
         let tokens = inner
             .push_tokens

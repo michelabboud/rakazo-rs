@@ -17,6 +17,8 @@ sha2 = "0.10"
 hmac = "0.12"
 argon2 = "0.5"
 getrandom = "0.3"
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
 rakazo-contracts = { path = "../contracts" }
 rakazo-core = { path = "../core" }
 webauthn-rs = { version = "0.5", features = ["conditional-ui"], optional = true }

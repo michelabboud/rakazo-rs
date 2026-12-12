@@ -7,11 +7,17 @@
 //! in account-security.ts.
 //!
 //! Scheme (exact): the cookie value is `<value>.<signature>` where
-//! `signature = base64url-no-pad(HMAC-SHA256(key = secret bytes,
-//! data = value bytes))` — `@better-auth/utils/hmac`
-//! `createHMAC("SHA-256", "base64urlnopad")`. The value may arrive
-//! percent-encoded (`%3D` padding etc.); verification percent-decodes
-//! first, mirroring the bearer plugin's `tryDecode`.
+//! `signature = base64(HMAC-SHA256(key = secret bytes, data = value
+//! bytes))` in the *standard* alphabet with padding, as the TS auth
+//! tests that mimic the server's own signing show
+//! (`oidc.test.ts:148`, `identity-trust.test.ts:263`, `index.test.ts:316`
+//! all sign with `createHmac("sha256", secret).update(token)
+//! .digest("base64")`, and `index.test.ts` proves the server accepts both
+//! the raw and the URL-encoded form). Verification therefore accepts the
+//! standard spelling and, for cutover tolerance, the base64url-no-pad
+//! spelling of the same bytes. The value may arrive percent-encoded
+//! (`%3D` padding etc.); verification percent-decodes first, mirroring
+//! the bearer plugin's `tryDecode`.
 //!
 //! Session presentation rules ported for the Wave-8 guard:
 //! - Cookie: a signed value must verify (a tampered signature is *not*
@@ -26,15 +32,16 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// HMAC-SHA256 signature of `value` under `secret`, base64url-no-pad.
+/// HMAC-SHA256 signature of `value` under `secret`, standard base64 with
+/// padding (Node `digest("base64")`, the TS/server spelling).
 pub fn sign_value_signature(value: &str, secret: &str) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
     mac.update(value.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
 
-/// Sign a value the Better Auth way: `<value>.<base64urlnopad HMAC>`.
+/// Sign a value the Better Auth way: `<value>.<standard-base64 HMAC>`.
 pub fn sign_value(value: &str, secret: &str) -> String {
     format!("{value}.{}", sign_value_signature(value, secret))
 }
@@ -50,7 +57,7 @@ pub fn verify_signed_value(signed: &str, secret: &str) -> Option<String> {
     if value.is_empty() || signature.is_empty() {
         return None;
     }
-    let expected = sign_value_signature(value, secret);
+    let expected = normalize_signature(&sign_value_signature(value, secret));
     let presented = normalize_signature(signature);
     if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
         Some(value.to_owned())
@@ -176,10 +183,16 @@ mod tests {
     use super::*;
 
     // HMAC-SHA256(key = 0x0b * 20, "Hi There"), RFC 4231 test case 1,
-    // base64url-no-pad (computed independently with Python hmac).
-    const RFC4231_SIG: &str = "sDRMYdjbOFNcqK_OrwvxK4gdwgDJgz2nJuk3bC4yz_c";
-    // HMAC-SHA256(key = "test-secret-0123456789abcdef", "abcTOKEN").
-    const RAKAZO_SIG: &str = "ChfxFv3Pnf-811wnFoQk0cunJtEDFfC_Ba1miCFUCgI";
+    // standard base64 with padding (Node `digest("base64")` spelling).
+    const RFC4231_SIG: &str = "sDRMYdjbOFNcqK/OrwvxK4gdwgDJgz2nJuk3bC4yz/c=";
+    // HMAC-SHA256(key = "test-secret-0123456789abcdef", "abcTOKEN"),
+    // standard base64 with padding (verified with node:crypto).
+    const RAKAZO_SIG: &str = "ChfxFv3Pnf+811wnFoQk0cunJtEDFfC/Ba1miCFUCgI=";
+    // TS `packages/auth/src/index.test.ts:316` vector: secret and token
+    // from the "bearer sessions" suite, signed with digest("base64").
+    const TS_SECRET: &str = "offline-auth-secret-at-least-32-characters";
+    const TS_TOKEN: &str = "fakeSessionToken0123456789abcdef";
+    const TS_SIG: &str = "mVPVJOyIB5l2eMAUobfW0/tjssgmEqLNzIHKZDhyTdw=";
 
     #[test]
     fn sign_matches_rfc4231_vector() {
@@ -199,6 +212,37 @@ mod tests {
             verify_signed_session_token(&signed, "test-secret-0123456789abcdef"),
             Some("abcTOKEN".to_owned())
         );
+    }
+
+    #[test]
+    fn sign_matches_ts_bearer_suite_vector() {
+        // The exact signed form TS `index.test.ts` presents to the real
+        // handler (raw and URL-encoded); Rust must produce and accept it.
+        let signed = format!("{TS_TOKEN}.{TS_SIG}");
+        assert_eq!(sign_session_token(TS_TOKEN, TS_SECRET), signed);
+        assert_eq!(
+            raw_token_from_bearer(&signed, Some(TS_SECRET)),
+            Some(TS_TOKEN.to_owned())
+        );
+        let encoded = format!("{TS_TOKEN}.mVPVJOyIB5l2eMAUobfW0%2FtjssgmEqLNzIHKZDhyTdw%3D");
+        assert_eq!(
+            raw_token_from_bearer(&encoded, Some(TS_SECRET)),
+            Some(TS_TOKEN.to_owned())
+        );
+        // The base64url-no-pad spelling of the same bytes still verifies
+        // (cutover tolerance), as does a wrong-secret standard signature not.
+        let urlnopad = format!(
+            "{TS_TOKEN}.{}",
+            TS_SIG
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+        );
+        assert_eq!(
+            raw_token_from_bearer(&urlnopad, Some(TS_SECRET)),
+            Some(TS_TOKEN.to_owned())
+        );
+        assert_eq!(raw_token_from_bearer(&signed, Some("wrong-secret")), None);
     }
 
     #[test]

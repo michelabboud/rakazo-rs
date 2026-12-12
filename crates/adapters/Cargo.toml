@@ -15,5 +15,6 @@ chrono = { workspace = true }
 futures-channel = "0.3"
 futures-util = "0.3"
 sha2 = "0.10"
+hmac = "0.12"
 reqwest = { workspace = true }
 rakazo-core = { path = "../core" }

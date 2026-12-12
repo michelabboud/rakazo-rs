@@ -869,16 +869,18 @@ impl Vault2Store {
         let parsed: VaultPutInput = parse(input, "vault.put")?;
         let dest = &parsed.destination;
         if let Some(name) = dest.name.as_deref()
-            && !is_bot_secret_name(name) {
-                return Err(bad_request("vault.put destination name is invalid"));
-            }
+            && !is_bot_secret_name(name)
+        {
+            return Err(bad_request("vault.put destination name is invalid"));
+        }
         validate_vault_destination(dest.name.as_deref(), &dest.origin, &dest.auth)?;
         if let Some(value) = parsed.value.as_deref()
-            && (value.is_empty() || value.chars().count() > 16_384) {
-                return Err(bad_request(
-                    "vault.put value must hold between 1 and 16384 characters",
-                ));
-            }
+            && (value.is_empty() || value.chars().count() > 16_384)
+        {
+            return Err(bad_request(
+                "vault.put value must hold between 1 and 16384 characters",
+            ));
+        }
         if let Some(also_on) = parsed.also_on.as_deref() {
             for site in also_on {
                 if site.chars().count() > 2048 || !bot_secret_origin_ok(site, false) {
@@ -1587,9 +1589,10 @@ impl Vault2Store {
                 return Err(not_found("Resource not found"));
             }
             if let Some(Some(section_id)) = parsed.section_id.as_ref()
-                && !inner.sections.iter().any(|s| s == section_id.as_str()) {
-                    return Err(not_found("Resource not found"));
-                }
+                && !inner.sections.iter().any(|s| s == section_id.as_str())
+            {
+                return Err(not_found("Resource not found"));
+            }
         }
         let updated = {
             let Some(record) = inner

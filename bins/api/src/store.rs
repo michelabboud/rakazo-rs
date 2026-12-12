@@ -626,6 +626,66 @@ impl InMemoryStore {
         let inner = self.lock();
         get_bot_record(&inner, actor.space_id.as_str(), bot_id, true).map(|r| r.bot.clone())
     }
+
+    /// Membership read for the live session resolver (`None` when the
+    /// space does not exist yet and will be auto-provisioned on first
+    /// touch by `ensure_actor_space`; `Some(member?)` otherwise).
+    pub fn space_membership(&self, space_id: &str, user_id: &str) -> Option<bool> {
+        let inner = self.lock();
+        let space = inner.spaces.get(space_id)?;
+        Some(space.members.iter().any(|m| m == user_id))
+    }
+
+    /// Store-backed `resolveThreadTarget` for the subscribe stream:
+    /// `(thread_id, bot_id, space_id)` for a bot / group / direct
+    /// thread target, `None` for an unknown target (404 in TS).
+    pub fn resolve_subscribe_thread(
+        &self,
+        bot_id: Option<&str>,
+        group_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Option<(String, String, String)> {
+        let inner = self.lock();
+        if let Some(bot_id) = bot_id {
+            let bot = inner.bots.get(bot_id)?;
+            return Some((
+                bot.bot.thread_id.clone(),
+                bot_id.to_owned(),
+                bot.bot.space_id.clone(),
+            ));
+        }
+        if let Some(group_id) = group_id {
+            let group = inner.groups.get(group_id)?;
+            return Some((
+                group.thread_id.clone(),
+                group.thread_id.clone(),
+                group.space_id.clone(),
+            ));
+        }
+        let thread_id = thread_id?;
+        if !inner.threads.contains_key(thread_id) {
+            return None;
+        }
+        if let Some(bot) = inner.bots.values().find(|r| r.bot.thread_id == thread_id) {
+            return Some((
+                thread_id.to_owned(),
+                bot.bot.id.clone(),
+                bot.bot.space_id.clone(),
+            ));
+        }
+        if let Some(group) = inner.groups.values().find(|g| g.thread_id == thread_id) {
+            return Some((
+                thread_id.to_owned(),
+                thread_id.to_owned(),
+                group.space_id.clone(),
+            ));
+        }
+        Some((
+            thread_id.to_owned(),
+            thread_id.to_owned(),
+            thread_id.to_owned(),
+        ))
+    }
 }
 
 fn clone_space(s: &SpaceRecord) -> SpaceRecord {
@@ -1260,6 +1320,19 @@ impl InMemoryStore {
         actor: &Actor,
         input: &rakazo_contracts::threads::ThreadSendInput,
     ) -> StoreResult<ThreadSendOutput> {
+        Ok(self.send_message_detailed(actor, input)?.0)
+    }
+
+    /// [`send_message`] plus the appended message (`None` on an
+    /// idempotent `clientNonce` replay, when nothing was appended), so
+    /// the live router can publish the TS `thread.message.created`
+    /// event exactly: `routes/threads.ts` appends the event in the
+    /// send transaction, payload `{messageId, role, blocks, author}`.
+    pub fn send_message_detailed(
+        &self,
+        actor: &Actor,
+        input: &rakazo_contracts::threads::ThreadSendInput,
+    ) -> StoreResult<(ThreadSendOutput, Option<ThreadMessage>)> {
         if let Some(problem) = thread_target_problem(&input.target.bot_id, &input.target.group_id) {
             return Err(StoreError::BadRequest(problem.into()));
         }
@@ -1289,7 +1362,7 @@ impl InMemoryStore {
             && let Some(thread) = inner.threads.get(&thread_id)
             && let Some(replay) = thread.nonces.get(nonce)
         {
-            return Ok(replay.clone());
+            return Ok((replay.clone(), None));
         }
         let text = input.text.clone().unwrap_or_default();
         let author = MessageAuthor {
@@ -1338,7 +1411,7 @@ impl InMemoryStore {
             record.bot.unread = false;
             record.bot.updated_at = now_iso();
         }
-        Ok(output)
+        Ok((output, Some(message)))
     }
 
     /// `threads.markRead`: advance capped at

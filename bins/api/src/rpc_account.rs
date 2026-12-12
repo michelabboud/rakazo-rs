@@ -2303,10 +2303,16 @@ fn error_response(err: RpcError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         status,
+        // TS oRPC errors are `{"json": {code, message, status}}`
+        // (apps/api/src/router.test.ts:631); clients read `parsed.json`
+        // (apps/mobile/lib/api/api.ts:807). The bare object left
+        // code/message undefined on every error (F1 for this module).
         Json(json!({
-            "code": err.code,
-            "message": err.message,
-            "status": err.status,
+            "json": {
+                "code": err.code,
+                "message": err.message,
+                "status": err.status,
+            },
         })),
     )
         .into_response()
@@ -3041,5 +3047,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_error_envelope_is_json_wrapped() {
+        // F1 (this module): TS errors are `{"json": {code, message, status}}`
+        // (router.test.ts:631; mobile reads parsed.json at api.ts:807).
+        let open = router();
+        let response = open
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/rpc/aiConsent/allow")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"json":{}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["json"]["code"], "BAD_REQUEST");
+        assert_eq!(body["json"]["status"], 400);
+        assert!(body["json"]["message"].is_string());
+        assert!(body["code"].is_null(), "bare error fields must be gone");
     }
 }

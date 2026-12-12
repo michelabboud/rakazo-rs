@@ -450,7 +450,6 @@ struct ConnectInput {
     scope: Option<SettingsScope>,
 }
 
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct DisconnectInput {
@@ -697,11 +696,12 @@ impl Voice2Store {
             return Err(bad_request("Enter a server URL."));
         }
         if let Some(vocab) = &input.transcription_vocabulary
-            && vocab.trim().chars().count() > MAX_TRANSCRIPTION_VOCABULARY_LENGTH {
-                return Err(bad_request(format!(
-                    "Transcription vocabulary is too long (max {MAX_TRANSCRIPTION_VOCABULARY_LENGTH} characters)."
-                )));
-            }
+            && vocab.trim().chars().count() > MAX_TRANSCRIPTION_VOCABULARY_LENGTH
+        {
+            return Err(bad_request(format!(
+                "Transcription vocabulary is too long (max {MAX_TRANSCRIPTION_VOCABULARY_LENGTH} characters)."
+            )));
+        }
         // TS `voiceCredentialPlaintext` key rules.
         let key_trimmed = input.api_key.trim();
         let linked = !compat && !flags.keyless && flags.model_connection && key_trimmed.is_empty();
@@ -1071,15 +1071,16 @@ fn strip_single_emphasis(chars: &[char]) -> String {
             && i > 0
             && chars.get(i + 1).is_some_and(|next| !next.is_whitespace())
             && chars.get(i + 1) != Some(&c)
-            && let Some(close) = closer(c, i + 1) {
+            && let Some(close) = closer(c, i + 1)
+        {
+            i += 1;
+            while i < close {
+                out.push(chars[i]);
                 i += 1;
-                while i < close {
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                i = close + 1;
-                continue;
             }
+            i = close + 1;
+            continue;
+        }
         out.push(c);
         i += 1;
     }
@@ -1245,21 +1246,24 @@ fn replace_images(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '!' && chars.get(i + 1) == Some(&'[')
-            && let Some(close) = chars[i + 2..].iter().position(|c| *c == ']') {
-                let alt: String = chars[i + 2..i + 2 + close].iter().collect();
-                let after = i + 2 + close + 1;
-                if chars.get(after) == Some(&'(')
-                    && let Some(paren) = chars[after..].iter().position(|c| *c == ')') {
-                        if alt.is_empty() {
-                            out.push_str(". (an image) ");
-                        } else {
-                            out.push_str(&format!(". (image: {alt}) "));
-                        }
-                        i = after + paren + 1;
-                        continue;
-                    }
+        if chars[i] == '!'
+            && chars.get(i + 1) == Some(&'[')
+            && let Some(close) = chars[i + 2..].iter().position(|c| *c == ']')
+        {
+            let alt: String = chars[i + 2..i + 2 + close].iter().collect();
+            let after = i + 2 + close + 1;
+            if chars.get(after) == Some(&'(')
+                && let Some(paren) = chars[after..].iter().position(|c| *c == ')')
+            {
+                if alt.is_empty() {
+                    out.push_str(". (an image) ");
+                } else {
+                    out.push_str(&format!(". (image: {alt}) "));
+                }
+                i = after + paren + 1;
+                continue;
             }
+        }
         out.push(chars[i]);
         i += 1;
     }
@@ -1272,16 +1276,18 @@ fn replace_links(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '['
-            && let Some(close) = chars[i..].iter().position(|c| *c == ']') {
-                let after = i + close + 1;
-                if chars.get(after) == Some(&'(')
-                    && let Some(paren) = chars[after..].iter().position(|c| *c == ')') {
-                        let label: String = chars[i + 1..after - 1].iter().collect();
-                        out.push_str(&label);
-                        i = after + paren + 1;
-                        continue;
-                    }
+            && let Some(close) = chars[i..].iter().position(|c| *c == ']')
+        {
+            let after = i + close + 1;
+            if chars.get(after) == Some(&'(')
+                && let Some(paren) = chars[after..].iter().position(|c| *c == ')')
+            {
+                let label: String = chars[i + 1..after - 1].iter().collect();
+                out.push_str(&label);
+                i = after + paren + 1;
+                continue;
             }
+        }
         if text[char_byte(&chars, i)..].starts_with('<') {
             let rest: String = chars[i..].iter().collect();
             if let Some(end) = rest.find('>') {
@@ -1325,16 +1331,17 @@ fn replace_inline_code(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '`'
-            && let Some(close) = chars[i + 1..].iter().position(|c| *c == '`') {
-                let code: String = chars[i + 1..i + 1 + close].iter().collect();
-                out.push_str(if code.chars().count() <= 40 {
-                    &code
-                } else {
-                    " that snippet "
-                });
-                i = i + 1 + close + 1;
-                continue;
-            }
+            && let Some(close) = chars[i + 1..].iter().position(|c| *c == '`')
+        {
+            let code: String = chars[i + 1..i + 1 + close].iter().collect();
+            out.push_str(if code.chars().count() <= 40 {
+                &code
+            } else {
+                " that snippet "
+            });
+            i = i + 1 + close + 1;
+            continue;
+        }
         out.push(chars[i]);
         i += 1;
     }
@@ -1389,19 +1396,20 @@ fn shorten_paths(text: &str) -> String {
         }
         // Keep only the trailing file name for path-like runs.
         if run.contains('/')
-            && let Some(slash) = run.rfind('/') {
-                let name = &run[slash + 1..];
-                let has_dot = name.rsplit_once('.').is_some_and(|(stem, ext)| {
-                    !stem.is_empty()
-                        && !ext.is_empty()
-                        && ext.len() <= 6
-                        && ext.chars().all(|c| c.is_alphanumeric())
-                });
-                if has_dot {
-                    out.push_str(name);
-                    return;
-                }
+            && let Some(slash) = run.rfind('/')
+        {
+            let name = &run[slash + 1..];
+            let has_dot = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && !ext.is_empty()
+                    && ext.len() <= 6
+                    && ext.chars().all(|c| c.is_alphanumeric())
+            });
+            if has_dot {
+                out.push_str(name);
+                return;
             }
+        }
         out.push_str(run);
     };
     for c in text.chars() {

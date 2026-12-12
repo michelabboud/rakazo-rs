@@ -42,7 +42,7 @@ pub use connectors::{
     MCP_TOOL_TIMEOUT_MS, McpLimits, McpSettings, McpStdioDescriptor, McpStdioPolicy,
     McpStdioTimings, PIPEDREAM_API_BASE, PIPEDREAM_MCP_ENDPOINT, PipedreamEnvironment,
     PipedreamSettings, RECONNECT_BACKOFF_MS, UNAVAILABLE_TOOL, build_find_tool_by_ids,
-    build_find_tool_request, cap_tools, cap_tools_default, emulator_tools,
+    build_find_tool_request, cap_tools, cap_tools_default, connector_actor_id, emulator_tools,
     is_allowed_stdio_command, is_npx_command, is_package_runner_command, mcp_stdio_available,
     mcp_stdio_refusal, mcp_tool_name, process_env as connectors_process_env, search_tools,
     unavailable_tool,

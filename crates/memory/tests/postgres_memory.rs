@@ -105,16 +105,45 @@ async fn postgres_markdown_store_roundtrip_and_locked_bot() {
     let manual_stranger = ctx(&space, stranger, true);
     let manual_owner = ctx(&space, owner, true);
 
-    sqlx::query(
-        "INSERT INTO public.bots (id, \"spaceId\", \"userId\", \"conversationMode\") \
-         VALUES ($1, $2, $3, 'private')",
+    // When an earlier gated suite already migrated the real `bots`
+    // table into this shared database, the stub above is a no-op and
+    // the real schema applies: `name`/`color` are NOT NULL without a
+    // default and `updatedAt` (@updatedAt) has no DB default either
+    // (TS schema.prisma Bot; production INSERT_BOT_SQL supplies all
+    // three). Supply them only when the real columns exist so the
+    // fresh-stub path keeps its minimal insert.
+    let has_real_bot_columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'bots' \
+           AND column_name IN ('name', 'color', 'updatedAt')",
     )
-    .bind(&bot)
-    .bind(&space)
-    .bind(creator)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
-    .expect("insert private bot");
+    .expect("inspect bots columns");
+    if has_real_bot_columns == 3 {
+        sqlx::query(
+            "INSERT INTO public.bots \
+             (id, \"spaceId\", \"userId\", name, color, \"updatedAt\", \"conversationMode\") \
+             VALUES ($1, $2, $3, 'QA Bot', '#2563eb', now(), 'private')",
+        )
+        .bind(&bot)
+        .bind(&space)
+        .bind(creator)
+        .execute(&pool)
+        .await
+        .expect("insert private bot (real schema)");
+    } else {
+        sqlx::query(
+            "INSERT INTO public.bots (id, \"spaceId\", \"userId\", \"conversationMode\") \
+             VALUES ($1, $2, $3, 'private')",
+        )
+        .bind(&bot)
+        .bind(&space)
+        .bind(creator)
+        .execute(&pool)
+        .await
+        .expect("insert private bot");
+    }
     sqlx::query(
         "INSERT INTO public.space_members (\"spaceId\", \"userId\", role) \
          VALUES ($1, $2, 'member, owner') \

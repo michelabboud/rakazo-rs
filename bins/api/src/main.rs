@@ -16,7 +16,7 @@ async fn main() {
     let env = AppEnv::from_process();
     let addr = env.socket_addr();
     let state = app::AppState::new(env.database_url.clone());
-    let application = app::router(state);
+    let application = app::live_router(state);
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,

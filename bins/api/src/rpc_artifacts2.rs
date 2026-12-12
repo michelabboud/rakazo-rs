@@ -1696,12 +1696,13 @@ fn records_save(inner: &mut Inner, input: &Value) -> Result<Value, RpcError> {
                 None => record.ends_at.clone(),
             };
             if let (Some(starts), Some(ends)) = (&next_starts, &next_ends)
-                && ends.as_str() < starts.as_str() {
-                    // IsoDate strings compare chronologically at equal offsets; parse to be exact.
-                    if ends.to_chrono() < starts.to_chrono() {
-                        return Err(bad_request("End date must not precede start date"));
-                    }
+                && ends.as_str() < starts.as_str()
+            {
+                // IsoDate strings compare chronologically at equal offsets; parse to be exact.
+                if ends.to_chrono() < starts.to_chrono() {
+                    return Err(bad_request("End date must not precede start date"));
                 }
+            }
             for (key, value) in &sanitized {
                 record.values.insert(key.clone(), value.clone());
             }
@@ -1724,9 +1725,10 @@ fn records_save(inner: &mut Inner, input: &Value) -> Result<Value, RpcError> {
             let next_starts = parsed.starts_at.clone().flatten();
             let next_ends = parsed.ends_at.clone().flatten();
             if let (Some(starts), Some(ends)) = (&next_starts, &next_ends)
-                && ends.to_chrono() < starts.to_chrono() {
-                    return Err(bad_request("End date must not precede start date"));
-                }
+                && ends.to_chrono() < starts.to_chrono()
+            {
+                return Err(bad_request("End date must not precede start date"));
+            }
             inner.next_record += 1;
             let now = now_iso();
             let record = RecordRow {
@@ -1942,20 +1944,22 @@ fn records_relations(inner: &Inner, input: &Value) -> Result<Value, RpcError> {
             && let Some(mut link) = link_for(
                 &relation.to_record_id,
                 CollectionRelationDirection::Outgoing,
-            ) {
-                link.field_id = relation.field_id.clone();
-                links.push(link);
-            }
+            )
+        {
+            link.field_id = relation.field_id.clone();
+            links.push(link);
+        }
     }
     for relation in &inner.relations {
         if relation.to_record_id == parsed.record_id
             && let Some(mut link) = link_for(
                 &relation.from_record_id,
                 CollectionRelationDirection::Incoming,
-            ) {
-                link.field_id = relation.field_id.clone();
-                links.push(link);
-            }
+            )
+        {
+            link.field_id = relation.field_id.clone();
+            links.push(link);
+        }
     }
     Ok(to_value(links))
 }

@@ -1,101 +1,28 @@
 # Changelog
 
-All notable changes to the Rakazo Rust migration. Versions are
-checkpoint tags (`checkpoint/<VERSION>`); the `VERSION` file at the
-repository root carries the current version. Test counts are the
-counts recorded in each wave commit message.
+## checkpoint/0.2.3 — QA vs original
 
-## 0.2.0 — 2026-12-12 — Wave 8: hardening and cutover
+- Registry completeness: the full contract has 494 procedures (388 client-called + 106 other; earlier counts missed the 7 nested `credentialProviders/*`). Every procedure now resolves non-404; the 49 previously missing other-class procedures return typed responses (401 unauthenticated, 400 invalid input, fixture-shaped success when authenticated; two intentionally typed 503s where minting a pairing secret or claiming an update started would be fabrication). A registry test pins the 494 inventory and posts all of them.
+- Error envelopes match the TS oRPC wire exactly: errors are `{json:{code,message,status[,data]}}`, validation failures return the generic message instead of leaking serde text, unmatched procedures return a typed 404 envelope, wrong methods a typed 405, and 503s carry `Retry-After: 5`.
+- The api binary now mounts ONE session-backed store graph (`live_router`): a real sign-up/session cookie authorizes bots/threads in the same process (previously the binary mounted unguarded separate stores and returned 401 to valid sessions).
+- Crypto parity vs Node vectors: signed cookies use standard base64 exactly like TS with dual-spelling verification; the encrypted-search blind index now does NFKC folding, Unicode category tokenization, the 21 Han ranges, and JS UTF-16 prefix lengths; the missing connector actor id derivation (`rkz_` + HMAC-SHA256 hex) was added; fresh `rkz1:` AES-GCM vectors round-trip both directions.
+- Binary smokes against real processes: api (:3100 defaults), supervisor (fake-Docker), worker (memory queue + health file + clean SIGTERM), updater (fake deploy dir, rollback fail-closed), CLI against a stub `/api/v1` server.
+- Gated Postgres QA on a real PostgreSQL 18: schema apply (182 tables), lease queue topology, dual-path memory store; one test-isolation bug fixed (stub assumption vs real bots table).
+- `docs/qa-comparison.md`: all 55 documented workflows mapped to Rust modules with tested-live / tested-seam / untested state (7 / 35 / 13).
+- Tests: 1096 passed, 0 failed, 1 ignored (`threads/subscribe` framing strict test — SSE frames still carry bare events instead of TS `{json:event}` frames; the envelope unwrap for requests is fixed, frame shape remains).
 
-Tag: `checkpoint/0.2.0` · 850 tests, 3 ignored. Final planned wave:
-SQLx migration runner with deferred-migration holds, Postgres-backed
-stores (env-gated `RAKAZO_STORE=postgres`), HMAC-signed session cookies
-and passkey ceremonies (real verification behind `passkey-real`, enabled
-in the API binary), mailer wiring for OTP/reset, Axiom/Sentry builders
-and monitoring routes, worker telemetry constants, backup/restore
-scripts, topology and perf-budget tests, [RUNBOOK.md](RUNBOOK.md), and
-the Wave 8 status addendum in [docs/02-workflows.md](docs/02-workflows.md).
-Scope honesty: this completes the original eight-wave plan, not the migration itself — 362 of 388 client-called procedures remain unimplemented (see docs/wave7-contract-gaps.md), and later breadth waves continue from there.
-Gate verified live: disposable Postgres 18 ran the gated migrate,
-queue, topology, and Postgres-store tests, plus a 182-table
-dump/restore round-trip.
+## checkpoint/0.2.2 — Wave 9 batch 2: procedures 216 → 387 of 388
 
-## 0.1.4 — 2026-12-12 — Wave 7: API completion
+- All 172 remaining client-called procedures implemented across billing, bots, runs, routines, threads, pages/page-docs, voice, notifications, mail, search, workspaces, credentials, computer control, MCP, agent skills, artifacts, scheduler, updater, memory, activity, access grants, capabilities. No client-called procedure returns 404.
+- One partial: `threads/subscribe` streams over SSE but frames bare events where TS wraps `{json:event}`.
+- Tests: 1070 passed, 0 failed, clippy clean.
 
-Tag: `checkpoint/0.1.4` ·
-[ba96d51](https://github.com/michelabboud/rakazo-rs/commit/ba96d51e04bed3282b4eeaedb68d94359e470d51) ·
-759 tests, 3 ignored.
+## checkpoint/0.2.1 — Wave 9 batch 1: procedures 25 → 216 of 388
 
-- RPC domain routers for bots/threads/spaces (`rpc_bts`) and
-  runs/routines/skills/messaging (`rpc_rrsm`) over in-memory stores,
-  merged behind the generic `/rpc/{domain}/{procedure}` dispatch.
-- Public bot API (`/api/v1/*`) and raw auth routes (`/api/auth/*`).
-- Supervisor routes and Docker/fake backends completed; Pi worker
-  wiring (runtime selection, background handlers for routine wakeups,
-  secret cleanup, approval expiry, dead-job pruning).
-- Contract shape tests pinning wire envelopes; gap inventory in
-  [docs/wave7-contract-gaps.md](docs/wave7-contract-gaps.md)
-  (388 client-called procedures: 25 implemented, 1 partial, 362
-  missing at snapshot; envelope findings F1–F6).
+- Account/auth, organizations, spaces, models, settings, connections, integrations, vault, connectors, bots-crud implemented; `passkey-real` now compiles against the latest webauthn crates with green tests (no live authenticator ceremony run yet).
+- Tests: 945 passed, 0 failed, clippy clean.
 
-## 0.1.3 — 2026-12-12 — Wave 6: adapters
+## checkpoint/0.2.0 — Waves 1–8: skeleton to first RPC surface
 
-Tag: `checkpoint/0.1.3` ·
-[06d691b](https://github.com/michelabboud/rakazo-rs/commit/06d691b6f7f2a2df572481c9e8791f2ddbf11997) ·
-687 tests.
-
-- Pi runtime with context/compaction, provider registries for
-  computers (18), memory providers, messaging channels (REST and
-  TWA), voice/telephony, connectors, and the tools executor.
-- Postgres-backed memory provider (`crates/memory/src/postgres.rs`)
-  beside the in-memory Markdown store.
-
-## 0.1.2 — 2026-12-11 — Wave 5: server binaries
-
-Tag: `checkpoint/0.1.2` ·
-[7564212](https://github.com/michelabboud/rakazo-rs/commit/75642120e2c7b44e9f959d50f5748f50bba8840c) ·
-500 tests.
-
-- `rakazo-api` (Axum on 3100: `/health`, `/ready`, generic RPC
-  dispatch, SSE thread stream, signed-in guard).
-- `rakazo-worker` (Postgres lease queue with in-memory fallback,
-  run drain, heartbeat health file, scripted/Pi runtime selection).
-- `rakazo-supervisor` (port 7091, bearer-token auth, Docker via
-  bollard or fake backend) and `rakazo-updater` (port 7092,
-  plan/apply/rollback over Compose).
-- `rakazo-cli` (clap: `login`, `bots`, `chat`, `task create|get|wait|send`
-  with SSE wait).
-
-## 0.1.1 — 2026-12-11 — Waves 3–4: data layer, crypto parity, auth
-
-Tag: `checkpoint/0.1.1` ·
-[a54c3eb](https://github.com/michelabboud/rakazo-rs/commit/a54c3eb1a51bc9af5625ffe0d0c8f4e00ccf470e) ·
-340 tests.
-
-- Schema export: `scripts/export-schema.py` turns the TS Prisma
-  schema into `crates/db/migrations/0001_base.sql` (182 tables).
-- Live Postgres lease job queue with its in-memory twin, three
-  database pools (app/migration/realtime), deferred-migration
-  handling, and row-level-security context.
-- Auth slices: api keys (`rkz_`, hash-only), sessions, password,
-  email OTP, SCIM, MCP OAuth; sealed-box content crypto with
-  Node-verified `rkz1:` byte parity (TS-written rows decrypt in Rust).
-- README migration story, upstream credits, and hero image
-  ([326f568](https://github.com/michelabboud/rakazo-rs/commit/326f5684ddf2984c7935ad546f0df1fd00ae31a1)).
-
-## 0.1.0 — 2026-12-11 — Waves 1–2: skeleton, contracts, core ports
-
-Tag: `checkpoint/0.1.0` ·
-[60b542d](https://github.com/michelabboud/rakazo-rs/commit/60b542d8ada4c2249c83057125bb4cae2b2cd419) ·
-266 tests green.
-
-- Workspace skeleton: 8 crates (`contracts`, `core`, `db`, `auth`,
-  `adapters`, `memory`, `logging`, `page-kit`) and 5 binaries
-  (`api`, `worker`, `supervisor`, `updater`, `cli`), Rust 1.98.1
-  pinned.
-- Contracts: the 17 TS RPC domains as serde structs with the same
-  JSON wire names, event types, ids, and enums.
-- Core ports: run-state transition table copied exactly, approval
-  engine, routine schedules, thread subscription and retry state
-  machines, follow-stream, scripted runtime with fake sandbox,
-  in-memory memory store, log redaction.
+- Research pack (`docs/01..05`), 13-crate workspace skeleton, contracts/domain ports, Postgres schema/topology/queue, auth (Argon2, sessions, API keys, content crypto), adapters (LLM, messaging REST, GitHub, MCP, voice, mailer), memory with Postgres twins, worker/supervisor/updater/CLI binaries, page-kit data model, first 25 RPC procedures, smoke bins.
+- Tests: 850 passed, 0 failed, clippy clean.

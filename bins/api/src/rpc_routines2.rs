@@ -234,9 +234,9 @@ pub fn connector_kind_from_tool_name(tool_name: &str, connector_kinds: &[&str]) 
             && matched
                 .as_ref()
                 .is_none_or(|current| kind.len() > current.len())
-            {
-                matched = Some(kind);
-            }
+        {
+            matched = Some(kind);
+        }
     }
     if let Some(kind) = matched {
         return kind;

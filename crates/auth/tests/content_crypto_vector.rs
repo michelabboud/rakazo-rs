@@ -40,6 +40,32 @@ fn loc() -> ContentLocation {
     }
 }
 
+/// Fresh wave-10 vector, generated with node:crypto per content-crypto.ts
+/// `encryptText` with different pinned inputs than the key-1 set above:
+/// key = bytes 32..64, iv = `a0..ab`, keyId `key-2`, spaceId `space-9`,
+/// location Credential/secret/row-9/user-9, plaintext `fresh wave vector ✓ 42`.
+/// Regenerate: `node /tmp/rakazo-fresh-vector.mjs encrypt`.
+const FRESH_NODE_VECTOR: &str =
+    "rkz1:key-2:oKGio6SlpqeoqaqrGE7BR6z398vXTY3MQz4CyeNfI5uvlBIQm0J6Tp1F1x2EKe7EbqMmdw";
+
+fn fresh_key() -> DataKey {
+    DataKey {
+        id: "key-2".into(),
+        space_id: "space-9".into(),
+        version: 1,
+        key: (32u8..64).collect(),
+    }
+}
+
+fn fresh_loc() -> ContentLocation {
+    ContentLocation {
+        table: "Credential".into(),
+        column: "secret".into(),
+        row_id: "row-9".into(),
+        owner: "user-9".into(),
+    }
+}
+
 const NODE_VECTOR_HELLO: &str = "rkz1:key-1:AAECAwQFBgcICQoLL2e6d6rFsHrmIO3kmPqMpaCFQ3fLlIJ_NvLzxA";
 const NODE_VECTOR_UNICODE: &str =
     "rkz1:key-1:AAECAwQFBgcICQoLL8F_d6mK4vkR0rdvDEmdyD6M0l5DO3oeNnblLixiZVk4";
@@ -57,6 +83,35 @@ fn node_vectors_decrypt_in_rust() {
         "héllo ✓ 你好"
     );
     assert_eq!(open_text(&key, &loc(), NODE_VECTOR_EMPTY).unwrap(), "");
+}
+
+#[test]
+fn fresh_node_vector_decrypts_in_rust() {
+    assert_eq!(
+        open_text(&fresh_key(), &fresh_loc(), FRESH_NODE_VECTOR).unwrap(),
+        "fresh wave vector ✓ 42"
+    );
+    // Wrong space (AAD) and wrong key id refuse.
+    let mut wrong_space = fresh_key();
+    wrong_space.space_id = "space-1".into();
+    assert!(open_text(&wrong_space, &fresh_loc(), FRESH_NODE_VECTOR).is_err());
+    assert!(open_text(&vector_key(), &loc(), FRESH_NODE_VECTOR).is_err());
+}
+
+/// Reverse direction for the fresh params: with `RAKAZO_VECTOR_EMIT=1`,
+/// prints `RUST_CIPHERTEXT=<value>` for `node /tmp/rakazo-fresh-vector.mjs
+/// decrypt '<value>'` to open.
+#[test]
+fn emit_fresh_rust_ciphertext_for_node() {
+    let plaintext = "fresh wave vector ✓ 42";
+    let ct = seal_text(&fresh_key(), &fresh_loc(), plaintext);
+    assert_eq!(
+        open_text(&fresh_key(), &fresh_loc(), &ct).unwrap(),
+        plaintext
+    );
+    if std::env::var_os("RAKAZO_VECTOR_EMIT").is_some() {
+        println!("RUST_CIPHERTEXT={ct}");
+    }
 }
 
 #[test]

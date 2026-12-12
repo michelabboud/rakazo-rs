@@ -86,8 +86,9 @@ async fn rpc_unknown_procedure_is_typed_404() {
     let response = post_rpc("/rpc/nope/missing", json!({ "json": null })).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body = json_body(response).await;
-    assert_eq!(body["code"], "NOT_FOUND");
-    assert_eq!(body["status"], 404);
+    // TS oRPC error wire: {"json": {code, message, status}} (wave7 F1).
+    assert_eq!(body["json"]["code"], "NOT_FOUND");
+    assert_eq!(body["json"]["status"], 404);
 }
 
 #[tokio::test]
@@ -95,7 +96,7 @@ async fn rpc_runs_list_without_filter_is_bad_request() {
     let response = post_rpc("/rpc/runs/list", json!({ "json": {} })).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = json_body(response).await;
-    assert_eq!(body["code"], "BAD_REQUEST");
+    assert_eq!(body["json"]["code"], "BAD_REQUEST");
 }
 
 #[test]

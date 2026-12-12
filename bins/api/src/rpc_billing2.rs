@@ -648,9 +648,10 @@ fn computer_allowance_cents(acct: &OrgAccount, now: i64) -> i64 {
         return 0;
     }
     if acct.mode == Some(BillingFunding::Credits)
-        && let Some(amount) = acct.credit_amount_cents {
-            return amount * rakazo_contracts::billing::CREDITS_SANDBOX_ALLOWANCE_PERCENT / 100;
-        }
+        && let Some(amount) = acct.credit_amount_cents
+    {
+        return amount * rakazo_contracts::billing::CREDITS_SANDBOX_ALLOWANCE_PERCENT / 100;
+    }
     let tier = free_tier_of(acct, now).unwrap_or(acct.byok_tier);
     let allowance = byok_tier_terms(tier).computer_allowance_cents;
     if acct.state == BillingState::Trialing && acct.subscribed_at_ms.is_none() {
@@ -1881,11 +1882,12 @@ impl Billing2Store {
             ));
         }
         if let Some(expected) = parsed.expected_amount_cents
-            && !is_held_amount(expected) {
-                return Err(RpcError::bad_request(
-                    "billing.setMonthlyCredits input is invalid: expectedAmountCents is not a held amount",
-                ));
-            }
+            && !is_held_amount(expected)
+        {
+            return Err(RpcError::bad_request(
+                "billing.setMonthlyCredits input is invalid: expectedAmountCents is not a held amount",
+            ));
+        }
         if !self.provider.caps().set_monthly_credits {
             return Err(not_found("Monthly credits are unavailable."));
         }
@@ -2041,9 +2043,10 @@ impl Billing2Store {
                 return Err(conflict_err());
             };
             if let Some(quote) = quote
-                && !from.quote_matches(quote, to.amount_cents, acct.state) {
-                    return Err(conflict_err());
-                }
+                && !from.quote_matches(quote, to.amount_cents, acct.state)
+            {
+                return Err(conflict_err());
+            }
             (from, acct.state, to)
         };
         let _ = state;
@@ -2182,9 +2185,10 @@ impl Billing2Store {
                 .filter(|row| row.code.as_deref() == Some(def.code.as_str()))
                 .count() as i64;
             if let Some(max) = def.max_claims
-                && claims >= max {
-                    return Err(conflict("This code has been fully redeemed"));
-                }
+                && claims >= max
+            {
+                return Err(conflict("This code has been fully redeemed"));
+            }
             inner.next_grant += 1;
             let grant = AccessGrant {
                 id: id_of(&format!("grant_{}", inner.next_grant)),
@@ -2390,11 +2394,12 @@ impl Billing2Store {
         let parsed: UsageBreakdownInput = parse(input, "usage.breakdown")?;
         for value in [&parsed.provider, &parsed.model] {
             if let Some(text) = value
-                && text.is_empty() {
-                    return Err(RpcError::bad_request(
-                        "usage.breakdown input is invalid: provider/model must not be empty",
-                    ));
-                }
+                && text.is_empty()
+            {
+                return Err(RpcError::bad_request(
+                    "usage.breakdown input is invalid: provider/model must not be empty",
+                ));
+            }
         }
         let inner = self.lock();
         let user = actor.user_id.as_str();
@@ -2431,9 +2436,7 @@ impl Billing2Store {
                     })
                     .map(|row| row.created_ms)
                     .min();
-                let first = earliest
-                    .map(day_key)
-                    .unwrap_or_else(|| today.clone());
+                let first = earliest.map(day_key).unwrap_or_else(|| today.clone());
                 let span_days = days_between(&first, &today);
                 let unit = if span_days > 60 {
                     UsageOverTimeUnit::Month
@@ -2769,11 +2772,12 @@ impl Billing2Store {
         }
         let parsed: SetSpendingLimitInput = parse(input, "spendingLimit.set")?;
         if let Some(limit) = &parsed.limit
-            && (limit.amount <= 0 || limit.amount > MAX_SPENDING_LIMIT) {
-                return Err(RpcError::bad_request(
-                    "spendingLimit.set input is invalid: amount out of range",
-                ));
-            }
+            && (limit.amount <= 0 || limit.amount > MAX_SPENDING_LIMIT)
+        {
+            return Err(RpcError::bad_request(
+                "spendingLimit.set input is invalid: amount out of range",
+            ));
+        }
         let now = now_ms();
         let mut inner = self.lock();
         let user = actor.user_id.as_str().to_owned();
@@ -2921,9 +2925,10 @@ fn distinct_runs(rows: &[&UsageRow]) -> i64 {
             .clone()
             .or_else(|| row.record.run_id.as_ref().map(|id| id.as_str().to_owned()));
         if let Some(key) = key
-            && !key.is_empty() {
-                seen.insert(key);
-            }
+            && !key.is_empty()
+        {
+            seen.insert(key);
+        }
     }
     seen.len() as i64
 }
@@ -2941,9 +2946,10 @@ fn media_counts(rows: &[&UsageRow], filter: Option<(&str, &str)>) -> MediaCounts
             continue;
         }
         if let Some((provider, model)) = filter
-            && (row.record.provider != provider || row.record.model != model) {
-                continue;
-            }
+            && (row.record.provider != provider || row.record.model != model)
+        {
+            continue;
+        }
         counts.all += 1;
         if row.record.cost_usd.is_none() {
             counts.unpriced += 1;

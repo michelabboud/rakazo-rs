@@ -288,15 +288,24 @@ fn search_key(key: &DataKey) -> Vec<u8> {
 }
 
 /// Port of JS `text.normalize("NFKC").toLowerCase()` + `/[\p{L}\p{N}]+/gu` dedup.
+///
+/// NFKC folding and the `\p{L}`/`\p{N}` category test are exact (via
+/// `unicode-normalization` / `unicode-properties`), because the blind-index
+/// tokens must match tokens TS indexed: compatibility characters fold
+/// (`ﬁ` -> `fi`, `①` -> `1`, fullwidth -> ASCII) and marks such as vowel
+/// signs split terms just as the JS regex does.
 pub fn search_terms(text: &str) -> Vec<String> {
-    // Rust has no NFKC in std; unicase-free approximation: lowercase + split on
-    // alphanumeric runs. Full NFKC folding is a recorded Wave-4 parity item.
-    let lowered = text.to_lowercase();
+    use unicode_normalization::UnicodeNormalization as _;
+    use unicode_properties::{UnicodeGeneralCategory as _, general_category::GeneralCategoryGroup};
+    let lowered: String = text.nfkc().collect::<String>().to_lowercase();
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     let mut cur = String::new();
     for ch in lowered.chars() {
-        if ch.is_alphanumeric() {
+        if matches!(
+            ch.general_category_group(),
+            GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+        ) {
             cur.push(ch);
         } else if !cur.is_empty() {
             if seen.insert(cur.clone()) {
@@ -319,11 +328,50 @@ fn token(hmac_key: &[u8], domain: SearchTokenDomain, term: &str) -> i32 {
     i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// JS `/\p{Script=Han}/u`: the 21 ranges Node/V8 reports, so pair tokens
+/// match TS over the full Han repertoire (radicals, Ext A–I, compatibility
+/// ideographs), not just the common unified blocks.
 fn is_han(ch: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&ch)
-        || ('\u{3400}'..='\u{4dbf}').contains(&ch)
-        || ('\u{f900}'..='\u{faff}').contains(&ch)
-        || ('\u{20000}'..='\u{2a6df}').contains(&ch)
+    const HAN_RANGES: &[(u32, u32)] = &[
+        (0x2e80, 0x2e99),
+        (0x2e9b, 0x2ef3),
+        (0x2f00, 0x2fd5),
+        (0x3005, 0x3005),
+        (0x3007, 0x3007),
+        (0x3021, 0x3029),
+        (0x3038, 0x303b),
+        (0x3400, 0x4dbf),
+        (0x4e00, 0x9fff),
+        (0xf900, 0xfa6d),
+        (0xfa70, 0xfad9),
+        (0x16fe2, 0x16fe3),
+        (0x16ff0, 0x16ff6),
+        (0x20000, 0x2a6df),
+        (0x2a700, 0x2b81d),
+        (0x2b820, 0x2cead),
+        (0x2ceb0, 0x2ebe0),
+        (0x2ebf0, 0x2ee5d),
+        (0x2f800, 0x2fa1d),
+        (0x30000, 0x3134a),
+        (0x31350, 0x33479),
+    ];
+    let cp = ch as u32;
+    HAN_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+/// JS `term.slice(0, length)` operates on UTF-16 code units, and `term.length`
+/// counts them: an astral character is two units, and a slice ending between
+/// the halves yields a lone surrogate, which Node's UTF-8 encoding renders
+/// as U+FFFD in the HMAC input. Reproduce both so prefix tokens match TS.
+fn js_utf16_len(term: &str) -> usize {
+    term.encode_utf16().count()
+}
+
+fn js_slice_utf16(term: &str, length: usize) -> String {
+    let units: Vec<u16> = term.encode_utf16().take(length).collect();
+    char::decode_utf16(units)
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn han_pairs(terms: &[String]) -> HashSet<String> {
@@ -368,10 +416,12 @@ pub fn search_tokens(
     }
     let terms = search_terms(&strings.join("\n"));
     for term in &terms {
-        let char_count = term.chars().count();
-        for length in MIN_PREFIX..=char_count.min(MAX_PREFIX) {
-            let prefix: String = term.chars().take(length).collect();
-            tokens.insert(token(&hmac_key, SearchTokenDomain::Prefix, &prefix));
+        for length in MIN_PREFIX..=js_utf16_len(term).min(MAX_PREFIX) {
+            tokens.insert(token(
+                &hmac_key,
+                SearchTokenDomain::Prefix,
+                &js_slice_utf16(term, length),
+            ));
         }
     }
     if han_pairs_flag {
@@ -397,11 +447,8 @@ pub fn query_search_tokens(key: &DataKey, query: &str, domain: SearchTokenDomain
             .collect(),
         SearchTokenDomain::Prefix => terms
             .iter()
-            .filter(|t| t.chars().count() >= MIN_PREFIX)
-            .map(|t| {
-                let prefix: String = t.chars().take(MAX_PREFIX).collect();
-                token(&hmac_key, domain, &prefix)
-            })
+            .filter(|t| js_utf16_len(t) >= MIN_PREFIX)
+            .map(|t| token(&hmac_key, domain, &js_slice_utf16(t, MAX_PREFIX)))
             .collect(),
     }
 }
@@ -746,6 +793,90 @@ mod tests {
         let query = query_search_tokens(&key, "rakazo", SearchTokenDomain::Word);
         assert!(!query.is_empty() && query.iter().all(|t| tokens.contains(t)));
         assert!(query_search_tokens(&key, "a", SearchTokenDomain::Prefix).is_empty());
+    }
+
+    /// Node vectors from a throwaway script reimplementing TS
+    /// `searchTerms`/`searchTokens`/`querySearchTokens` verbatim
+    /// (key bytes `(i*7+1)%256`): NFKC folding, `\p{L}\p{N}` term splits,
+    /// and JS UTF-16 prefix lengths must reproduce these exact tokens.
+    #[test]
+    fn search_tokens_match_node_vectors() {
+        let key = DataKey {
+            id: "key-1".into(),
+            space_id: "space-1".into(),
+            version: 1,
+            key: (0u8..32)
+                .map(|i| i.wrapping_mul(7).wrapping_add(1))
+                .collect(),
+        };
+        assert_eq!(
+            search_terms("ﬁle ＡＢＣ ①② İ ﬀ"),
+            ["file", "abc", "12", "i", "ff"]
+        );
+        assert_eq!(
+            search_terms("का x"),
+            ["क", "x"],
+            "a vowel sign (Mc) is not \\p{{L}} and splits the term, as in JS"
+        );
+        let folded = "ﬁle ＡＢＣ ①② İ ﬀ";
+        assert_eq!(
+            search_tokens(&key, folded, &[folded.to_string()], false),
+            vec![
+                -1146243140,
+                -669177661,
+                -586515856,
+                224700879,
+                1028644724,
+                1109991764,
+                1206441610,
+                1304858506,
+                1582129020,
+                1639415115,
+                1856933102,
+                1860593907
+            ]
+        );
+        let astral = "𠀀𠀁 test";
+        assert_eq!(
+            search_tokens(&key, astral, &[astral.to_string()], true),
+            vec![
+                -1489488961,
+                -1422804173,
+                -1225760024,
+                -984084100,
+                -818786799,
+                -136413730,
+                1271013368,
+                1530363756,
+                1762233678
+            ]
+        );
+        assert_eq!(
+            query_search_tokens(&key, "𠀀", SearchTokenDomain::Prefix),
+            vec![-984084100],
+            "one astral char is JS length 2, so it passes the prefix minimum"
+        );
+        assert_eq!(
+            query_search_tokens(&key, "Ｆｉｌｅ", SearchTokenDomain::Word),
+            vec![1028644724]
+        );
+        let han = "a你b好世界";
+        assert_eq!(
+            search_tokens(&key, han, &[han.to_string()], true),
+            vec![
+                -1911064373,
+                -1816626374,
+                -1786148794,
+                -1420188294,
+                -1089160938,
+                -710134122,
+                10320231,
+                694422434,
+                711626481,
+                1311617091,
+                1570894352
+            ]
+        );
     }
 
     #[test]

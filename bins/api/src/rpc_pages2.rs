@@ -2257,9 +2257,10 @@ impl Pages2Store {
         let page = access.page.clone();
         let request = Self::load_request(&inner, &page.id, parsed.request_id.as_str())?;
         if request.status == "published"
-            && let Some(version) = request.result_version {
-                return Ok(to_value(PagePublishOutput { version }));
-            }
+            && let Some(version) = request.result_version
+        {
+            return Ok(to_value(PagePublishOutput { version }));
+        }
         let comment = inner
             .comments
             .iter()
