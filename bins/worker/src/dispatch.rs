@@ -251,6 +251,24 @@ pub fn register_background_handlers(
     );
 }
 
+/// H11: schedule the durable messaging reply for a terminal run
+/// (TS executor schedules `messaging.reply` at run end). PG only —
+/// the reply handler is registered only against Postgres; in memory
+/// mode the job would never be claimed, so it is not enqueued.
+async fn enqueue_messaging_reply(ctx: &JobContext, run_id: &str) {
+    let job = rakazo_db::Job {
+        name: crate::messaging_delivery::MESSAGING_REPLY_TASK.to_owned(),
+        payload: serde_json::json!({ "runId": run_id }),
+        queue_name: None,
+        available_at: None,
+        max_attempts: None,
+        replace_key: Some(crate::messaging_delivery::reply_job_key(run_id)),
+    };
+    if let Err(error) = ctx.queue.enqueue(&job).await {
+        tracing::warn!(%error, run_id, "messaging.reply enqueue failed");
+    }
+}
+
 pub fn run_continue_handler(
     store: Arc<RunStore>,
     runtime: WorkerRuntime,
@@ -805,6 +823,9 @@ async fn handle_run_continue(
                                 true => {
                                     fence += 1;
                                     fence_shared.store(fence, Ordering::SeqCst);
+                                    if store.is_pg() {
+                                        enqueue_messaging_reply(ctx, &run_id).await;
+                                    }
                                 }
                                 false => lease_lost.store(true, Ordering::SeqCst),
                             }
@@ -828,6 +849,9 @@ async fn handle_run_continue(
                         Ok(true) => {
                             fence += 1;
                             fence_shared.store(fence, Ordering::SeqCst);
+                            if store.is_pg() {
+                                enqueue_messaging_reply(ctx, &run_id).await;
+                            }
                         }
                         Ok(false) => lease_lost.store(true, Ordering::SeqCst),
                         Err(e) => {

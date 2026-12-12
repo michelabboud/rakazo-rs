@@ -194,6 +194,7 @@ fn delivery(pool: PgPool, base: &str) -> MessagingDelivery {
             "TELEGRAM_BOT_TOKEN".to_owned(),
             "test-token".to_owned(),
         )]))),
+        None,
     )
 }
 
@@ -272,6 +273,8 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
     }
     let pool = PgPool::connect(&url).await.unwrap();
     rakazo_db::migrate::migrate_all(&pool).await.unwrap();
+    // rakazo_jobs must exist before cleanup touches it.
+    PgJobQueue::new(pool.clone()).migrate().await.unwrap();
     // Rerun-safe on a persistent QA database: clear this test's rows.
     for stmt in [
         "DELETE FROM \"messaging_outbound\" WHERE \"id\" LIKE 'out-l%'",
@@ -480,4 +483,159 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
         job_run_at.is_some_and(|at| at > chrono::Utc::now() + chrono::Duration::minutes(5)),
         "held row's backup job requeued far out: {job_run_at:?}"
     );
+}
+
+/// H11 remainder: `deliverRun` materializes a completed run's bot
+/// messages into the linked DM lane (page links titled, long replies
+/// split per platform limit), stamps the run mirrored, drains now,
+/// and never re-records on a second delivery.
+#[tokio::test]
+async fn pg_deliver_run_materializes_reply_lanes() {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping: TEST_DATABASE_URL unset");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skipping: TEST_DATABASE_URL empty");
+        return;
+    }
+    let pool = PgPool::connect(&url).await.unwrap();
+    rakazo_db::migrate::migrate_all(&pool).await.unwrap();
+    rakazo_worker::run_store::ensure_run_schema(&pool).await.unwrap();
+    PgJobQueue::new(pool.clone()).migrate().await.unwrap();
+    for stmt in [
+        "DELETE FROM \"messaging_outbound\" WHERE \"idempotencyKey\" LIKE 'msg:msg-l6%' OR \"idempotencyKey\" LIKE 'msg:msg-l7%'",
+        "DELETE FROM \"messages\" WHERE \"id\" LIKE 'msg-l6%' OR \"id\" LIKE 'msg-l7%'",
+        "DELETE FROM public.rakazo_runs WHERE run_id LIKE 'run-l6%' OR run_id LIKE 'run-l7%'",
+        "DELETE FROM \"messaging_identities\" WHERE \"id\" LIKE 'identity-lane6%' OR \"id\" LIKE 'identity-lane7%'",
+        "DELETE FROM \"threads\" WHERE \"id\" LIKE 'thread-lane6%' OR \"id\" LIKE 'thread-lane7%'",
+        "DELETE FROM \"bots\" WHERE \"id\" LIKE 'bot-lane6%' OR \"id\" LIKE 'bot-lane7%'",
+        "DELETE FROM \"user\" WHERE \"id\" LIKE 'user-lane6%' OR \"id\" LIKE 'user-lane7%'",
+        "DELETE FROM \"spaces\" WHERE \"id\" LIKE 'space-lane6%' OR \"id\" LIKE 'space-lane7%'",
+    ] {
+        sqlx::query(stmt).execute(&pool).await.unwrap();
+    }
+    let queue = WorkerQueue::pg(PgJobQueue::new(pool.clone()));
+    let provider = LoopbackProvider::start(vec![(200, None), (200, None), (200, None)]).await;
+    let drain = delivery(pool.clone(), &provider.base);
+
+    async fn seed_run_lane(
+        pool: &PgPool,
+        tag: &str,
+        bot_text: &str,
+        run_id: &str,
+        bot_message_id: &str,
+    ) {
+        let space = format!("space-{tag}");
+        let user = format!("user-{tag}");
+        let bot = format!("bot-{tag}");
+        let thread = format!("thread-{tag}");
+        let identity = seed_identity(pool, tag, &space).await;
+        let _ = identity;
+        sqlx::query(
+            r#"INSERT INTO "bots" ("id", "spaceId", "userId", "name", "color", "updatedAt")
+               VALUES ($1, $2, $3, 'LaneBot', 'blue', now()) ON CONFLICT ("id") DO NOTHING"#,
+        )
+        .bind(&bot)
+        .bind(&space)
+        .bind(&user)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO "threads" ("id", "spaceId", "botId", "userId")
+               VALUES ($1, $2, $3, $4) ON CONFLICT ("id") DO NOTHING"#,
+        )
+        .bind(&thread)
+        .bind(&space)
+        .bind(&bot)
+        .bind(&user)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO "messages"
+                 ("id", "threadId", "seq", "role", "blocks", "authorUserId", "runId", "searchTokens", "createdAt")
+               VALUES ($1, $2, 0, 'user', '[{"kind":"text","text":"hi bot"}]'::jsonb, $3, $4, '{}', now())
+               ON CONFLICT ("id") DO NOTHING"#,
+        )
+        .bind(format!("msg-{tag}-src"))
+        .bind(&thread)
+        .bind(&user)
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO "messages"
+                 ("id", "threadId", "seq", "role", "blocks", "botId", "runId", "searchTokens", "createdAt")
+               VALUES ($1, $2, 1, 'bot', $3::jsonb, $4, $5, '{}', now())
+               ON CONFLICT ("id") DO NOTHING"#,
+        )
+        .bind(bot_message_id)
+        .bind(&thread)
+        .bind(json!([{"kind": "text", "text": bot_text}]).to_string())
+        .bind(&bot)
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO public.rakazo_runs (run_id, bot_id, thread_id, prompt, status, status_history)
+               VALUES ($1, $2, $3, 'hi bot', 'completed', '["completed"]'::jsonb)
+               ON CONFLICT (run_id) DO NOTHING"#,
+        )
+        .bind(run_id)
+        .bind(&bot)
+        .bind(&thread)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Seed identity rows use botId `bot-{tag}` matching the run's bot.
+    seed_run_lane(&pool, "lane6", "See [the guide](page:pg9) for details.", "run-l6", "msg-l6-bot").await;
+    let outcome = drain.deliver_run("run-l6", &queue).await.unwrap();
+    assert_eq!(outcome, HandlerOutcome::Ack);
+    assert_eq!(
+        provider.posted_texts().await,
+        vec!["See the guide for details.".to_owned()],
+        "page link titled, one visible send"
+    );
+    let (status, key): (String, String) = sqlx::query_as(
+        r#"SELECT "status", "idempotencyKey" FROM "messaging_outbound"
+           WHERE "sourceMessageId" = 'msg-l6-bot'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "sent");
+    assert_eq!(key, "msg:msg-l6-bot");
+    let mirrored: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT messaging_mirrored_at FROM public.rakazo_runs WHERE run_id = 'run-l6'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(mirrored.is_some(), "run stamped mirrored");
+
+    // Second delivery: split guard records nothing, sends nothing.
+    drain.deliver_run("run-l6", &queue).await.unwrap();
+    assert_eq!(provider.posted_texts().await.len(), 1);
+
+    // Long reply splits at the platform part size, parts in order.
+    let long_text = "x".repeat(4500);
+    seed_run_lane(&pool, "lane7", &long_text, "run-l7", "msg-l7-bot").await;
+    drain.deliver_run("run-l7", &queue).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(
+        r#"SELECT "idempotencyKey" FROM "messaging_outbound"
+           WHERE "sourceMessageId" = 'msg-l7-bot' ORDER BY "createdAt", "id""#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, vec!["msg:msg-l7-bot".to_owned(), "msg:msg-l7-bot:2".to_owned()]);
+    let posts = provider.posted_texts().await;
+    assert_eq!(posts.len(), 3, "two parts posted after the first lane");
+    assert_eq!(posts[1].len() + posts[2].len(), 4500, "parts partition the body");
 }

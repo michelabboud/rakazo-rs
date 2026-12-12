@@ -155,10 +155,15 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool),
             Arc::new(messaging_delivery::HttpMessagingTransport::new()),
             Arc::new(messaging_delivery::EnvProviderCredentials::from_env()),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
         ));
         registry.register(
             messaging_delivery::MESSAGING_SEND_TASK,
-            messaging_delivery::messaging_send_handler(delivery),
+            messaging_delivery::messaging_send_handler(Arc::clone(&delivery)),
+        );
+        registry.register(
+            messaging_delivery::MESSAGING_REPLY_TASK,
+            messaging_delivery::messaging_reply_handler(delivery),
         );
     }
 

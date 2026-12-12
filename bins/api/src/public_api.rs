@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
   status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
   fence bigint NOT NULL DEFAULT 0, \
   events jsonb NOT NULL DEFAULT '[]'::jsonb, \
+  messaging_mirrored_at timestamptz, \
   updated_at timestamptz NOT NULL DEFAULT now()\
 )";
 /// TS `NON_STREAMING_WAIT_MS`: a non-streaming chat waits 15 minutes.

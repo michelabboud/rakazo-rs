@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
   fence bigint NOT NULL DEFAULT 0, \
   events jsonb NOT NULL DEFAULT '[]'::jsonb, \
   checkpoint jsonb, \
+  messaging_mirrored_at timestamptz, \
   updated_at timestamptz NOT NULL DEFAULT now()\
 )";
 
@@ -403,6 +404,12 @@ pub async fn ensure_run_schema(pool: &PgPool) -> StoreResult<()> {
         .map_err(db_err)?;
     // Pre-checkpoint deployments: add the column in place (idempotent).
     sqlx::query("ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS checkpoint jsonb")
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    sqlx::query(
+        "ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS messaging_mirrored_at timestamptz",
+    )
         .execute(pool)
         .await
         .map_err(db_err)?;

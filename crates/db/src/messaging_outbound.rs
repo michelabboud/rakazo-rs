@@ -159,6 +159,46 @@ impl MessagingOutboundRepository {
         Ok(r.map(|r| row_from(&r)))
     }
 
+    pub async fn id_by_idempotency_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let id: Option<String> =
+            sqlx::query_scalar(r#"SELECT "id" FROM "messaging_outbound" WHERE "idempotencyKey" = $1"#)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(id)
+    }
+
+    /// The bot's linked identity for one person (TS
+    /// `botId_userId` unique lookup in `recordDirectRun`).
+    pub async fn load_identity_by_bot_user(
+        &self,
+        bot_id: &str,
+        user_id: &str,
+    ) -> Result<Option<IdentityRow>, sqlx::Error> {
+        let r = sqlx::query(
+            r#"SELECT "id", "provider", "address", "dmThreadId", "userId", "spaceId",
+                      "lastInboundAt", "outboundSinceInbound"
+               FROM "messaging_identities" WHERE "botId" = $1 AND "userId" = $2"#,
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(r.map(|r| IdentityRow {
+            id: r.get("id"),
+            provider: r.get("provider"),
+            address: r.get("address"),
+            dm_thread_id: r.get("dmThreadId"),
+            user_id: r.get("userId"),
+            space_id: r.get("spaceId"),
+            last_inbound_at: r.get("lastInboundAt"),
+            outbound_since_inbound: i64::from(r.get::<i32, _>("outboundSinceInbound")),
+        }))
+    }
+
     pub async fn load_identity(&self, id: &str) -> Result<Option<IdentityRow>, sqlx::Error> {
         let r = sqlx::query(
             r#"SELECT "id", "provider", "address", "dmThreadId", "userId", "spaceId",
