@@ -1021,7 +1021,6 @@ async fn honest_refusals_for_unwired_and_forbidden_procedures() {
             "/rpc/capabilities/pluginPreview",
             json!({ "json": { "source": "https://github.com/example/plugin" } }),
         ),
-        ("/rpc/updater/check", json!({ "json": {} })),
     ] {
         let (status, body) = call(&h.app, path, Some("tok1"), payload).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
@@ -1046,14 +1045,203 @@ async fn honest_refusals_for_unwired_and_forbidden_procedures() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // updater.status is the TS unconfigured answer.
-    let (status, body) = call(
-        &h.app,
-        "/rpc/updater/status",
-        Some("tok1"),
-        json!({ "json": {} }),
-    )
-    .await;
+    // updater.* require admin (TS requireAdmin): the fixture actor is
+    // not an admin, so all three refuse before any sidecar contact.
+    for path in ["/rpc/updater/status", "/rpc/updater/check", "/rpc/updater/apply"] {
+        let (status, body) = call(&h.app, path, Some("tok1"), json!({ "json": {} })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+}
+
+/// Minimal stub updater sidecar: serves capability/state/plan/apply
+/// JSON by path and records every request line + body.
+async fn spawn_sidecar(
+    supported: bool,
+) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            let seen = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                seen.lock().unwrap().push(request.clone());
+                let body = if request.starts_with("GET /state") {
+                    format!(
+                        "{{\"running\":false,\"currentTag\":\"sha-old\",\"previousTag\":\"sha-older\",\"lastRun\":null,\"capabilities\":{{\"mainChannel\":true,\"asyncApply\":{supported}}}}}"
+                    )
+                } else if request.starts_with("POST /plan") {
+                    "{\"upToDate\":false,\"currentTag\":\"sha-old\",\"targetTag\":\"sha-new\",\"targetCommit\":\"abc123\",\"reason\":\"Latest main build: abc123.\"}".to_string()
+                } else if request.starts_with("POST /apply") {
+                    "{\"started\":true}".to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.ok();
+                socket.flush().await.ok();
+            });
+        }
+    });
+    (port, seen)
+}
+
+fn updater_harness(client: rakazo_api::updater_client::UpdaterClient) -> Harness {
+    let bts = Arc::new(InMemoryStore::new());
+    bts.seed_admin_emails(&["user_1@example.com"]);
+    let fill = Arc::new(FillStore::new());
+    let me = actor("user_1", "space_1");
+    let other = actor("user_2", "space_1");
+    let mut tokens = HashMap::new();
+    for (token, who, session) in [("tok1", &me, "session_1"), (("tok2"), &other, "session_2")] {
+        tokens.insert(
+            token.to_owned(),
+            ActorContext {
+                actor: who.clone(),
+                session_id: Some(session.into()),
+                space_paused: Some(false),
+                user_labs: vec![],
+                browser_session_cookie: None,
+                native_session_id: None,
+            },
+        );
+    }
+    let state = rakazo_api::rpc_registry_fill::FillState {
+        bts: Arc::clone(&bts),
+        fill: Arc::clone(&fill),
+        updater: client,
+    };
+    let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
+        state,
+        SignedInGuard::new(ActorResolver::static_map(tokens)),
+    );
+    Harness { app, bts, fill, me }
+}
+
+#[tokio::test]
+async fn updater_admin_flow_against_stub_sidecar() {
+    let (port, seen) = spawn_sidecar(true).await;
+    let client = rakazo_api::updater_client::UpdaterClient::with_endpoint(
+        &format!("http://127.0.0.1:{port}"),
+        "sidecar-token",
+        Some("rev123".to_string()),
+    );
+    let h = updater_harness(client);
+
+    // Non-admin refuses before any sidecar contact.
+    let (status, body) = call(&h.app, "/rpc/updater/check", Some("tok2"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = call(&h.app, "/rpc/updater/status", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["available"], true);
+    assert_eq!(body["json"]["currentTag"], "sha-old");
+    assert_eq!(body["json"]["revision"], "rev123");
+
+    let (status, body) = call(&h.app, "/rpc/updater/check", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["upToDate"], false);
+    assert_eq!(body["json"]["targetTag"], "sha-new");
+    assert_eq!(body["json"]["targetCommit"], "abc123");
+
+    let (status, body) = call(&h.app, "/rpc/updater/apply", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["started"], true);
+
+    let seen = seen.lock().unwrap();
+    let applies = seen.iter().filter(|r| r.starts_with("POST /apply")).count();
+    assert_eq!(applies, 1, "exactly one sidecar apply action: {seen:?}");
+    assert!(
+        seen.iter()
+            .any(|r| r.to_lowercase().contains("authorization: bearer sidecar-token")),
+        "sidecar token presented: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|r| r.contains("https://github.com/elie222/rakazo") && r.contains("\"channel\":\"main\"")),
+        "fixed official main request posted: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn updater_unsupported_and_outage_mapping() {
+    // Unsupported capabilities: status degrades unavailable, check 400s.
+    let (port, _seen) = spawn_sidecar(false).await;
+    let client = rakazo_api::updater_client::UpdaterClient::with_endpoint(
+        &format!("http://127.0.0.1:{port}"),
+        "sidecar-token",
+        None,
+    );
+    let h = updater_harness(client);
+    let (status, body) = call(&h.app, "/rpc/updater/status", Some("tok1"), json!({ "json": {} })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["json"]["available"], false);
+    let (status, body) = call(&h.app, "/rpc/updater/check", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Update the updater sidecar")),
+        "{body}"
+    );
+
+    // Outage: status degrades, check/apply answer 503.
+    let client = rakazo_api::updater_client::UpdaterClient::with_endpoint(
+        "http://127.0.0.1:9",
+        "sidecar-token",
+        None,
+    );
+    let h = updater_harness(client);
+    let (status, body) = call(&h.app, "/rpc/updater/status", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["available"], false);
+    for path in ["/rpc/updater/check", "/rpc/updater/apply"] {
+        let (status, body) = call(&h.app, path, Some("tok1"), json!({ "json": {} })).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+    }
+
+    // Unconfigured: status unavailable, check 400 "not enabled".
+    let client = rakazo_api::updater_client::UpdaterClient::from_getters(&|_| None, None);
+    let h = updater_harness(client);
+    let (status, body) = call(&h.app, "/rpc/updater/check", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not enabled")),
+        "{body}"
+    );
 }

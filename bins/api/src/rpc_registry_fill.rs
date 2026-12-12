@@ -43,14 +43,16 @@
 //!
 //! Honest non-success answers, mirroring TS where the TS handler
 //! refuses and 503 where the Rust port has no backing service yet:
-//! - `credentialProviders.createPairing` and `updater.apply` stay 503
-//!   (they would mint a pairing secret / claim an update started).
+//! - `credentialProviders.createPairing` stays 503 (it would mint a
+//!   pairing secret). `updater.status|check|apply` are wired to the
+//!   real sidecar client (`crate::updater_client`, M5): unconfigured
+//!   reads answer the TS unavailable status / 400s, outages answer 503.
 //! - `deployment.get|update` and `security.events` answer 403: the TS
 //!   app-router handlers throw FORBIDDEN for app accounts
 //!   (`routes/account.ts` deployment/security stubs).
 //! - `integrationSetup.save` answers 403 (TS handler throws FORBIDDEN).
 //! - `marketplace.catalog`, `marketplace.skillDirectorySearch`,
-//!   `capabilities.pluginPreview`, `updater.check` and
+//!   `capabilities.pluginPreview` and
 //!   `meetings.ask` (answer generation) answer 503: TS fetches remote
 //!   registries/repos or a model answerer, and the Rust port wires no
 //!   such client yet. `releaseFreshness` keeps the TS admin gate and
@@ -120,7 +122,13 @@ pub fn router_with_guard(guard: SignedInGuard) -> Router {
 /// `threads.exportMarkdown` read the same rows `rpc_bts`/`rpc_bots2`
 /// write.
 pub fn router_with_store(bts: Arc<InMemoryStore>, fill: Arc<FillStore>) -> Router {
-    build_router(FillState { bts, fill }, None)
+    build_router(FillState::fresh().with_stores(bts, fill), None)
+}
+
+/// Router with the `signedIn` guard over a caller-built [`FillState`]
+/// (tests point the updater client at a stub sidecar this way).
+pub fn router_with_guard_state(state: FillState, guard: SignedInGuard) -> Router {
+    build_router(state, Some(guard))
 }
 
 /// Router with the `signedIn` guard over caller-supplied stores.
@@ -129,7 +137,7 @@ pub fn router_with_guard_and_store(
     fill: Arc<FillStore>,
     guard: SignedInGuard,
 ) -> Router {
-    build_router(FillState { bts, fill }, Some(guard))
+    build_router(FillState::fresh().with_stores(bts, fill), Some(guard))
 }
 
 /// Shared state for every fill procedure: the BTS store (owned by
@@ -143,14 +151,29 @@ pub fn router_with_guard_and_store(
 pub struct FillState {
     pub bts: Arc<InMemoryStore>,
     pub fill: Arc<FillStore>,
+    pub updater: crate::updater_client::UpdaterClient,
 }
 
 impl FillState {
+    fn with_stores(mut self, bts: Arc<InMemoryStore>, fill: Arc<FillStore>) -> Self {
+        self.bts = bts;
+        self.fill = fill;
+        self
+    }
+
     fn fresh() -> Self {
         Self {
             bts: Arc::new(InMemoryStore::new()),
             fill: Arc::new(FillStore::new()),
+            updater: crate::updater_client::UpdaterClient::default(),
         }
+    }
+
+    /// Attach a sidecar client (served router reads process env in
+    /// `fresh`; tests point this at a stub sidecar).
+    pub fn with_updater_client(mut self, updater: crate::updater_client::UpdaterClient) -> Self {
+        self.updater = updater;
+        self
     }
 }
 
@@ -2453,51 +2476,55 @@ async fn deployment_update(
 }
 
 async fn updater_status(
-    State(_state): State<FillState>,
+    State(state): State<FillState>,
     actor: ActorArg,
     _body: Bytes,
 ) -> Response {
-    run_rpc(|| {
-        let ctx = require_actor(&actor)?;
-        // TS requireAdmin gate, then the sidecar client's
-        // unavailableStatus when no updater sidecar is configured —
-        // the port wires no sidecar, so unavailable is the honest
-        // unconfigured answer (never a fabricated tag).
-        let _ = ctx;
-        respond(json!({
-            "available": false,
-            "running": false,
-            "currentTag": null,
-            "previousTag": null,
-            "revision": std::env::var("GIT_SHA").ok().filter(|v| !v.trim().is_empty()),
-            "lastRun": null,
-        }))
-    })
-    .await
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    if !state.bts.is_admin(&ctx.actor) {
+        return error_response(RpcError::forbidden("Admins only"));
+    }
+    match respond(state.updater.status().await) {
+        Ok(response) => response,
+        Err(error) => error_response(error),
+    }
 }
 
-async fn updater_check(State(_state): State<FillState>, actor: ActorArg, _body: Bytes) -> Response {
-    run_rpc(|| {
-        require_actor(&actor)?;
-        // TS requireAdmin gate, then a sidecar /plan proxy. No
-        // sidecar client is wired in the port, so there is no honest
-        // up-to-date claim to make.
-        Err(service_unavailable(
-            "updater.check is not available in the Rust port yet",
-        ))
-    })
-    .await
+async fn updater_check(State(state): State<FillState>, actor: ActorArg, _body: Bytes) -> Response {
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    if !state.bts.is_admin(&ctx.actor) {
+        return error_response(RpcError::forbidden("Admins only"));
+    }
+    match state.updater.check().await {
+        Ok(value) => match respond(value) {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
+        Err(error) => error_response(error),
+    }
 }
 
-async fn updater_apply(State(_state): State<FillState>, actor: ActorArg, _body: Bytes) -> Response {
-    run_rpc(|| {
-        require_actor(&actor)?;
-        // Kept 503: claiming an update started would be a fabrication.
-        Err(service_unavailable(
-            "updater.apply is not available in the Rust port yet",
-        ))
-    })
-    .await
+async fn updater_apply(State(state): State<FillState>, actor: ActorArg, _body: Bytes) -> Response {
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    if !state.bts.is_admin(&ctx.actor) {
+        return error_response(RpcError::forbidden("Admins only"));
+    }
+    match state.updater.apply().await {
+        Ok(value) => match respond(value) {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
+        Err(error) => error_response(error),
+    }
 }
 
 /// TS only action (contracts DeviceActions): app_usage.today on Android.
@@ -3140,6 +3167,8 @@ mod tests {
     #[tokio::test]
     async fn minting_procedures_answer_service_unavailable() {
         let app = guarded_app();
+        // updater.apply is admin-gated (TS requireAdmin) before any
+        // sidecar contact: the fixture actor is not an admin.
         let (status, body) = call(
             &app,
             "/rpc/updater/apply",
@@ -3147,8 +3176,8 @@ mod tests {
             json!({ "json": {} }),
         )
         .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["code"], "SERVICE_UNAVAILABLE");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "FORBIDDEN");
 
         let (status, body) = call(
             &app,

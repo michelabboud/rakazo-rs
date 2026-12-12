@@ -36,3 +36,4 @@ pub mod rpc_voice2;
 pub mod store;
 pub mod store_pg;
 pub mod threads_stream;
+pub mod updater_client;
