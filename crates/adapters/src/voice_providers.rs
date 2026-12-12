@@ -227,9 +227,10 @@ fn openai_error_code(body: &Value) -> Option<String> {
 /// Provider error text extraction (`voice-http.ts` `voiceErrorDetail`).
 pub fn voice_error_detail(body: &Value) -> String {
     if let Some(s) = body.get("detail").and_then(Value::as_str)
-        && !s.trim().is_empty() {
-            return s.trim().to_string();
-        }
+        && !s.trim().is_empty()
+    {
+        return s.trim().to_string();
+    }
     if let Some(arr) = body.get("detail").and_then(Value::as_array) {
         let joined = arr
             .iter()
@@ -250,15 +251,17 @@ pub fn voice_error_detail(body: &Value) -> String {
             .get(key)
             .and_then(|v| v.get("message"))
             .and_then(Value::as_str)
-            && !m.trim().is_empty() {
-                return m.trim().to_string();
-            }
+            && !m.trim().is_empty()
+        {
+            return m.trim().to_string();
+        }
     }
     for key in ["message", "error"] {
         if let Some(s) = body.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty() {
-                return s.trim().to_string();
-            }
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
+        }
     }
     String::new()
 }
@@ -474,9 +477,10 @@ pub fn openai_transcribe_request(req: &VoiceTranscribeRequest) -> HttpRequestSpe
         fields.push(("response_format".into(), "verbose_json".into()));
     }
     if let Some(lang) = voice_language_hint(req.language.as_deref())
-        && lang.len() == 2 {
-            fields.push(("language".into(), lang));
-        }
+        && lang.len() == 2
+    {
+        fields.push(("language".into(), lang));
+    }
     HttpRequestSpec {
         method: "POST".into(),
         url: format!("{OPENAI_API}/audio/transcriptions"),
@@ -711,9 +715,10 @@ pub fn openrouter_transcribe_request(req: &VoiceTranscribeRequest) -> HttpReques
         .unwrap_or(OPENROUTER_STT_MODEL);
     let mut fields = vec![("model".into(), model.into())];
     if let Some(lang) = voice_language_hint(req.language.as_deref())
-        && lang.len() == 2 {
-            fields.push(("language".into(), lang));
-        }
+        && lang.len() == 2
+    {
+        fields.push(("language".into(), lang));
+    }
     HttpRequestSpec {
         method: "POST".into(),
         url: format!("{OPENROUTER_API}/audio/transcriptions"),
@@ -915,9 +920,10 @@ pub fn compatible_transcribe_request(
         fields.push(("language".into(), lang));
     }
     if let Some(vocab) = &secret.transcription_vocabulary
-        && !vocab.trim().is_empty() {
-            fields.push(("prompt".into(), vocab.clone()));
-        }
+        && !vocab.trim().is_empty()
+    {
+        fields.push(("prompt".into(), vocab.clone()));
+    }
     HttpRequestSpec {
         method: "POST".into(),
         url: compatible_endpoint(base, "audio/transcriptions"),

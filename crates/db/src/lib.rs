@@ -14,6 +14,7 @@
 pub mod deferred;
 pub mod error;
 pub mod memory_queue;
+pub mod migrate;
 pub mod pool;
 pub mod queue;
 pub mod queue_pg;
@@ -26,6 +27,12 @@ pub use deferred::{
 };
 pub use error::{DbError, Result};
 pub use memory_queue::MemoryJobQueue;
+pub use migrate::{
+    BASE_MIGRATION_NAME, CREATE_SCHEMA_MIGRATIONS_TABLE_SQL, LIST_APPLIED_SQL,
+    LIST_DEFERRED_SEEN_SQL, MIGRATION_LOCK_KEY, Migration, MigrationPlan, MigrationReport,
+    RECORD_MIGRATION_SQL, SCHEMA_MIGRATIONS_TABLE, base_migrations, checksum_of, migrate_all,
+    migrate_with, plan_migrations,
+};
 pub use pool::{
     DEFAULT_DB_POOL_MAX, DEFAULT_POOL_MAX, DatabaseUrls, RUNTIME_ROLE, SINGLE_DATABASE_URL_WARNING,
     database_urls, db_pool_max, login_of, parse_positive_integer,

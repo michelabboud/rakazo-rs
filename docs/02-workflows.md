@@ -94,3 +94,34 @@ Every workflow in the product, grouped by actor. File references point into
 - **Exact app** (`apps/exact`, `.contract` DSL, external toolchain via `exact.mjs`): no Rust twin in v1. Recorded cut; revisit after core parity.
 - **Marketing site** (`apps/www`): keep as static site; not part of the Rust server.
 - **React Native / Expo and Electron shells**: clients stay thin over the same RPC; Rust value is server + core. A Tauri shell is an option in phase 6, not a promise.
+
+## H. Wave 8 status addendum (hardening + cutover)
+
+State at `checkpoint/0.1.4` (759 tests) plus the Wave 8 docs/hardening
+pass; the Wave 8 gate (full suite incl. gated Postgres tests,
+topology drill, backup drill) is pending. Operator steps live in
+[RUNBOOK.md](../RUNBOOK.md); per-procedure gaps live in
+[wave7-contract-gaps.md](wave7-contract-gaps.md). "Landed" means the
+Rust twin exists and is tested offline; live-provider and
+live-database proof still needs the gated drills named in RUNBOOK.
+
+| Group | Landed by checkpoint 0.1.4 + Wave 8 docs | Remaining known gaps |
+|---|---|---|
+| A — User workflows | Contracts for all 17 domains (Wave 2); bots/threads/spaces + runs/routines/skills/messaging RPC routers, auth routes, public bot API (Wave 7, in-memory stores); CLI hand-off `rakazo-cli` (Wave 5) | 362 of 388 client-called procedures still typed 404 at the Wave 7 snapshot (see gaps doc); account/billing/admin surfaces mostly unimplemented as RPC handlers |
+| B — Agent execution | Run-state table exact, approvals, routine schedules (Wave 2); Pi runtime + context/compaction + fallback (Wave 6); scripted runtime twin (Wave 2); worker dispatch, drain, background ticks (Waves 5/7) | No reconciler/leadership loop or realtime `runs:ready` handoff; worker run/routine stores in-memory; steering/group routing beyond core state machines not yet wired end to end |
+| C — Realtime/messaging | Thread subscription state machine (Wave 2); SSE `threads.subscribe` route (Wave 5); messaging provider registries REST/TWA (Wave 6); channel webhook/egress adapters (Wave 6) | Envelope findings F1–F3 unfixed at snapshot (error `json` wrap, subscribe request/frame envelopes) — mobile drops frames until fixed; Postgres LISTEN fanout handoff to worker pending; `markRead` cap enforced in core, RPC surface partial |
+| D — Platform/data | Schema export 182 tables, three pools, PG lease queue + memory twin, RLS context (Wave 3); sessions/OTP/passkey slices, SCIM, `rkz_` keys, MCP OAuth, `rkz1:` crypto parity (Wave 4); memory store in-memory + Postgres (Waves 2/6); billing/voice/meeting **adapters** (Wave 6) | In-memory stores in api/auth/worker are the Wave 8 Postgres swaps; billing/Stripe and secrets-store HTTP surfaces are adapter-level only; self-host variants (k8s sandbox, credential proxy) not ported |
+| E — Developer | Offline `cargo test` suite (759 at 0.1.4); gated `TEST_DATABASE_URL` Postgres tests skip-pass when unset; scripted runtime + fake sandbox emulator mode | TS Vitest partitions, Playwright web e2e, evals (20 suites), perf gates (§E5–E8) have no Rust equivalents yet; branch-database tooling not ported |
+| F — Release/ops | Updater sidecar plan/apply/rollback on 7092 (Wave 5); supervisor on 7091 (Waves 5/7); RUNBOOK cutover/backup/rollback procedure (Wave 8) | Server/computer/updater image publishing, desktop/mobile release pipelines, PR previews stay TS-side; scheduled updater applies refuse until runtime-state verification lands; backup **drill** still to run at gate |
+
+Carried-forward findings from `wave7-contract-gaps.md` (owner: API
+integrator unless noted): F1 error envelope not `json`-wrapped, F2
+`threads.subscribe` request envelope not unwrapped, F3 subscribe
+frames bare instead of `{"json": ...}`, F4 error `data` field absent
+(minor), F5 validation message wording differs (minor), F6 production
+`ActorResolver` not wired into the binary mount. Rust-only extras
+with no TS contract counterpart (`bots/delete`, `spaces/get`,
+`runs/get|history|cancel`, `routines/pause|resume`) need a
+keep-or-drop decision before cutover. The cut list in §G (Exact
+DSL, page-kit JS compiler, marketing site) is re-confirmed for
+Wave 8.

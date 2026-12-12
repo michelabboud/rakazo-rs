@@ -19,3 +19,12 @@ argon2 = "0.5"
 getrandom = "0.3"
 rakazo-contracts = { path = "../contracts" }
 rakazo-core = { path = "../core" }
+webauthn-rs = { version = "0.5", features = ["conditional-ui"], optional = true }
+
+[features]
+default = []
+# Real WebAuthn attestation/assertion verification via webauthn-rs. Without
+# it, passkey ceremony *finish* runs behind the `PasskeyVerifier` trait with
+# the unavailable verifier (tests inject a fake). Enable in the api binary:
+# rakazo-auth = { path = ..., features = ["passkey-real"] }.
+passkey-real = ["dep:webauthn-rs"]

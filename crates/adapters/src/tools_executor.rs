@@ -395,9 +395,10 @@ fn same_result_run(
         return (streak.same_result.clone(), Some(1));
     };
     if let Some(held) = &streak.same_result
-        && held != previous {
-            return (Some(previous.to_string()), Some(2));
-        }
+        && held != previous
+    {
+        return (Some(previous.to_string()), Some(2));
+    }
     (
         Some(previous.to_string()),
         Some(streak.same_result_count.unwrap_or(0) + 1),

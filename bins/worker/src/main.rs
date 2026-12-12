@@ -41,6 +41,7 @@ mod queue;
 mod routines;
 mod run_store;
 mod runtime;
+mod telemetry;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -97,6 +98,19 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let config = WorkerConfig::from_env()?;
     if let Some(warning) = &config.queue_warning {
         warn!("{warning}");
+    }
+    // OTel spans (rakazo.agent.run / pi.ai.request / pi.agent.tool) are
+    // gated on OTEL_EXPORTER_OTLP_ENDPOINT in TS; the Wave-8 exporter is
+    // the no-op stub, so this only resolves and logs the config.
+    let otel_config = telemetry::OtelConfig::from_env();
+    let _span_exporter = telemetry::default_span_exporter(&otel_config);
+    match &otel_config.endpoint {
+        Some(endpoint) => {
+            info!(otel_endpoint = %endpoint, "OTLP trace export configured (no-op exporter stub)");
+        }
+        None => {
+            info!("OTLP tracing disabled (OTEL_EXPORTER_OTLP_ENDPOINT unset)");
+        }
     }
     let selection = runtime::select_worker_runtime(&|k| std::env::var(k).ok());
     if let Some(warning) = &selection.warning {

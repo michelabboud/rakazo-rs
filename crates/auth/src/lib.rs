@@ -12,9 +12,11 @@ pub mod content_crypto;
 pub mod kdf;
 pub mod mcp_oauth;
 pub mod otp;
+pub mod passkey;
 pub mod password;
 pub mod scim;
 pub mod sessions;
+pub mod signed_cookie;
 
 pub use api_keys::{
     API_KEY_ENTROPY_BYTES, API_KEY_NAME_LIMIT, API_KEY_PREFIX, API_KEY_RATE_LIMIT,
@@ -46,6 +48,17 @@ pub use otp::{
     OTP_ALLOWED_ATTEMPTS, OTP_EXPIRES_IN_SECONDS, OTP_LENGTH, OtpError, StoredOtp, generate_otp,
     hash_otp, otp_expires_at, otp_is_expired, verify_otp,
 };
+#[cfg(feature = "passkey-real")]
+pub use passkey::WebauthnPasskeyVerifier;
+pub use passkey::{
+    CHALLENGE_EXPIRES_IN_SECONDS, Ceremony, CredentialRecord, FakePasskeyVerifier,
+    HandRolledOptionsVerifier, MOBILE_CHALLENGE_HEADER, MOBILE_CODE_EXPIRES_IN_SECONDS,
+    MOBILE_CODE_HEADER, MOBILE_PASSKEY_SIGN_IN_PATH, PASSKEY_CHALLENGE_COOKIE,
+    PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyConfig, PasskeyDto, PasskeyError, PasskeyResult,
+    PasskeyService, PasskeyStore, PasskeyVerifier, StoredChallenge, StoredMobileCode,
+    VerifiedAuthentication, VerifiedRegistration, android_apk_key_hash_origins,
+    is_mobile_challenge, mobile_challenge_matches, mobile_challenge_of, random_b64url_token,
+};
 pub use password::{
     MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, PasswordError, hash_password, verify_password,
 };
@@ -60,6 +73,10 @@ pub use scim::{
 pub use sessions::{
     SESSION_TOKEN_BYTES, SessionError, generate_session_token, hash_session_token,
     verify_session_token,
+};
+pub use signed_cookie::{
+    percent_decode, raw_token_from_bearer, raw_token_from_cookie, sign_or_raw, sign_session_token,
+    sign_value, sign_value_signature, verify_signed_session_token, verify_signed_value,
 };
 
 /// Identifies the originating TypeScript module for this crate.

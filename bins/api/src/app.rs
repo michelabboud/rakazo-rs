@@ -50,6 +50,51 @@ impl AppState {
     }
 }
 
+/// Store backend selected by `RAKAZO_STORE` (Wave 8): `memory`
+/// (default, unchanged behavior) or `postgres`, which resolves the
+/// [`crate::store_pg::PgStore`] / [`crate::auth_store_pg::PgAuthStore`]
+/// twins over the state's pool via [`selected_pg_stores`]. The
+/// `rpc_bts` / `auth_routes` handlers still take the concrete
+/// in-memory stores, so the router keeps serving memory until the
+/// integrator swaps those handler seams; this selection is the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreKind {
+    Memory,
+    Postgres,
+}
+
+/// Parse a `RAKAZO_STORE` value: `postgres` selects Postgres, anything
+/// else (including unset/empty) keeps the in-memory default.
+pub fn store_kind(value: Option<&str>) -> StoreKind {
+    match value.map(str::trim) {
+        Some("postgres") => StoreKind::Postgres,
+        _ => StoreKind::Memory,
+    }
+}
+
+/// [`store_kind`] over the live process environment (`RAKAZO_STORE`).
+pub fn store_kind_from_env() -> StoreKind {
+    store_kind(std::env::var("RAKAZO_STORE").ok().as_deref())
+}
+
+/// The Postgres twins when `RAKAZO_STORE=postgres` and the state has a
+/// pool; `None` otherwise (callers fall back to the in-memory stores).
+pub fn selected_pg_stores(
+    state: &AppState,
+) -> Option<(
+    std::sync::Arc<crate::store_pg::PgStore>,
+    std::sync::Arc<crate::auth_store_pg::PgAuthStore>,
+)> {
+    if store_kind_from_env() != StoreKind::Postgres {
+        return None;
+    }
+    let pool = state.pool.clone()?;
+    Some((
+        std::sync::Arc::new(crate::store_pg::PgStore::new(pool.clone())),
+        std::sync::Arc::new(crate::auth_store_pg::PgAuthStore::new(pool)),
+    ))
+}
+
 pub fn router(state: AppState) -> Router {
     router_with_bts(
         state,
@@ -91,6 +136,9 @@ pub fn router_with_bts(
         crate::auth_routes::auth_router(crate::auth_routes::AuthStore::new_in_memory()),
     ))
     .merge(crate::rpc_rrsm::router())
+    .merge(crate::monitoring::router(
+        crate::monitoring::MonitorState::from_env(),
+    ))
     .merge(bts_router)
     .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
     .layer(middleware::from_fn(request_id_and_tracing))
@@ -119,4 +167,25 @@ async fn request_id_and_tracing(req: Request<Body>, next: Next) -> Response {
     }
     tracing::info!(%method, %path, status = response.status().as_u16(), request_id = %request_id, "request");
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_kind_defaults_to_memory() {
+        assert_eq!(store_kind(None), StoreKind::Memory);
+        assert_eq!(store_kind(Some("")), StoreKind::Memory);
+        assert_eq!(store_kind(Some("memory")), StoreKind::Memory);
+        assert_eq!(store_kind(Some("bogus")), StoreKind::Memory);
+        assert_eq!(store_kind(Some("postgres")), StoreKind::Postgres);
+        assert_eq!(store_kind(Some(" postgres ")), StoreKind::Postgres);
+    }
+
+    #[test]
+    fn selected_pg_stores_none_without_pool_or_env() {
+        // No pool: never resolves, whatever the env says.
+        assert!(selected_pg_stores(&AppState::without_database()).is_none());
+    }
 }

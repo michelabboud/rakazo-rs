@@ -174,9 +174,10 @@ fn parse_payload(payload: &str) -> Vec<SseChunk> {
                 out.push(SseChunk::Reasoning);
             }
             if let Some(content) = delta.get("content").and_then(Value::as_str)
-                && !content.is_empty() {
-                    out.push(SseChunk::Content(content.to_string()));
-                }
+                && !content.is_empty()
+            {
+                out.push(SseChunk::Content(content.to_string()));
+            }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
                     let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
@@ -197,9 +198,10 @@ fn parse_payload(payload: &str) -> Vec<SseChunk> {
                 }
             }
             if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str)
-                && !finish.is_empty() {
-                    out.push(SseChunk::Finish(finish.to_string()));
-                }
+                && !finish.is_empty()
+            {
+                out.push(SseChunk::Finish(finish.to_string()));
+            }
         }
     }
     if let Some(usage) = obj.get("usage").filter(|u| !u.is_null()) {

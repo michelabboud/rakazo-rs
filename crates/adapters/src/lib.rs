@@ -12,6 +12,7 @@ pub mod computers;
 pub mod connectors;
 pub mod context;
 pub mod fake_sandbox;
+pub mod mailer;
 pub mod memory_providers;
 pub mod messaging_rest;
 pub mod messaging_twa;
@@ -55,6 +56,17 @@ pub use context::{
     should_enqueue_compaction,
 };
 pub use fake_sandbox::{FakeBox, FakeSandboxProvider, StoredFile};
+pub use mailer::{
+    ConsoleEmailProvider, EmailError, EmailProvider, EmailProviderConfig, EmailProviderDescriptor,
+    EmailResult, EmulatorEmail, Mailer, RESEND_API_URL, RESEND_DEFAULT_RETRY_DELAYS_MS,
+    RESEND_DEFAULT_TIMEOUT_MS, RESEND_MAX_RESPONSE_BYTES, ResendEmailConfig, ResendEmailProvider,
+    ResendErrorDetail, ResendHttpRequest, SMTP_CONNECTION_TIMEOUT_MS, SMTP_GREETING_TIMEOUT_MS,
+    SMTP_SOCKET_TIMEOUT_MS, SharedMailer, SmtpEmailConfig, SmtpEmailProvider, SmtpSettings,
+    TransactionalEmail, TransactionalEmailCapabilities, configured_bot_email_provider,
+    configured_email_provider, email_emulator_from_env, generate_idempotency_key,
+    is_localhost_or_loopback_ip, parse_retry_after, parse_retry_after_at, parse_smtp_settings,
+    resend_error_detail, resend_http_request,
+};
 pub use memory_providers::{
     CreatedMemoryProvider, FakeSemanticMemoryProvider, HttpRequestShape, MemoryProviderDefinition,
     MemoryProviderDescriptorView, MemorySettings, MemorySettingsField, SemanticMemoryProvider,

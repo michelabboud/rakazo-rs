@@ -33,6 +33,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use rakazo_auth::{raw_token_from_bearer, raw_token_from_cookie};
 use rakazo_contracts::ids::Actor;
 use serde::Serialize;
 
@@ -133,6 +134,19 @@ impl RequestAuthShape {
         self.cookie_session_token().map(PresentedCredential::Cookie)
     }
 
+    /// The presented credential resolved to its raw session token under
+    /// the Better Auth signed-cookie scheme (`rakazo_auth::signed_cookie`,
+    /// TS `withSignedSessionToken` + `bearer({requireSignature: true})`):
+    /// signed values must verify against `secret`; a legacy raw cookie
+    /// still resolves; a raw *bearer* does not (signature required).
+    /// With no secret configured the presentation is used raw.
+    pub fn presented_raw_token(&self, secret: Option<&str>) -> Option<String> {
+        match self.presented_credential()? {
+            PresentedCredential::Bearer(token) => raw_token_from_bearer(token, secret),
+            PresentedCredential::Cookie(token) => raw_token_from_cookie(token, secret),
+        }
+    }
+
     /// True when the request sends cookies and no bearer token
     /// (TS `cookieAuthenticated`).
     pub fn cookie_authenticated(&self) -> bool {
@@ -151,6 +165,15 @@ impl PresentedCredential<'_> {
     pub fn token(&self) -> &str {
         match self {
             Self::Bearer(token) | Self::Cookie(token) => token,
+        }
+    }
+
+    /// Resolve to the raw session token (see
+    /// [`RequestAuthShape::presented_raw_token`]).
+    pub fn raw_token(&self, secret: Option<&str>) -> Option<String> {
+        match self {
+            Self::Bearer(token) => raw_token_from_bearer(token, secret),
+            Self::Cookie(token) => raw_token_from_cookie(token, secret),
         }
     }
 }
@@ -257,6 +280,32 @@ impl ActorResolver {
                     return Ok(None);
                 };
                 let Some(context) = actors.get(credential.token()) else {
+                    return Ok(None);
+                };
+                if let Some(requested) = shape.space_id_header.as_deref().filter(|s| !s.is_empty())
+                    && requested != context.actor.space_id.as_str()
+                {
+                    return Ok(None);
+                }
+                Ok(Some(context.clone()))
+            }
+        })
+    }
+
+    /// Secret-aware twin of [`ActorResolver::static_map`]: map keys are
+    /// raw session tokens, and the presented credential is first resolved
+    /// through the signed-cookie scheme (signed cookie/bearer verify,
+    /// legacy raw cookie passes, raw bearer and tampered values refuse).
+    pub fn static_map_signed(actors: HashMap<String, ActorContext>, secret: String) -> Self {
+        let actors = Arc::new(actors);
+        Self::from_fn(move |shape: RequestAuthShape| {
+            let actors = Arc::clone(&actors);
+            let secret = secret.clone();
+            async move {
+                let Some(raw) = shape.presented_raw_token(Some(&secret)) else {
+                    return Ok(None);
+                };
+                let Some(context) = actors.get(&raw) else {
                     return Ok(None);
                 };
                 if let Some(requested) = shape.space_id_header.as_deref().filter(|s| !s.is_empty())
@@ -642,6 +691,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes.as_ref(), b"user_1:space_1:session_1");
+    }
+
+    #[test]
+    fn presented_raw_token_applies_signed_cookie_rules() {
+        let secret = "test-secret-0123456789abcdef";
+        let signed = rakazo_auth::sign_session_token("rawtok", secret);
+
+        // Signed bearer verifies; raw bearer refuses under a secret.
+        let bearer_signed = shape(None, None, Some(&format!("Bearer {signed}")));
+        assert_eq!(
+            bearer_signed.presented_raw_token(Some(secret)),
+            Some("rawtok".to_owned())
+        );
+        let bearer_raw = shape(None, None, Some("Bearer rawtok"));
+        assert_eq!(bearer_raw.presented_raw_token(Some(secret)), None);
+        assert_eq!(
+            bearer_raw.presented_raw_token(None),
+            Some("rawtok".to_owned()),
+            "no secret configured: legacy raw mode"
+        );
+
+        // Signed cookie verifies; legacy raw cookie passes; tampered
+        // signature is rejected outright (no raw-prefix fallback).
+        let cookie_signed = shape(
+            None,
+            Some(&format!("better-auth.session_token={signed}")),
+            None,
+        );
+        assert_eq!(
+            cookie_signed.presented_raw_token(Some(secret)),
+            Some("rawtok".to_owned())
+        );
+        let cookie_raw = shape(None, Some("better-auth.session_token=rawtok"), None);
+        assert_eq!(
+            cookie_raw.presented_raw_token(Some(secret)),
+            Some("rawtok".to_owned())
+        );
+        let cookie_tampered = shape(
+            None,
+            Some(&format!("better-auth.session_token={signed}X")),
+            None,
+        );
+        assert_eq!(cookie_tampered.presented_raw_token(Some(secret)), None);
+    }
+
+    #[tokio::test]
+    async fn static_map_signed_accepts_signed_and_legacy_cookie() {
+        let secret = "test-secret-0123456789abcdef";
+        let signed = rakazo_auth::sign_session_token("tok-good", secret);
+        let mut actors = HashMap::new();
+        actors.insert("tok-good".to_owned(), context("space_1", Some(false)));
+        let app = guarded_app(SignedInGuard::new(ActorResolver::static_map_signed(
+            actors,
+            secret.to_owned(),
+        )));
+
+        // Signed cookie -> actor.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "/rpc/threads/subscribe",
+                Some("space_1"),
+                Some(&format!("better-auth.session_token={signed}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Legacy raw cookie -> actor (cutover tolerance).
+        let response = app
+            .clone()
+            .oneshot(request(
+                "/rpc/threads/subscribe",
+                Some("space_1"),
+                Some("better-auth.session_token=tok-good"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Tampered signed cookie -> 401, never the raw prefix.
+        let response = app
+            .oneshot(request(
+                "/rpc/threads/subscribe",
+                Some("space_1"),
+                Some(&format!("better-auth.session_token={signed}tamper")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

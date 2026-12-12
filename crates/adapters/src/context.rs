@@ -607,9 +607,10 @@ pub fn message_prefix_value(message: &ContextMessage) -> Value {
         obj.insert("content".to_string(), message.content.clone());
     }
     if let Some(id) = &message.tool_call_id
-        && !id.is_empty() {
-            obj.insert("toolCallId".to_string(), Value::String(id.clone()));
-        }
+        && !id.is_empty()
+    {
+        obj.insert("toolCallId".to_string(), Value::String(id.clone()));
+    }
     if let Some(name) = &message.tool_name {
         obj.insert("toolName".to_string(), Value::String(name.clone()));
     }
@@ -791,9 +792,10 @@ fn fixed_tokens(budget: &ContextBudget) -> Result<i64, ContextSelectionError> {
         return Err(ContextSelectionError::InvalidBudget);
     }
     if let Some(ImageTokens::Fixed(n)) = budget.image_tokens
-        && n < 1 {
-            return Err(ContextSelectionError::InvalidImageTokenBound);
-        }
+        && n < 1
+    {
+        return Err(ContextSelectionError::InvalidImageTokenBound);
+    }
     let mut fixed = estimate_context_tokens(
         &Value::String(budget.system_prompt.clone()),
         budget.image_tokens.as_ref(),
@@ -944,9 +946,9 @@ fn message_groups(
                     .indexes
                     .iter()
                     .any(|&i| messages[i].tool_call_id.as_deref() == Some(id))
-                {
-                    return Err(E::MissingToolResult);
-                }
+            {
+                return Err(E::MissingToolResult);
+            }
         }
     }
     Ok(groups)
@@ -1263,27 +1265,28 @@ pub fn select_context(
         });
         if window_end >= 0
             && let Some((_, first_group)) = first_kept
-                && !anchor(&messages[first_group.indexes[0]]) {
-                    let mut extension: Vec<usize> = Vec::new();
-                    let mut extra: i64 = 0;
-                    for gi in (0..=window_end as usize).rev() {
-                        if selected.contains(&gi) {
-                            continue;
-                        }
-                        extra += groups[gi].tokens;
-                        if extra > earlier_limit || used + extra > available {
-                            break;
-                        }
-                        extension.push(gi);
-                        if anchor(&messages[groups[gi].indexes[0]]) {
-                            for kept_gi in &extension {
-                                selected.insert(*kept_gi);
-                            }
-                            used += extra;
-                            break;
-                        }
-                    }
+            && !anchor(&messages[first_group.indexes[0]])
+        {
+            let mut extension: Vec<usize> = Vec::new();
+            let mut extra: i64 = 0;
+            for gi in (0..=window_end as usize).rev() {
+                if selected.contains(&gi) {
+                    continue;
                 }
+                extra += groups[gi].tokens;
+                if extra > earlier_limit || used + extra > available {
+                    break;
+                }
+                extension.push(gi);
+                if anchor(&messages[groups[gi].indexes[0]]) {
+                    for kept_gi in &extension {
+                        selected.insert(*kept_gi);
+                    }
+                    used += extra;
+                    break;
+                }
+            }
+        }
     }
 
     // Drop optional leading replies before asking the caller to reserve space
@@ -1461,14 +1464,13 @@ fn collect_leaves(value: &Value, path: &mut Vec<PathSeg>, depth: i64, leaves: &m
                 }
             }
         }
-        Value::String(s)
-            if utf16_len(s) > SHORT_LEAF => {
-                leaves.push(Leaf {
-                    path: path.clone(),
-                    depth,
-                    original: s.clone(),
-                });
-            }
+        Value::String(s) if utf16_len(s) > SHORT_LEAF => {
+            leaves.push(Leaf {
+                path: path.clone(),
+                depth,
+                original: s.clone(),
+            });
+        }
         _ => {}
     }
 }
@@ -1532,10 +1534,9 @@ pub fn shorten_structured_result(source: &str, size: usize, marker: &str) -> Opt
         );
     }
     let is_object = holder["payload"].is_object();
-    if is_object
-        && let Value::Object(map) = &mut holder["payload"] {
-            map.insert("contextTruncated".to_string(), Value::Bool(true));
-        }
+    if is_object && let Value::Object(map) = &mut holder["payload"] {
+        map.insert("contextTruncated".to_string(), Value::Bool(true));
+    }
     let mut encoded_length = utf16_len(&serde_json::to_string(&holder["payload"]).ok()?);
     let write = |holder: &mut Value, leaf: &Leaf, text: &str, encoded_length: &mut i64| {
         let Some(slot) = get_path(holder, &leaf.path) else {

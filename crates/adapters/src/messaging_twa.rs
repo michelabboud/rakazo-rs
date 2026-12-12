@@ -469,9 +469,10 @@ const TELEGRAM_PHOTO_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif",
 fn telegram_media_file_id(message: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(photos) = message.get("photo").and_then(Value::as_array)
         && let Some(last) = photos.last()
-            && let Some(id) = as_record(last).and_then(|m| string_field(m, "file_id")) {
-                return Some(id);
-            }
+        && let Some(id) = as_record(last).and_then(|m| string_field(m, "file_id"))
+    {
+        return Some(id);
+    }
     for key in ["document", "sticker", "voice", "audio", "video"] {
         if let Some(id) = message
             .get(key)
@@ -487,9 +488,10 @@ fn telegram_media_file_id(message: &serde_json::Map<String, Value>) -> Option<St
 fn telegram_thread_id(chat_id: i64, message: &serde_json::Map<String, Value>) -> String {
     // Forum topics are their own conversation (TS `telegramGroupThreadId`).
     if message.get("is_topic_message") == Some(&Value::Bool(true))
-        && let Some(topic) = int_field(message, "message_thread_id") {
-            return format!("telegram:{chat_id}:{topic}");
-        }
+        && let Some(topic) = int_field(message, "message_thread_id")
+    {
+        return format!("telegram:{chat_id}:{topic}");
+    }
     format!("telegram:{chat_id}")
 }
 

@@ -1738,10 +1738,9 @@ pub fn messaging_platforms_from_env(
     }
     {
         let mut tokens: BTreeSet<String> = BTreeSet::new();
-        if telegram_default_mounted
-            && let Some(token) = env.get("telegramBotToken") {
-                tokens.insert(token.trim().to_owned());
-            }
+        if telegram_default_mounted && let Some(token) = env.get("telegramBotToken") {
+            tokens.insert(token.trim().to_owned());
+        }
         for bot in &env.telegram_bots {
             let provider = format!("telegram-{}", bot.name);
             if tokens.contains(bot.bot_token.trim()) {
@@ -1790,10 +1789,9 @@ pub fn messaging_platforms_from_env(
     }
     {
         let mut project_ids: BTreeSet<String> = BTreeSet::new();
-        if photon_default_mounted
-            && let Some(id) = env.get("photonProjectId") {
-                project_ids.insert(id.to_owned());
-            }
+        if photon_default_mounted && let Some(id) = env.get("photonProjectId") {
+            project_ids.insert(id.to_owned());
+        }
         for project in &env.photon_projects {
             let provider = format!("photon-{}", project.name);
             if project_ids.contains(&project.project_id) {
@@ -2094,9 +2092,11 @@ pub fn decode_lark_thread_id(thread_id: &str) -> MessagingRestResult<LarkThreadI
     let chat_id = base64url_decode(chat_seg)
         .and_then(|b| String::from_utf8(b).ok())
         .ok_or_else(|| MessagingRestError::new("Thread ID missing chatId segment"))?;
-    let thread_id = parts.next().map(|seg| base64url_decode(seg)
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default());
+    let thread_id = parts.next().map(|seg| {
+        base64url_decode(seg)
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default()
+    });
     Ok(LarkThreadId { chat_id, thread_id })
 }
 
@@ -2270,9 +2270,10 @@ pub fn parse_linq_statuses(
         return Vec::new();
     };
     if let Some(line) = configured_line_number
-        && linq_event_owner_phone(&Value::Object(data.clone())).as_deref() != Some(line) {
-            return Vec::new();
-        }
+        && linq_event_owner_phone(&Value::Object(data.clone())).as_deref() != Some(line)
+    {
+        return Vec::new();
+    }
     let data_value = Value::Object(data.clone());
     let message = data.get("message").and_then(as_record);
     let Some(handle) = string_field(data, "id")
@@ -2324,11 +2325,7 @@ pub fn format_linq_whatsapp_idempotency_key(key: &str) -> String {
     }
     let digest = sha256_hex(key.as_bytes());
     let keep = 255 - digest.len() - 1;
-    format!(
-        "{}:{}",
-        safe.chars().take(keep).collect::<String>(),
-        digest
-    )
+    format!("{}:{}", safe.chars().take(keep).collect::<String>(), digest)
 }
 
 /// REST classification (linq-whatsapp-adapter.ts `isPermanentLinqWhatsAppSendError`).
@@ -2520,9 +2517,10 @@ pub fn is_whatsapp_media_url(value: &str, graph_api_url: &str) -> bool {
         )
     };
     if let Ok(graph) = graph_api_url.parse::<reqwest::Url>()
-        && origin(&url) == origin(&graph) {
-            return true;
-        }
+        && origin(&url) == origin(&graph)
+    {
+        return true;
+    }
     url.scheme() == "https"
         && url.port().is_none()
         && url.host_str().is_some_and(|host| {
@@ -3307,11 +3305,7 @@ mod tests {
                 .split,
             Some(SplitKind::MarkdownUtf16(12_000))
         );
-        let telegram = *descriptor("telegram")
-            .unwrap()
-            .outbound
-            .as_ref()
-            .unwrap();
+        let telegram = *descriptor("telegram").unwrap().outbound.as_ref().unwrap();
         assert_eq!(telegram.attachment_limit_bytes, Some(50_000_000));
         assert_eq!(telegram.photo_max_bytes, Some(10_000_000));
         assert!(telegram.markdown);

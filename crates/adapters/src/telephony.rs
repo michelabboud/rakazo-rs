@@ -573,9 +573,10 @@ impl TelephonyProvider for TelephonyEmulator {
             && matches!(
                 call.status,
                 PhoneCallStatus::Answered | PhoneCallStatus::Ringing
-            ) {
-                call.status = PhoneCallStatus::Completed;
-            }
+            )
+        {
+            call.status = PhoneCallStatus::Completed;
+        }
         Ok(())
     }
     async fn get_call(&self, external_id: &str) -> Result<Option<PhoneCallObservation>, String> {

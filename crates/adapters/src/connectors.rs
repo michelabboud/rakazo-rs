@@ -595,15 +595,13 @@ impl fmt::Debug for PipedreamSettings {
 
 /// MCP deployment settings: listing caps, stdio policy/timings, and the
 /// private-endpoint escape (`MCP_ALLOW_PRIVATE_ENDPOINT === "true"`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct McpSettings {
     pub limits: McpLimits,
     pub stdio_policy: McpStdioPolicy,
     pub stdio_timings: McpStdioTimings,
     pub allow_private_endpoint: bool,
 }
-
 
 impl McpSettings {
     pub fn from_env(env: &EnvMap) -> Self {
