@@ -2138,6 +2138,186 @@ impl PgStore {
         Ok(out)
     }
 
+    /// M1 winner-receipt recovery (TS `replayExistingSend` in
+    /// thread-target.ts): the message carrying `nonce`, its latest
+    /// `thread.message.created` event (payload opened when sealed),
+    /// and the ordered runs the event names — filtered to runs that
+    /// exist — falling back to the message's linked run. Returns the
+    /// receipt output plus the ordered `(run_id, status)` pairs for
+    /// wake repair. `None` when no message carries the nonce or no
+    /// run can be linked (the caller then proceeds to insert, or
+    /// propagates the original constraint failure).
+    async fn load_send_receipt(
+        &self,
+        space_id: &str,
+        thread_id: &str,
+        nonce: &str,
+    ) -> PgStoreResult<Option<(ThreadSendOutput, Vec<(String, String)>)>> {
+        let message = sqlx::query(
+            r#"SELECT "id", "seq", "runId" FROM "messages"
+               WHERE "threadId" = $1 AND "clientNonce" = $2"#,
+        )
+        .bind(thread_id)
+        .bind(nonce)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(message) = message else {
+            return Ok(None);
+        };
+        let message_id: String = message.try_get("id").map_err(db_err)?;
+        let seq: i64 = i64::from(message.try_get::<i32, _>("seq").map_err(db_err)?);
+        let linked_run_id: Option<String> = message.try_get("runId").map_err(db_err)?;
+
+        // Latest creation events first; payloads may be sealed, so the
+        // messageId match happens after opening (bounded scan).
+        let events = sqlx::query(
+            r#"SELECT "id", "payload"::text AS payload_text, "runId" AS event_run_id
+               FROM "events" WHERE "threadId" = $1 AND "type" = 'thread.message.created'
+               ORDER BY "seq" DESC LIMIT 20"#,
+        )
+        .bind(thread_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut receipt_run_ids: Vec<String> = Vec::new();
+        let mut receipt_event_run_id: Option<String> = None;
+        for event in &events {
+            let event_id: String = event.try_get("id").map_err(db_err)?;
+            let payload_text: String = event.try_get("payload_text").map_err(db_err)?;
+            let opened = match self
+                .open_json_column(space_id, "events", "payload", &event_id, thread_id, &payload_text)
+                .await
+            {
+                Ok(opened) => opened,
+                Err(_) => continue,
+            };
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&opened) else {
+                continue;
+            };
+            if payload.get("messageId").and_then(serde_json::Value::as_str) != Some(message_id.as_str()) {
+                continue;
+            }
+            if let Some(ids) = payload.get("runIds").and_then(serde_json::Value::as_array) {
+                receipt_run_ids = ids
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            receipt_event_run_id = event.try_get("event_run_id").ok().flatten();
+            break;
+        }
+
+        // Which named/linked runs actually exist (rakazo_runs is
+        // created lazily by the send transaction; absent = no runs).
+        let mut wanted: Vec<String> = receipt_run_ids.clone();
+        for candidate in [&linked_run_id, &receipt_event_run_id] {
+            if let Some(id) = candidate
+                && !wanted.contains(id)
+            {
+                wanted.push(id.clone());
+            }
+        }
+        let mut existing: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if !wanted.is_empty() {
+            match sqlx::query(
+                r#"SELECT run_id, status FROM public.rakazo_runs WHERE run_id = ANY($1)"#,
+            )
+            .bind(&wanted)
+            .fetch_all(&self.pool)
+            .await
+            {
+                Ok(rows) => {
+                    for row in &rows {
+                        existing.insert(
+                            row.try_get("run_id").map_err(db_err)?,
+                            row.try_get("status").map_err(db_err)?,
+                        );
+                    }
+                }
+                Err(sqlx::Error::Database(ref db))
+                    if db.code().as_deref() == Some("42P01") => {}
+                Err(e) => return Err(db_err(e)),
+            }
+        }
+        let mut ordered: Vec<(String, String)> = receipt_run_ids
+            .iter()
+            .filter_map(|id| existing.get(id).map(|status| (id.clone(), status.clone())))
+            .collect();
+        if ordered.is_empty() {
+            for candidate in [&linked_run_id, &receipt_event_run_id] {
+                if let Some(id) = candidate
+                    && let Some(status) = existing.get(id)
+                {
+                    ordered.push((id.clone(), status.clone()));
+                    break;
+                }
+            }
+        }
+        if ordered.is_empty() {
+            return Ok(None);
+        }
+        let run_ids: Vec<String> = ordered.iter().map(|(id, _)| id.clone()).collect();
+        let first = run_ids[0].clone();
+        Ok(Some((
+            ThreadSendOutput {
+                task_id: first.clone(),
+                run_id: first,
+                seq,
+                run_ids: if run_ids.len() > 1 { Some(run_ids) } else { None },
+            },
+            ordered,
+        )))
+    }
+
+    /// M1 replay side effects (TS `enqueueRunsNeedingContinue` +
+    /// latest-cursor notify): queued runs get their wake enqueued
+    /// (replace-key coalescing never resets a live lease), then
+    /// subscribers are re-signalled at the thread's latest event seq.
+    /// Best-effort after the receipt is known; runs on the pool.
+    async fn repair_receipt_wakes(
+        &self,
+        thread_id: &str,
+        runs: &[(String, String)],
+    ) -> PgStoreResult<()> {
+        for (run_id, status) in runs {
+            if status != "queued" {
+                continue;
+            }
+            sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
+                .bind("run.continue")
+                .bind(serde_json::json!({ "runId": run_id }))
+                .bind(None::<String>)
+                .bind(None::<chrono::DateTime<chrono::Utc>>)
+                .bind(None::<i32>)
+                .bind(Some(format!("run:{run_id}")))
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        }
+        let latest: Option<Option<i32>> = sqlx::query_scalar(
+            r#"SELECT MAX("seq") FROM "events" WHERE "threadId" = $1"#,
+        )
+        .bind(thread_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if let Some(Some(cursor)) = latest {
+            let notify_payload = serde_json::json!({
+                "topic": format!("thread:{thread_id}"),
+                "payload": serde_json::json!({ "cursor": cursor }).to_string(),
+            })
+            .to_string();
+            sqlx::query("SELECT pg_notify('rakazo_events', $1)")
+                .bind(&notify_payload)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     pub async fn send_message_detailed(
         &self,
         actor: &Actor,
@@ -2167,26 +2347,15 @@ impl PgStore {
         {
             return Err(PgStoreError::ChatMoved);
         }
-        if let Some(nonce) = &input.client_nonce {
-            let replay = sqlx::query(SEND_NONCE_SQL)
-                .bind(&thread_id)
-                .bind(nonce)
-                .fetch_optional(&self.pool)
-                .await?;
-            if let Some(row) = replay {
-                let seq = i64::from(row.try_get::<i32, _>("seq").map_err(db_err)?);
-                let run_id: Option<String> = row.try_get("run_id").map_err(db_err)?;
-                let run_id = run_id.unwrap_or_default();
-                return Ok((
-                    ThreadSendOutput {
-                        task_id: run_id.clone(),
-                        run_id,
-                        seq,
-                        run_ids: None,
-                    },
-                    None,
-                ));
-            }
+        // M1: fast replay via the winner-receipt loader (full TS
+        // `replayExistingSend` semantics, not the raw message runId).
+        if let Some(nonce) = &input.client_nonce
+            && let Some((receipt, runs)) = self
+                .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
+                .await?
+        {
+            self.repair_receipt_wakes(&thread_id, &runs).await?;
+            return Ok((receipt, None));
         }
         // H2: resolve attachments and quoted passages before writing.
         let artifacts = self.resolve_send_artifacts_pg(actor, input).await?;
@@ -2413,26 +2582,14 @@ impl PgStore {
         // M1: recheck the nonce under the thread lock — the pre-lock
         // probe above races a concurrent retry with the same nonce,
         // which would otherwise double-insert (review M1).
-        if let Some(nonce) = &input.client_nonce {
-            let replay = sqlx::query(SEND_NONCE_SQL)
-                .bind(&thread_id)
-                .bind(nonce)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if let Some(row) = replay {
-                let seq = i64::from(row.try_get::<i32, _>("seq").map_err(db_err)?);
-                let run_id: Option<String> = row.try_get("run_id").map_err(db_err)?;
-                let run_id = run_id.unwrap_or_default();
-                return Ok((
-                    ThreadSendOutput {
-                        task_id: run_id.clone(),
-                        run_id,
-                        seq,
-                        run_ids: None,
-                    },
-                    None,
-                ));
-            }
+        if let Some(nonce) = &input.client_nonce
+            && let Some((receipt, runs)) = self
+                .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
+                .await?
+        {
+            tx.commit().await?;
+            self.repair_receipt_wakes(&thread_id, &runs).await?;
+            return Ok((receipt, None));
         }
         let counter_row = sqlx::query(SEQ_COUNTER_SQL)
             .bind(&thread_id)
@@ -2448,7 +2605,7 @@ impl PgStore {
             .await?;
         let seq_i32: i32 = alloc_row.try_get("seq").map_err(db_err)?;
         let role = enum_to_text(&MessageRole::User).unwrap_or_else(|| "user".into());
-        sqlx::query(INSERT_MESSAGE_SQL)
+        let insert_result = sqlx::query(INSERT_MESSAGE_SQL)
             .bind(&message_id)
             .bind(&thread_id)
             .bind(seq_i32)
@@ -2464,7 +2621,32 @@ impl PgStore {
             .bind(&search_tokens)
             .bind(now)
             .execute(&mut *tx)
-            .await?;
+            .await;
+        // M1: an unlocked writer (TS-format) may have committed the
+        // same nonce between our probe and insert. On the nonce
+        // unique constraint, roll back and return the winner's
+        // receipt; a missing winner propagates the original error.
+        if let Err(err) = insert_result {
+            let nonce_clash = matches!(
+                &err,
+                sqlx::Error::Database(db)
+                    if db.code().as_deref() == Some("23505")
+                        && db.constraint() == Some("messages_threadId_clientNonce_key")
+            );
+            if nonce_clash
+                && let Some(nonce) = &input.client_nonce
+            {
+                drop(tx);
+                if let Some((receipt, runs)) = self
+                    .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
+                    .await?
+                {
+                    self.repair_receipt_wakes(&thread_id, &runs).await?;
+                    return Ok((receipt, None));
+                }
+            }
+            return Err(db_err(err));
+        }
         sqlx::query(AUTHOR_READ_ADVANCE_SQL)
             .bind(&thread_id)
             .bind(actor.user_id.as_str())
@@ -2577,7 +2759,7 @@ impl PgStore {
                 .clone()
                 .or_else(|| seq_row.try_get("thread_bot_id").ok().flatten())
                 .unwrap_or_else(|| thread_id.clone());
-            let payload_value = serde_json::json!({
+            let mut payload_value = serde_json::json!({
                 "messageId": message_id,
                 "role": "user",
                 "blocks": serde_json::to_value(&blocks).unwrap_or(serde_json::Value::Null),
@@ -2586,6 +2768,11 @@ impl PgStore {
                     "name": actor.email.clone(),
                 },
             });
+            if input.target.bot_id.is_some()
+                && let Some(obj) = payload_value.as_object_mut()
+            {
+                obj.insert("runIds".to_owned(), serde_json::json!([run_id]));
+            }
             let payload_value = match &self.content_ring
                 .as_ref()
                 .and_then(|ring| ring.current_for_space(actor.space_id.as_str()))
