@@ -376,6 +376,60 @@ struct Inner {
     next_counter: u64,
 }
 
+/// Generic analytics forwarding endpoint env var. Consent/config
+/// model: analytics events are forwarded only when the operator sets
+/// this endpoint; there is no fixed destination in code and nothing
+/// is sent anywhere by default.
+pub const ANALYTICS_ENDPOINT_ENV: &str = "RAKAZO_ANALYTICS_ENDPOINT";
+/// Optional bearer token for the analytics endpoint above.
+pub const ANALYTICS_TOKEN_ENV: &str = "RAKAZO_ANALYTICS_TOKEN";
+
+fn analytics_sink() -> Option<(String, Option<String>)> {
+    static SINK: std::sync::OnceLock<Option<(String, Option<String>)>> = std::sync::OnceLock::new();
+    SINK.get_or_init(|| {
+        let endpoint = std::env::var(ANALYTICS_ENDPOINT_ENV).ok()?;
+        let endpoint = endpoint.trim().to_string();
+        if endpoint.is_empty()
+            || !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+        {
+            return None;
+        }
+        let token = std::env::var(ANALYTICS_TOKEN_ENV)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Some((endpoint, token))
+    })
+    .clone()
+}
+
+/// Best-effort forward of one captured analytics event to the
+/// operator-configured generic HTTP sink. No-op when unconfigured.
+fn forward_analytics_event(event: Value) {
+    let Some((endpoint, token)) = analytics_sink() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            let mut request = reqwest::Client::new()
+                .post(&endpoint)
+                .header("content-type", "application/json")
+                .timeout(std::time::Duration::from_secs(3))
+                .json(&event);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let _ = request.send().await;
+        });
+    });
+}
+
 /// In-memory account store (see the module doc for the Postgres swap seam).
 pub struct AccountStore {
     inner: Mutex<Inner>,
@@ -1941,12 +1995,14 @@ impl AccountStore {
             ("analytics", "screen") => {
                 strict_keys(input, &["screen", "surface"], "analytics.screen")?;
                 let parsed: AnalyticsScreenInput = parse(input, "analytics.screen")?;
-                let mut inner = self.lock();
-                inner.captured.push(json!({
+                let event = json!({
                     "name": "screen_viewed",
                     "screen": serde_json::to_value(parsed.screen).unwrap_or(Value::Null),
                     "surface": serde_json::to_value(parsed.surface).unwrap_or(Value::Null),
-                }));
+                });
+                forward_analytics_event(event.clone());
+                let mut inner = self.lock();
+                inner.captured.push(event);
                 out(OkOutput { ok: true })
             }
             ("analytics", "modelSignInStep") => {
@@ -1967,11 +2023,13 @@ impl AccountStore {
                     .map(|u| u.as_str())
                     == Some(actor.user_id.as_str())
                 {
-                    inner.captured.push(json!({
+                    let event = json!({
                         "name": "model_sign_in_step",
                         "loginId": parsed.login_id,
                         "step": serde_json::to_value(parsed.step).unwrap_or(Value::Null),
-                    }));
+                    });
+                    forward_analytics_event(event.clone());
+                    inner.captured.push(event);
                 }
                 out(OkOutput { ok: true })
             }

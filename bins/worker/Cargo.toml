@@ -13,6 +13,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
+reqwest = { workspace = true }
 futures-util = "0.3"
 sqlx = { workspace = true }
 rakazo-contracts = { path = "../../crates/contracts" }

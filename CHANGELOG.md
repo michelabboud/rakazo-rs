@@ -1,5 +1,14 @@
 # Changelog
 
+## checkpoint/0.2.9 — generic, consent-gated telemetry and analytics
+
+- Telemetry is generic and operator-configured, never hardcoded to a fixed destination: the worker now exports real OTLP/HTTP spans (`rakazo.agent.run`, `pi.ai.request` on usage events, `pi.agent.tool` on tool events) only when the operator sets `OTEL_EXPORTER_OTLP_ENDPOINT` (plus optional `OTEL_EXPORTER_OTLP_HEADERS`), exactly the TS gate. Unset means the no-op exporter and nothing is sent anywhere. Attributes stay allowlist-sanitized with content attributes off; failures are logged and dropped, never failing a run. Exporter replaces the Wave-8 no-op stub; producers are wired in dispatch (Usage/Tool events + run span) and flushed at shutdown.
+- Analytics capture forwards only to an operator-configured generic sink: captured events (screen views, model sign-in steps) POST best-effort to `RAKAZO_ANALYTICS_ENDPOINT` (optional `RAKAZO_ANALYTICS_TOKEN` bearer) when set, and nowhere otherwise. Events still record in-core as before.
+- No destination is baked into the code: no n8n (or any vendor) endpoint exists in either codebase to remove; operators point the generic protocols at their own systems if they choose.
+- Tests: 1286 passed, 0 failed, 0 ignored; clippy clean. New tests: OTLP payload shape, endpoint URL resolution, and a live local-collector POST proving sanitized batches arrive at the configured endpoint only.
+
+# Changelog
+
 ## checkpoint/0.2.8 — TS storage-format compatibility (database cutover)
 
 Foundation + DB formats written by the TS system are now readable by Rust, and Rust writes TS forms where shared-DB/rollback operation needs it:

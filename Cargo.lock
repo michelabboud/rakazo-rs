@@ -2323,6 +2323,7 @@ dependencies = [
  "rakazo-core",
  "rakazo-db",
  "rakazo-logging",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

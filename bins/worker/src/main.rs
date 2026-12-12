@@ -53,7 +53,7 @@ use tracing::{error, info, warn};
 
 use cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use config::{QueueKind, WorkerConfig};
-use dispatch::{DispatchConfig, default_registry, register_background_handlers, run_dispatch_loop};
+use dispatch::{DispatchConfig, register_background_handlers, run_dispatch_loop};
 use drain::{RunDrain, run_drain_limit_ms};
 use health::{HEALTH_INTERVAL, HealthStatus, WORKER_HEALTH_FILE, now_ms, start_worker_health};
 use queue::WorkerQueue;
@@ -132,13 +132,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         warn!("{warning}");
     }
     // OTel spans (rakazo.agent.run / pi.ai.request / pi.agent.tool) are
-    // gated on OTEL_EXPORTER_OTLP_ENDPOINT in TS; the Wave-8 exporter is
-    // the no-op stub, so this only resolves and logs the config.
+    // generic and operator-configured: nothing is sent anywhere unless
+    // OTEL_EXPORTER_OTLP_ENDPOINT is set (TS gate); no fixed destination
+    // exists in code.
     let otel_config = telemetry::OtelConfig::from_env();
-    let _span_exporter = telemetry::default_span_exporter(&otel_config);
+    let span_exporter = telemetry::default_span_exporter(&otel_config);
     match &otel_config.endpoint {
         Some(endpoint) => {
-            info!(otel_endpoint = %endpoint, "OTLP trace export configured (no-op exporter stub)");
+            info!(otel_endpoint = %endpoint, "OTLP trace export configured");
         }
         None => {
             info!("OTLP tracing disabled (OTEL_EXPORTER_OTLP_ENDPOINT unset)");
@@ -153,7 +154,11 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let job_queue = build_queue(&config).await;
     let store = build_run_store(&config).await;
     let routine_store = Arc::new(RoutineStore::new());
-    let mut registry = default_registry(Arc::clone(&store), selection.runtime);
+    let mut registry = dispatch::default_registry_with_exporter(
+        Arc::clone(&store),
+        selection.runtime,
+        Arc::clone(&span_exporter),
+    );
     register_background_handlers(
         &mut registry,
         Arc::clone(&job_queue),
@@ -244,6 +249,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     drain.end();
     worker_health.stop().await;
     drain.shutdown();
+    span_exporter.shutdown();
 
     Ok(if jobs_down_exit.load(Ordering::SeqCst) {
         ExitCode::FAILURE

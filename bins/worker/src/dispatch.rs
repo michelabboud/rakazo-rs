@@ -35,7 +35,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use rakazo_adapters::{AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent};
+use rakazo_adapters::{
+    AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
+};
 use rakazo_contracts::ids::RunStatus;
 use rakazo_db::{ClaimedJob, Job};
 
@@ -45,6 +47,10 @@ use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
+use crate::telemetry::{
+    SPAN_NAME_AGENT_RUN, SPAN_NAME_PI_AGENT_TOOL, SPAN_NAME_PI_AI_REQUEST, SpanAttr, SpanExporter,
+    SpanRecord,
+};
 
 /// Graphile task identifier for run turns (unchanged wire name).
 pub const RUN_CONTINUE_TASK: &str = "run.continue";
@@ -101,8 +107,22 @@ impl HandlerRegistry {
 
 /// Registry with the core handler: `run.continue` over the selected runtime.
 pub fn default_registry(store: Arc<RunStore>, runtime: WorkerRuntime) -> HandlerRegistry {
+    default_registry_with_exporter(store, runtime, Arc::new(crate::telemetry::NoopSpanExporter))
+}
+
+/// Registry with an explicit span exporter (telemetry is generic and
+/// operator-configured via `OTEL_EXPORTER_OTLP_ENDPOINT`; unset means
+/// spans are dropped locally and nothing is sent anywhere).
+pub fn default_registry_with_exporter(
+    store: Arc<RunStore>,
+    runtime: WorkerRuntime,
+    exporter: Arc<dyn SpanExporter>,
+) -> HandlerRegistry {
     let mut registry = HandlerRegistry::new();
-    registry.register(RUN_CONTINUE_TASK, run_continue_handler(store, runtime));
+    registry.register(
+        RUN_CONTINUE_TASK,
+        run_continue_handler(store, runtime, exporter),
+    );
     registry
 }
 
@@ -137,12 +157,63 @@ pub fn register_background_handlers(
     );
 }
 
-pub fn run_continue_handler(store: Arc<RunStore>, runtime: WorkerRuntime) -> JobHandler {
+pub fn run_continue_handler(
+    store: Arc<RunStore>,
+    runtime: WorkerRuntime,
+    exporter: Arc<dyn SpanExporter>,
+) -> JobHandler {
     Arc::new(move |ctx: JobContext, job: ClaimedJob| {
         let store = Arc::clone(&store);
         let runtime = runtime.clone();
-        Box::pin(async move { handle_run_continue(&store, &runtime, &ctx, &job).await })
+        let exporter = Arc::clone(&exporter);
+        Box::pin(async move { handle_run_continue(&store, &runtime, &exporter, &ctx, &job).await })
     })
+}
+
+/// `pi.ai.request` span for one provider usage event (TS pi-usage.ts
+/// allowlisted attributes; content attributes are never set here).
+fn usage_request_span(
+    run_id: &str,
+    provider: &str,
+    model: &str,
+    operation_kind: &Option<UsageOperationKind>,
+    usage: &AgentUsage,
+) -> SpanRecord {
+    let mut attributes = vec![
+        (
+            "rakazo.run.id".to_string(),
+            SpanAttr::Str(run_id.to_string()),
+        ),
+        (
+            "pi.ai.provider".to_string(),
+            SpanAttr::Str(provider.to_string()),
+        ),
+        ("pi.ai.model".to_string(), SpanAttr::Str(model.to_string())),
+    ];
+    if let Some(kind) = operation_kind {
+        attributes.push((
+            "pi.ai.operation".to_string(),
+            SpanAttr::Str(format!("{kind:?}").to_lowercase()),
+        ));
+    }
+    let mut push_tokens = |key: &str, value: Option<u64>| {
+        if let Some(v) = value {
+            attributes.push((
+                key.to_string(),
+                SpanAttr::I64(i64::try_from(v).unwrap_or(i64::MAX)),
+            ));
+        }
+    };
+    push_tokens("pi.ai.usage.input_tokens", usage.input_tokens);
+    push_tokens("pi.ai.usage.output_tokens", usage.output_tokens);
+    push_tokens("pi.ai.usage.cache_read_tokens", usage.cache_read_tokens);
+    push_tokens("pi.ai.usage.cache_write_tokens", usage.cache_write_tokens);
+    push_tokens("pi.ai.usage.reasoning_tokens", usage.reasoning_tokens);
+    push_tokens("pi.ai.usage.total_tokens", usage.total_tokens);
+    if let Some(cost) = usage.cost_usd {
+        attributes.push(("pi.ai.usage.cost".to_string(), SpanAttr::F64(cost)));
+    }
+    SpanRecord::new(SPAN_NAME_PI_AI_REQUEST, attributes)
 }
 
 /// Seed a run and enqueue its `run.continue` job (ids-only payload, as
@@ -180,6 +251,7 @@ pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
 async fn handle_run_continue(
     store: &RunStore,
     runtime: &WorkerRuntime,
+    exporter: &Arc<dyn SpanExporter>,
     ctx: &JobContext,
     job: &ClaimedJob,
 ) -> Result<HandlerOutcome, String> {
@@ -197,6 +269,7 @@ async fn handle_run_continue(
         tracing::warn!(%run_id, "run.continue for unknown run; dropping job");
         return Ok(HandlerOutcome::Ack);
     };
+    let run_started_unix_nano = crate::telemetry::unix_nano_now();
 
     // Claim the run: queued -> leased -> running (exact core table). A
     // reclaimed lease may find the run already leased or running; a
@@ -252,6 +325,37 @@ async fn handle_run_continue(
                     .record_event(&run_id, &event)
                     .await
                     .map_err(err_string)?;
+                // Telemetry spans (allowlist-sanitized inside the
+                // exporter; dropped locally when no endpoint is
+                // configured by the operator).
+                match &event {
+                    AgentRuntimeEvent::Usage {
+                        provider,
+                        model,
+                        operation_kind,
+                        usage,
+                        ..
+                    } => exporter.export_span(&usage_request_span(
+                        &run_id,
+                        provider,
+                        model,
+                        operation_kind,
+                        usage,
+                    )),
+                    AgentRuntimeEvent::Tool { name, .. } => {
+                        exporter.export_span(&SpanRecord::new(
+                            SPAN_NAME_PI_AGENT_TOOL,
+                            vec![
+                                ("rakazo.run.id".to_string(), SpanAttr::Str(run_id.clone())),
+                                (
+                                    "pi.agent.tool.name".to_string(),
+                                    SpanAttr::Str(name.clone()),
+                                ),
+                            ],
+                        ));
+                    }
+                    _ => {}
+                }
                 match &event {
                     AgentRuntimeEvent::Ask { .. } => {
                         store
@@ -305,6 +409,19 @@ async fn handle_run_continue(
         tracing::warn!(%run_id, "runtime stream ended without a terminal event; completing run");
         let _ = store.transition(&run_id, RunStatus::Completed).await;
     }
+    exporter.export_span(
+        &SpanRecord::new(
+            SPAN_NAME_AGENT_RUN,
+            vec![
+                (
+                    "rakazo.bot.id".to_string(),
+                    SpanAttr::Str(record.bot_id.clone()),
+                ),
+                ("rakazo.run.id".to_string(), SpanAttr::Str(run_id.clone())),
+            ],
+        )
+        .started(run_started_unix_nano),
+    );
     Ok(outcome)
 }
 
