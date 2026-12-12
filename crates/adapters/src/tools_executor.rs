@@ -750,6 +750,74 @@ impl ToolsExecutor {
         Self { registry }
     }
 
+    /// Tool catalog for one run (TS `run.tools`): registered definitions
+    /// as provider tool specs, sorted by name for a stable request shape.
+    pub fn catalog(&self) -> Vec<crate::agent_runtime::ConnectorTool> {
+        let mut tools: Vec<crate::agent_runtime::ConnectorTool> = self
+            .registry
+            .tools
+            .read()
+            .expect("registry lock poisoned")
+            .values()
+            .map(|(definition, _)| crate::agent_runtime::ConnectorTool {
+                name: definition.name.clone(),
+                previous_name: None,
+                description: definition.description.clone(),
+                input_schema: definition.input_schema.clone(),
+                read_only: definition.read_only,
+                label: None,
+            })
+            .collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
+    }
+
+    /// The `AgentRunRequest.execute_tool` hook for one run: each model
+    /// call runs through this executor (loop guard, then approval gate,
+    /// then handler) with run-scoped loop state. Approval-blocked and
+    /// refused calls return their TS stop/error text as a recoverable
+    /// tool error; the human-approval suspension flow is a later slice.
+    pub fn callback(
+        self: &std::sync::Arc<Self>,
+        gate: std::sync::Arc<dyn ApprovalGate>,
+    ) -> crate::agent_runtime::ExecuteToolCallback {
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(ToolLoopState::default()));
+        let executor = std::sync::Arc::clone(self);
+        std::sync::Arc::new(move |name, args, execution_id, _meta, _observer| {
+            let executor = std::sync::Arc::clone(&executor);
+            let gate = std::sync::Arc::clone(&gate);
+            let state = std::sync::Arc::clone(&state);
+            Box::pin(async move {
+                let definition = executor.registry.lookup(&name);
+                let call = ToolCall {
+                    execution_id,
+                    name: name.clone(),
+                    args,
+                    response: None,
+                    via_connector: definition
+                        .as_ref()
+                        .map(|d| d.via_connector)
+                        .unwrap_or(false),
+                    read_only: definition.and_then(|d| d.read_only),
+                };
+                let mut guard = state.lock().await;
+                match executor.execute_one(&mut guard, &call, gate.as_ref()).await {
+                    ToolOutcome::Executed(value) => Ok(value),
+                    ToolOutcome::HandlerError(message)
+                    | ToolOutcome::ApprovalBlocked(message)
+                    | ToolOutcome::LoopStuck(message)
+                    | ToolOutcome::OverLimit(message) => Err(message),
+                    ToolOutcome::UnknownTool(tool) => {
+                        Err(format!("unknown tool: {tool}"))
+                    }
+                    ToolOutcome::SkippedAfterStop => {
+                        Err("skipped after a stop in this batch".to_string())
+                    }
+                }
+            })
+        })
+    }
+
     /// Runs one call. Records its result fingerprint for the next call's
     /// guard step, exactly as `onToolCalled` reads `toolResults`.
     pub async fn execute_one(

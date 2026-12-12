@@ -231,11 +231,32 @@ pub fn run_continue_handler(
     runtime: WorkerRuntime,
     exporter: Arc<dyn SpanExporter>,
 ) -> JobHandler {
+    run_continue_handler_with_tools(store, runtime, exporter, build_run_tools())
+}
+
+/// The per-run tool registry (H5-rest). Builtin tool registrations
+/// against the run's sandbox/connectors land here as they port; until
+/// then the registry is empty and model tool calls (should the catalog
+/// ever list any) resolve as executor errors, never silent successes.
+/// Registration is per-run because handlers close over run context.
+pub fn build_run_tools() -> Arc<rakazo_adapters::tools_executor::ToolsExecutor> {
+    Arc::new(rakazo_adapters::tools_executor::ToolsExecutor::new())
+}
+
+pub fn run_continue_handler_with_tools(
+    store: Arc<RunStore>,
+    runtime: WorkerRuntime,
+    exporter: Arc<dyn SpanExporter>,
+    tools: Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
+) -> JobHandler {
     Arc::new(move |ctx: JobContext, job: ClaimedJob| {
         let store = Arc::clone(&store);
         let runtime = runtime.clone();
         let exporter = Arc::clone(&exporter);
-        Box::pin(async move { handle_run_continue(&store, &runtime, &exporter, &ctx, &job).await })
+        let tools = Arc::clone(&tools);
+        Box::pin(async move {
+            handle_run_continue(&store, &runtime, &exporter, &ctx, &job, &tools).await
+        })
     })
 }
 
@@ -323,6 +344,7 @@ async fn handle_run_continue(
     exporter: &Arc<dyn SpanExporter>,
     ctx: &JobContext,
     job: &ClaimedJob,
+    tools: &Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
 ) -> Result<HandlerOutcome, String> {
     let run_id = job
         .payload
@@ -454,6 +476,47 @@ async fn handle_run_continue(
     if let (Some(provider), Some(model_id)) = (&record.model_provider, &record.model_id) {
         request.model.provider = provider.clone();
         request.model.id = model_id.clone();
+    }
+    // H5-rest: offer the run's tool catalog and execute model calls
+    // through the executor; completions persist as fenced progress
+    // events (name + outcome + duration only — never raw results).
+    request.tools = tools.catalog();
+    request.execute_tool = Some(
+        tools.callback(Arc::new(
+            rakazo_adapters::tools_executor::CoreApprovalGate,
+        )),
+    );
+    {
+        let completion_store = Arc::clone(store);
+        let completion_run = run_id.clone();
+        let completion_signal = run_signal.clone();
+        request.on_tool_completed = Some(Arc::new(move |completion| {
+            let store = Arc::clone(&completion_store);
+            let run_id = completion_run.clone();
+            let signal = completion_signal.clone();
+            Box::pin(async move {
+                let outcome = if completion.error.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                let event = AgentRuntimeEvent::Progress {
+                    text: format!(
+                        "tool {} {} ({}ms)",
+                        completion.name, outcome, completion.duration_ms
+                    ),
+                    activity: true,
+                };
+                let recorded = store
+                    .record_event_fenced(&run_id, &event, fence)
+                    .await
+                    .unwrap_or(false);
+                if !recorded {
+                    // Lost the lease fence mid-turn: stop the runtime.
+                    signal.abort();
+                }
+            })
+        }));
     }
     // The drain signal is the runtime's yield signal: past the drain
     // deadline the turn ends at its next step boundary as `stopped`.
@@ -1140,4 +1203,139 @@ mod tests {
         assert_eq!(config.queue_kind, QueueKind::Memory);
         assert!(build_queue_and_run_store(&config).await.is_ok());
     }
+    /// H5-rest proof: a Pi turn's model tool call executes through the
+    /// dispatch-built executor (registered echo tool), the result feeds
+    /// the next provider request, and the completion persists as a
+    /// fenced progress event on the run.
+    #[tokio::test]
+    async fn pi_tool_call_executes_through_dispatch_executor() {
+        use rakazo_adapters::tools_executor::{ToolDefinition, ToolsExecutor, handler_fn};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn sse(body: &str) -> String {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        let tool_body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"path\\\":\\\"/x.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\ndata: [DONE]\n\n";
+        let text_body = "data: {\"choices\":[{\"delta\":{\"content\":\"done echoing\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16}}\n\ndata: [DONE]\n\n";
+        let responses = vec![sse(tool_body), sse(text_body)];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for response in &responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&buf).into_owned());
+                socket.write_all(response.as_bytes()).await.ok();
+                socket.flush().await.ok();
+            }
+            let _ = tx.send(captured);
+        });
+
+        let invocations = Arc::new(AtomicU64::new(0));
+        let tools = Arc::new(ToolsExecutor::new());
+        {
+            let invocations = Arc::clone(&invocations);
+            tools.registry.register(
+                ToolDefinition {
+                    name: "echo".to_string(),
+                    description: "Echo arguments".to_string(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    via_connector: false,
+                    read_only: Some(true),
+                    parallel_safe: true,
+                },
+                handler_fn(move |args: serde_json::Value| {
+                    let invocations = Arc::clone(&invocations);
+                    async move {
+                        invocations.fetch_add(1, Ordering::SeqCst);
+                        Ok(serde_json::json!({"echoed": args}))
+                    }
+                }),
+            );
+        }
+
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "RAKAZO_LOCAL_MODELS_URL".to_string(),
+            format!("http://127.0.0.1:{port}"),
+        );
+        env.insert(
+            "RAKAZO_LOCAL_MODELS_API_KEY".to_string(),
+            "test-key".to_string(),
+        );
+        let runtime = WorkerRuntime::Pi(rakazo_adapters::pi_runtime::PiAgentRuntime::with_env(env));
+
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            RUN_CONTINUE_TASK,
+            run_continue_handler_with_tools(
+                Arc::clone(&store),
+                runtime,
+                Arc::new(crate::telemetry::NoopSpanExporter),
+                tools,
+            ),
+        );
+
+        let mut record = RunRecord::new("run-pi-tools", "bot-1", "thread-1", "echo /x.txt");
+        record.model_provider = Some("local".to_string());
+        record.model_id = Some("test-model".to_string());
+        enqueue_run(&queue, &store, record).await.unwrap();
+
+        drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-pi-tools",
+            || at_status(&store, "run-pi-tools", RunStatus::Completed),
+        )
+        .await;
+
+        assert_eq!(invocations.load(Ordering::SeqCst), 1, "echo handler ran once");
+        let bodies = rx.await.unwrap();
+        assert_eq!(bodies.len(), 2, "two provider responses: {bodies:?}");
+        assert!(bodies[0].contains("\"tools\""), "catalog offered: {}", bodies[0]);
+        assert!(bodies[0].contains("\"echo\""), "echo in catalog: {}", bodies[0]);
+        assert!(bodies[1].contains("echoed"), "result fed back: {}", bodies[1]);
+        let events = store.events("run-pi-tools").await.unwrap().unwrap();
+        let texts: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::to_string(&e.payload).unwrap())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("tool echo completed")),
+            "fenced completion persisted: {events:?}"
+        );
+    }
+
 }
