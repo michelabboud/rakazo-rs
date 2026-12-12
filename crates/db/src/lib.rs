@@ -20,6 +20,7 @@ pub mod migrate;
 pub mod pool;
 pub mod queue;
 pub mod queue_pg;
+pub mod routines;
 pub mod row_security;
 pub mod schema_export;
 
@@ -48,6 +49,10 @@ pub use queue::{
     ACK_JOB_SQL, CANCEL_JOB_SQL, CLAIM_JOB_SQL, CREATE_JOBS_TABLE_SQL, ClaimedJob,
     DEFAULT_MAX_ATTEMPTS, ENQUEUE_JOB_SQL, EXPIRE_LEASES_SQL, GRANT_JOB_QUEUE_SQL,
     JOB_QUEUE_POLICY, Job, LEASE_SECS, NACK_JOB_SQL, PgJobQueue,
+};
+pub use routines::{
+    RoutinePatch, RoutineRecord, RoutineRepository, RoutineRunRecord, next_run_at_ms,
+    test_run_nonce, zone_offset_ms,
 };
 pub use row_security::{
     CURRENT_RLS_SETTINGS_SQL, ConnectionCredentials, DbContext, LOCAL_SETTINGS_SQL,

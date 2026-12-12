@@ -2349,6 +2349,8 @@ name = "rakazo-db"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "jiff",
+ "rakazo-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",

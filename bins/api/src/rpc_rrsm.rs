@@ -33,7 +33,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::State,
     http::StatusCode,
@@ -59,9 +59,15 @@ use rakazo_contracts::{
         TeachRecording,
     },
 };
+use rakazo_core::routines::{is_one_shot_routine_cron, next_cron_date_with_offset};
+use rakazo_db::{
+    PgJobQueue, RoutinePatch, RoutineRecord, RoutineRepository, next_run_at_ms, test_run_nonce,
+    zone_offset_ms,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth_guard::ActorContext;
 use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
 
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
@@ -103,9 +109,13 @@ struct Inner {
     next_run: u64,
 }
 
-/// In-memory RRSM store. TODO(wave-8+): replace with Postgres stores.
+/// RRSM store: in-memory fixtures, plus (H7 slice 1) an optional Postgres
+/// routine repository. When `pg` is set, the `routines.*` procedures run
+/// against it under the signed-in actor; runs/skills/models stay in memory.
 pub struct RrsmStore {
     inner: Mutex<Inner>,
+    pg: Option<RoutineRepository>,
+    jobs: Option<Arc<PgJobQueue>>,
 }
 
 impl Default for RrsmStore {
@@ -127,7 +137,21 @@ impl RrsmStore {
         };
         Self {
             inner: Mutex::new(inner),
+            pg: None,
+            jobs: None,
         }
+    }
+
+    /// Attach the Postgres routine repository (and its job queue for the
+    /// test-run wakeup). Returns `self` for builder-style wiring in app.rs.
+    pub fn with_pg(mut self, repo: RoutineRepository, jobs: Arc<PgJobQueue>) -> Self {
+        self.pg = Some(repo);
+        self.jobs = Some(jobs);
+        self
+    }
+
+    pub fn has_pg(&self) -> bool {
+        self.pg.is_some()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1227,10 +1251,59 @@ fn seed_model_credentials() -> Vec<ModelCredential> {
 /// `/rpc/{domain}/{procedure}` param route in rpc.rs (matchit priority).
 fn procedure_route(domain: &'static str, procedure: &'static str) -> MethodRouter<Arc<RrsmStore>> {
     post(
-        move |State(store): State<Arc<RrsmStore>>, body: Bytes| async move {
+        move |State(store): State<Arc<RrsmStore>>,
+              actor: Option<Extension<ActorContext>>,
+              body: Bytes| async move {
+            if store.has_pg() && domain == "routines" {
+                return handle_envelope_pg(&store, actor, procedure, body).await;
+            }
             handle_envelope(&store, domain, procedure, body)
         },
     )
+}
+
+fn unauthorized() -> RpcError {
+    RpcError {
+        code: "UNAUTHORIZED",
+        message: "Unauthorized".into(),
+        status: 401,
+    }
+}
+
+fn storage_error(procedure: &str, err: &rakazo_db::DbError) -> RpcError {
+    tracing::warn!(rpc_procedure = procedure, error = %err, "routine storage failed");
+    RpcError {
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Routine storage failed".into(),
+        status: 500,
+    }
+}
+
+async fn handle_envelope_pg(
+    store: &Arc<RrsmStore>,
+    actor: Option<Extension<ActorContext>>,
+    procedure: &str,
+    body: Bytes,
+) -> Response {
+    let input: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => value.get("json").cloned().unwrap_or(value),
+            Err(err) => {
+                return error_response(RpcError::bad_request(format!(
+                    "Request body is not valid JSON: {err}"
+                )));
+            }
+        }
+    };
+    let Some(Extension(ctx)) = actor else {
+        return error_response(unauthorized());
+    };
+    match store.dispatch_routines_pg(&ctx, procedure, &input).await {
+        Ok(output) => Json(json!({ "json": output })).into_response(),
+        Err(err) => error_response(err),
+    }
 }
 
 fn handle_envelope(store: &Arc<RrsmStore>, domain: &str, procedure: &str, body: Bytes) -> Response {
@@ -1252,6 +1325,872 @@ fn handle_envelope(store: &Arc<RrsmStore>, domain: &str, procedure: &str, body: 
     }
 }
 
+// ── Postgres routines (H7 slice 1) ──────────────────────────────────────
+// TS source: ~/projects/rakazo/apps/api/src/routes/routines.ts (create /
+// update nextRunAt rules, testRun nonce transaction) and
+// ~/projects/rakazo/apps/api/src/routines/routines.ts (routineNextRunAt,
+// routineRowData, routineTestRunNonce). The memory handlers above remain the
+// fixture behavior when no repository is attached.
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn iso_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .unwrap_or_default()
+}
+
+fn ms_of_iso(date: &IsoDate) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(date.as_str())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_default()
+}
+
+fn thinking_str(level: &rakazo_contracts::ids::ThinkingLevel) -> String {
+    serde_json::to_value(level)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn routine_from_record(rec: &RoutineRecord) -> Routine {
+    Routine {
+        id: id(&rec.id),
+        bot_id: id(&rec.bot_id),
+        name: rec.name.clone(),
+        prompt: rec.prompt.clone(),
+        crons: rec.crons.clone(),
+        timezone: rec.timezone.clone(),
+        active: rec.active,
+        active_run_id: None,
+        notify: rec.notify,
+        in_chat: rec.in_chat,
+        remember_items: Some(rec.remember_items),
+        webhook_enabled: rec.webhook_enabled,
+        github_enabled: rec.github_enabled,
+        message_provider: rec.message_provider.clone(),
+        email_senders: rec
+            .email_senders
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok()),
+        event_filters: serde_json::from_value(rec.event_filters.clone()).unwrap_or_default(),
+        model_provider: rec.model_provider.clone(),
+        model_id: rec.model_id.clone(),
+        thinking_level: rec.thinking_level.as_ref().and_then(|text| {
+            serde_json::from_value::<rakazo_contracts::ids::ThinkingLevel>(json!(text)).ok()
+        }),
+        watch: rec
+            .watch
+            .clone()
+            .and_then(|value| serde_json::from_value(value).ok()),
+        watch_state: rec
+            .watch_state
+            .clone()
+            .and_then(|value| serde_json::from_value(value).ok()),
+        last_run_at: rec.last_run_at_ms.map(iso_ms),
+        next_run_at: rec.next_run_at_ms.map(iso_ms),
+        ends_at: rec.ends_at_ms.map(iso_ms),
+        schedule_delayed: None,
+        created_at: iso_ms(rec.created_at_ms),
+        editable: None,
+        can_use_inbound_triggers: None,
+        runs_as: None,
+        use_computer: None,
+    }
+}
+
+/// Strict next-fire computation (TS `nextRoutineDate`): every recurring cron
+/// must parse, or the caller's expressions are rejected. `ends_at_ms` clamps
+/// a fire at or past the routine's end (TS `runBeforeEnd` on update paths).
+fn strict_next(
+    crons: &[String],
+    timezone: &str,
+    now: i64,
+    ends_at_ms: Option<i64>,
+) -> Result<Option<i64>, RpcError> {
+    if crons.is_empty() {
+        return Ok(None);
+    }
+    let offset = |ms: i64| zone_offset_ms(timezone, ms);
+    for cron in crons {
+        if !is_one_shot_routine_cron(cron) {
+            next_cron_date_with_offset(cron, now, &offset)
+                .map_err(|_| RpcError::bad_request("Enter a valid cron expression."))?;
+        }
+    }
+    let next = next_run_at_ms(crons, timezone, now, now);
+    Ok(match (next, ends_at_ms) {
+        (Some(fire), Some(end)) if fire >= end => None,
+        other => other.0,
+    })
+}
+
+impl RrsmStore {
+    /// Postgres-backed `routines.*` dispatch under the signed-in actor.
+    pub async fn dispatch_routines_pg(
+        &self,
+        ctx: &ActorContext,
+        procedure: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let repo = self.pg.clone().expect("pg routines dispatch requires repo");
+        let space_id = ctx.actor.space_id.as_str().to_owned();
+        let user_id = ctx.actor.user_id.as_str().to_owned();
+        match procedure {
+            "list" => {
+                self.pg_routines_list(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "listForMentions" => {
+                self.pg_routines_list_for_mentions(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "create" => {
+                self.pg_routines_create(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "update" => {
+                self.pg_routines_update(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "remove" => {
+                self.pg_routines_remove(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "pause" => {
+                self.pg_routines_set_active(&repo, &space_id, &user_id, input, false)
+                    .await
+            }
+            "resume" => {
+                self.pg_routines_set_active(&repo, &space_id, &user_id, input, true)
+                    .await
+            }
+            "history" => {
+                self.pg_routine_history(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "stopRun" => {
+                self.pg_routines_stop_run(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            "testRun" => {
+                self.pg_routines_test_run(&repo, &space_id, &user_id, input)
+                    .await
+            }
+            other => Err(RpcError::not_found(&format!("routines.{other}"))),
+        }
+    }
+
+    async fn pg_routines_list(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let parsed: RoutinesListInput = parse(input, "routines.list")?;
+        let rows = repo
+            .list_visible(space_id, user_id, Some(parsed.bot_id.as_str()))
+            .await
+            .map_err(|e| storage_error("routines.list", &e))?;
+        let mut routines: Vec<Routine> = rows.iter().map(routine_from_record).collect();
+        if parsed.include_active_runs == Some(true) && !routines.is_empty() {
+            self.pg_attach_active_runs(repo, space_id, &mut routines)
+                .await?;
+        }
+        Ok(to_value(&routines))
+    }
+
+    /// Newest active run per routine, mirroring the memory list view.
+    async fn pg_attach_active_runs(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        routines: &mut [Routine],
+    ) -> Result<(), RpcError> {
+        use sqlx::Row;
+        let ids: Vec<String> = routines.iter().map(|r| r.id.as_str().to_owned()).collect();
+        let found = sqlx::query(
+            "SELECT id, \"routineId\" FROM runs \
+             WHERE \"spaceId\" = $1 AND \"routineId\" = ANY($2) \
+               AND status IN ('queued','leased','running','waiting_input','waiting_takeover') \
+             ORDER BY \"createdAt\" DESC",
+        )
+        .bind(space_id)
+        .bind(&ids)
+        .fetch_all(repo.pool())
+        .await
+        .map_err(|e| storage_error("routines.list", &rakazo_db::DbError::from(e)))?;
+        let mut active: HashMap<String, String> = HashMap::new();
+        for row in &found {
+            let routine_id: String = row.try_get("routineId").unwrap_or_default();
+            active
+                .entry(routine_id)
+                .or_insert_with(|| row.try_get("id").unwrap_or_default());
+        }
+        for routine in routines.iter_mut() {
+            if let Some(run_id) = active.get(routine.id.as_str()) {
+                routine.active_run_id = Id::new(run_id.clone()).ok();
+            }
+        }
+        Ok(())
+    }
+
+    async fn pg_routines_list_for_mentions(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let parsed: ListForMentionsInput = parse(input, "routines.listForMentions")?;
+        if parsed.bot_ids.is_empty() || parsed.bot_ids.len() > ROUTINE_MENTION_BATCH_MAX {
+            return Err(RpcError::bad_request(format!(
+                "routines.listForMentions: botIds must hold 1..={ROUTINE_MENTION_BATCH_MAX} ids"
+            )));
+        }
+        let mut out: Vec<ListForMentionsOutput> = Vec::with_capacity(parsed.bot_ids.len());
+        for bot_id in &parsed.bot_ids {
+            let rows = repo
+                .list_visible(space_id, user_id, Some(bot_id.as_str()))
+                .await
+                .map_err(|e| storage_error("routines.listForMentions", &e))?;
+            out.push(ListForMentionsOutput {
+                bot_id: bot_id.clone(),
+                routines: rows.iter().map(routine_from_record).collect(),
+            });
+        }
+        Ok(to_value(&out))
+    }
+
+    async fn pg_routines_create(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        use sqlx::Row;
+        let parsed: CreateRoutineInput = parse(input, "routines.create")?;
+        if parsed.name.trim().is_empty() {
+            return Err(RpcError::bad_request(
+                "routines.create: name must not be empty",
+            ));
+        }
+        if parsed.prompt.trim().is_empty() {
+            return Err(RpcError::bad_request(
+                "routines.create: prompt must not be empty",
+            ));
+        }
+        if !has_any_trigger(
+            &parsed.crons,
+            parsed.webhook_enabled,
+            parsed.github_enabled,
+            parsed.message_provider.as_deref(),
+            parsed.email_senders,
+            &parsed.watch,
+        ) {
+            return Err(RpcError::bad_request(ROUTINE_TRIGGER_REQUIRED));
+        }
+        if parsed.model_provider.is_some() != parsed.model_id.is_some() {
+            return Err(RpcError::bad_request(
+                "routines.create: Model provider and model id must both be set or both cleared",
+            ));
+        }
+        if parsed.thinking_level.is_some() && parsed.model_id.is_none() {
+            return Err(RpcError::bad_request(
+                "routines.create: Pick a model for this routine first",
+            ));
+        }
+        let now = now_ms();
+        // TS validates every recurring cron even when inactive.
+        let computed = strict_next(&parsed.crons, &parsed.timezone, now, None)?;
+        let mut next_run_at = if parsed.active { computed } else { None };
+        if parsed.watch.is_some() && parsed.active {
+            next_run_at = Some(now);
+        }
+        // The bot must exist in this space; a private-mode bot's routines
+        // are assigned to their creator (TS `routineRowData` privateBot).
+        let mode_row =
+            sqlx::query("SELECT \"conversationMode\" FROM bots WHERE id = $1 AND \"spaceId\" = $2")
+                .bind(parsed.bot_id.as_str())
+                .bind(space_id)
+                .fetch_optional(repo.pool())
+                .await
+                .map_err(|e| storage_error("routines.create", &rakazo_db::DbError::from(e)))?;
+        let Some(mode_row) = mode_row else {
+            return Err(entity_not_found(
+                "routines.create",
+                "bot",
+                parsed.bot_id.as_str(),
+            ));
+        };
+        let mode: String = mode_row.try_get("conversationMode").unwrap_or_default();
+        let member_user_id = if mode == "shared" {
+            None
+        } else {
+            Some(user_id.to_owned())
+        };
+        let rec = RoutineRecord {
+            id: crate::store_pg::unique_id("routine"),
+            space_id: space_id.to_owned(),
+            bot_id: parsed.bot_id.as_str().to_owned(),
+            user_id: user_id.to_owned(),
+            thread_id: None,
+            name: parsed.name,
+            prompt: parsed.prompt,
+            crons: parsed.crons,
+            timezone: parsed.timezone,
+            active: parsed.active,
+            notify: parsed.notify,
+            in_chat: parsed.in_chat && parsed.watch.is_none(),
+            remember_items: parsed.remember_items.unwrap_or(false),
+            computer_prompt_hash: None,
+            webhook_enabled: parsed.webhook_enabled,
+            github_enabled: parsed.github_enabled,
+            message_provider: parsed.message_provider,
+            email_senders: parsed
+                .email_senders
+                .as_ref()
+                .map(|senders| serde_json::to_string(senders).unwrap_or_default()),
+            event_filters: serde_json::to_value(&parsed.event_filters)
+                .unwrap_or(Value::Object(Default::default())),
+            model_provider: parsed.model_provider,
+            model_id: parsed.model_id,
+            thinking_level: parsed.thinking_level.as_ref().map(thinking_str),
+            watch: parsed
+                .watch
+                .as_ref()
+                .map(|watch| serde_json::to_value(watch).unwrap_or(Value::Null)),
+            watch_state: None,
+            last_run_at_ms: None,
+            next_run_at_ms: next_run_at,
+            ends_at_ms: parsed.ends_at.as_ref().map(ms_of_iso),
+            account_failures: 0,
+            failure_paused_at_ms: None,
+            failure_paused: false,
+            resume_on_restore: false,
+            member_user_id,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        let created = repo
+            .create(&rec)
+            .await
+            .map_err(|e| storage_error("routines.create", &e))?;
+        Ok(to_value(&routine_from_record(&created)))
+    }
+
+    async fn pg_routines_update(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let parsed: UpdateRoutineInput = parse(input, "routines.update")?;
+        if parsed
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(RpcError::bad_request(
+                "routines.update: name must not be empty",
+            ));
+        }
+        if parsed
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(RpcError::bad_request(
+                "routines.update: prompt must not be empty",
+            ));
+        }
+        let Some(current_rec) = repo
+            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
+            .await
+            .map_err(|e| storage_error("routines.update", &e))?
+        else {
+            return Err(entity_not_found(
+                "routines.update",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        let current = routine_from_record(&current_rec);
+        // Same merged-view validations as the memory handler.
+        let eff_provider = merged_nullable(&current.model_provider, &parsed.model_provider);
+        let eff_model = merged_nullable(&current.model_id, &parsed.model_id);
+        if eff_provider.is_some() != eff_model.is_some() {
+            return Err(RpcError::bad_request(
+                "routines.update: Model provider and model id must both be set or both cleared",
+            ));
+        }
+        let model_touched = parsed.model_provider.is_some()
+            || parsed.model_id.is_some()
+            || parsed.thinking_level.is_some();
+        if parsed.thinking_level.is_some() && eff_model.is_none() {
+            return Err(RpcError::bad_request(
+                "routines.update: Pick a model for this routine first",
+            ));
+        }
+        let eff_crons = parsed
+            .crons
+            .clone()
+            .unwrap_or_else(|| current.crons.clone());
+        let eff_watch = merged_nullable(&current.watch, &parsed.watch);
+        if !has_any_trigger(
+            &eff_crons,
+            parsed.webhook_enabled.unwrap_or(current.webhook_enabled),
+            parsed.github_enabled.unwrap_or(current.github_enabled),
+            merged_nullable(&current.message_provider, &parsed.message_provider)
+                .as_deref()
+                .map(str::to_owned)
+                .as_deref(),
+            merged_nullable(&current.email_senders, &parsed.email_senders),
+            &eff_watch,
+        ) {
+            return Err(RpcError::bad_request(ROUTINE_TRIGGER_REQUIRED));
+        }
+        if eff_watch.is_some() && !eff_crons.is_empty() {
+            return Err(RpcError::bad_request(
+                "routines.update: A change trigger checks on its own interval; remove the schedule",
+            ));
+        }
+        let now = now_ms();
+        let eff_active = parsed.active.unwrap_or(current_rec.active);
+        let eff_timezone = parsed
+            .timezone
+            .clone()
+            .unwrap_or_else(|| current_rec.timezone.clone());
+        let eff_ends_at: Option<i64> = match &parsed.ends_at {
+            Some(Some(date)) => Some(ms_of_iso(date)),
+            Some(None) => None,
+            None => current_rec.ends_at_ms,
+        };
+        let watch_changed = parsed.watch.is_some();
+        let schedule_changed = parsed.crons.is_some() || parsed.timezone.is_some();
+        let resumes =
+            current_rec.next_run_at_ms.is_none() && eff_active && parsed.active == Some(true);
+        // Next-fire recomputation (TS update handler): pause clears, a watch
+        // checks immediately when armed, one-shots arm only fresh, recurring
+        // schedules recompute on schedule change or resume.
+        let one_shot =
+            !eff_crons.is_empty() && eff_crons.iter().all(|cron| is_one_shot_routine_cron(cron));
+        let arming = eff_active
+            && one_shot
+            && current_rec.next_run_at_ms.is_none()
+            && current_rec.last_run_at_ms.is_none();
+        let next_patch: Option<Option<i64>> = if !eff_active {
+            Some(None)
+        } else if eff_watch.is_some() {
+            if watch_changed || !current_rec.active || resumes {
+                Some(Some(now))
+            } else {
+                None
+            }
+        } else if arming {
+            let Some(run_at) = &parsed.run_at else {
+                return Err(RpcError::bad_request("Add a run time for this one-shot."));
+            };
+            let at = ms_of_iso(run_at);
+            if at <= now {
+                return Err(RpcError::bad_request("Run time must be in the future."));
+            }
+            Some(Some(at))
+        } else if eff_crons.is_empty() || one_shot {
+            if parsed.run_at.is_some() {
+                return Err(RpcError::bad_request(
+                    "A run time is only for one-shots that have not run yet.",
+                ));
+            }
+            if eff_crons.is_empty() {
+                Some(None)
+            } else {
+                None
+            }
+        } else if schedule_changed || resumes {
+            Some(strict_next(&eff_crons, &eff_timezone, now, eff_ends_at)?)
+        } else {
+            if parsed.run_at.is_some() {
+                return Err(RpcError::bad_request(
+                    "A run time is only for one-shots that have not run yet.",
+                ));
+            }
+            None
+        };
+        let mut patch = RoutinePatch {
+            name: parsed.name.clone(),
+            prompt: parsed.prompt.clone(),
+            crons: parsed.crons.clone(),
+            timezone: parsed.timezone.clone(),
+            active: parsed.active,
+            notify: parsed.notify,
+            in_chat: parsed.in_chat,
+            remember_items: parsed.remember_items,
+            webhook_enabled: parsed.webhook_enabled,
+            github_enabled: parsed.github_enabled,
+            message_provider: parsed.message_provider.clone(),
+            email_senders: parsed.email_senders.map(|senders| {
+                senders.map(|value| serde_json::to_string(&value).unwrap_or_default())
+            }),
+            event_filters: parsed
+                .event_filters
+                .as_ref()
+                .map(|filters| serde_json::to_value(filters).unwrap_or(Value::Null)),
+            model_provider: parsed.model_provider.clone(),
+            model_id: parsed.model_id.clone(),
+            ends_at_ms: parsed
+                .ends_at
+                .as_ref()
+                .map(|ends| ends.as_ref().map(ms_of_iso)),
+            next_run_at_ms: next_patch,
+            ..Default::default()
+        };
+        if parsed.thinking_level.is_some() {
+            patch.thinking_level = Some(
+                parsed
+                    .thinking_level
+                    .flatten()
+                    .map(|level| thinking_str(&level)),
+            );
+        } else if model_touched {
+            patch.thinking_level = Some(None);
+        }
+        if watch_changed {
+            patch.watch = Some(
+                parsed
+                    .watch
+                    .clone()
+                    .flatten()
+                    .map(|watch| serde_json::to_value(watch).unwrap_or(Value::Null)),
+            );
+            patch.watch_state = Some(None);
+        }
+        let updated = repo
+            .update_visible(space_id, parsed.routine_id.as_str(), user_id, &patch, now)
+            .await
+            .map_err(|e| storage_error("routines.update", &e))?;
+        let Some(updated) = updated else {
+            return Err(entity_not_found(
+                "routines.update",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        Ok(to_value(&routine_from_record(&updated)))
+    }
+
+    async fn pg_routines_remove(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let parsed: RoutineIdInput = parse(input, "routines.remove")?;
+        let removed = repo
+            .delete_visible(space_id, parsed.routine_id.as_str(), user_id)
+            .await
+            .map_err(|e| storage_error("routines.remove", &e))?;
+        if !removed {
+            return Err(entity_not_found(
+                "routines.remove",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        }
+        Ok(to_value(&OkOutput { ok: true }))
+    }
+
+    async fn pg_routines_set_active(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+        active: bool,
+    ) -> Result<Value, RpcError> {
+        let procedure = if active {
+            "routines.resume"
+        } else {
+            "routines.pause"
+        };
+        let parsed: RoutineIdInput = parse(input, procedure)?;
+        let Some(current) = repo
+            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
+            .await
+            .map_err(|e| storage_error(procedure, &e))?
+        else {
+            return Err(entity_not_found(
+                procedure,
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        let now = now_ms();
+        let next_run_at = if !active {
+            Some(None)
+        } else if current.watch.is_some() {
+            Some(Some(now))
+        } else {
+            let computed = strict_next(&current.crons, &current.timezone, now, current.ends_at_ms)?;
+            Some(computed)
+        };
+        let patch = RoutinePatch {
+            active: Some(active),
+            next_run_at_ms: next_run_at,
+            ..Default::default()
+        };
+        let updated = repo
+            .update_visible(space_id, parsed.routine_id.as_str(), user_id, &patch, now)
+            .await
+            .map_err(|e| storage_error(procedure, &e))?;
+        let Some(updated) = updated else {
+            return Err(entity_not_found(
+                procedure,
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        Ok(to_value(&routine_from_record(&updated)))
+    }
+
+    async fn pg_routine_history(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let parsed: RoutineHistoryInput = parse(input, "routines.history")?;
+        let limit = parsed.limit.unwrap_or(ROUTINE_HISTORY_PAGE_SIZE as i64);
+        if !(1..=ROUTINE_HISTORY_PAGE_SIZE as i64).contains(&limit) {
+            return Err(RpcError::bad_request(format!(
+                "routines.history: limit must be between 1 and {ROUTINE_HISTORY_PAGE_SIZE}"
+            )));
+        }
+        let Some(_routine) = repo
+            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
+            .await
+            .map_err(|e| storage_error("routines.history", &e))?
+        else {
+            return Err(entity_not_found(
+                "routines.history",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        let rows = repo
+            .list_routine_runs(space_id, parsed.routine_id.as_str(), limit + 1)
+            .await
+            .map_err(|e| storage_error("routines.history", &e))?;
+        let before_ms = parsed.before.as_ref().map(|c| ms_of_iso(&c.created_at));
+        let filtered: Vec<_> = rows
+            .into_iter()
+            .filter(|row| match (&parsed.before, before_ms) {
+                (Some(cursor), Some(at)) => {
+                    row.created_at_ms < at
+                        || (row.created_at_ms == at && row.id.as_str() < cursor.id.as_str())
+                }
+                _ => true,
+            })
+            .collect();
+        let has_more = filtered.len() > limit as usize;
+        let page: Vec<RoutineRun> = filtered
+            .iter()
+            .take(limit as usize)
+            .map(|row| RoutineRun {
+                id: id(&row.id),
+                bot_id: id(&_routine.bot_id),
+                group_id: row
+                    .group_id
+                    .as_deref()
+                    .and_then(|g| Id::new(g.to_owned()).ok()),
+                status: serde_json::from_value(json!(row.status)).unwrap_or(RunStatus::Queued),
+                error: row.error.clone(),
+                created_at: iso(&iso_ms(row.created_at_ms)),
+                started_at: row.started_at_ms.map(|ms| iso(&iso_ms(ms))),
+                late_since: row.late_since_ms.map(|ms| iso(&iso_ms(ms))),
+                completed_at: row.completed_at_ms.map(|ms| iso(&iso_ms(ms))),
+                message_id: row
+                    .message_id
+                    .as_deref()
+                    .and_then(|m| Id::new(m.to_owned()).ok()),
+            })
+            .collect();
+        let next_cursor = if has_more {
+            page.last().map(|run| RoutineRunCursor {
+                id: run.id.clone(),
+                created_at: run.created_at.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(to_value(&RoutineHistory {
+            runs: page,
+            next_cursor,
+        }))
+    }
+
+    async fn pg_routines_stop_run(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        let parsed: StopRunInput = parse(input, "routines.stopRun")?;
+        let Some(_routine) = repo
+            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
+            .await
+            .map_err(|e| storage_error("routines.stopRun", &e))?
+        else {
+            return Err(entity_not_found(
+                "routines.stopRun",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        // TS stops the run only when it belongs to this routine/bot and
+        // answers ok either way. The wakeup-job cancel lands with the
+        // scheduler claim swap (H7 slice 2).
+        sqlx::query(
+            "UPDATE runs SET status = 'cancelled', \"completedAt\" = $4, \"updatedAt\" = $4 \
+             WHERE id = $1 AND \"routineId\" = $2 AND \"botId\" = $3 \
+               AND status IN ('queued','leased','running','waiting_input','waiting_takeover')",
+        )
+        .bind(parsed.run_id.as_str())
+        .bind(parsed.routine_id.as_str())
+        .bind(parsed.bot_id.as_str())
+        .bind(chrono::DateTime::from_timestamp_millis(now_ms()).unwrap_or_default())
+        .execute(repo.pool())
+        .await
+        .map_err(|e| storage_error("routines.stopRun", &rakazo_db::DbError::from(e)))?;
+        Ok(to_value(&OkOutput { ok: true }))
+    }
+
+    async fn pg_routines_test_run(
+        &self,
+        repo: &RoutineRepository,
+        space_id: &str,
+        user_id: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        use sqlx::Row;
+        let parsed: TestRunInput = parse(input, "routines.testRun")?;
+        if let Some(nonce) = &parsed.client_nonce
+            && (nonce.trim().is_empty() || nonce.chars().count() > 200)
+        {
+            return Err(RpcError::bad_request(
+                "routines.testRun: clientNonce must hold 1..=200 characters",
+            ));
+        }
+        let Some(routine) = repo
+            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
+            .await
+            .map_err(|e| storage_error("routines.testRun", &e))?
+        else {
+            return Err(entity_not_found(
+                "routines.testRun",
+                "routine",
+                parsed.routine_id.as_str(),
+            ));
+        };
+        // Access checked first (TS): a retry cannot return a run for a bot
+        // the caller lost. Target thread: the routine's own chat, else the
+        // bot's DM thread, else its earliest thread.
+        let thread_id: Option<String> = match &routine.thread_id {
+            Some(thread) => Some(thread.clone()),
+            None => {
+                let row = sqlx::query(
+                    "SELECT id FROM threads WHERE \"botId\" = $1 AND \"groupId\" IS NULL \
+                     ORDER BY \"createdAt\" ASC, id ASC LIMIT 1",
+                )
+                .bind(&routine.bot_id)
+                .fetch_optional(repo.pool())
+                .await
+                .map_err(|e| storage_error("routines.testRun", &rakazo_db::DbError::from(e)))?;
+                match row {
+                    Some(row) => row.try_get("id").ok(),
+                    None => {
+                        let row = sqlx::query(
+                            "SELECT id FROM threads WHERE \"botId\" = $1 \
+                             ORDER BY \"createdAt\" ASC, id ASC LIMIT 1",
+                        )
+                        .bind(&routine.bot_id)
+                        .fetch_optional(repo.pool())
+                        .await
+                        .map_err(|e| {
+                            storage_error("routines.testRun", &rakazo_db::DbError::from(e))
+                        })?;
+                        row.and_then(|row| row.try_get("id").ok())
+                    }
+                }
+            }
+        };
+        let Some(thread_id) = thread_id else {
+            return Err(entity_not_found(
+                "routines.testRun",
+                "thread",
+                routine.bot_id.as_str(),
+            ));
+        };
+        let nonce_key = parsed
+            .client_nonce
+            .as_deref()
+            .map(|nonce| test_run_nonce(user_id, nonce));
+        let (run_id, group_id, created) = repo
+            .create_test_run(
+                space_id,
+                user_id,
+                &routine.id,
+                &routine.bot_id,
+                &thread_id,
+                &routine.prompt,
+                nonce_key.as_deref(),
+                &crate::store_pg::unique_id("task"),
+                &crate::store_pg::unique_id("run"),
+                routine.model_provider.as_deref(),
+                routine.model_id.as_deref(),
+                routine.thinking_level.as_deref(),
+                now_ms(),
+            )
+            .await
+            .map_err(|e| storage_error("routines.testRun", &e))?;
+        if created && let Some(jobs) = &self.jobs {
+            // The queue table is installed by the worker/migration path;
+            // an API-only deployment still needs it for this wakeup
+            // (same CREATE IF NOT EXISTS the send transaction runs).
+            if let Err(err) = sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
+                .execute(repo.pool())
+                .await
+            {
+                tracing::warn!(error = %err, "job queue table ensure failed");
+            }
+            let job = rakazo_db::Job {
+                name: "run.continue".to_owned(),
+                payload: json!({ "runId": run_id }),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: Some(format!("run:{run_id}")),
+            };
+            if let Err(err) = jobs.enqueue(&job).await {
+                // The run is committed under its nonce; a retry finds it.
+                tracing::warn!(error = %err, run_id, "test run wakeup enqueue failed");
+            }
+        }
+        Ok(to_value(&TestRunOutput {
+            run_id: id(&run_id),
+            group_id: group_id.and_then(|group| Id::new(group).ok()),
+        }))
+    }
+}
+
 fn error_response(err: RpcError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
@@ -1268,6 +2207,16 @@ fn error_response(err: RpcError) -> Response {
 /// Router for the RRSM procedures with a freshly seeded store baked in.
 pub fn router() -> Router {
     router_with_store(Arc::new(RrsmStore::new_seeded()))
+}
+
+/// Router with the `signedIn` guard layered over every procedure, so the
+/// Postgres routines path receives its `ActorContext` extension (the same
+/// posture as `rpc_bts::router_with_guard_pg`).
+pub fn router_with_guard(store: Arc<RrsmStore>, guard: crate::auth_guard::SignedInGuard) -> Router {
+    router_with_store(store).layer(axum::middleware::from_fn_with_state(
+        guard,
+        crate::auth_guard::signed_in_guard,
+    ))
 }
 
 /// Router over a caller-supplied store (tests, future Postgres swap).

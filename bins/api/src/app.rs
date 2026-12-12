@@ -532,6 +532,25 @@ fn build_router(
     // routers are fully built (Router<()>), then layer the shared middleware.
     // One shared billing store: account preference writes feed its
     // spending-window timezone (review M4).
+    // Routines: Postgres-backed under the signed-in actor when the PG store
+    // is selected (H7 slice 1); the seeded memory fixtures otherwise.
+    let rrsm_router = match &bts_store {
+        rpc_bts::BtsStore::Postgres(_) => {
+            let pool = state
+                .pool
+                .clone()
+                .expect("Postgres bts store implies a pool");
+            let store = std::sync::Arc::new(crate::rpc_rrsm::RrsmStore::new_seeded().with_pg(
+                rakazo_db::RoutineRepository::new(pool.clone()),
+                std::sync::Arc::new(rakazo_db::PgJobQueue::new(pool)),
+            ));
+            match &guard {
+                Some(guard) => crate::rpc_rrsm::router_with_guard(store, guard.clone()),
+                None => crate::rpc_rrsm::router_with_store(store),
+            }
+        }
+        rpc_bts::BtsStore::Memory(_) => crate::rpc_rrsm::router(),
+    };
     let billing_store = std::sync::Arc::new(crate::rpc_billing2::Billing2Store::new_seeded());
     let account_store = std::sync::Arc::new(
         crate::rpc_account::AccountStore::new_seeded()
@@ -546,7 +565,7 @@ fn build_router(
         .merge(public_api::public_api_router(public_state))
         .merge(Router::new().nest("/api/auth", crate::auth_routes::auth_router(auth_store)))
         .merge(crate::rpc_account::router_with_store(account_store))
-        .merge(crate::rpc_rrsm::router())
+        .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router())
         .merge(crate::rpc_threads2::router(std::sync::Arc::new(
@@ -558,7 +577,8 @@ fn build_router(
         .merge(crate::rpc_messaging2::router())
         .merge(crate::rpc_pages2::router())
         .merge(crate::rpc_misc2::router_with_store(std::sync::Arc::new(
-            crate::rpc_misc2::Misc2Store::new_seeded().with_thread_search(thread_search_provider(&bts_store)),
+            crate::rpc_misc2::Misc2Store::new_seeded()
+                .with_thread_search(thread_search_provider(&bts_store)),
         )))
         .merge(crate::rpc_skills2::router())
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))
