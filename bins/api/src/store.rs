@@ -270,6 +270,12 @@ struct Inner {
     /// string. Superseded queued runs are cancelled on the next send
     /// to the same thread/bot (TS cancelSupersededQueuedRuns).
     runs: BTreeMap<String, MemoryRun>,
+    /// Search tokens per message id (H1): computed on append when a
+    /// content keyring is configured, empty in plaintext mode like TS.
+    search_tokens: BTreeMap<String, Vec<i32>>,
+    /// Optional content keyring (env `ENCRYPTION_KEY`); memory-mode space
+    /// keys are minted in-process and not persisted.
+    content_ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
     counter: u64,
 }
 
@@ -441,6 +447,110 @@ impl InMemoryStore {
         Self {
             inner: Mutex::new(Inner::default()),
         }
+    }
+
+    /// Attach a content keyring so appends derive search tokens (H1).
+    /// Served wiring builds it from process env; absent means plaintext.
+    pub fn with_content_ring(
+        ring: std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                content_ring: Some(ring),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// History search over decoded message text in the actor's space
+    /// (TS unindexed scan semantics: word-prefix match on
+    /// `historySearchText`; indexed rows match the same words).
+    pub fn search_thread_messages(
+        &self,
+        actor: &Actor,
+        query: &str,
+    ) -> Vec<rakazo_contracts::threads_search::SearchHit> {
+        use rakazo_contracts::threads_search::{SearchHit, SearchHitKind};
+        let terms = rakazo_auth::content_rows::search_terms(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let inner = self.lock();
+        let mut hits: Vec<(String, i64, SearchHit)> = Vec::new();
+        for (thread_id, thread) in &inner.threads {
+            for message in &thread.messages {
+                let (space_id, bot_ref, group_ref) = match message.bot_id.as_deref() {
+                    Some(bot_id) => match inner.bots.get(bot_id) {
+                        Some(record) => (
+                            record.bot.space_id.clone(),
+                            Some(record),
+                            None,
+                        ),
+                        None => continue,
+                    },
+                    None => match inner.groups.values().find(|g| &g.thread_id == thread_id) {
+                        Some(group) => (group.space_id.clone(), None, Some(group)),
+                        None => continue,
+                    },
+                };
+                if space_id != actor.space_id.as_str() {
+                    continue;
+                }
+                let Ok(blocks) = serde_json::to_value(&message.blocks) else {
+                    continue;
+                };
+                let text = rakazo_auth::content_rows::history_search_text(&blocks);
+                if !rakazo_auth::content_rows::message_matches_search(&text, &terms) {
+                    continue;
+                }
+                let (bot_id, bot_name, group_id, group_name, title) = match (bot_ref, group_ref) {
+                    (Some(record), _) => (
+                        Some(record.bot.id.clone()),
+                        Some(record.bot.name.clone()),
+                        None,
+                        None,
+                        record.bot.name.clone(),
+                    ),
+                    (_, Some(group)) => (
+                        None,
+                        None,
+                        Some(group.id.clone()),
+                        Some(group.name.clone()),
+                        group.name.clone(),
+                    ),
+                    _ => continue,
+                };
+                hits.push((
+                    message.created_at.clone(),
+                    message.seq,
+                    SearchHit {
+                        kind: SearchHitKind::Message,
+                        bot_id,
+                        bot_name,
+                        group_id,
+                        group_name,
+                        title,
+                        snippet: rakazo_auth::content_rows::search_snippet(&text, &terms),
+                        message_id: Some(message.id.clone()),
+                        seq: Some(message.seq),
+                        artifact_id: None,
+                        routine_id: None,
+                        url: None,
+                    },
+                ));
+            }
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        hits.into_iter().map(|(_, _, hit)| hit).collect()
+    }
+
+    /// Search tokens stored for one message (empty in plaintext mode).
+    pub fn search_tokens_of(&self, message_id: &str) -> Vec<i32> {
+        self.lock()
+            .search_tokens
+            .get(message_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1179,8 +1289,40 @@ impl InMemoryStore {
             call_id: None,
             created_at: now_iso(),
         };
+        // H1: derive search tokens under the space key when configured.
+        if let Some(ring) = inner.content_ring.clone() {
+        let space_id = message
+            .bot_id
+            .as_deref()
+            .and_then(|bot| inner.bots.get(bot))
+            .map(|record| record.bot.space_id.clone())
+            .or_else(|| {
+                inner
+                    .groups
+                    .values()
+                    .find(|g| g.thread_id == thread_id)
+                    .map(|g| g.space_id.clone())
+            });
+        if let Some(space_id) = space_id {
+            let key = ring.current_for_space(&space_id).unwrap_or_else(|| {
+                let id = inner.next_id("key");
+                let (key, _, _) = ring.mint_space_key(&id, &space_id, 1);
+                key
+            });
+            if let Ok(blocks_value) = serde_json::to_value(&message.blocks) {
+                let tokens = rakazo_auth::content_rows::message_search_tokens(
+                    &key,
+                    &blocks_value,
+                    None,
+                );
+                inner
+                    .search_tokens
+                    .insert(message.id.clone(), tokens);
+            }
+        }
+        }
         if let Some(thread) = inner.threads.get_mut(thread_id) {
-            thread.messages.push(message.clone());
+        thread.messages.push(message.clone());
         }
         message
     }

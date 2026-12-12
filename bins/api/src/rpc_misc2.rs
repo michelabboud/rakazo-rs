@@ -31,7 +31,7 @@
 //! fetch); catalog search returns the seeded catalog only when the
 //! public catalog is requested and no configured URL exists offline;
 //! favicon serves one seeded icon and null misses (no fetching);
-//! search scans the seeded corpus by substring (no index); device
+//! message search scans the BTS store through the wired provider (no fixture hits); device
 //! pairing matches (user, token) ignoring the session binding TS
 //! enforces; admin/owner gates read seeded sets.
 
@@ -430,10 +430,15 @@ struct Inner {
     next_section: u64,
 }
 
+/// Thread-history search provider (H1): the served router wires the
+/// BTS store's real message scan; absent means no message hits.
+pub type ThreadSearchProvider =
+    Arc<dyn Fn(&Actor, &str) -> Vec<SearchHit> + Send + Sync>;
+
 /// Seeded in-memory store for the misc groups (see module doc).
-#[derive(Debug)]
 pub struct Misc2Store {
     inner: Mutex<Inner>,
+    thread_search: Option<ThreadSearchProvider>,
 }
 
 fn seed_presets() -> Vec<McpSourcePreset> {
@@ -703,8 +708,15 @@ impl Misc2Store {
             next_section: 1,
         };
         Self {
+            thread_search: None,
             inner: Mutex::new(inner),
         }
+    }
+
+    /// Wire the BTS thread-history search (H1 served path).
+    pub fn with_thread_search(mut self, provider: ThreadSearchProvider) -> Self {
+        self.thread_search = Some(provider);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1758,6 +1770,7 @@ impl Misc2Store {
         if needle.is_empty() {
             return Ok(json!(SearchQueryOutput { hits: Vec::new() }));
         }
+        let thread_search = self.thread_search.clone();
         let inner = self.lock();
         let space = actor.space_id.as_str();
         let mut hits: Vec<SearchHit> = Vec::new();
@@ -1790,40 +1803,13 @@ impl Misc2Store {
                 });
             }
         }
-        for (bot_id, text, message_id, seq) in [
-            (
-                "bot_fixture_chief",
-                "Weekly demo agenda and Lisbon offsite notes",
-                "message_fixture_1",
-                1i64,
-            ),
-            (
-                "bot_fixture_helper",
-                "Draft the nightly report outline",
-                "message_fixture_2",
-                1i64,
-            ),
-        ] {
-            if text.to_lowercase().contains(&needle) {
-                let bot_name = inner.bots.get(bot_id).map(|b| b.bot.name.clone());
-                hits.push(SearchHit {
-                    kind: SearchHitKind::Message,
-                    bot_id: Some(bot_id.into()),
-                    bot_name,
-                    group_id: None,
-                    group_name: None,
-                    title: "Chief".into(),
-                    snippet: text.into(),
-                    message_id: Some(message_id.into()),
-                    seq: Some(seq),
-                    artifact_id: None,
-                    routine_id: None,
-                    url: None,
-                });
-            }
+        if let Some(provider) = &thread_search {
+            hits.extend(provider(actor, q));
         }
-        for (title, routine_id) in [("Nightly report", "routine_fixture_1")] {
-            if title.to_lowercase().contains(&needle) {
+        let (title, routine_id) = ("Nightly report", "routine_fixture_1");
+        {
+            let chief_in_space = bots.iter().any(|b| b.bot.id == "bot_fixture_chief");
+            if chief_in_space && title.to_lowercase().contains(&needle) {
                 hits.push(SearchHit {
                     kind: SearchHitKind::Routine,
                     bot_id: Some("bot_fixture_chief".into()),
@@ -2804,6 +2790,36 @@ mod tests {
     }
 
     #[test]
+    fn search_wires_bts_thread_history() {
+        let me = fixture();
+        let bts = Arc::new(crate::store::InMemoryStore::new());
+        let input: rakazo_contracts::bots::CreateBotInput =
+            serde_json::from_value(json!({"name": "Chief"})).unwrap();
+        let bot = bts.create_bot(&me, &input).expect("create bot");
+        let message = bts
+            .seed_bot_message(&me, bot.id.as_str(), "Lisbon offsite notes and agenda")
+            .expect("seed reply");
+        let provider: ThreadSearchProvider = {
+            let bts = bts.clone();
+            Arc::new(move |actor, query| bts.search_thread_messages(actor, query))
+        };
+        let store = Misc2Store::new_seeded().with_thread_search(provider);
+        let hits = call(&store, &me, "search", "query", json!({"q": "lisbon"}));
+        let arr = hits["hits"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "{hits}");
+        assert_eq!(arr[0]["kind"], "message");
+        assert_eq!(arr[0]["messageId"], message.id.as_str());
+        assert_eq!(arr[0]["botId"], bot.id.as_str());
+        assert!(arr[0]["snippet"].as_str().unwrap().contains("Lisbon"));
+
+        // Another space sees nothing.
+        let mut other = me.clone();
+        other.space_id = rakazo_contracts::ids::Id::new("space_other").unwrap();
+        let hits = call(&store, &other, "search", "query", json!({"q": "lisbon"}));
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
     fn links_search_trusted_sites() {
         let store = Misc2Store::new_seeded();
         let me = fixture();
@@ -2828,9 +2844,10 @@ mod tests {
             json!({"origin": "https://unknown.example.org"}),
         );
         assert_eq!(miss["icon"], Value::Null);
+        // Without a thread-search provider there are no message hits
+        // (the old fixture corpus is gone; H1 served path below).
         let hits = call(&store, &me, "search", "query", json!({"q": "lisbon"}));
-        assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
-        assert_eq!(hits["hits"][0]["kind"], "message");
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 0);
         let by_name = call(&store, &me, "search", "query", json!({"q": "chief"}));
         assert_eq!(by_name["hits"][0]["kind"], "conversation");
         let empty = call(&store, &me, "search", "query", json!({"q": "  "}));

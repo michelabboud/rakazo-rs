@@ -60,6 +60,7 @@
 //! `json` feature.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rakazo_contracts::{
@@ -268,13 +269,13 @@ pub const BOT_SELECT: &str = r#"SELECT b."id" AS id, b."spaceId" AS space_id, b.
   b."dailyCheckIns" AS daily_check_ins, b."fleetManagement" AS fleet_management,
   b."replyMode" AS reply_mode, b."conversationMode" AS conversation_mode,
   b."disabledBuiltinTools" AS disabled_builtin_tools,
-  t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text,
+  t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text, lm."id" AS latest_message_id,
   COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
   FROM "bots" b
   LEFT JOIN "threads" t ON t."botId" = b."id"
   LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
   LEFT JOIN LATERAL (
-    SELECT m."blocks" FROM "messages" m WHERE m."threadId" = t."id"
+    SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
   ) lm ON TRUE"#;
 
@@ -525,13 +526,14 @@ pub const SPACE_MEMBER_COUNT_SQL: &str =
 pub const SPACE_GROUPS_SQL: &str = r#"SELECT g."id" AS id, g."name" AS name,
   g."pinned" AS pinned, g."sectionId" AS section_id,
   g."createdAt" AS created_at, g."updatedAt" AS updated_at,
-  t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text,
+  g."spaceId" AS space_id, t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text,
+  lm."id" AS latest_message_id,
   COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
   FROM "chat_groups" g
   LEFT JOIN "threads" t ON t."groupId" = g."id"
   LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
   LEFT JOIN LATERAL (
-    SELECT m."blocks" FROM "messages" m WHERE m."threadId" = t."id"
+    SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
   ) lm ON TRUE
   WHERE g."spaceId" = $1 AND g."archivedAt" IS NULL
@@ -564,7 +566,7 @@ pub const RESOLVE_GROUP_THREAD_SQL: &str = r#"SELECT t."id" FROM "threads" t
 
 /// Message rows with author email resolved. $5..$7 are the page window
 /// bounds built by the caller (before/around), kept in one select shape.
-pub const MESSAGE_SELECT: &str = r#"SELECT m."id" AS id, m."threadId" AS thread_id,
+pub const MESSAGE_SELECT: &str = r#"SELECT m."id" AS id, m."threadId" AS thread_id, t."spaceId" AS space_id,
   m."seq" AS seq, m."role" AS role, m."blocks"::text AS blocks_text,
   m."botId" AS bot_id, m."authorUserId" AS author_id,
   COALESCE(u."email", m."authorUserId") AS author_name,
@@ -572,6 +574,7 @@ pub const MESSAGE_SELECT: &str = r#"SELECT m."id" AS id, m."threadId" AS thread_
   m."replyQuotes"::text AS reply_quotes_text, m."runId" AS run_id,
   m."createdAt" AS created_at
   FROM "messages" m
+  JOIN "threads" t ON t."id" = m."threadId"
   LEFT JOIN "user" u ON u."id" = m."authorUserId""#;
 
 /// `threads.messages` before-page: newest first, one extra row so the
@@ -643,7 +646,7 @@ pub const INSERT_MESSAGE_SQL: &str = r#"INSERT INTO "messages"
    "replyToMessageId", "replyQuote", "runId", "clientNonce",
    "searchTokens", "createdAt")
   VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11,
-   ARRAY[]::INTEGER[], $12)"#;
+   $12, $13)"#;
 
 /// Send moves the author's existing read row to the new seq (TS
 /// `markThreadReadForAuthor`; no row is created).
@@ -705,11 +708,148 @@ pub const SPACE_MEMBER_EXISTS_SQL: &str = r#"SELECT EXISTS(
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
+    /// Content key ring from env (`ENCRYPTION_KEY`); `None` is plaintext
+    /// mode (legacy rows read as-is, writes stay plaintext, tokens empty).
+    content_ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
 }
 
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            content_ring: rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+                .map(Arc::new),
+        }
+    }
+
+    /// Override the content key ring (tests inject a fixed master key).
+    pub fn with_content_ring(
+        mut self,
+        ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    ) -> Self {
+        self.content_ring = ring;
+        self
+    }
+
+    /// Load (and cache) one space key by ciphertext header id.
+    async fn ensure_key_by_id(&self, id: &str) -> PgStoreResult<()> {
+        let Some(ring) = &self.content_ring else {
+            return Ok(());
+        };
+        if ring.key_by_id(id).is_some() {
+            return Ok(());
+        }
+        let row = sqlx::query(
+            r#"SELECT "id", "spaceId", "version", "masterKeyId", "wrappedKey"
+               FROM "space_keys" WHERE "id" = $1"#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = row {
+            let space_id: String = row.try_get("spaceId").map_err(db_err)?;
+            let version: i32 = row.try_get("version").map_err(db_err)?;
+            let master_key_id: String = row.try_get("masterKeyId").map_err(db_err)?;
+            let wrapped_key: String = row.try_get("wrappedKey").map_err(db_err)?;
+            ring.register_record(id, &space_id, i64::from(version), &master_key_id, &wrapped_key)
+                .map_err(PgStoreError::Db)?;
+        }
+        Ok(())
+    }
+
+    /// Load (and cache) every space-key row for one space.
+    async fn load_space_keys(&self, space_id: &str) -> PgStoreResult<i64> {
+        let Some(ring) = &self.content_ring else {
+            return Ok(0);
+        };
+        let rows = sqlx::query(
+            r#"SELECT "id", "version", "masterKeyId", "wrappedKey"
+               FROM "space_keys" WHERE "spaceId" = $1 ORDER BY "version" ASC"#,
+        )
+        .bind(space_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut max_version: i64 = 0;
+        for row in &rows {
+            let id: String = row.try_get("id").map_err(db_err)?;
+            let version: i32 = row.try_get("version").map_err(db_err)?;
+            max_version = max_version.max(i64::from(version));
+            let master_key_id: String = row.try_get("masterKeyId").map_err(db_err)?;
+            let wrapped_key: String = row.try_get("wrappedKey").map_err(db_err)?;
+            ring.register_record(&id, space_id, i64::from(version), &master_key_id, &wrapped_key)
+                .map_err(PgStoreError::Db)?;
+        }
+        Ok(max_version)
+    }
+
+    /// Current space key for writes, minting+persisting the first key when
+    /// the space has none (TS `ContentKeyRing.current`).
+    async fn ensure_current_key(
+        &self,
+        space_id: &str,
+    ) -> PgStoreResult<Option<rakazo_auth::content_crypto::DataKey>> {
+        let Some(ring) = &self.content_ring else {
+            return Ok(None);
+        };
+        if let Some(key) = ring.current_for_space(space_id) {
+            return Ok(Some(key));
+        }
+        let max_version = self.load_space_keys(space_id).await?;
+        if let Some(key) = ring.current_for_space(space_id) {
+            return Ok(Some(key));
+        }
+        let version = max_version + 1;
+        let id = new_id("key");
+        let (key, master_key_id, wrapped) = ring.mint_space_key(&id, space_id, version);
+        let inserted = sqlx::query(
+            r#"INSERT INTO "space_keys" ("id", "spaceId", "version", "masterKeyId", "wrappedKey")
+               VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING"#,
+        )
+        .bind(&id)
+        .bind(space_id)
+        .bind(version as i32)
+        .bind(&master_key_id)
+        .bind(&wrapped)
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            // Lost a concurrent mint race: load the winner's rows.
+            self.load_space_keys(space_id).await?;
+        }
+        Ok(Some(ring.current_for_space(space_id).unwrap_or(key)))
+    }
+
+    /// Open one sealed JSON column text; plaintext passes through. Bad key
+    /// or authentication fails the read (never substituted empty content).
+    async fn open_json_column(
+        &self,
+        space_id: &str,
+        table: &str,
+        column: &str,
+        row_id: &str,
+        owner: &str,
+        text: &str,
+    ) -> PgStoreResult<String> {
+        let Some(ring) = &self.content_ring else {
+            return Ok(text.to_string());
+        };
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| PgStoreError::Db(format!("{column}: {e}")))?;
+        if rakazo_auth::content_crypto::json_key_ids(&value).is_empty() {
+            return Ok(text.to_string());
+        }
+        for id in rakazo_auth::content_crypto::json_key_ids(&value) {
+            self.ensure_key_by_id(&id).await?;
+        }
+        let location = rakazo_auth::content_crypto::ContentLocation {
+            table: table.to_string(),
+            column: column.to_string(),
+            row_id: row_id.to_string(),
+            owner: owner.to_string(),
+        };
+        let opened = rakazo_auth::content_rows::open_json_located(ring, &location, space_id, &value)
+            .map_err(|e| PgStoreError::Db(e.to_string()))?;
+        serde_json::to_string(&opened).map_err(|e| PgStoreError::Db(e.to_string()))
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -717,7 +857,7 @@ impl PgStore {
     }
 
     /// Decode one bot row selected by [`BOT_SELECT`].
-    fn row_to_bot(row: &sqlx::postgres::PgRow) -> PgStoreResult<Bot> {
+    async fn row_to_bot(&self, row: &sqlx::postgres::PgRow) -> PgStoreResult<Bot> {
         let get_str = |name: &str| row.try_get::<String, _>(name).map_err(db_err);
         let get_opt = |name: &str| row.try_get::<Option<String>, _>(name).map_err(db_err);
         let get_ts = |name: &str| {
@@ -734,6 +874,29 @@ impl PgStore {
         let avatar_text: String = row.try_get("avatar_set").map_err(db_err)?;
         let tools: Vec<String> = row.try_get("disabled_builtin_tools").map_err(db_err)?;
         let latest_blocks: Option<String> = row.try_get("latest_blocks_text").map_err(db_err)?;
+        let latest_blocks = match &latest_blocks {
+            Some(text) => {
+                let thread: Option<String> = row.try_get("thread_id").ok().flatten();
+                let message_id: Option<String> =
+                    row.try_get("latest_message_id").ok().flatten();
+                let space_id: String = row.try_get("space_id").map_err(db_err)?;
+                match (thread, message_id) {
+                    (Some(thread_id), Some(message_id)) => Some(
+                        self.open_json_column(
+                            &space_id,
+                            "messages",
+                            "blocks",
+                            &message_id,
+                            &thread_id,
+                            text,
+                        )
+                        .await?,
+                    ),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
         let preview = latest_blocks
             .as_deref()
             .and_then(|t| serde_json::from_str::<Vec<MessageBlock>>(t).ok())
@@ -810,8 +973,14 @@ impl PgStore {
         })
     }
 
-    fn row_to_message(row: &sqlx::postgres::PgRow) -> PgStoreResult<ThreadMessage> {
+    async fn row_to_message(&self, row: &sqlx::postgres::PgRow) -> PgStoreResult<ThreadMessage> {
         let blocks_text: String = row.try_get("blocks_text").map_err(db_err)?;
+        let message_id: String = row.try_get("id").map_err(db_err)?;
+        let thread_id: String = row.try_get("thread_id").map_err(db_err)?;
+        let space_id: String = row.try_get("space_id").map_err(db_err)?;
+        let blocks_text = self
+            .open_json_column(&space_id, "messages", "blocks", &message_id, &thread_id, &blocks_text)
+            .await?;
         let blocks: Vec<MessageBlock> = serde_json::from_str(&blocks_text)
             .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?;
         let role_text: String = row.try_get("role").map_err(db_err)?;
@@ -827,6 +996,20 @@ impl PgStore {
             id,
         });
         let quotes_text: Option<String> = row.try_get("reply_quotes_text").map_err(db_err)?;
+        let quotes_text = match &quotes_text {
+            Some(t) if t.trim() != "null" => Some(
+                self.open_json_column(
+                    &space_id,
+                    "messages",
+                    "replyQuotes",
+                    &message_id,
+                    &thread_id,
+                    t,
+                )
+                .await?,
+            ),
+            other => other.clone(),
+        };
         let reply_quotes = match quotes_text {
             Some(t) if t.trim() != "null" => Some(
                 serde_json::from_str(&t)
@@ -853,6 +1036,83 @@ impl PgStore {
         })
     }
 
+    /// History search over decoded message text in the actor's space
+    /// (bounded latest-1000 scan; indexed token matching is the memory
+    /// twin's path — same word-prefix semantics on opened text).
+    pub async fn search_thread_messages(
+        &self,
+        actor: &Actor,
+        query: &str,
+    ) -> PgStoreResult<Vec<rakazo_contracts::threads_search::SearchHit>> {
+        use rakazo_contracts::threads_search::{SearchHit, SearchHitKind};
+        let terms = rakazo_auth::content_rows::search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"SELECT m."id" AS id, m."threadId" AS thread_id, m."seq" AS seq,
+                      m."blocks"::text AS blocks_text, m."botId" AS bot_id,
+                      b."name" AS bot_name, t."groupId" AS group_id,
+                      g."name" AS group_name
+               FROM "messages" m
+               JOIN "threads" t ON t."id" = m."threadId"
+               LEFT JOIN "bots" b ON b."id" = m."botId"
+               LEFT JOIN "chat_groups" g ON g."id" = t."groupId"
+               WHERE t."spaceId" = $1
+               ORDER BY m."createdAt" DESC, m."seq" DESC
+               LIMIT 1000"#,
+        )
+        .bind(actor.space_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut hits = Vec::new();
+        for row in &rows {
+            let message_id: String = row.try_get("id").map_err(db_err)?;
+            let thread_id: String = row.try_get("thread_id").map_err(db_err)?;
+            let blocks_text: String = row.try_get("blocks_text").map_err(db_err)?;
+            let opened = self
+                .open_json_column(
+                    actor.space_id.as_str(),
+                    "messages",
+                    "blocks",
+                    &message_id,
+                    &thread_id,
+                    &blocks_text,
+                )
+                .await?;
+            let Ok(blocks) = serde_json::from_str::<serde_json::Value>(&opened) else {
+                continue;
+            };
+            let text = rakazo_auth::content_rows::history_search_text(&blocks);
+            if !rakazo_auth::content_rows::message_matches_search(&text, &terms) {
+                continue;
+            }
+            let bot_id: Option<String> = row.try_get("bot_id").map_err(db_err)?;
+            let bot_name: Option<String> = row.try_get("bot_name").map_err(db_err)?;
+            let group_id: Option<String> = row.try_get("group_id").map_err(db_err)?;
+            let group_name: Option<String> = row.try_get("group_name").map_err(db_err)?;
+            let title = bot_name
+                .clone()
+                .or_else(|| group_name.clone())
+                .unwrap_or_default();
+            hits.push(SearchHit {
+                kind: SearchHitKind::Message,
+                bot_id,
+                bot_name,
+                group_id,
+                group_name,
+                title,
+                snippet: rakazo_auth::content_rows::search_snippet(&text, &terms),
+                message_id: Some(message_id),
+                seq: Some(i64::from(row.try_get::<i32, _>("seq").map_err(db_err)?)),
+                artifact_id: None,
+                routine_id: None,
+                url: None,
+            });
+        }
+        Ok(hits)
+    }
+
     /// `bots.list`: non-archived bots of the actor's space, TS order.
     pub async fn list_bots(&self, actor: &Actor) -> PgStoreResult<Vec<Bot>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_bots_sql()))
@@ -861,7 +1121,11 @@ impl PgStore {
             .bind(false)
             .fetch_all(&self.pool)
             .await?;
-        rows.iter().map(Self::row_to_bot).collect()
+        let mut bots = Vec::with_capacity(rows.len());
+        for row in &rows {
+            bots.push(self.row_to_bot(row).await?);
+        }
+        Ok(bots)
     }
 
     /// `bots.get`: one non-archived bot in the actor's space.
@@ -873,7 +1137,10 @@ impl PgStore {
             .bind(bot_id)
             .fetch_optional(&self.pool)
             .await?;
-        row.as_ref().map(Self::row_to_bot).unwrap_or_else(not_found)
+        match row.as_ref() {
+            Some(row) => self.row_to_bot(row).await,
+            None => not_found(),
+        }
     }
 
     /// `bots.create`: same validation and spawn-key idempotency as the
@@ -911,10 +1178,10 @@ impl PgStore {
                     .bind(&existing_id)
                     .fetch_optional(&mut *tx)
                     .await?;
-                let bot = bot_row
-                    .as_ref()
-                    .map(Self::row_to_bot)
-                    .unwrap_or_else(not_found)?;
+                let bot = match bot_row.as_ref() {
+                    Some(row) => self.row_to_bot(row).await?,
+                    None => return not_found(),
+                };
                 tx.commit().await?;
                 return Ok(bot);
             }
@@ -1036,10 +1303,10 @@ impl PgStore {
             .bind(&input.bot_id)
             .fetch_optional(&mut *tx)
             .await?;
-        let current = current_row
-            .as_ref()
-            .map(Self::row_to_bot)
-            .unwrap_or_else(not_found)?;
+        let current = match current_row.as_ref() {
+            Some(row) => self.row_to_bot(row).await?,
+            None => return not_found(),
+        };
         if let Some(expected) = &input.expected_instructions
             && *expected != current.instructions
         {
@@ -1644,10 +1911,10 @@ impl PgStore {
                     .bind(THREAD_MESSAGE_PAGE_SIZE as i32)
                     .fetch_all(&self.pool)
                     .await?;
-                let page: Vec<ThreadMessage> = rows
-                    .iter()
-                    .map(Self::row_to_message)
-                    .collect::<PgStoreResult<_>>()?;
+                let mut page: Vec<ThreadMessage> = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    page.push(self.row_to_message(row).await?);
+                }
                 let truncated = page.len() >= THREAD_MESSAGE_PAGE_SIZE;
                 let covered_through_seq = if truncated {
                     page.last().map(|m| m.seq).unwrap_or(max_seq)
@@ -1673,10 +1940,10 @@ impl PgStore {
             .bind(THREAD_MESSAGE_PAGE_SIZE as i32 + 1)
             .fetch_all(&self.pool)
             .await?;
-        let mut page: Vec<ThreadMessage> = rows
-            .iter()
-            .map(Self::row_to_message)
-            .collect::<PgStoreResult<_>>()?;
+        let mut page: Vec<ThreadMessage> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            page.push(self.row_to_message(row).await?);
+        }
         page.reverse();
         let has_older_than_page = page.len() > THREAD_MESSAGE_PAGE_SIZE;
         if page.len() > THREAD_MESSAGE_PAGE_SIZE {
@@ -1826,9 +2093,44 @@ impl PgStore {
             text: text.clone(),
             peer_inline: None,
         }];
-        let blocks_text = serde_json::to_string(&blocks)
-            .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?;
         let message_id = new_id("msg");
+        // Content codec: seal blocks + derive search tokens under the
+        // space key when encryption is configured; plaintext mode leaves
+        // tokens empty exactly like TS plain writes. Key minting commits
+        // on its own pool path, before this transaction begins.
+        let blocks_value = serde_json::to_value(&blocks)
+            .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?;
+        let (blocks_text, search_tokens): (String, Vec<i32>) =
+            match self.ensure_current_key(actor.space_id.as_str()).await? {
+                Some(key) => {
+                    let location = rakazo_auth::content_crypto::ContentLocation {
+                        table: "messages".to_string(),
+                        column: "blocks".to_string(),
+                        row_id: message_id.clone(),
+                        owner: thread_id.clone(),
+                    };
+                    let sealed = rakazo_auth::content_rows::seal_message_blocks(
+                        &key,
+                        &location,
+                        &blocks_value,
+                    );
+                    let tokens = rakazo_auth::content_rows::message_search_tokens(
+                        &key,
+                        &blocks_value,
+                        None,
+                    );
+                    (
+                        serde_json::to_string(&sealed)
+                            .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?,
+                        tokens,
+                    )
+                }
+                None => (
+                    serde_json::to_string(&blocks)
+                        .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?,
+                    Vec::new(),
+                ),
+            };
         let run_id = new_id("run");
         let now = Utc::now();
         let mut tx = self.pool.begin().await?;
@@ -1886,6 +2188,7 @@ impl PgStore {
             .bind(input.reply_quote.as_deref())
             .bind(&run_id)
             .bind(input.client_nonce.as_deref())
+            .bind(&search_tokens)
             .bind(now)
             .execute(&mut *tx)
             .await?;
@@ -2275,7 +2578,7 @@ impl PgStore {
             .await?;
         let mut bots: Vec<SpaceBot> = Vec::with_capacity(bot_rows.len());
         for row in &bot_rows {
-            bots.push(Self::space_bot_dto(&Self::row_to_bot(row)?));
+            bots.push(Self::space_bot_dto(&self.row_to_bot(row).await?));
         }
         let groups = self.space_groups(actor, space_id).await?;
         let section_rows = sqlx::query(SPACE_SECTIONS_SQL)
@@ -2321,6 +2624,31 @@ impl PgStore {
             let group_id: String = row.try_get("id").map_err(db_err)?;
             let latest_blocks: Option<String> =
                 row.try_get("latest_blocks_text").map_err(db_err)?;
+            let latest_blocks = match &latest_blocks {
+                Some(text) => {
+                    let thread: Option<String> =
+                        row.try_get("thread_id").ok().flatten();
+                    let message_id: Option<String> =
+                        row.try_get("latest_message_id").ok().flatten();
+                    let space_id: String =
+                        row.try_get("space_id").map_err(db_err)?;
+                    match (thread, message_id) {
+                        (Some(thread_id), Some(message_id)) => Some(
+                            self.open_json_column(
+                                &space_id,
+                                "messages",
+                                "blocks",
+                                &message_id,
+                                &thread_id,
+                                text,
+                            )
+                            .await?,
+                        ),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
             let preview = latest_blocks
                 .as_deref()
                 .and_then(|t| serde_json::from_str::<Vec<MessageBlock>>(t).ok())

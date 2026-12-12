@@ -144,7 +144,14 @@ pub fn router_with_bts(
 /// TS single-database wiring (`http/rpc-route.ts` builds the actor
 /// from the same session store the auth routes issue).
 pub fn live_router(state: AppState) -> Router {
-    let store = std::sync::Arc::new(crate::store::InMemoryStore::new());
+    // H1: memory-mode appends derive search tokens when a content keyring
+    // is configured (PG mode seals through `PgStore`'s own ring).
+    let store = match rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
+        Some(ring) => std::sync::Arc::new(crate::store::InMemoryStore::with_content_ring(
+            std::sync::Arc::new(ring),
+        )),
+        None => std::sync::Arc::new(crate::store::InMemoryStore::new()),
+    };
     let event_source = std::sync::Arc::new(threads_stream::InMemoryEventSource::new());
     // `RAKAZO_STORE=postgres` + a pool selects the PG twins for auth,
     // the session guard, bots/threads, the bots2 procedures and
@@ -415,6 +422,42 @@ pub fn session_actor_resolver_with_pg(
     })
 }
 
+/// H1 served search: BTS thread-history scan behind the misc2 provider
+/// seam. The Postgres arm runs the bounded scan on a blocking thread
+/// (current-thread test runtimes fall back to no hits).
+fn thread_search_provider(
+    store: &crate::rpc_bts::BtsStore,
+) -> crate::rpc_misc2::ThreadSearchProvider {
+    match store {
+        crate::rpc_bts::BtsStore::Memory(memory) => {
+            let memory = memory.clone();
+            std::sync::Arc::new(move |actor, query| memory.search_thread_messages(actor, query))
+        }
+        crate::rpc_bts::BtsStore::Postgres(pg) => {
+            let pg = pg.clone();
+            std::sync::Arc::new(move |actor, query| {
+                let flavor = tokio::runtime::Handle::try_current()
+                    .map(|h| h.runtime_flavor())
+                    .ok();
+                if flavor != Some(tokio::runtime::RuntimeFlavor::MultiThread) {
+                    return Vec::new();
+                }
+                let actor = actor.clone();
+                let query = query.to_string();
+                let handle = tokio::runtime::Handle::current();
+                let pg = pg.clone();
+                tokio::task::block_in_place(|| {
+                    handle.block_on(async move {
+                        pg.search_thread_messages(&actor, &query)
+                            .await
+                            .unwrap_or_default()
+                    })
+                })
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_router(
     state: AppState,
@@ -514,7 +557,9 @@ fn build_router(
         .merge(crate::rpc_models2::router())
         .merge(crate::rpc_messaging2::router())
         .merge(crate::rpc_pages2::router())
-        .merge(crate::rpc_misc2::router())
+        .merge(crate::rpc_misc2::router_with_store(std::sync::Arc::new(
+            crate::rpc_misc2::Misc2Store::new_seeded().with_thread_search(thread_search_provider(&bts_store)),
+        )))
         .merge(crate::rpc_skills2::router())
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))
         .merge(crate::rpc_mail2::router())

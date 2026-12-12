@@ -8,6 +8,7 @@
 
 pub mod api_keys;
 pub mod content_crypto;
+pub mod content_rows;
 pub mod kdf;
 pub mod mcp_oauth;
 pub mod oauth_tokens;

@@ -575,3 +575,135 @@ async fn cleanup(pool: &PgPool, space_id: &str, user_id: &str) {
         .execute(pool)
         .await;
 }
+
+/// H1 gated proof: with `ENCRYPTION_KEY` set, sends seal `messages.blocks`
+/// at rest (`rkz1:` + `$sealed`), write search tokens, mint a `space_keys`
+/// row, and reads open back to plaintext.
+#[tokio::test]
+async fn pg_content_codec_seals_blocks_and_tokens() {
+    let _guard = SERIAL.lock().await;
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping: TEST_DATABASE_URL unset");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skipping: TEST_DATABASE_URL empty");
+        return;
+    }
+    // SAFETY: SERIAL-guarded; this binary's tests share process env.
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var(
+            "ENCRYPTION_KEY",
+            "ab".repeat(32),
+        );
+    }
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    rakazo_db::migrate::migrate_all(&pool)
+        .await
+        .expect("apply exported base schema via rakazo-db migrate path");
+    let state = AppState::new(Some(url.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, live_router(state)).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let run = nonce();
+    let email = format!("pgcodec-{run}@example.com");
+    let signup = client
+        .post(format!("{base}/api/auth/sign-up/email"))
+        .json(&serde_json::json!({
+            "email": email, "password": "correct horse battery", "name": "Pg Codec"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signup.status(), 200, "sign-up must succeed over PG");
+    let signup_body = signup.json::<serde_json::Value>().await.unwrap();
+    let token = signup_body["token"].as_str().unwrap().to_owned();
+    let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
+    let cookie = format!("better-auth.session_token={token}");
+
+    let created = client
+        .post(format!("{base}/rpc/bots/create"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"name": "PgCodecBot"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "bots.create must accept the session");
+    let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let space_id = bot["spaceId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("space_{user_id}"));
+
+    let sent = client
+        .post(format!("{base}/rpc/threads/send"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id.clone(), "text": "hello sealed world", "clientNonce": format!("codec-{run}")}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 200, "threads.send must accept the session");
+
+    // At rest: sealed blocks + tokens + a minted space key.
+    let row = sqlx::query(
+        r#"SELECT m."blocks"::text AS blocks, m."searchTokens" AS tokens
+           FROM "messages" m JOIN "threads" t ON t."id" = m."threadId"
+           WHERE t."spaceId" = $1 ORDER BY m."seq" DESC LIMIT 1"#,
+    )
+    .bind(&space_id)
+    .fetch_one(&pool)
+    .await
+    .expect("latest message row");
+    let blocks: String = row.get("blocks");
+    assert!(blocks.contains("$sealed"), "blocks sealed at rest: {blocks}");
+    assert!(blocks.contains("rkz1:"), "rkz1 ciphertext present: {blocks}");
+    assert!(!blocks.contains("hello sealed world"), "no plaintext at rest");
+    let tokens: Vec<i32> = row.get("tokens");
+    assert!(!tokens.is_empty(), "search tokens written");
+    let keys: i64 = sqlx::query("SELECT COUNT(*) AS n FROM \"space_keys\" WHERE \"spaceId\" = $1")
+        .bind(&space_id)
+        .fetch_one(&pool)
+        .await
+        .expect("space keys count")
+        .get("n");
+    assert!(keys >= 1, "space key minted and persisted");
+
+    // Reads open back to plaintext.
+    let read = client
+        .post(format!("{base}/rpc/threads/messages"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200, "threads.messages must accept the session");
+    let read_body = read.json::<serde_json::Value>().await.unwrap();
+    assert!(
+        serde_json::to_string(&read_body)
+            .unwrap()
+            .contains("hello sealed world"),
+        "sealed blocks open on read: {read_body}"
+    );
+
+    cleanup(&pool, &space_id, &user_id).await;
+    let _ = sqlx::query("DELETE FROM \"space_keys\" WHERE \"spaceId\" = $1")
+        .bind(&space_id)
+        .execute(&pool)
+        .await;
+    // SAFETY: same SERIAL-guarded env access as above.
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("ENCRYPTION_KEY");
+    }
+    pool.close().await;
+}
