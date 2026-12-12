@@ -16,9 +16,12 @@
 //! Wire shapes are the `rakazo-contracts` structs; every supervisor HTTP
 //! call (boot/stop/screen/terminal/observe/input, provider verification
 //! and sign-in exchange) sits behind the [`ComputerSupervisor`] trait
-//! seam — [`FakeSupervisor`] is the offline test double. TODO(wave-8+):
-//! swap the in-memory [`ComputerStore`] for Postgres and the fake for
-//! the HTTP supervisor; the trait shapes stay.
+//! seam — [`FakeSupervisor`] is the offline test double and
+//! [`HttpComputerSupervisor`] runs the docker factory against the real
+//! supervisor when `SANDBOX_PROVIDER=docker`. Files and status also run
+//! through the live supervisor when wired; the seeded store's file map
+//! serves the offline path. TODO(wave-8+): swap the in-memory
+//! [`ComputerStore`] records for Postgres; the trait shapes stay.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -138,6 +141,7 @@ fn ok() -> Value {
 pub enum SupervisorError {
     Busy(String),
     Gone(String),
+    NotFound(String),
     Unavailable(String),
 }
 
@@ -148,6 +152,11 @@ fn machine_error(error: &SupervisorError) -> RpcError {
             "NOT_FOUND",
             ClientErrorKind::NotFound,
             format!("Computer no longer exists: {message}"),
+        ),
+        SupervisorError::NotFound(message) => err(
+            "NOT_FOUND",
+            ClientErrorKind::NotFound,
+            message.clone(),
         ),
         SupervisorError::Unavailable(message) => RpcError {
             code: "INTERNAL_SERVER_ERROR",
@@ -172,30 +181,125 @@ pub struct PreviewImage {
     pub bytes: Vec<u8>,
 }
 
+/// Identity and routing context for one supervisor call: enough to build
+/// the factory `AdapterContext` and `ComputerRef` without threading the
+/// whole record through the seam.
+#[derive(Clone, Debug)]
+pub struct SupervisorCall {
+    pub bot_id: String,
+    pub computer_id: String,
+    pub space_id: String,
+    pub user_id: String,
+    pub kind: String,
+    pub provider_ref: Option<String>,
+    pub home_path: Option<String>,
+    pub control_token: Option<String>,
+    pub screen_lease_id: Option<String>,
+}
+
+impl SupervisorCall {
+    fn machine_id(&self) -> String {
+        self.provider_ref
+            .clone()
+            .unwrap_or_else(|| self.computer_id.clone())
+    }
+
+    fn computer_ref(&self) -> rakazo_adapters::computers::ComputerRef {
+        rakazo_adapters::computers::ComputerRef {
+            id: self.machine_id(),
+            bot_id: self.bot_id.clone(),
+            kind: self.kind.clone(),
+            provider_ref: self.machine_id(),
+            fresh: None,
+            started: None,
+            size: None,
+            start_size: None,
+            trial: None,
+            own_connection: None,
+        }
+    }
+
+    fn adapter_context(&self, operation: &str) -> rakazo_adapters::types::AdapterContext {
+        let mut context = rakazo_adapters::types::AdapterContext::new(
+            format!("computer-{operation}"),
+            self.space_id.clone(),
+            self.user_id.clone(),
+        );
+        context.bot_id = Some(self.bot_id.clone());
+        context.screen_lease_id = self.screen_lease_id.clone();
+        context
+    }
+}
+
 /// The sandbox-host seam (TS: `SandboxProvider` + provider connection
-/// verification + sign-in clients). Production swaps in the HTTP
-/// supervisor; tests drive [`FakeSupervisor`].
+/// verification + sign-in clients). [`FakeSupervisor`] is the offline test
+/// double; [`HttpComputerSupervisor`] runs the docker factory against the
+/// supervisor HTTP API. Sign-in stays synchronous: only the desktop test
+/// double implements it, and the HTTP path has no sign-in client.
+#[async_trait::async_trait]
 pub trait ComputerSupervisor: Send + Sync {
-    fn boot(&self, bot_id: &str, computer_id: &str) -> Result<(), SupervisorError>;
-    fn stop(&self, bot_id: &str, computer_id: &str) -> Result<(), SupervisorError>;
-    fn connect_screen(
+    /// Boot (or re-attach). Returns `Some(provider_ref)` when a new machine
+    /// was provisioned and the caller must persist the reference.
+    async fn boot(&self, call: &SupervisorCall) -> Result<Option<String>, SupervisorError>;
+    async fn stop(&self, call: &SupervisorCall) -> Result<(), SupervisorError>;
+    async fn connect_screen(
         &self,
-        bot_id: &str,
-        computer_id: &str,
+        call: &SupervisorCall,
         interactive: bool,
     ) -> Result<ScreenSession, SupervisorError>;
-    fn connect_terminal(
+    async fn connect_terminal(
         &self,
-        bot_id: &str,
-        computer_id: &str,
+        call: &SupervisorCall,
     ) -> Result<Option<String>, SupervisorError>;
-    fn observe(
+    async fn observe(
         &self,
-        bot_id: &str,
-        computer_id: &str,
+        call: &SupervisorCall,
     ) -> Result<Option<PreviewImage>, SupervisorError>;
-    fn apply_input(&self, bot_id: &str, mapped: &Value) -> Result<(), SupervisorError>;
-    fn verify_provider(
+    async fn apply_input(
+        &self,
+        call: &SupervisorCall,
+        mapped: &Value,
+    ) -> Result<(), SupervisorError>;
+    /// Read-only liveness probe for status; `None` means "cannot say".
+    async fn probe_running(
+        &self,
+        _call: &SupervisorCall,
+    ) -> Result<Option<bool>, SupervisorError> {
+        Ok(None)
+    }
+    /// Whether file procedures run through this supervisor (live path)
+    /// instead of the store's seeded file map.
+    fn files_live(&self) -> bool {
+        false
+    }
+    async fn list_files(
+        &self,
+        _call: &SupervisorCall,
+        _path: &str,
+    ) -> Result<Vec<rakazo_adapters::computers::ComputerFileEntry>, SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "live file listing is not wired for this supervisor".to_string(),
+        ))
+    }
+    async fn read_file(
+        &self,
+        _call: &SupervisorCall,
+        _path: &str,
+    ) -> Result<Vec<u8>, SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "live file read is not wired for this supervisor".to_string(),
+        ))
+    }
+    async fn write_file(
+        &self,
+        _call: &SupervisorCall,
+        _file: rakazo_adapters::computers::PortableFile,
+    ) -> Result<(), SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "live file write is not wired for this supervisor".to_string(),
+        ))
+    }
+    async fn verify_provider(
         &self,
         provider: &str,
         values: &BTreeMap<String, String>,
@@ -236,57 +340,65 @@ impl FakeSupervisor {
     }
 }
 
+#[async_trait::async_trait]
 impl ComputerSupervisor for FakeSupervisor {
-    fn boot(&self, bot_id: &str, computer_id: &str) -> Result<(), SupervisorError> {
-        self.record(format!("boot:{bot_id}:{computer_id}"));
+    async fn boot(&self, call: &SupervisorCall) -> Result<Option<String>, SupervisorError> {
+        self.record(format!("boot:{}:{}", call.bot_id, call.computer_id));
+        Ok(None)
+    }
+
+    async fn stop(&self, call: &SupervisorCall) -> Result<(), SupervisorError> {
+        self.record(format!("stop:{}:{}", call.bot_id, call.computer_id));
         Ok(())
     }
 
-    fn stop(&self, bot_id: &str, computer_id: &str) -> Result<(), SupervisorError> {
-        self.record(format!("stop:{bot_id}:{computer_id}"));
-        Ok(())
-    }
-
-    fn connect_screen(
+    async fn connect_screen(
         &self,
-        bot_id: &str,
-        computer_id: &str,
+        call: &SupervisorCall,
         interactive: bool,
     ) -> Result<ScreenSession, SupervisorError> {
-        self.record(format!("screen:{bot_id}:{computer_id}:{interactive}"));
+        self.record(format!(
+            "screen:{}:{}:{interactive}",
+            call.bot_id, call.computer_id
+        ));
         Ok(ScreenSession {
-            url: format!("https://screen.example.com/{computer_id}?session=fake"),
+            url: format!("https://screen.example.com/{}?session=fake", call.computer_id),
             single_use_screen: None,
         })
     }
 
-    fn connect_terminal(
+    async fn connect_terminal(
         &self,
-        bot_id: &str,
-        computer_id: &str,
+        call: &SupervisorCall,
     ) -> Result<Option<String>, SupervisorError> {
-        self.record(format!("terminal:{bot_id}:{computer_id}"));
-        Ok(Some(format!("https://terminal.example.com/{computer_id}")))
+        self.record(format!("terminal:{}:{}", call.bot_id, call.computer_id));
+        Ok(Some(format!(
+            "https://terminal.example.com/{}",
+            call.computer_id
+        )))
     }
 
-    fn observe(
+    async fn observe(
         &self,
-        bot_id: &str,
-        computer_id: &str,
+        call: &SupervisorCall,
     ) -> Result<Option<PreviewImage>, SupervisorError> {
-        self.record(format!("observe:{bot_id}:{computer_id}"));
+        self.record(format!("observe:{}:{}", call.bot_id, call.computer_id));
         Ok(Some(PreviewImage {
             mime_type: "image/png".to_owned(),
             bytes: b"fake-screen".to_vec(),
         }))
     }
 
-    fn apply_input(&self, bot_id: &str, mapped: &Value) -> Result<(), SupervisorError> {
-        self.record(format!("input:{bot_id}:{mapped}"));
+    async fn apply_input(
+        &self,
+        call: &SupervisorCall,
+        mapped: &Value,
+    ) -> Result<(), SupervisorError> {
+        self.record(format!("input:{}:{mapped}", call.bot_id));
         Ok(())
     }
 
-    fn verify_provider(
+    async fn verify_provider(
         &self,
         provider: &str,
         _values: &BTreeMap<String, String>,
@@ -320,6 +432,319 @@ impl ComputerSupervisor for FakeSupervisor {
     }
 }
 
+fn supervisor_error(error: rakazo_adapters::computers::SandboxError) -> SupervisorError {
+    use rakazo_adapters::computers::SandboxError;
+    match error {
+        SandboxError::ComputerNotFound => SupervisorError::Gone(error.to_string()),
+        SandboxError::FileNotFound => SupervisorError::NotFound(error.to_string()),
+        SandboxError::ScreenUnavailable => {
+            SupervisorError::Unavailable("screen unavailable".to_string())
+        }
+        other => SupervisorError::Unavailable(other.to_string()),
+    }
+}
+
+fn mapped_to_input(mapped: &Value) -> Result<rakazo_adapters::computers::ComputerInput, SupervisorError> {
+    use rakazo_adapters::computers::ComputerInput;
+    let text = |key: &str| {
+        mapped
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let number = |key: &str| mapped.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    match mapped.get("kind").and_then(|v| v.as_str()) {
+        Some("key") => Ok(ComputerInput::Key {
+            key: text("key"),
+            modifiers: None,
+        }),
+        Some("clipboard") => Ok(ComputerInput::Clipboard { text: text("text") }),
+        Some("pointer") => Ok(ComputerInput::Pointer {
+            x: number("x"),
+            y: number("y"),
+            button: None,
+            pointer_type: "click".to_string(),
+        }),
+        Some(other) => Err(SupervisorError::Unavailable(format!(
+            "unsupported computer input kind: {other}"
+        ))),
+        None => Err(SupervisorError::Unavailable(
+            "computer input kind is missing".to_string(),
+        )),
+    }
+}
+
+/// Live supervisor: the docker factory (`SANDBOX_PROVIDER=docker`) over
+/// HTTP. Other provider kinds stay unported typed failures at `create`;
+/// this seam only ever builds docker, matching the served default.
+pub struct HttpComputerSupervisor {
+    provider: rakazo_adapters::computer_providers::CreatedProvider,
+}
+
+impl HttpComputerSupervisor {
+    pub fn new(
+        supervisor_url: Option<String>,
+        supervisor_token: Option<String>,
+    ) -> Result<Self, SupervisorError> {
+        let options = rakazo_adapters::computer_providers::SandboxProviderOptions {
+            supervisor_url,
+            supervisor_token,
+            ..Default::default()
+        };
+        let provider = rakazo_adapters::computer_providers::create("docker", &options)
+            .map_err(|e| SupervisorError::Unavailable(e.to_string()))?;
+        Ok(Self { provider })
+    }
+
+    /// Served-router wiring: docker only when the deployment selects it.
+    pub fn from_env() -> Option<Self> {
+        if std::env::var("SANDBOX_PROVIDER").ok().as_deref() != Some("docker") {
+            return None;
+        }
+        let url = std::env::var("SANDBOX_SUPERVISOR_URL").ok();
+        let token = std::env::var("SANDBOX_SUPERVISOR_TOKEN").ok();
+        Self::new(url, token).ok()
+    }
+}
+
+#[async_trait::async_trait]
+impl ComputerSupervisor for HttpComputerSupervisor {
+    async fn boot(&self, call: &SupervisorCall) -> Result<Option<String>, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let context = call.adapter_context("boot");
+        if call.provider_ref.is_some() {
+            self.provider
+                .prepare(&call.computer_ref(), &context)
+                .await
+                .map_err(supervisor_error)?;
+            return Ok(None);
+        }
+        let home_path = call.home_path.clone().ok_or_else(|| {
+            SupervisorError::Unavailable(
+                "computer home path is unknown to the served store".to_string(),
+            )
+        })?;
+        let provisioned = self
+            .provider
+            .provision(
+                rakazo_adapters::computers::ProvisionRequest {
+                    bot_id: call.bot_id.clone(),
+                    home_path,
+                    provider_ref: None,
+                    provider_kind: Some(call.kind.clone()),
+                    saved_at: None,
+                    size: None,
+                    trial: None,
+                    timezone: None,
+                    language: None,
+                },
+                &context,
+            )
+            .await
+            .map_err(supervisor_error)?;
+        Ok(Some(provisioned.provider_ref))
+    }
+
+    async fn stop(&self, call: &SupervisorCall) -> Result<(), SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        self.provider
+            .stop(&call.computer_ref(), &call.adapter_context("stop"), false)
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn connect_screen(
+        &self,
+        call: &SupervisorCall,
+        interactive: bool,
+    ) -> Result<ScreenSession, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let session = self
+            .provider
+            .connect_screen(
+                &call.computer_ref(),
+                rakazo_adapters::computers::ScreenRequest {
+                    view: rakazo_adapters::computers::ScreenView::Stream,
+                    interactive,
+                    control_token: call.control_token.clone(),
+                },
+                &call.adapter_context("screen"),
+            )
+            .await
+            .map_err(supervisor_error)?;
+        Ok(ScreenSession {
+            url: session.url.unwrap_or_default(),
+            single_use_screen: session.single_use_sign_in.map(|s| s.screen),
+        })
+    }
+
+    async fn connect_terminal(
+        &self,
+        call: &SupervisorCall,
+    ) -> Result<Option<String>, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let outcome = self
+            .provider
+            .connect_terminal(
+                &call.computer_ref(),
+                rakazo_adapters::computers::TerminalRequest {
+                    control_token: call.control_token.clone().unwrap_or_default(),
+                    cwd: None,
+                },
+                &call.adapter_context("terminal"),
+            )
+            .await;
+        match outcome {
+            Some(Ok(session)) => Ok(Some(session.url)),
+            Some(Err(error)) => Err(supervisor_error(error)),
+            None => Ok(None),
+        }
+    }
+
+    async fn observe(
+        &self,
+        call: &SupervisorCall,
+    ) -> Result<Option<PreviewImage>, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let observation = self
+            .provider
+            .observe(&call.computer_ref(), &call.adapter_context("observe"))
+            .await
+            .map_err(supervisor_error)?;
+        Ok(Some(PreviewImage {
+            mime_type: observation.mime_type.as_str().to_string(),
+            bytes: observation.image,
+        }))
+    }
+
+    async fn apply_input(
+        &self,
+        call: &SupervisorCall,
+        mapped: &Value,
+    ) -> Result<(), SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let input = mapped_to_input(mapped)?;
+        let lease = rakazo_adapters::computers::ControlLeaseRef {
+            lease_id: call.screen_lease_id.clone().unwrap_or_default(),
+            holder: "user".to_string(),
+            fence: 0,
+        };
+        self.provider
+            .send_input(&call.computer_ref(), input, &lease, &call.adapter_context("input"))
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn probe_running(
+        &self,
+        call: &SupervisorCall,
+    ) -> Result<Option<bool>, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        match self
+            .provider
+            .is_running(&call.computer_ref(), &call.adapter_context("status"))
+            .await
+        {
+            Some(Ok(running)) => Ok(Some(running)),
+            Some(Err(error)) => Err(supervisor_error(error)),
+            None => Ok(None),
+        }
+    }
+
+    fn files_live(&self) -> bool {
+        true
+    }
+
+    async fn list_files(
+        &self,
+        call: &SupervisorCall,
+        path: &str,
+    ) -> Result<Vec<rakazo_adapters::computers::ComputerFileEntry>, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        self.provider
+            .list_files(&call.computer_ref(), path, &call.adapter_context("files"))
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn read_file(
+        &self,
+        call: &SupervisorCall,
+        path: &str,
+    ) -> Result<Vec<u8>, SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        self.provider
+            .read_file(&call.computer_ref(), path, &call.adapter_context("read-file"), None)
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn write_file(
+        &self,
+        call: &SupervisorCall,
+        file: rakazo_adapters::computers::PortableFile,
+    ) -> Result<(), SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        self.provider
+            .write_file(&call.computer_ref(), file, &call.adapter_context("write-file"))
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn verify_provider(
+        &self,
+        provider: &str,
+        _values: &BTreeMap<String, String>,
+    ) -> Result<(), SupervisorError> {
+        if provider != "docker" {
+            return Err(SupervisorError::Unavailable(format!(
+                "provider verification is not wired for {provider}"
+            )));
+        }
+        let rakazo_adapters::computer_providers::CreatedProvider::DockerSupervisor(http) =
+            &self.provider
+        else {
+            return Err(SupervisorError::Unavailable(
+                "docker supervisor is not configured".to_string(),
+            ));
+        };
+        let mut request = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| SupervisorError::Unavailable(e.to_string()))?
+            .get(format!("{}/health", http.supervisor_url));
+        if let Some(token) = &http.supervisor_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| SupervisorError::Unavailable(format!("supervisor health check failed: {e}")))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(SupervisorError::Unavailable(format!(
+                "supervisor health check answered {}",
+                response.status()
+            )))
+        }
+    }
+
+    fn sign_in_url(&self, _provider: &str, _user_id: &str) -> Result<String, SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "account sign-in is not wired for the docker supervisor".to_string(),
+        ))
+    }
+
+    fn exchange_sign_in(&self, _provider: &str, _code: &str) -> Result<(), SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "account sign-in is not wired for the docker supervisor".to_string(),
+        ))
+    }
+}
+
 #[derive(Clone)]
 struct WaitingRun {
     run_id: Id,
@@ -348,6 +773,8 @@ struct ComputerRecord {
     disk_dismissed_percent: Option<i64>,
     shared: bool,
     repair_blocked: bool,
+    space_id: String,
+    home_path: Option<String>,
     files: BTreeMap<String, StoredFile>,
     home_versions: Vec<ComputerHomeVersion>,
     commands: Vec<ComputerCommandWithCreatedAt>,
@@ -415,6 +842,20 @@ impl ComputerStore {
         Arc::clone(&self.supervisor)
     }
 
+    fn supervisor_call(&self, snapshot: &ComputerRecord) -> SupervisorCall {
+        SupervisorCall {
+            bot_id: snapshot.bot_id.as_str().to_string(),
+            computer_id: snapshot.computer_id.as_str().to_string(),
+            space_id: snapshot.space_id.clone(),
+            user_id: SEEDED_USER_ID.to_string(),
+            kind: snapshot.kind.as_str().to_string(),
+            provider_ref: snapshot.provider_ref.clone(),
+            home_path: snapshot.home_path.clone(),
+            control_token: snapshot.control_lease_id.as_ref().map(|id| id.as_str().to_string()),
+            screen_lease_id: snapshot.control_lease_id.as_ref().map(|id| id.as_str().to_string()),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -423,20 +864,18 @@ impl ComputerStore {
 
     /// Dispatch one procedure (`domain` may carry a segment for the
     /// 3- and 4-segment paths, as in rpc_rrsm static routes).
-    pub fn dispatch(
+    pub async fn dispatch(
         &self,
         domain: &str,
         procedure: &str,
         input: &Value,
     ) -> Result<Value, RpcError> {
         match (domain, procedure) {
-            ("computer", "status") => self.with_bot(input, "computer.status", |s, r| {
-                Ok(to_value(&s.status_of(r)))
-            }),
-            ("computer", "boot") => self.computer_boot(input),
-            ("computer", "stop") => self.computer_stop(input),
+            ("computer", "status") => self.computer_status(input).await,
+            ("computer", "boot") => self.computer_boot(input).await,
+            ("computer", "stop") => self.computer_stop(input).await,
             ("computer", "recover") => self.computer_repair(input, ComputerUpdateAction::Recover),
-            ("computer", "reset") => self.computer_reset(input),
+            ("computer", "reset") => self.computer_reset(input).await,
             ("computer", "update") => self.computer_repair(input, ComputerUpdateAction::Update),
             ("computer", "updates") => self.computer_updates(),
             ("computer", "releaseInterrupted") => self.computer_release_interrupted(input),
@@ -453,12 +892,12 @@ impl ComputerStore {
             ("computer", "restoreHomeVersion") => self.computer_restore_home(input),
             ("computer", "takeover") => self.computer_takeover(input),
             ("computer", "release") => self.computer_release(input),
-            ("computer", "input") => self.computer_input(input),
-            ("computer", "files") => self.computer_files(input),
-            ("computer", "readFile") => self.computer_read_file(input),
-            ("computer", "downloadFile") => self.computer_download_file(input),
-            ("computer", "uploadFile") => self.computer_upload_file(input),
-            ("computer", "terminalUrl") => self.computer_terminal_url(input),
+            ("computer", "input") => self.computer_input(input).await,
+            ("computer", "files") => self.computer_files(input).await,
+            ("computer", "readFile") => self.computer_read_file(input).await,
+            ("computer", "downloadFile") => self.computer_download_file(input).await,
+            ("computer", "uploadFile") => self.computer_upload_file(input).await,
+            ("computer", "terminalUrl") => self.computer_terminal_url(input).await,
             ("computer", "commands") => self.with_bot(input, "computer.commands", |_, r| {
                 let events: Vec<ComputerCommand> =
                     r.commands.iter().map(|c| c.command.clone()).collect();
@@ -483,15 +922,15 @@ impl ComputerStore {
                     .collect();
                 Ok(to_value(&out))
             }),
-            ("computer", "screenUrl") => self.computer_screen_url(input),
-            ("computer", "preview") => self.computer_preview(input),
+            ("computer", "screenUrl") => self.computer_screen_url(input).await,
+            ("computer", "preview") => self.computer_preview(input).await,
             ("computer", "heartbeat") => self.computer_heartbeat(input),
             ("cloudComputers/size", "get") => self.size_get(input),
             ("cloudComputers/size", "set") => self.size_set(input),
             ("computerProvider", "get") => self.provider_get(false),
-            ("computerProvider", "update") => self.provider_update(input, false),
+            ("computerProvider", "update") => self.provider_update(input, false).await,
             ("computerProvider/account", "get") => self.provider_get(true),
-            ("computerProvider/account", "update") => self.provider_update(input, true),
+            ("computerProvider/account", "update") => self.provider_update(input, true).await,
             ("computerProvider/account/signIn", "begin") => self.sign_in_begin(input),
             ("computerProvider/account/signIn", "complete") => self.sign_in_complete(input),
             _ => Err(RpcError::not_found(&format!("{domain}/{procedure}"))),
@@ -662,12 +1101,45 @@ impl ComputerStore {
             .ok_or_else(|| entity_not_found(procedure, "bot", bot_id.as_str()))
     }
 
-    fn computer_boot(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_status(&self, input: &Value) -> Result<Value, RpcError> {
+        let parsed: BotIdInput = parse(input, "computer.status")?;
+        let snapshot = self.find_snapshot("computer.status", &parsed.bot_id)?;
+        let call = self.supervisor_call(&snapshot);
+        if let Ok(Some(running)) = self.supervisor.probe_running(&call).await {
+            let mut inner = self.lock();
+            if let Some(record) = inner
+                .computers
+                .iter_mut()
+                .find(|r| r.bot_id == parsed.bot_id)
+            {
+                match (running, record.state) {
+                    (true, ComputerState::Running)
+                    | (true, ComputerState::Stopped)
+                    | (true, ComputerState::Suspended) => {
+                        record.state = ComputerState::Running;
+                    }
+                    (false, ComputerState::Running) | (false, ComputerState::Suspended) => {
+                        record.state = ComputerState::Stopped;
+                    }
+                    _ => {}
+                }
+                return Ok(to_value(&self.status_of(record)));
+            }
+        }
+        self.with_bot(input, "computer.status", |s, r| {
+            Ok(to_value(&s.status_of(r)))
+        })
+    }
+
+    async fn computer_boot(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.boot")?;
         let snapshot = self.find_snapshot("computer.boot", &parsed.bot_id)?;
         // Already running: ensure layout, then answer status (TS boot).
-        self.supervisor
-            .boot(snapshot.bot_id.as_str(), snapshot.computer_id.as_str())
+        let call = self.supervisor_call(&snapshot);
+        let new_provider_ref = self
+            .supervisor
+            .boot(&call)
+            .await
             .map_err(|e| machine_error(&e))?;
         let mut inner = self.lock();
         let record = inner
@@ -675,13 +1147,16 @@ impl ComputerStore {
             .iter_mut()
             .find(|r| r.bot_id == parsed.bot_id)
             .expect("snapshot existed");
+        if let Some(provider_ref) = new_provider_ref {
+            record.provider_ref = Some(provider_ref);
+        }
         if record.state != ComputerState::Running {
             record.state = ComputerState::Running;
         }
         Ok(to_value(&self.status_of(record)))
     }
 
-    fn computer_stop(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_stop(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.stop")?;
         let snapshot = self.find_snapshot("computer.stop", &parsed.bot_id)?;
         assert_not_another_persons_control(&snapshot)?;
@@ -691,8 +1166,10 @@ impl ComputerStore {
         ) {
             return Err(conflict("Computer is busy"));
         }
+        let call = self.supervisor_call(&snapshot);
         self.supervisor
-            .stop(snapshot.bot_id.as_str(), snapshot.computer_id.as_str())
+            .stop(&call)
+            .await
             .map_err(|e| machine_error(&e))?;
         let mut inner = self.lock();
         let record = inner
@@ -745,16 +1222,19 @@ impl ComputerStore {
         Ok(to_value(&update))
     }
 
-    fn computer_reset(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_reset(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: RepairTargetInput = parse(input, "computer.reset")?;
         let snapshot = self.find_snapshot("computer.reset", &parsed.bot_id)?;
         assert_repair_target(&snapshot, parsed.expected_computer_id.as_ref())?;
         assert_not_another_persons_control(&snapshot)?;
+        let call = self.supervisor_call(&snapshot);
         self.supervisor
-            .stop(snapshot.bot_id.as_str(), snapshot.computer_id.as_str())
+            .stop(&call)
+            .await
             .map_err(|e| machine_error(&e))?;
         self.supervisor
-            .boot(snapshot.bot_id.as_str(), snapshot.computer_id.as_str())
+            .boot(&call)
+            .await
             .map_err(|e| machine_error(&e))?;
         let mut inner = self.lock();
         inner.next_computer += 1;
@@ -983,7 +1463,7 @@ impl ComputerStore {
         Ok(ok())
     }
 
-    fn computer_input(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_input(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: ComputerPointerInput = parse(input, "computer.input")?;
         let snapshot = self.find_snapshot("computer.input", &parsed.bot_id)?;
         if !holds_control(&snapshot) {
@@ -993,13 +1473,15 @@ impl ComputerStore {
             return Ok(ok());
         }
         let mapped = map_pointer_input(&parsed);
+        let call = self.supervisor_call(&snapshot);
         self.supervisor
-            .apply_input(parsed.bot_id.as_str(), &mapped)
+            .apply_input(&call, &mapped)
+            .await
             .map_err(|e| machine_error(&e))?;
         Ok(ok())
     }
 
-    fn computer_screen_url(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_screen_url(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: ScreenUrlInput = parse(input, "computer.screenUrl")?;
         let snapshot = self.find_snapshot("computer.screenUrl", &parsed.bot_id)?;
         let holder = holds_control(&snapshot);
@@ -1021,13 +1503,11 @@ impl ComputerStore {
             }));
         }
         let interactive = holder && parsed.view_only != Some(true);
+        let call = self.supervisor_call(&snapshot);
         let session = self
             .supervisor
-            .connect_screen(
-                parsed.bot_id.as_str(),
-                snapshot.computer_id.as_str(),
-                interactive,
-            )
+            .connect_screen(&call, interactive)
+            .await
             .map_err(|e| match e {
                 SupervisorError::Unavailable(message) if message.contains("screen unavailable") => {
                     conflict(message)
@@ -1047,7 +1527,7 @@ impl ComputerStore {
         }))
     }
 
-    fn computer_preview(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_preview(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: PreviewInput = parse(input, "computer.preview")?;
         let snapshot = self.find_snapshot("computer.preview", &parsed.bot_id)?;
         if snapshot.provider_ref.is_none() || snapshot.state != ComputerState::Running {
@@ -1062,9 +1542,11 @@ impl ComputerStore {
                 return Ok(to_value(&PreviewOutput { image: None }));
             }
         }
+        let call = self.supervisor_call(&snapshot);
         let image = self
             .supervisor
-            .observe(parsed.bot_id.as_str(), snapshot.computer_id.as_str())
+            .observe(&call)
+            .await
             .ok()
             .flatten()
             .map(|shot| {
@@ -1077,7 +1559,7 @@ impl ComputerStore {
         Ok(to_value(&PreviewOutput { image }))
     }
 
-    fn computer_terminal_url(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_terminal_url(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.terminalUrl")?;
         let snapshot = self.find_snapshot("computer.terminalUrl", &parsed.bot_id)?;
         let caps = kind_capabilities(snapshot.kind.as_str());
@@ -1090,9 +1572,11 @@ impl ComputerStore {
         if !holds_control(&snapshot) || snapshot.control_lease_id.is_none() {
             return Err(forbidden("Take control first."));
         }
+        let call = self.supervisor_call(&snapshot);
         let url = self
             .supervisor
-            .connect_terminal(parsed.bot_id.as_str(), snapshot.computer_id.as_str())
+            .connect_terminal(&call)
+            .await
             .map_err(|e| machine_error(&e))?;
         Ok(to_value(&TerminalUrlOutput {
             url: url.map(|u| with_view_only(&u, false)),
@@ -1204,10 +1688,36 @@ struct SizeGetInput {
 const SIZE_AVAILABLE: [ComputerSize; 2] = [ComputerSize::Standard, ComputerSize::Large];
 
 impl ComputerStore {
-    fn computer_files(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_files(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: ComputerFilesInput = parse(input, "computer.files")?;
         let path = normalize_workspace_path(&parsed.path)?;
         let snapshot = self.find_snapshot("computer.files", &parsed.bot_id)?;
+        if self.supervisor.files_live() {
+            let call = self.supervisor_call(&snapshot);
+            let entries = self
+                .supervisor
+                .list_files(&call, &path)
+                .await
+                .map_err(|e| match &e {
+                    SupervisorError::NotFound(_) => {
+                        entity_not_found("computer.files", "file", &path)
+                    }
+                    other => machine_error(other),
+                })?;
+            let mapped: Vec<ComputerFileEntry> = entries
+                .into_iter()
+                .map(|e| ComputerFileEntry {
+                    path: e.path,
+                    kind: if e.kind == "dir" {
+                        ComputerFileKind::Dir
+                    } else {
+                        ComputerFileKind::File
+                    },
+                    size: e.size as f64,
+                })
+                .collect();
+            return Ok(to_value(&mapped));
+        }
         let prefix = if path == "/" {
             "/".to_owned()
         } else {
@@ -1242,18 +1752,33 @@ impl ComputerStore {
         }
     }
 
-    fn computer_read_file(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_read_file(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: rakazo_contracts::computers::ComputerFilePathInput =
             parse(input, "computer.readFile")?;
         let snapshot = self.find_snapshot("computer.readFile", &parsed.bot_id)?;
-        let (_, file) = Self::stored_file(&snapshot, "computer.readFile", &parsed.path)?;
-        if file.is_dir {
-            return Err(RpcError::bad_request("path is a directory"));
-        }
-        if file.content.len() > MAX_TEXT_FILE_BYTES {
+        let content_bytes = if self.supervisor.files_live() {
+            let call = self.supervisor_call(&snapshot);
+            let path = normalize_workspace_path(&parsed.path)?;
+            self.supervisor
+                .read_file(&call, &path)
+                .await
+                .map_err(|e| match &e {
+                    SupervisorError::NotFound(_) => {
+                        entity_not_found("computer.readFile", "file", &path)
+                    }
+                    other => machine_error(other),
+                })?
+        } else {
+            let (_, file) = Self::stored_file(&snapshot, "computer.readFile", &parsed.path)?;
+            if file.is_dir {
+                return Err(RpcError::bad_request("path is a directory"));
+            }
+            file.content
+        };
+        if content_bytes.len() > MAX_TEXT_FILE_BYTES {
             return Err(RpcError::bad_request("file is too large to preview"));
         }
-        let content = String::from_utf8(file.content)
+        let content = String::from_utf8(content_bytes)
             .map_err(|_| RpcError::bad_request("file is not a text file"))?;
         Ok(to_value(&ReadFileOutput {
             path: parsed.path,
@@ -1261,7 +1786,7 @@ impl ComputerStore {
         }))
     }
 
-    fn computer_download_file(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_download_file(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: rakazo_contracts::computers::ComputerFilePathInput =
             parse(input, "computer.downloadFile")?;
         if parsed.path.trim().is_empty() {
@@ -1273,17 +1798,33 @@ impl ComputerStore {
         if snapshot.provider_ref.is_none() || snapshot.state != ComputerState::Running {
             return Err(conflict("Start the computer first."));
         }
-        let (_, file) = Self::stored_file(&snapshot, "computer.downloadFile", &parsed.path)?;
-        if file.content.len() > MAX_TRANSFER_BYTES {
+        let content = if self.supervisor.files_live() {
+            let call = self.supervisor_call(&snapshot);
+            let path = normalize_workspace_path(&parsed.path)?;
+            self.supervisor
+                .read_file(&call, &path)
+                .await
+                .map_err(|e| match &e {
+                    SupervisorError::NotFound(_) => {
+                        entity_not_found("computer.downloadFile", "file", &path)
+                    }
+                    other => machine_error(other),
+                })?
+        } else {
+            let (_, file) =
+                Self::stored_file(&snapshot, "computer.downloadFile", &parsed.path)?;
+            file.content
+        };
+        if content.len() > MAX_TRANSFER_BYTES {
             return Err(RpcError::bad_request("File exceeds the download limit."));
         }
         Ok(to_value(&DownloadFileOutput {
             path: parsed.path,
-            content_base64: encode_base64(&file.content),
+            content_base64: encode_base64(&content),
         }))
     }
 
-    fn computer_upload_file(&self, input: &Value) -> Result<Value, RpcError> {
+    async fn computer_upload_file(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: UploadFileInput = parse(input, "computer.uploadFile")?;
         if parsed.path.trim().is_empty() {
             return Err(RpcError::bad_request(
@@ -1303,6 +1844,21 @@ impl ComputerStore {
             return Err(RpcError::bad_request("File exceeds the upload limit."));
         }
         let path = normalize_workspace_path(&parsed.path)?;
+        if self.supervisor.files_live() {
+            let call = self.supervisor_call(&snapshot);
+            self.supervisor
+                .write_file(
+                    &call,
+                    rakazo_adapters::computers::PortableFile {
+                        path: path.clone(),
+                        content,
+                        executable: false,
+                    },
+                )
+                .await
+                .map_err(|e| machine_error(&e))?;
+            return Ok(ok());
+        }
         let mut inner = self.lock();
         let record = inner
             .computers
@@ -1374,7 +1930,7 @@ impl ComputerStore {
         Ok(to_value(&provider_view(saved, account, &self.supervisor)))
     }
 
-    fn provider_update(&self, input: &Value, account: bool) -> Result<Value, RpcError> {
+    async fn provider_update(&self, input: &Value, account: bool) -> Result<Value, RpcError> {
         let parsed: ComputerProviderUpdate = parse(input, "computerProvider.update")?;
         let provider = parsed.provider.trim().to_owned();
         if provider.is_empty() || provider.chars().count() > 64 {
@@ -1390,15 +1946,15 @@ impl ComputerStore {
         if provider != "default" && provider_descriptor(&provider).is_none() {
             return Err(RpcError::bad_request(UNKNOWN_PROVIDER));
         }
-        let mut inner = self.lock();
-        let slot = if account {
-            &mut inner.account
-        } else {
-            &mut inner.deployment
-        };
         if provider == "default" {
-            *slot = None;
-            drop(inner);
+            {
+                let mut inner = self.lock();
+                if account {
+                    inner.account = None;
+                } else {
+                    inner.deployment = None;
+                }
+            }
             let saved = if account {
                 self.lock().account.clone()
             } else {
@@ -1406,11 +1962,15 @@ impl ComputerStore {
             };
             return Ok(to_value(&provider_view(&saved, account, &self.supervisor)));
         }
-        let stored = checked_provider_settings(&provider, &parsed.values, slot.as_ref(), account)
-            .map_err(|_| RpcError::bad_request(VERIFICATION_FAILED))?;
-        drop(inner);
+        let stored = {
+            let inner = self.lock();
+            let slot = if account { &inner.account } else { &inner.deployment };
+            checked_provider_settings(&provider, &parsed.values, slot.as_ref(), account)
+                .map_err(|_| RpcError::bad_request(VERIFICATION_FAILED))?
+        };
         self.supervisor
             .verify_provider(&stored.provider, &stored.values)
+            .await
             .map_err(|_| RpcError::bad_request(VERIFICATION_FAILED))?;
         let mut inner = self.lock();
         if account {
@@ -1798,6 +2358,8 @@ fn seed_computers() -> Vec<ComputerRecord> {
             disk_dismissed_percent: None,
             shared: true,
             repair_blocked: false,
+            space_id: "space_fixture".to_string(),
+            home_path: None,
             files: chief_files,
             home_versions: vec![
                 ComputerHomeVersion {
@@ -1860,6 +2422,8 @@ fn seed_computers() -> Vec<ComputerRecord> {
             disk_dismissed_percent: None,
             shared: true,
             repair_blocked: false,
+            space_id: "space_fixture".to_string(),
+            home_path: None,
             files: BTreeMap::new(),
             home_versions: vec![ComputerHomeVersion {
                 id: id("homever_helper_1"),
@@ -1888,6 +2452,8 @@ fn seed_computers() -> Vec<ComputerRecord> {
             disk_dismissed_percent: None,
             shared: false,
             repair_blocked: false,
+            space_id: "space_fixture".to_string(),
+            home_path: None,
             files: BTreeMap::new(),
             home_versions: Vec::new(),
             commands: Vec::new(),
@@ -1932,13 +2498,13 @@ fn procedure_route(
 ) -> MethodRouter<Arc<ComputerStore>> {
     post(
         move |State(store): State<Arc<ComputerStore>>, body: Bytes| async move {
-            handle_envelope(&store, domain, procedure, body)
+            handle_envelope(store, domain, procedure, body).await
         },
     )
 }
 
-fn handle_envelope(
-    store: &Arc<ComputerStore>,
+async fn handle_envelope(
+    store: Arc<ComputerStore>,
     domain: &str,
     procedure: &str,
     body: Bytes,
@@ -1955,7 +2521,7 @@ fn handle_envelope(
             }
         }
     };
-    match store.dispatch(domain, procedure, &input) {
+    match store.dispatch(domain, procedure, &input).await {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => error_response(err),
     }
@@ -1974,9 +2540,17 @@ fn error_response(err: RpcError) -> Response {
         .into_response()
 }
 
-/// Router for the computer procedures with a freshly seeded store.
+/// Router for the computer procedures. The served store uses the live
+/// docker supervisor when `SANDBOX_PROVIDER=docker` selects it; otherwise
+/// the seeded records run against the offline fake (development/tests).
+/// Records themselves remain the seeded in-memory set until the Postgres
+/// computer store lands.
 pub fn router() -> Router {
-    router_with_store(Arc::new(ComputerStore::new_seeded()))
+    let store = match HttpComputerSupervisor::from_env() {
+        Some(supervisor) => ComputerStore::with_supervisor(Arc::new(supervisor)),
+        None => ComputerStore::new_seeded(),
+    };
+    router_with_store(Arc::new(store))
 }
 
 /// Router over a caller-supplied store (tests, future Postgres swap).
@@ -2111,11 +2685,11 @@ mod tests {
         ComputerStore::new_seeded()
     }
 
-    #[test]
-    fn status_shapes_and_disk_warning_dismissal() {
+    #[tokio::test]
+    async fn status_shapes_and_disk_warning_dismissal() {
         let store = store();
         let status = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"}))
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"})).await
             .unwrap();
         assert_eq!(status["botId"], "bot_fixture_chief");
         assert_eq!(status["computerId"], "computer_fixture_chief");
@@ -2133,7 +2707,7 @@ mod tests {
         assert!(status.get("runsOnUserMachine").is_none());
 
         let local = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_local"}))
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_local"})).await
             .unwrap();
         assert_eq!(local["state"], "stopped");
         assert_eq!(local["mode"], "dedicated");
@@ -2141,11 +2715,11 @@ mod tests {
         assert_eq!(local["canUpdate"], false);
 
         let missing = store
-            .dispatch("computer", "status", &json!({"botId": "bot_nope"}))
+            .dispatch("computer", "status", &json!({"botId": "bot_nope"})).await
             .unwrap_err();
         assert_eq!((missing.code, missing.status), ("NOT_FOUND", 404));
         let invalid = store
-            .dispatch("computer", "status", &json!({}))
+            .dispatch("computer", "status", &json!({})).await
             .unwrap_err();
         assert_eq!((invalid.code, invalid.status), ("BAD_REQUEST", 400));
 
@@ -2154,20 +2728,20 @@ mod tests {
                 "computer",
                 "dismissDiskWarning",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(dismissed, json!({"ok": true}));
         let after = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"}))
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"})).await
             .unwrap();
         assert!(after.get("diskFullPercent").is_none());
     }
 
-    #[test]
-    fn boot_stop_repair_and_reset_transitions() {
+    #[tokio::test]
+    async fn boot_stop_repair_and_reset_transitions() {
         let store = store();
         let booted = store
-            .dispatch("computer", "boot", &json!({"botId": "bot_fixture_helper"}))
+            .dispatch("computer", "boot", &json!({"botId": "bot_fixture_helper"})).await
             .unwrap();
         assert_eq!(booted["state"], "running");
 
@@ -2177,7 +2751,7 @@ mod tests {
                 "computer",
                 "recover",
                 &json!({"botId": "bot_fixture_helper", "expectedComputerId": "computer_nope"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((stale.code, stale.status), ("CONFLICT", 409));
 
@@ -2186,7 +2760,7 @@ mod tests {
                 "computer",
                 "recover",
                 &json!({"botId": "bot_fixture_helper", "expectedComputerId": "computer_fixture_helper"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(recovered["action"], "recover");
         assert_eq!(recovered["status"], "queued");
@@ -2194,34 +2768,34 @@ mod tests {
         assert_eq!(recovered["name"], "Helper");
 
         let updated = store
-            .dispatch("computer", "update", &json!({"botId": "bot_fixture_chief"}))
+            .dispatch("computer", "update", &json!({"botId": "bot_fixture_chief"})).await
             .unwrap();
         assert_eq!(updated["action"], "update");
 
         // Desktop kind has no in-place repair.
         let refused = store
-            .dispatch("computer", "update", &json!({"botId": "bot_fixture_local"}))
+            .dispatch("computer", "update", &json!({"botId": "bot_fixture_local"})).await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("BAD_REQUEST", 400));
         assert!(refused.message.contains("not available on this device"));
 
         let reset = store
-            .dispatch("computer", "reset", &json!({"botId": "bot_fixture_local"}))
+            .dispatch("computer", "reset", &json!({"botId": "bot_fixture_local"})).await
             .unwrap();
         assert_eq!(reset["state"], "running");
         assert_eq!(reset["computerId"], "computer_replaced_1");
 
         let stopped = store
-            .dispatch("computer", "stop", &json!({"botId": "bot_fixture_helper"}))
+            .dispatch("computer", "stop", &json!({"botId": "bot_fixture_helper"})).await
             .unwrap();
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["screenAvailable"], false);
     }
 
-    #[test]
-    fn updates_list_and_dismiss_failed_only() {
+    #[tokio::test]
+    async fn updates_list_and_dismiss_failed_only() {
         let store = store();
-        let updates = store.dispatch("computer", "updates", &Value::Null).unwrap();
+        let updates = store.dispatch("computer", "updates", &Value::Null).await.unwrap();
         let rows = updates.as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["id"], "update_fixture_failed");
@@ -2232,7 +2806,7 @@ mod tests {
                 "computer",
                 "dismissUpdate",
                 &json!({"id": "update_fixture_failed"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(dismissed, json!({"ok": true}));
         // Dismissing a running or unknown update is a no-op ok (TS).
@@ -2241,11 +2815,11 @@ mod tests {
                 "computer",
                 "dismissUpdate",
                 &json!({"id": "update_fixture_running"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(noop, json!({"ok": true}));
 
-        let after = store.dispatch("computer", "updates", &Value::Null).unwrap();
+        let after = store.dispatch("computer", "updates", &Value::Null).await.unwrap();
         let rows = after.as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "update_fixture_running");
@@ -2255,7 +2829,7 @@ mod tests {
                 "computer",
                 "releaseInterrupted",
                 &json!({"id": "update_fixture_running", "workersStopped": true}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((forbidden.code, forbidden.status), ("FORBIDDEN", 403));
         let invalid = store
@@ -2263,20 +2837,20 @@ mod tests {
                 "computer",
                 "releaseInterrupted",
                 &json!({"id": "update_fixture_running", "workersStopped": false}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(invalid.status, 400);
     }
 
-    #[test]
-    fn home_versions_restore_and_desktop_refusal() {
+    #[tokio::test]
+    async fn home_versions_restore_and_desktop_refusal() {
         let store = store();
         let versions = store
             .dispatch(
                 "computer",
                 "homeVersions",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(versions.as_array().unwrap().len(), 2);
         assert_eq!(versions[0]["id"], "homever_chief_2");
@@ -2286,7 +2860,7 @@ mod tests {
                 "computer",
                 "homeVersions",
                 &json!({"botId": "bot_fixture_local"}),
-            )
+            ).await
             .unwrap();
         assert!(local.as_array().unwrap().is_empty());
 
@@ -2295,11 +2869,11 @@ mod tests {
                 "computer",
                 "restoreHomeVersion",
                 &json!({"botId": "bot_fixture_chief", "versionId": "homever_chief_1"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(restored, json!({"ok": true}));
         let status = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"}))
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"})).await
             .unwrap();
         assert_eq!(status["homeRevision"], "homever_chief_1");
 
@@ -2308,7 +2882,7 @@ mod tests {
                 "computer",
                 "restoreHomeVersion",
                 &json!({"botId": "bot_fixture_chief", "versionId": "homever_nope"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(missing.status, 404);
 
@@ -2317,13 +2891,13 @@ mod tests {
                 "computer",
                 "restoreHomeVersion",
                 &json!({"botId": "bot_fixture_local", "versionId": "homever_chief_1"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("BAD_REQUEST", 400));
     }
 
-    #[test]
-    fn takeover_heartbeat_input_screen_preview_and_release() {
+    #[tokio::test]
+    async fn takeover_heartbeat_input_screen_preview_and_release() {
         let fake = Arc::new(FakeSupervisor::new());
         let store = ComputerStore::with_supervisor(fake.clone());
 
@@ -2333,7 +2907,7 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_helper"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((stopped.code, stopped.status), ("BAD_REQUEST", 400));
         assert!(stopped.message.contains("computer must be running"));
@@ -2344,7 +2918,7 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(
             screen["url"],
@@ -2356,7 +2930,7 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         let lease = taken["leaseId"].as_str().unwrap().to_owned();
         assert!(!taken["expiresAt"].as_str().unwrap().is_empty());
@@ -2367,7 +2941,7 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(renewed["leaseId"], lease);
         let rejected = store
@@ -2375,7 +2949,7 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief", "existingLease": "reject"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((rejected.code, rejected.status), ("CONFLICT", 409));
 
@@ -2384,7 +2958,7 @@ mod tests {
                 "computer",
                 "heartbeat",
                 &json!({"botId": "bot_fixture_chief", "controlLeaseId": lease}),
-            )
+            ).await
             .unwrap();
         assert_eq!(heartbeat, json!({"ok": true}));
         let stale = store
@@ -2392,7 +2966,7 @@ mod tests {
                 "computer",
                 "heartbeat",
                 &json!({"botId": "bot_fixture_chief", "controlLeaseId": "lease_nope"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((stale.code, stale.status), ("CONFLICT", 409));
 
@@ -2402,7 +2976,7 @@ mod tests {
                 "computer",
                 "input",
                 &json!({"botId": "bot_fixture_chief", "kind": "key", "payload": {"key": "Enter"}}),
-            )
+            ).await
             .unwrap();
         assert_eq!(input, json!({"ok": true}));
         assert!(
@@ -2416,7 +2990,7 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert!(
             interactive["url"]
@@ -2429,7 +3003,7 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_chief", "controlLeaseId": "lease_nope"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(stale_screen.status, 409);
 
@@ -2438,7 +3012,7 @@ mod tests {
                 "computer",
                 "preview",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(preview["image"], "data:image/png;base64,ZmFrZS1zY3JlZW4=");
         let wrong_run = store
@@ -2446,7 +3020,7 @@ mod tests {
                 "computer",
                 "preview",
                 &json!({"botId": "bot_fixture_chief", "runId": "run_nope"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(wrong_run["image"], Value::Null);
 
@@ -2456,7 +3030,7 @@ mod tests {
                 "computer",
                 "release",
                 &json!({"botId": "bot_fixture_chief", "reason": "done", "runId": "run_waiting_fixture"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(released, json!({"ok": true}));
         let refused = store
@@ -2464,7 +3038,7 @@ mod tests {
                 "computer",
                 "release",
                 &json!({"botId": "bot_fixture_chief", "reason": "done", "runId": "run_waiting_fixture"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("CONFLICT", 409));
         assert!(refused.message.contains("no longer waiting"));
@@ -2475,20 +3049,20 @@ mod tests {
                 "computer",
                 "input",
                 &json!({"botId": "bot_fixture_chief", "kind": "key", "payload": {}}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((denied.code, denied.status), ("FORBIDDEN", 403));
     }
 
-    #[test]
-    fn commands_fold_and_terminal_framing_shapes() {
+    #[tokio::test]
+    async fn commands_fold_and_terminal_framing_shapes() {
         let store = store();
         let commands = store
             .dispatch(
                 "computer",
                 "commands",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         let rows = commands.as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -2537,11 +3111,11 @@ mod tests {
         assert_eq!(folded[0].status, ComputerCommandStatus::Done);
     }
 
-    #[test]
-    fn files_read_download_upload_and_guards() {
+    #[tokio::test]
+    async fn files_read_download_upload_and_guards() {
         let store = store();
         let root = store
-            .dispatch("computer", "files", &json!({"botId": "bot_fixture_chief"}))
+            .dispatch("computer", "files", &json!({"botId": "bot_fixture_chief"})).await
             .unwrap();
         let paths: Vec<&str> = root
             .as_array()
@@ -2555,7 +3129,7 @@ mod tests {
                 "computer",
                 "files",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(workspace.as_array().unwrap().len(), 1);
         assert_eq!(workspace[0]["kind"], "file");
@@ -2565,7 +3139,7 @@ mod tests {
                 "computer",
                 "files",
                 &json!({"botId": "bot_fixture_chief", "path": "../etc"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(escape.status, 400);
 
@@ -2574,7 +3148,7 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/notes.txt"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(read["content"], "hello computer");
         let missing = store
@@ -2582,7 +3156,7 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/nope.txt"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(missing.status, 404);
         let dir = store
@@ -2590,7 +3164,7 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(dir.status, 400);
 
@@ -2599,7 +3173,7 @@ mod tests {
                 "computer",
                 "downloadFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/notes.txt"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(
             decode_base64(download["contentBase64"].as_str().unwrap()).unwrap(),
@@ -2612,7 +3186,7 @@ mod tests {
                 "computer",
                 "uploadFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace/up.txt", "contentBase64": "aGk="}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((denied.code, denied.status), ("FORBIDDEN", 403));
         store
@@ -2620,14 +3194,14 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         let uploaded = store
             .dispatch(
                 "computer",
                 "uploadFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace/up.txt", "contentBase64": "aGk="}),
-            )
+            ).await
             .unwrap();
         assert_eq!(uploaded, json!({"ok": true}));
         let read_back = store
@@ -2635,7 +3209,7 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace/up.txt"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(read_back["content"], "hi");
 
@@ -2645,20 +3219,20 @@ mod tests {
                 "computer",
                 "downloadFile",
                 &json!({"botId": "bot_fixture_helper", "path": "/notes.txt"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((stopped.code, stopped.status), ("CONFLICT", 409));
     }
 
-    #[test]
-    fn terminal_url_requires_control_and_capability() {
+    #[tokio::test]
+    async fn terminal_url_requires_control_and_capability() {
         let store = store();
         let nodef = store
             .dispatch(
                 "computer",
                 "terminalUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((nodef.code, nodef.status), ("FORBIDDEN", 403));
         store
@@ -2666,14 +3240,14 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         let url = store
             .dispatch(
                 "computer",
                 "terminalUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(
             url["url"],
@@ -2685,7 +3259,7 @@ mod tests {
                 "computer",
                 "terminalUrl",
                 &json!({"botId": "bot_fixture_local"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(local["url"], Value::Null);
         let screen = store
@@ -2693,16 +3267,16 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_local"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(screen["url"], Value::Null);
     }
 
-    #[test]
-    fn cloud_size_get_set_and_refine_validation() {
+    #[tokio::test]
+    async fn cloud_size_get_set_and_refine_validation() {
         let store = store();
         let account = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"}))
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"})).await
             .unwrap();
         assert_eq!(account["savedSize"], "standard");
         assert_eq!(account["size"], "standard");
@@ -2710,7 +3284,7 @@ mod tests {
         assert_eq!(account["canManage"], true);
 
         let space = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "space"}))
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "space"})).await
             .unwrap();
         assert_eq!(space["savedSize"], Value::Null);
         assert_eq!(space["size"], Value::Null);
@@ -2721,7 +3295,7 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "account", "size": null}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("BAD_REQUEST", 400));
         // Size outside the plan refuses.
@@ -2730,12 +3304,12 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "account", "size": "xlarge"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(unplanned.status, 400);
         assert!(unplanned.message.contains("plan does not include"));
         let bad_scope = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "bogus"}))
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "bogus"})).await
             .unwrap_err();
         assert_eq!(bad_scope.status, 400);
 
@@ -2744,7 +3318,7 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "account", "size": "large"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(set, json!({"ok": true}));
         let space_set = store
@@ -2752,21 +3326,21 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "space", "size": null}),
-            )
+            ).await
             .unwrap();
         assert_eq!(space_set, json!({"ok": true}));
         let after = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"}))
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"})).await
             .unwrap();
         assert_eq!(after["savedSize"], "large");
         assert_eq!(after["size"], "large");
     }
 
-    #[test]
-    fn provider_settings_validation_and_secret_keeping() {
+    #[tokio::test]
+    async fn provider_settings_validation_and_secret_keeping() {
         let store = store();
         let initial = store
-            .dispatch("computerProvider", "get", &Value::Null)
+            .dispatch("computerProvider", "get", &Value::Null).await
             .unwrap();
         assert_eq!(initial["provider"], "default");
         assert_eq!(initial["defaultProvider"], "docker");
@@ -2786,7 +3360,7 @@ mod tests {
                 "computerProvider",
                 "update",
                 &json!({"provider": "nope", "values": {}}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!((unknown.code, unknown.status), ("BAD_REQUEST", 400));
         assert_eq!(unknown.message, "Unknown computer provider");
@@ -2795,7 +3369,7 @@ mod tests {
                 "computerProvider",
                 "update",
                 &json!({"provider": "desktop", "values": {"desktopId": "d1"}}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(incomplete.message, "Could not verify computer settings");
         let bad_url = store
@@ -2807,7 +3381,7 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "s",
                     "mcpUrl": "http://localhost:8080", "mcpToken": "t"
                 }}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(bad_url.status, 400);
 
@@ -2820,7 +3394,7 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "s3cret",
                     "mcpUrl": "https://gateway.example.com", "mcpToken": "tok"
                 }}),
-            )
+            ).await
             .unwrap();
         assert_eq!(saved["provider"], "desktop");
         assert_eq!(saved["values"]["desktopId"], "d1");
@@ -2839,7 +3413,7 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "",
                     "mcpUrl": "https://gateway.example.com", "mcpToken": "tok"
                 }}),
-            )
+            ).await
             .unwrap();
         assert_eq!(kept["values"]["desktopId"], "d2");
         assert_eq!(kept["savedSecrets"]["accessKeySecret"], true);
@@ -2850,17 +3424,17 @@ mod tests {
                 "computerProvider",
                 "update",
                 &json!({"provider": "default", "values": {}}),
-            )
+            ).await
             .unwrap();
         assert_eq!(cleared["provider"], "default");
         assert!(cleared["values"].as_object().unwrap().is_empty());
     }
 
-    #[test]
-    fn provider_account_sign_in_flow() {
+    #[tokio::test]
+    async fn provider_account_sign_in_flow() {
         let store = store();
         let account = store
-            .dispatch("computerProvider/account", "get", &Value::Null)
+            .dispatch("computerProvider/account", "get", &Value::Null).await
             .unwrap();
         // Account view filters to per-account providers and marks sign-in.
         let ids: Vec<&str> = account["providers"]
@@ -2878,7 +3452,7 @@ mod tests {
                 "computerProvider/account",
                 "update",
                 &json!({"provider": "e2b", "values": {"apiKey": "k"}}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(refused.status, 400);
 
@@ -2891,7 +3465,7 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "s",
                     "mcpUrl": "https://gateway.example.com", "mcpToken": "tok"
                 }}),
-            )
+            ).await
             .unwrap();
         assert_eq!(inline["provider"], "desktop");
         assert_eq!(inline["signedIn"], Value::Null);
@@ -2902,7 +3476,7 @@ mod tests {
                 "computerProvider/account/signIn",
                 "begin",
                 &json!({"provider": "e2b"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(no_sign_in.status, 400);
         let begun = store
@@ -2910,7 +3484,7 @@ mod tests {
                 "computerProvider/account/signIn",
                 "begin",
                 &json!({"provider": "desktop"}),
-            )
+            ).await
             .unwrap();
         let url = begun["url"].as_str().unwrap().to_owned();
         assert!(
@@ -2924,7 +3498,7 @@ mod tests {
                 "computerProvider/account/signIn",
                 "complete",
                 &json!({"state": state, "code": ""}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(empty_code.status, 400);
         let bad_state = store
@@ -2932,7 +3506,7 @@ mod tests {
                 "computerProvider/account/signIn",
                 "complete",
                 &json!({"state": "garbage", "code": "abc"}),
-            )
+            ).await
             .unwrap_err();
         assert_eq!(bad_state.status, 400);
 
@@ -2941,7 +3515,7 @@ mod tests {
                 "computerProvider/account/signIn",
                 "complete",
                 &json!({"state": state, "code": "good-code"}),
-            )
+            ).await
             .unwrap();
         assert_eq!(completed["provider"], "desktop");
         assert_eq!(completed["signedIn"], "active");
@@ -3038,4 +3612,253 @@ mod tests {
         assert_eq!(decode_base64("!!!not-base64!!!"), None);
         assert_eq!(encode_base64(&[]), "");
     }
+    /// Hand-rolled fake supervisor HTTP server with an in-memory file map,
+    /// for the live served-path test.
+    async fn spawn_live_fake_supervisor(
+    ) -> (String, std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let files: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let files_task = files.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let files_conn = files_task.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let headers_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let request_line = headers_text.lines().next().unwrap_or_default().to_string();
+                    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let route = path.split('?').next().unwrap_or_default().to_string();
+                    let (status, reply) = match (method.as_str(), route.as_str()) {
+                        ("POST", "/computers") => (
+                            "200 OK",
+                            r#"{"id":"comp-9","image":"img:1","resumed":false}"#.to_string(),
+                        ),
+                        ("GET", "/computers/comp-9") => (
+                            "200 OK",
+                            r#"{"id":"comp-9","running":true,"image":"img:1"}"#.to_string(),
+                        ),
+                        ("POST", "/computers/comp-9/files") => {
+                            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                            let path = value
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let content = value
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+                            let bytes = B64.decode(content.as_bytes()).unwrap_or_default();
+                            files_conn.lock().unwrap().insert(path, bytes);
+                            ("200 OK", r#"{"ok":true}"#.to_string())
+                        }
+                        ("GET", "/computers/comp-9/files") => {
+                            let query = path.split('?').nth(1).unwrap_or_default();
+                            let get_param = |name: &str| {
+                                query.split('&').find_map(|kv| {
+                                    let (k, v) = kv.split_once('=')?;
+                                    (k == name).then(|| v.to_string())
+                                })
+                            };
+                            if query.contains("mode=read") {
+                                let want = get_param("path").unwrap_or_default();
+                                let want = percent_decode(&want);
+                                match files_conn.lock().unwrap().get(&want) {
+                                    Some(bytes) => {
+                                        use base64::{
+                                            Engine as _,
+                                            engine::general_purpose::STANDARD as B64,
+                                        };
+                                        (
+                                            "200 OK",
+                                            format!(r#"{{"content":"{}"}}"#, B64.encode(bytes)),
+                                        )
+                                    }
+                                    None => {
+                                        ("404 Not Found", r#"{"error":"file not found"}"#.to_string())
+                                    }
+                                }
+                            } else {
+                                let entries: Vec<Value> = files_conn
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|(p, bytes)| {
+                                        json!({"path": p, "kind": "file", "size": bytes.len()})
+                                    })
+                                    .collect();
+                                ("200 OK", serde_json::to_string(&entries).unwrap())
+                            }
+                        }
+                        ("POST", "/computers/comp-9/stop") => {
+                            ("200 OK", r#"{"ok":true}"#.to_string())
+                        }
+                        _ => (
+                            "404 Not Found",
+                            r#"{"error":"computer not found"}"#.to_string(),
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), files)
+    }
+
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("00");
+                if let Ok(n) = u8::from_str_radix(hex, 16) {
+                    out.push(n);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[tokio::test]
+    async fn live_http_supervisor_boots_and_round_trips_files() {
+        let (base_url, _files) = spawn_live_fake_supervisor().await;
+        let supervisor = HttpComputerSupervisor::new(Some(base_url), Some("tok-1".to_string()))
+            .unwrap();
+        let mut record = seed_computers().into_iter().next().unwrap();
+        record.kind = SandboxKind::new("docker").expect("kind");
+        record.space_id = "space-1".to_string();
+        record.home_path = Some("/data/homes/bot-1".to_string());
+        record.provider_ref = None;
+        record.state = ComputerState::Stopped;
+        record.files.clear();
+        let bot_id = record.bot_id.as_str().to_string();
+        let store = ComputerStore {
+            inner: Mutex::new(Inner {
+                computers: vec![record],
+                ..Default::default()
+            }),
+            supervisor: Arc::new(supervisor),
+        };
+
+        // Boot provisions through the supervisor and persists the reference.
+        let status = store
+            .dispatch("computer", "boot", &json!({"botId": bot_id}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "running", "{status}");
+        assert_eq!(
+            store
+                .lock()
+                .computers[0]
+                .provider_ref
+                .as_deref(),
+            Some("comp-9")
+        );
+
+        // Uploads require control (takeover grants the seeded lease).
+        store
+            .dispatch("computer", "takeover", &json!({"botId": bot_id}))
+            .await
+            .unwrap();
+
+        // Upload then list/read/download through the files endpoints.
+        let upload = store
+            .dispatch(
+                "computer",
+                "uploadFile",
+                &json!({
+                    "botId": bot_id,
+                    "path": "notes/hello.txt",
+                    "contentBase64": "aGVsbG8gbGl2ZQ==",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload["ok"], true, "{upload}");
+
+        let listed = store
+            .dispatch(
+                "computer",
+                "files",
+                &json!({"botId": bot_id, "path": "/"}),
+            )
+            .await
+            .unwrap();
+        let entries = listed.as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{listed}");
+        assert_eq!(entries[0]["path"], "notes/hello.txt");
+
+        let read = store
+            .dispatch(
+                "computer",
+                "readFile",
+                &json!({"botId": bot_id, "path": "notes/hello.txt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read["content"], "hello live");
+
+        let downloaded = store
+            .dispatch(
+                "computer",
+                "downloadFile",
+                &json!({"botId": bot_id, "path": "notes/hello.txt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(downloaded["contentBase64"], "aGVsbG8gbGl2ZQ==");
+
+        // Stop round-trips and lands the record in Stopped.
+        let stopped = store
+            .dispatch("computer", "stop", &json!({"botId": bot_id}))
+            .await
+            .unwrap();
+        assert_eq!(stopped["state"], "stopped", "{stopped}");
+    }
+
 }
