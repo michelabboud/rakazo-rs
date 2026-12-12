@@ -5,42 +5,19 @@
 //! (`resolveRuntimeModel` key/base-url rules, via crates/adapters
 //! `PiRuntimeConfig::resolve`)
 //!
-//! Agent-runtime selection for the worker. `AGENT_RUNTIME=scripted`
-//! selects [`ScriptedAgentRuntime`]; anything else (the TS default,
-//! including unset and `pi`) selects [`PiAgentRuntime`] — but only when
-//! a model key resolves from the environment. When no key resolves, the
-//! worker falls back to the scripted runtime WITH a warning naming the
-//! failure, mirroring TS behavior-first posture: a Pi deployment with no
-//! key would fail every run at resolve time anyway, so boot says so
-//! loudly and runs scripted instead of dying on the first job. The boot
-//! probe resolves a deployment-level model (provider/model id from
-//! `MODEL_PROVIDER`/`MODEL_ID`, defaulting to OpenRouter) through the
-//! same [`PiRuntimeConfig::resolve`] the runtime uses per run; per-run
-//! models still resolve inside `PiAgentRuntime` itself.
-
-use std::collections::HashMap;
+//! Agent-runtime selection for the worker (review H5). Only
+//! `AGENT_RUNTIME=scripted` selects [`ScriptedAgentRuntime`]; unset or
+//! `pi` selects [`PiAgentRuntime`] unconditionally, exactly as TS does.
+//! There is no boot probe and no scripted substitution: a missing
+//! deployment-level key must not disable valid bot-specific models —
+//! per-run model resolution happens inside `PiAgentRuntime`, where a
+//! missing provider fails that run with a typed, sanitized error.
+//! Unknown `AGENT_RUNTIME` values are a startup refusal.
 
 use rakazo_adapters::types::BoxFuture;
 use rakazo_adapters::{AdapterDescriptor, PartialAdapterContext};
 use rakazo_adapters::{AgentEventStream, AgentRunRequest, AgentRuntimeCapabilities};
-use rakazo_adapters::{
-    AgentRunModel, AgentRuntime, PiAgentRuntime, PiRuntimeConfig, ScriptedAgentRuntime,
-};
-
-/// Env vars consulted for provider keys at boot (the names
-/// `PiRuntimeConfig::resolve` reads for its named providers, plus the
-/// local-models pair). Kept explicit so the probe never snapshots the
-/// whole process environment into a long-lived runtime.
-const PROBE_ENV_KEYS: [&str; 8] = [
-    "OPENROUTER_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OPENAI_API_KEY",
-    "RAKAZO_LOCAL_MODELS_API_KEY",
-    "RAKAZO_LOCAL_MODELS_URL",
-    "MODEL_PROVIDER",
-    "MODEL_ID",
-];
+use rakazo_adapters::{AgentRuntime, PiAgentRuntime, ScriptedAgentRuntime};
 
 /// The runtime the dispatch loop drives: one enum over the two
 /// adapter runtimes, delegating the [`AgentRuntime`] surface. Cloning
@@ -100,67 +77,25 @@ impl AgentRuntime for WorkerRuntime {
     }
 }
 
-/// Outcome of boot-time selection: the runtime plus an optional
-/// warning the caller must log (fallback is never silent).
-pub struct RuntimeSelection {
-    pub runtime: WorkerRuntime,
-    pub warning: Option<String>,
-}
-
 /// Select the worker runtime from an env getter (the TS rule above).
+/// `Err` is a startup refusal for unknown `AGENT_RUNTIME` values.
 /// `get` returns `Some(value)` for set variables; tests pass a map.
-pub fn select_worker_runtime(get: &dyn Fn(&str) -> Option<String>) -> RuntimeSelection {
-    let requested = get("AGENT_RUNTIME");
-    if requested.as_deref() == Some("scripted") {
-        return RuntimeSelection {
-            runtime: WorkerRuntime::scripted(),
-            warning: None,
-        };
-    }
-
-    // Pi path (TS default): probe key resolution exactly as a run
-    // would, through `PiRuntimeConfig::resolve`.
-    let mut env: HashMap<String, String> = HashMap::new();
-    for key in PROBE_ENV_KEYS {
-        if let Some(value) = get(key) {
-            env.insert(key.to_string(), value);
-        }
-    }
-    let probe = AgentRunModel {
-        provider: env
-            .get("MODEL_PROVIDER")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "openrouter".to_string()),
-        id: env
-            .get("MODEL_ID")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "openrouter/auto".to_string()),
-        ..AgentRunModel::default()
-    };
-    match PiRuntimeConfig::resolve(&probe, &env) {
-        Ok(_) => RuntimeSelection {
-            runtime: WorkerRuntime::pi(),
-            warning: None,
-        },
-        Err(error) => {
-            let asked = requested.as_deref().unwrap_or("<unset>");
-            RuntimeSelection {
-                runtime: WorkerRuntime::scripted(),
-                warning: Some(format!(
-                    "AGENT_RUNTIME={asked} selects PiAgentRuntime but no model key \
-                     resolved ({error}); falling back to ScriptedAgentRuntime \
-                     (TS apps/worker/src/index.ts selects Pi unconditionally; \
-                     a keyless Pi deployment would fail every run)"
-                )),
-            }
-        }
+pub fn select_worker_runtime(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<WorkerRuntime, String> {
+    match get("AGENT_RUNTIME").as_deref() {
+        Some("scripted") => Ok(WorkerRuntime::scripted()),
+        Some("pi") | None => Ok(WorkerRuntime::pi()),
+        Some(other) => Err(format!(
+            "Unknown AGENT_RUNTIME={other:?}; expected \"scripted\" or \"pi\" (unset selects Pi)"
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -173,52 +108,40 @@ mod tests {
 
     #[test]
     fn scripted_value_selects_scripted_even_with_key() {
-        let sel = select_worker_runtime(&env(&[
+        let runtime = select_worker_runtime(&env(&[
             ("AGENT_RUNTIME", "scripted"),
             ("OPENROUTER_API_KEY", "sk-test"),
-        ]));
-        assert!(sel.runtime.is_scripted());
-        assert!(sel.warning.is_none());
+        ]))
+        .unwrap();
+        assert!(runtime.is_scripted());
     }
 
     #[test]
-    fn pi_without_model_key_falls_back_to_scripted_with_warning() {
-        // The pi-config fallback: `AGENT_RUNTIME=pi` (and the unset
-        // default) with no key env must not select Pi, and must say so.
-        for pairs in [
-            vec![("AGENT_RUNTIME", "pi")],
-            vec![],
-            vec![("AGENT_RUNTIME", "anything-else")],
-        ] {
-            let sel = select_worker_runtime(&env(&pairs));
-            assert!(sel.runtime.is_scripted(), "{pairs:?}");
-            let warning = sel.warning.expect("fallback is loud, never silent");
-            assert!(warning.contains("falling back"), "{warning}");
-            assert!(warning.contains("OPENROUTER_API_KEY"), "{warning}");
+    fn pi_and_unset_select_pi_even_without_any_model_key() {
+        // Review H5: no boot probe, no scripted substitution. A missing
+        // deployment-level key must not disable bot-specific models;
+        // per-run resolution fails only the affected run.
+        for pairs in [vec![("AGENT_RUNTIME", "pi")], vec![]] {
+            let runtime = select_worker_runtime(&env(&pairs)).unwrap();
+            assert_eq!(runtime.kind_id(), "pi", "{pairs:?}");
         }
-    }
-
-    #[test]
-    fn pi_with_model_key_selects_pi_without_warning() {
-        let sel = select_worker_runtime(&env(&[
-            ("AGENT_RUNTIME", "pi"),
-            ("OPENROUTER_API_KEY", "sk-test"),
-        ]));
-        assert_eq!(sel.runtime.kind_id(), "pi");
-        assert!(sel.warning.is_none());
-
-        // Unset AGENT_RUNTIME is the TS Pi default as well.
-        let sel = select_worker_runtime(&env(&[("OPENROUTER_API_KEY", "sk-test")]));
-        assert_eq!(sel.runtime.kind_id(), "pi");
-    }
-
-    #[test]
-    fn pi_with_named_provider_key_selects_pi() {
-        let sel = select_worker_runtime(&env(&[
+        let runtime = select_worker_runtime(&env(&[
             ("AGENT_RUNTIME", "pi"),
             ("MODEL_PROVIDER", "anthropic"),
-            ("ANTHROPIC_API_KEY", "sk-ant-test"),
-        ]));
-        assert_eq!(sel.runtime.kind_id(), "pi", "{:?}", sel.warning);
+        ]))
+        .unwrap();
+        assert_eq!(runtime.kind_id(), "pi");
+    }
+
+    #[test]
+    fn unknown_agent_runtime_is_a_startup_refusal() {
+        for value in ["anything-else", "Pi", "SCRIPTED", "", "mock"] {
+            match select_worker_runtime(&env(&[("AGENT_RUNTIME", value)])) {
+                Err(err) => {
+                    assert!(err.contains("Unknown AGENT_RUNTIME"), "{value}: {err}")
+                }
+                Ok(runtime) => panic!("{value:?} must refuse, selected {}", runtime.kind_id()),
+            }
+        }
     }
 }

@@ -94,11 +94,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             info!("OTLP tracing disabled (OTEL_EXPORTER_OTLP_ENDPOINT unset)");
         }
     }
-    let selection = runtime::select_worker_runtime(&|k| std::env::var(k).ok());
-    if let Some(warning) = &selection.warning {
-        warn!("{warning}");
-    }
-    let runtime_kind = selection.runtime.kind_id();
+    let worker_runtime = runtime::select_worker_runtime(&|k| std::env::var(k).ok())?;
+    let runtime_kind = worker_runtime.kind_id();
 
     let (job_queue, store) = dispatch::build_queue_and_run_store(&config)
         .await
@@ -106,7 +103,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let routine_store = Arc::new(RoutineStore::new());
     let mut registry = dispatch::default_registry_with_exporter(
         Arc::clone(&store),
-        selection.runtime,
+        worker_runtime,
         Arc::clone(&span_exporter),
     );
     register_background_handlers(

@@ -604,12 +604,21 @@ async fn handle_run_continue(
     }
 
     // The scripted runtime always ends with done/ask/takeover; anything
-    // still running here had its stream cut, so settle it completed
-    // rather than stranding it in `running` until lease expiry.
-    if matches!(store.status(&run_id).await, Ok(Some(RunStatus::Running))) {
-        tracing::warn!(%run_id, "runtime stream ended without a terminal event; completing run");
+    // still running here had its stream cut (premature EOF). That is an
+    // explicit failure (review H5), never a warning-only completion:
+    // record it, settle failed under the fence, and nack for retry.
+    let premature_eof = matches!(store.status(&run_id).await, Ok(Some(RunStatus::Running)));
+    if premature_eof {
+        tracing::warn!(%run_id, "runtime stream ended without a terminal event; failing run");
+        let _ = store
+            .record_error_fenced(
+                &run_id,
+                "runtime stream ended without a terminal event",
+                fence,
+            )
+            .await;
         if !store
-            .transition_fenced(&run_id, RunStatus::Completed, fence)
+            .transition_fenced(&run_id, RunStatus::Failed, fence)
             .await
             .unwrap_or(false)
         {
@@ -629,6 +638,11 @@ async fn handle_run_continue(
         )
         .started(run_started_unix_nano),
     );
+    if premature_eof {
+        return Err(format!(
+            "run {run_id} runtime stream ended without a terminal event"
+        ));
+    }
     Ok(outcome)
 }
 
