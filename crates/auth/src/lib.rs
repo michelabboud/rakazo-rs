@@ -16,6 +16,7 @@ pub mod otp;
 pub mod passkey;
 pub mod password;
 pub mod scim;
+pub mod secret_seal;
 pub mod sessions;
 pub mod signed_cookie;
 pub mod social;

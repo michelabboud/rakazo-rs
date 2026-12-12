@@ -2013,6 +2013,9 @@ pub struct PgBots2Store {
     pool: PgPool,
     admin_emails: Vec<String>,
     counter: AtomicU64,
+    /// Raw `ENCRYPTION_KEY` env string for TS-format secret sealing
+    /// (`EncryptedSecretStore`); `None` in plaintext dev mode.
+    encryption_key: Option<String>,
 }
 
 impl PgBots2Store {
@@ -2023,7 +2026,15 @@ impl PgBots2Store {
             pool,
             admin_emails: pg_admin_emails(),
             counter: AtomicU64::new(0),
+            encryption_key: std::env::var("ENCRYPTION_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         }
+    }
+
+    pub fn with_encryption_key(mut self, key: Option<String>) -> Self {
+        self.encryption_key = key;
+        self
     }
 
     fn next_counter(&self) -> u64 {
@@ -2730,7 +2741,36 @@ impl PgBots2Store {
         }) {
             return Err(conflict("The webhook key just changed"));
         }
-        Ok(secret)
+        match &self.encryption_key {
+            None => Ok(secret),
+            Some(key) => match rakazo_auth::secret_seal::open_secret(key, &secret_id, &secret) {
+                Ok(plain) => Ok(plain),
+                Err(err) => {
+                    // Rows written by this server before sealing landed hold
+                    // the raw secret; a value that is neither v2 nor legacy
+                    // shaped is one of those. Sealed-looking values that fail
+                    // to open fail closed (TS `load` throws the same way).
+                    let sealed_shaped = secret.starts_with("v2:")
+                        || secret.starts_with("infisical:")
+                        || base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &secret,
+                        )
+                        .map(|buf| buf.len() >= 28)
+                        .unwrap_or(false);
+                    if sealed_shaped {
+                        tracing::error!(error = %err, "webhook secret open failed");
+                        Err(RpcError {
+                            code: "INTERNAL_SERVER_ERROR",
+                            message: "Internal Server Error".into(),
+                            status: 500,
+                        })
+                    } else {
+                        Ok(secret)
+                    }
+                }
+            },
+        }
     }
 
     async fn record_webhook_reveal(&self, actor: &Actor, event_type: &str, metadata: &Value) {
@@ -2783,6 +2823,10 @@ impl PgBots2Store {
         }
         let secret = self.next_webhook_secret(bot_id);
         let secret_id = self.new_id("secret");
+        let ciphertext = match &self.encryption_key {
+            Some(key) => rakazo_auth::secret_seal::seal_secret(key, &secret_id, &secret),
+            None => secret.clone(),
+        };
         let now = Utc::now();
         let mut tx = self.pool.begin().await.map_err(|e| bot2_db_err(&e))?;
         sqlx::query(
@@ -2792,7 +2836,7 @@ impl PgBots2Store {
         .bind(&secret_id)
         .bind(&user_id)
         .bind(&space_id)
-        .bind(&secret)
+        .bind(&ciphertext)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -4479,14 +4523,21 @@ mod tests {
                     .await
                     .unwrap();
                 (
-                    router_with_guard_pg(Arc::new(PgBots2Store::new(store)), guard, auth.clone()),
+                    router_with_guard_pg(
+                        Arc::new(
+                            PgBots2Store::new(store)
+                                .with_encryption_key(Some("cd".repeat(32))),
+                        ),
+                        guard,
+                        auth.clone(),
+                    ),
                     bot.id,
                 )
             }
             None => {
                 in_memory.seed_space(&space, "Test", &[&user.id], true);
                 let bot_id = make_bot(&in_memory, &user.id, &space, "Confirm");
-                (router_with_guard(in_memory, guard, auth.clone()), bot_id)
+                (router_with_guard(in_memory.clone(), guard, auth.clone()), bot_id)
             }
         };
         let router = router.nest("/api/auth", auth_router(auth.clone()));
@@ -4501,6 +4552,20 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let secret = created["json"]["secret"].as_str().unwrap();
+        if let Some(pool) = &pool {
+            // H10: with an encryption key configured the stored value is the
+            // TS v2 seal, never the returned plaintext.
+            let ciphertext: String = sqlx::query_scalar(
+                r#"SELECT s."ciphertext" FROM "bots" b
+                   JOIN "secrets" s ON s."id" = b."webhookSecretId" WHERE b."id" = $1"#,
+            )
+            .bind(&bot_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert!(ciphertext.starts_with("v2:"), "{ciphertext}");
+            assert_ne!(ciphertext, secret);
+        }
         let path = "/rpc/bots/revealWebhookSecret";
         let error = json!({
             "defined": false, "code": "IDENTITY_CONFIRMATION_REQUIRED", "status": 403,
@@ -4545,9 +4610,101 @@ mod tests {
             .await,
             (StatusCode::FORBIDDEN, error)
         );
-        let (status, shown) = call(&router, path, Some(&token), Some(&space), body).await;
+        let (status, shown) = call(&router, path, Some(&token), Some(&space), body.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(shown["json"]["secret"].as_str() == Some(secret));
+
+        // A bot with no key: confirmed creator still gets the scoped 404.
+        // (This router has no createBot route; seed the row directly.)
+        let keyless_bot_id = match &pool {
+            Some(pool) => {
+                let id = format!("bot_keyless_{}", now.timestamp_nanos_opt().unwrap());
+                sqlx::query(
+                    r#"INSERT INTO "bots" ("id", "spaceId", "userId", "name", "color", "updatedAt")
+                       VALUES ($1, $2, $3, 'NoKey', 'blue', now())"#,
+                )
+                .bind(&id)
+                .bind(&space)
+                .bind(&user.id)
+                .execute(pool)
+                .await
+                .unwrap();
+                id
+            }
+            None => make_bot(&in_memory, &user.id, &space, "NoKey"),
+        };
+        let (status, missing) = call(
+            &router,
+            path,
+            Some(&token),
+            Some(&space),
+            json!({"json": {"botId": keyless_bot_id}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["code"], "NOT_FOUND");
+        assert_eq!(missing["message"], "Webhook key not found");
+
+        if let Some(pool) = &pool {
+            // Non-creator space member: refused as Forbidden before the
+            // identity-confirmation gate (this session never confirmed).
+            let org = format!("org_{}", user.id);
+            let stranger_email = format!(
+                "stranger-{}-{}@example.test",
+                std::process::id(),
+                now.timestamp_nanos_opt().unwrap()
+            );
+            let (stranger, stranger_token, _) = auth
+                .sign_up(&stranger_email, "stranger password", None, now.timestamp())
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"INSERT INTO "space_members" ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
+                   VALUES ($1, $2, $3, $4, 'member', now())"#,
+            )
+            .bind(format!("member_{}", stranger.id))
+            .bind(&space)
+            .bind(&org)
+            .bind(&stranger.id)
+            .execute(pool)
+            .await
+            .unwrap();
+            let (status, refused) = call(
+                &router,
+                path,
+                Some(&stranger_token),
+                Some(&space),
+                body.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(refused["code"], "FORBIDDEN");
+            assert_eq!(refused["message"], "Forbidden");
+
+            // A legacy TS-sealed row (sha256 key, no AAD) opens on reveal.
+            let legacy_id = format!("secret_legacy_{}", now.timestamp_nanos_opt().unwrap());
+            sqlx::query(
+                r#"INSERT INTO "secrets" ("id", "userId", "spaceId", "kind", "ciphertext", "createdAt")
+                   VALUES ($1, $2, $3, 'webhook', $4, now())"#,
+            )
+            .bind(&legacy_id)
+            .bind(&user.id)
+            .bind(&space)
+            .bind("AQIDBAUGBwgJCgsMfC/QtOZgbrKcLNExqJdjy9x0Ut9qN4fpLdWsCw==")
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(r#"UPDATE "bots" SET "webhookSecretId" = $2 WHERE "id" = $1"#)
+                .bind(&bot_id)
+                .bind(&legacy_id)
+                .execute(pool)
+                .await
+                .unwrap();
+            let (status, legacy_shown) =
+                call(&router, path, Some(&token), Some(&space), body.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(legacy_shown["json"]["secret"].as_str(), Some("whsec_legacy"));
+        }
 
         if let Some(pool) = &pool {
             let expected = json!({"procedure": "bots.revealWebhookSecret", "kind": "webhook", "botId": bot_id});
@@ -4555,8 +4712,9 @@ mod tests {
                 .bind(&user.id).bind(&space).fetch_all(pool).await.unwrap();
             let audit: Vec<Value> = sqlx::query_scalar(r#"SELECT "metadata" FROM "audit_events" WHERE "action" = 'credential.revealed' AND "actorId" = $1 AND "spaceId" = $2"#)
                 .bind(&user.id).bind(&space).fetch_all(pool).await.unwrap();
-            assert_eq!(security, vec![expected.clone()]);
-            assert_eq!(audit, vec![expected]);
+            // Two successful reveals: the sealed round-trip and the legacy row.
+            assert_eq!(security, vec![expected.clone(), expected.clone()]);
+            assert_eq!(audit, vec![expected.clone(), expected]);
         }
     }
 
