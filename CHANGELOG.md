@@ -1,5 +1,14 @@
 # Changelog
 
+## checkpoint/0.2.11 — independent QA plan + code review (hexe gpt-6.3-astra)
+
+- `docs/qa-plan.md`: executable QA plan for the migration (freeze/disk discipline, offline gates, contract coverage, PG18 persistence proofs, crypto/format interoperability, cross-runtime cutover and rollback, binary/provider/recovery drills, 55-workflow acceptance matrix, external prerequisites, prioritized execution order).
+- `docs/code-review-0.2.10.md`: severity-ranked review of HEAD (22 findings, Rust + TS citations). Recommendation: do not cut over 0.2.10 yet. Two criticals verified by the integrator in code: (C1) public task ids are `task_<counter>_<pid>` with per-process counters, so collisions across replicas/restarts can reset durable runs via the PG upsert; (C2) ordinary `threads.send` (PG and memory stores) returns a run receipt but creates no durable task/run or wakeup — only the public API path enqueues work. Highs include PG message codec/searchTokens bypass, attachments/multi-quote loss, worker store split-brain on partial startup failure, lease-fence gaps, scripted-runtime substitution, in-memory task/callback lookup, routine scheduler split, SSE/pins split state, api-key seeding vs imported rows, mobile passkey codes in-memory, webhook-reveal confirmation missing, unknown-job ack deletion + no live messaging send, skills flows disconnected, computer factory cannot provision via supervisor.
+- Reviewer verification notes: clippy passed in-lane; its workspace test run failed on 4 loopback-bind tests inside its sandbox (environmental; integrator runs pass), and it counted 44 duplicated worker test entries (lib+bin harnesses) inside the 1,285 headline. Integrator sweep claims dispositioned in the review (macro claim corrected: two guarded `unreachable!` arms exist and are unreachable-by-construction; test-run claim corrected to external-effects-confirmed).
+- Docs only; no code changes in this checkpoint.
+
+# Changelog
+
 ## checkpoint/0.2.10 — dead stub removal (backup branch: backup/pre-stub-removal-0.2.9)
 
 - Removed code superseded by working in-tree implementations: `crates/auth/src/better_auth_stub.rs` (whole Wave-4 placeholder module; real passkey/SCIM/sessions/MCP-OAuth modules exist), dead `Bots2Err::NotImplemented` 501 variant + mapping (zero construction sites), dead `AuthError::not_implemented` (zero callers), and the supervisor `BackendError::NotYetPorted` seam + 501 response + 11 dead match arms (shipped Docker/fake backends never constructed it; docker screen/browser tests now assert daemon-layer errors directly).
