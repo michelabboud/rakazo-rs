@@ -79,7 +79,7 @@ pub fn is_ciphertext(value: &str) -> bool {
     ciphertext_key_id(value).is_some()
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))

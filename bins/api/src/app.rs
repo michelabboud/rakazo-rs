@@ -560,6 +560,26 @@ fn build_router(
         crate::rpc_account::AccountStore::new_seeded()
             .with_billing_timezones(std::sync::Arc::clone(&billing_store)),
     );
+    // API keys (H9a): one Postgres store behind account issuance and
+    // public verification when the PG store is selected.
+    let account_router = match &bts_store {
+        rpc_bts::BtsStore::Postgres(_) => {
+            let pool = state
+                .pool
+                .clone()
+                .expect("Postgres bts store implies a pool");
+            let store = std::sync::Arc::new(
+                crate::rpc_account::AccountStore::new_seeded()
+                    .with_billing_timezones(std::sync::Arc::clone(&billing_store))
+                    .with_pg_keys(rakazo_db::ApiKeyRepository::new(pool)),
+            );
+            match &guard {
+                Some(guard) => crate::rpc_account::router_with_guard(store, guard.clone()),
+                None => crate::rpc_account::router_with_store(store),
+            }
+        }
+        rpc_bts::BtsStore::Memory(_) => crate::rpc_account::router_with_store(account_store),
+    };
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -568,7 +588,7 @@ fn build_router(
     main.merge(threads_stream::threads_subscribe_router(threads_state))
         .merge(public_api::public_api_router(public_state))
         .merge(Router::new().nest("/api/auth", crate::auth_routes::auth_router(auth_store)))
-        .merge(crate::rpc_account::router_with_store(account_store))
+        .merge(account_router)
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router())

@@ -54,6 +54,7 @@ use rakazo_auth::{
 use rakazo_contracts::threads::THREAD_MESSAGE_TEXT_MAX_LENGTH;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Digest as _;
 use tokio::sync::{Mutex, broadcast};
 
 /// TS `MAX_PUBLIC_API_BODY_BYTES`: 1 MiB, applied to chat/task writes.
@@ -950,11 +951,58 @@ impl PublicApiState {
         let Some(key) = presented_api_key(headers) else {
             return Err(PublicFailure::unauthorized("Missing API key"));
         };
-        let verified = {
+        // H9a: in live PG wiring the shared `api_keys` table is the
+        // verification source (the same rows account issuance writes);
+        // the in-memory seeded keys remain the fallback (env lifecycle
+        // key, tests). A verified PG presentation also stamps
+        // `lastRequest`/`requestCount` back onto the row.
+        let mut verified = VerifiedApiKey::Invalid;
+        let mut pg_answered = false;
+        if let Some(pool) = self
+            .core
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.pg_pool.clone())
+        {
+            let repo = rakazo_db::ApiKeyRepository::new(pool);
+            let hex: String = sha2::Sha256::digest(key.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            match repo
+                .find_by_hashes(&[hash_api_key(&key), hex])
+                .await
+            {
+                Ok(Some(record)) => {
+                    let now = now_ms();
+                    verified = {
+                        let mut limiter = self.core.limiter.lock().await;
+                        verify_api_key_record(
+                            &key,
+                            std::slice::from_ref(&record),
+                            &mut limiter,
+                            now,
+                        )
+                    };
+                    if matches!(verified, VerifiedApiKey::Ok { .. }) {
+                        pg_answered = true;
+                        let count = record.request_count.unwrap_or(0) as i64 + 1;
+                        if let Err(error) = repo.touch(&record.id, count, now, now).await {
+                            tracing::warn!(error = %error, key_id = %record.id, "api key touch failed");
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "api key lookup failed; falling back to seeded keys");
+                }
+            }
+        }
+        if !pg_answered {
             let records = self.core.keys.lock().await;
             let mut limiter = self.core.limiter.lock().await;
-            verify_api_key_record(&key, &records, &mut limiter, now_ms())
-        };
+            verified = verify_api_key_record(&key, &records, &mut limiter, now_ms());
+        }
         let (user_id, key_id) = match verified {
             VerifiedApiKey::Ok { user_id, key_id } => (user_id, key_id),
             VerifiedApiKey::RateLimited { retry_after_ms } => {

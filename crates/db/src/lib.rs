@@ -12,6 +12,7 @@
 //! Postgres lease job queue with its in-memory twin. Postgres is the only
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
+pub mod api_keys;
 pub mod branch_db;
 pub mod content_migration;
 pub mod deferred;
@@ -36,6 +37,7 @@ pub use deferred::{
     CREATE_DEFERRED_MIGRATIONS_TABLE_SQL, DEFERRED_MIGRATION_MARKER, FORGET_DEFERRED_SQL,
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
 };
+pub use api_keys::ApiKeyRepository;
 pub use content_migration::{
     ContentMigrationMode, TableProgress, migrate_content,
 };

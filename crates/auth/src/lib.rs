@@ -56,7 +56,7 @@ pub use oauth_tokens::{
     oauth_token_key_from_material, oauth_token_location, oauth_token_needs_sealing,
     oidc_auth_time_fresh, oidc_proof_expiry_ms, oidc_proof_key, open_oauth_tokens,
     open_oauth_tokens_with_ts_secret, open_ts_oauth_token, parse_identity_code_value,
-    proof_is_current, seal_oauth_tokens, ts_oauth_secret_from_env,
+    proof_is_current, seal_oauth_tokens, seal_ts_oauth_token, ts_oauth_secret_from_env,
 };
 pub use otp::{
     OTP_ALLOWED_ATTEMPTS, OTP_EXPIRES_IN_SECONDS, OTP_LENGTH, OtpError, StoredOtp,
@@ -70,7 +70,7 @@ pub use passkey::{
     HandRolledOptionsVerifier, MOBILE_CHALLENGE_HEADER, MOBILE_CODE_EXPIRES_IN_SECONDS,
     MOBILE_CODE_HEADER, MOBILE_PASSKEY_SIGN_IN_PATH, PASSKEY_CHALLENGE_COOKIE,
     PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyConfig, PasskeyDto, PasskeyError, PasskeyResult,
-    PasskeyService, PasskeyStore, PasskeyVerifier, StoredChallenge, StoredMobileCode,
+    PasskeyService, PasskeyStore, PasskeyVerifier, StoredChallenge,
     VerifiedAuthentication, VerifiedRegistration, android_apk_key_hash_origins,
     is_mobile_challenge, mobile_challenge_matches, mobile_challenge_of, random_b64url_token,
 };

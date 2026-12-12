@@ -268,22 +268,10 @@ pub struct StoredChallenge {
     pub expires_at_unix: i64,
 }
 
-/// A consumed-once mobile-passkey code: the browser challenge it was
-/// minted under plus the signed session value to hand to the phone.
-/// TS encrypts the token at rest (`symmetricEncrypt`); this in-memory
-/// Wave-8 store keeps the signed value only, for the 5-minute TTL.
-#[derive(Clone, Debug)]
-pub struct StoredMobileCode {
-    pub challenge: String,
-    pub signed_token: String,
-    pub expires_at_unix: i64,
-}
-
 #[derive(Default)]
 struct PasskeyInner {
     credentials_by_id: HashMap<String, CredentialRecord>,
     challenges: HashMap<String, StoredChallenge>,
-    mobile_codes: HashMap<String, StoredMobileCode>,
 }
 
 /// Cloneable handle over the in-memory credential/challenge store.
@@ -395,20 +383,6 @@ impl PasskeyStore {
         Some(row)
     }
 
-    pub fn put_mobile_code(&self, code: String, stored: StoredMobileCode) {
-        self.lock().mobile_codes.insert(code, stored);
-    }
-
-    /// Consume a mobile code atomically: a wrong verifier still spends it
-    /// (TS comment in mobile-passkey.ts exchange).
-    pub fn consume_mobile_code(&self, code: &str, now_unix: i64) -> Option<StoredMobileCode> {
-        let mut inner = self.lock();
-        let row = inner.mobile_codes.remove(code)?;
-        if now_unix >= row.expires_at_unix {
-            return None;
-        }
-        Some(row)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1724,20 +1698,9 @@ mod tests {
         assert!(!mobile_challenge_matches(&challenge, "wrong-verifier"));
         assert!(!is_mobile_challenge("too-short"));
         assert!(!is_mobile_challenge(&"a".repeat(44)));
-
-        // A wrong verifier still spends the code (consume-first in TS).
-        let store = PasskeyStore::new_in_memory();
-        store.put_mobile_code(
-            "code-1".to_owned(),
-            StoredMobileCode {
-                challenge: challenge.clone(),
-                signed_token: "tok.sig".to_owned(),
-                expires_at_unix: NOW + 300,
-            },
-        );
-        let stored = store.consume_mobile_code("code-1", NOW).unwrap();
-        assert!(!mobile_challenge_matches(&stored.challenge, "wrong"));
-        assert!(store.consume_mobile_code("code-1", NOW).is_none());
+        // The one-time code itself now lives in the shared verification
+        // store (H9b: `mobile-passkey-` prefix, consume-first exchange in
+        // auth_routes); this store keeps only challenges/credentials.
     }
 
     // -- real-verifier ceremony helpers (passkey-real) -----------------------

@@ -111,7 +111,7 @@ use rakazo_auth::{
     MIN_PASSWORD_LENGTH, MOBILE_CHALLENGE_HEADER, MOBILE_CODE_EXPIRES_IN_SECONDS,
     MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE, PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError,
     PasskeyService, ResolveUserOutcome, SocialAuthConfig, StoredAppleUser, StoredChallenge,
-    StoredMobileCode, StoredOtp, apple_user_info, display_name, generate_otp,
+    StoredOtp, apple_user_info, display_name, generate_otp,
     generate_session_token, google_email_verified, hash_identity_code, hash_password,
     hash_session_token, identity_attempt_key, identity_code_hash_matches, identity_code_key,
     identity_code_value, identity_confirmation_key, is_builtin_authorization_url,
@@ -121,7 +121,8 @@ use rakazo_auth::{
     open_oauth_tokens_with_ts_secret, otp_is_expired, parse_eq_filter, parse_identity_code_value,
     parse_scim_active, pkce_s256_challenge, proof_is_current, public_sign_in_providers,
     random_b64url_token, raw_token_from_cookie, reconcile_plan, resolve_user_action,
-    seal_oauth_tokens, sign_apple_client_secret, sign_or_raw, social_from_env_vars, strict_true,
+    is_ts_ciphertext, open_ts_oauth_token, seal_oauth_tokens, seal_ts_oauth_token,
+    sign_apple_client_secret, sign_or_raw, social_from_env_vars, strict_true,
     ts_oauth_secret_from_env, verify_password, verify_signed_value,
 };
 use rakazo_auth::{OidcConfig, check_user_data};
@@ -3701,14 +3702,30 @@ async fn verify_authentication(
         .filter(|value| is_mobile_challenge(value))
     {
         let code = random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?;
-        service.store().put_mobile_code(
-            code.clone(),
-            StoredMobileCode {
-                challenge: challenge.to_owned(),
-                signed_token: state.store.sign_token(&raw_token),
-                expires_at_unix: now + MOBILE_CODE_EXPIRES_IN_SECONDS,
-            },
-        );
+        // Durable handoff (H9b): the code lives in the shared verification
+        // store under the TS logical prefix, value `{challenge, token}`
+        // with the token in the Better Auth symmetric envelope. The
+        // `x-mobile-passkey-code` header publishes only after the durable
+        // create succeeds, so a client can never hold an unstored code.
+        let signed_token = state.store.sign_token(&raw_token);
+        let sealed_token = match ts_oauth_secret_from_env(|name| std::env::var(name).ok()) {
+            Some(secret) => seal_ts_oauth_token(&secret, &signed_token),
+            None => signed_token,
+        };
+        let value = serde_json::json!({
+            "challenge": challenge,
+            "token": sealed_token,
+        })
+        .to_string();
+        state
+            .store
+            .create_verification(
+                &format!("mobile-passkey-{code}"),
+                &value,
+                (now + MOBILE_CODE_EXPIRES_IN_SECONDS) * 1000,
+                now * 1000,
+            )
+            .await?;
         if let Ok(value) = axum::http::HeaderValue::from_str(&code) {
             response.headers_mut().insert(MOBILE_CODE_HEADER, value);
         }
@@ -3825,15 +3842,39 @@ async fn exchange_mobile_passkey(
     if code.is_empty() || verifier.is_empty() {
         return Err(AuthError::invalid_sign_in_code());
     }
-    let service = state.store.passkey_service();
-    let stored = service
-        .store()
-        .consume_mobile_code(code, now_unix())
+    // Atomic consume from the shared verification store (H9b): the row is
+    // gone before expiry/challenge are judged, so a wrong verifier or an
+    // expired code still spends it — TS `consumeVerificationValue`.
+    let record = state
+        .store
+        .consume_verification(&format!("mobile-passkey-{code}"))
+        .await?
         .ok_or_else(AuthError::invalid_sign_in_code)?;
-    if !mobile_challenge_matches(&stored.challenge, verifier) {
+    if record.expires_at_ms <= now_unix() * 1000 {
         return Err(AuthError::invalid_sign_in_code());
     }
-    Ok(Json(serde_json::json!({ "token": stored.signed_token })).into_response())
+    let parsed: serde_json::Value =
+        serde_json::from_str(&record.value).map_err(|_| AuthError::invalid_sign_in_code())?;
+    let challenge = parsed
+        .get("challenge")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(AuthError::invalid_sign_in_code)?;
+    if !mobile_challenge_matches(challenge, verifier) {
+        return Err(AuthError::invalid_sign_in_code());
+    }
+    let token_field = parsed
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(AuthError::invalid_sign_in_code)?;
+    let token = if is_ts_ciphertext(token_field) {
+        let secret = ts_oauth_secret_from_env(|name| std::env::var(name).ok())
+            .ok_or_else(AuthError::invalid_sign_in_code)?;
+        open_ts_oauth_token(token_field, &secret)
+            .ok_or_else(AuthError::invalid_sign_in_code)?
+    } else {
+        token_field.to_owned()
+    };
+    Ok(Json(serde_json::json!({ "token": token })).into_response())
 }
 
 const MOBILE_PASSKEY_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";

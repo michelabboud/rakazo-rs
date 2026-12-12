@@ -174,6 +174,23 @@ pub fn is_ts_ciphertext(value: &str) -> bool {
     }) || is_ts_bare_hex(value)
 }
 
+/// Seals one value in the Better Auth bare-hex envelope (`symmetricEncrypt`
+/// under a string secret): XChaCha20-Poly1305, `SHA-256(secret)` key,
+/// random 24-byte nonce prepended, lowercase hex. The mobile-passkey
+/// handoff value uses this in both directions so TS-written codes open
+/// here and Rust-written codes open under TS during cutover/rollback.
+pub fn seal_ts_oauth_token(secret: &str, plaintext: &str) -> String {
+    let key = Sha256::digest(secret.as_bytes());
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).expect("sha256 key length");
+    let nonce = crate::content_crypto::random_bytes(TS_NONCE_LEN);
+    let ct = cipher
+        .encrypt(XNonce::from_slice(&nonce), plaintext.as_bytes())
+        .expect("xchacha20-poly1305 encrypt");
+    let mut payload = nonce;
+    payload.extend(ct);
+    payload.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Opens one Better Auth-sealed value (bare hex or `$ba$` envelope)
 /// under the raw auth secret: XChaCha20-Poly1305 with key
 /// `SHA-256(secret)`, nonce = first 24 payload bytes, tag = last 16.
@@ -759,6 +776,19 @@ mod tests {
     const TS_ACCESS_HEX: &str = "000102030405060708090a0b0c0d0e0f1011121314151617481ef9282fad08a839bc8ab9812223633ca6d30416d0e6ee58f6b6f48fad59e2437f460a746c80e826";
     const TS_ID_PLAIN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdWJqZWN0LTEifQ.signaturepart";
     const TS_ID_HEX: &str = "000102030405060708090a0b0c0d0e0f10111213141516174b06d825608b08a213a6b3c7a03701371ce2ff4f57d8b2d051de2d29acbd3568e623224b1e65207c00ae529cc0a1ce549fdcbdcecc4256584e654d53852baec09fc639d04edec4ed2d38a93d3f";
+
+    #[test]
+    fn seal_ts_oauth_token_round_trips_through_ts_reader() {
+        // H9b writer: bare-hex envelope opens under the same reader the
+        // TS-produced vectors below pass through.
+        let sealed = seal_ts_oauth_token(TS_SECRET, TS_ACCESS_PLAIN);
+        assert!(is_ts_ciphertext(&sealed), "bare-hex envelope shape: {sealed}");
+        assert_eq!(
+            open_ts_oauth_token(&sealed, TS_SECRET).as_deref(),
+            Some(TS_ACCESS_PLAIN)
+        );
+        assert_eq!(open_ts_oauth_token(&sealed, "wrong-secret"), None);
+    }
 
     #[test]
     fn ts_bare_hex_opens_under_raw_secret() {
