@@ -12,11 +12,11 @@
 //! - a successful apply/rollback pins the new tag in `.env` (reverting the
 //!   pin when a step fails) and flips the `current` release symlink.
 //!
-//! Deferred, by name: the computer-image runtime-state machinery in
-//! infra/updater/src/runtime-state.ts (`readManualComputer`,
-//! `readScheduledRuntime`, image caching/pruning). Manual paths treat the
-//! computer image as current/uniform; the scheduled path refuses outright
-//! rather than weakening its runtime safeguards. See `apply_scheduled`.
+//! Runtime-state verification (`runtime_state` module, TS
+//! runtime-state.ts) gates every path: manual plan/apply verify the
+//! supervisor's computer image, rollback requires the previous computer
+//! image cached, and scheduled applies verify the running fleet against
+//! published releases. Image pruning remains deferred.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,21 +26,26 @@ use serde::Serialize;
 
 use crate::compose::{
     ComposeTarget, ComposeUpdatePlanInput, ComposeUpdateStep, IMAGE_TAG_ENV,
-    PREVIOUS_IMAGE_TAG_ENV, RollbackDecision, UpdateStrategy, commit_image_tag,
+    PREVIOUS_IMAGE_TAG_ENV, RemoteRelease, RollbackDecision, UpdateStrategy, commit_image_tag,
     compose_update_plan, fork_image_tag, git_index_content_diff_argv, git_status_argv,
     git_untracked_files_argv, git_worktree_content_diff_argv, parse_git_name_only,
     parse_ls_remote_releases, resolve_tracked_dirty_paths, restore_checkout_argv, rollback_target,
     select_latest_release,
 };
-use crate::config::{ServerUpdateRun, ServerUpdateStep, UpdaterConfig, now_iso, up_to_date_record};
+use crate::config::{
+    COMPUTER_TAG_ENV, PREVIOUS_COMPUTER_TAG_ENV, ServerUpdateRun, ServerUpdateStep, UpdaterConfig,
+    now_iso, up_to_date_record,
+};
 use crate::envfile::{
     missing_secret_assignments_random, random_hex, read_tag_state, upsert_env_assignments,
 };
 use crate::errors::UpdaterError;
 use crate::releases::ReleaseStore;
 use crate::runner::{RunOptions, SharedRunner};
+use crate::runtime_state::ComputerTagChange;
 use crate::validation::{
-    DEFAULT_UPDATE_REMOTE, UpdateChannel, UpdateRequest, is_git_commit, parse_git_status_porcelain,
+    DEFAULT_UPDATE_REMOTE, OFFICIAL_REPO_URL, UpdateChannel, UpdateRequest, is_git_commit,
+    parse_git_status_porcelain,
 };
 
 const STEP_TIMEOUTS_MS: &[(&str, u64)] = &[
@@ -380,6 +385,16 @@ impl Engine {
         &self,
         repo_url: &str,
     ) -> Result<(String, String, String), UpdaterError> {
+        let (_releases, tag, commit, image_tag) = self.resolve_release_full(repo_url).await?;
+        Ok((tag, commit, image_tag))
+    }
+
+    /// Like `resolve_release`, but also returns the full published
+    /// release list the scheduled runtime verification matches against.
+    async fn resolve_release_full(
+        &self,
+        repo_url: &str,
+    ) -> Result<(Vec<RemoteRelease>, String, String, String), UpdaterError> {
         let listed = self
             .runner
             .run(
@@ -410,7 +425,7 @@ impl Engine {
             )));
         };
         let image_tag = commit_image_tag(&release.commit)?;
-        Ok((release.tag, release.commit, image_tag))
+        Ok((releases, release.tag, release.commit, image_tag))
     }
 
     pub async fn state(&self) -> Result<StateResponse, UpdaterError> {
@@ -474,7 +489,19 @@ impl Engine {
                 "{} Latest {} build: {}.",
                 decision.reason, request.branch, short
             );
-            let up_to_date = image_tag == tags.current_tag;
+            // TS plan (index.ts): the main channel also requires the
+            // supervisor's computer image to be current. The stable
+            // preview below stays app-tag-only, as in TS.
+            let computer_current = crate::runtime_state::read_manual_computer(
+                &self.config,
+                &env_contents,
+                &image_tag,
+                &self.runner,
+            )
+            .await?
+            .map(|computer| computer.current)
+            .unwrap_or(true);
+            let up_to_date = image_tag == tags.current_tag && computer_current;
             (Some(image_tag), Some(commit), up_to_date, reason)
         } else {
             let (release_tag, commit, image_tag) = self.resolve_release(&request.repo_url).await?;
@@ -555,12 +582,13 @@ impl Engine {
         self.rollback_locked().await
     }
 
-    /// In-process entry point for scheduled work. Scheduled checks cannot
-    /// weaken their safeguards: the TS path verifies the running fleet
-    /// against published releases (runtime-state.ts) before touching
-    /// anything, and until that verification is ported the scheduled apply
-    /// refuses instead of deploying unverified. Manual controls are
-    /// unaffected.
+    /// In-process entry point for scheduled work (TS
+    /// `applyScheduledUpdate` and the scheduled branch of `apply`).
+    /// Scheduled checks cannot weaken their safeguards: the running
+    /// fleet is verified against published releases (runtime-state.ts)
+    /// before anything is touched, recovery requires a uniform
+    /// baseline distinct from the target, and a verified no-op
+    /// repairs drifted pins instead of recreating.
     pub async fn apply_scheduled(self: &Arc<Self>) -> Result<ServerUpdateRun, UpdaterError> {
         let _guard = self.acquire_running()?;
         if let Some(reason) = &self.config.auto_update_disabled_reason {
@@ -571,8 +599,130 @@ impl Engine {
                 "Scheduled updates require the official stable release image.",
             ));
         }
-        Err(UpdaterError::refused(
-            "Scheduled updates are deferred until running-release verification is ported (infra/updater/src/runtime-state.ts); manual updates remain available.",
+        let request = UpdateRequest {
+            repo_url: OFFICIAL_REPO_URL.to_string(),
+            branch: "main".to_string(),
+            official: true,
+            channel: UpdateChannel::Stable,
+        };
+        let env_contents = self.read_env_file().await?;
+        let tags = read_tag_state(&env_contents);
+        let checkout = self.read_checkout().await;
+        let (releases, release_tag, target_commit, target_tag) =
+            self.resolve_release_full(&request.repo_url).await?;
+        let runtime =
+            crate::runtime_state::read_scheduled_runtime(&self.config, &releases, &self.runner)
+                .await?;
+        let computer = crate::runtime_state::read_scheduled_computer(
+            &self.config,
+            &runtime,
+            &env_contents,
+            &target_tag,
+            &self.runner,
+        )
+        .await?;
+        crate::runtime_state::cache_runtime_baseline(&self.config, &runtime, &self.runner).await?;
+        let recovery_allowed = runtime.uniform
+            && runtime.baseline.tag != target_tag
+            && computer
+                .as_ref()
+                .map(|c| c.uniform)
+                .unwrap_or(true);
+        let computer_tags = computer.as_ref().map(|c| c.tags.clone());
+        let current = runtime.uniform
+            && runtime
+                .services
+                .iter()
+                .all(|s| s.commit == target_commit);
+        if current && computer.as_ref().map(|c| c.current).unwrap_or(true) {
+            // Verified no-op: repair drifted pins only (TS scheduled branch).
+            let mut pins: BTreeMap<String, String> = BTreeMap::new();
+            if tags.current_tag != target_tag {
+                pins.insert(IMAGE_TAG_ENV.to_string(), target_tag.clone());
+            }
+            if let Some(computer) = &computer
+                && computer.env_tag != target_tag
+            {
+                pins.insert(COMPUTER_TAG_ENV.to_string(), target_tag.clone());
+            }
+            if !pins.is_empty() {
+                self.write_env_assignments(&pins).await?;
+            }
+            return Ok(self.remember(up_to_date_record(
+                &request.repo_url,
+                &request.branch,
+                &target_tag,
+                "pull",
+                Some(target_commit),
+            )));
+        }
+        // Recovery pins must describe the observed runtime, not a stale
+        // environment file.
+        let from_tag = runtime.baseline.tag.clone();
+        let from_commit = Some(runtime.baseline.commit.clone());
+        let steps = compose_update_plan(ComposeUpdatePlanInput {
+            strategy: UpdateStrategy::Pull,
+            target: self.compose_target(),
+            repo_url: Some(request.repo_url.clone()),
+            branch: Some(request.branch.clone()),
+            repoint_remote: checkout.remote_url.is_none()
+                || crate::validation::repo_identity(checkout.remote_url.as_deref().unwrap_or(""))
+                    != crate::validation::repo_identity(&request.repo_url),
+        })?;
+        let cached_computer_tag = match &computer_tags {
+            Some(tags) => {
+                self.cache_computer_tags(&env_contents, tags, &from_tag, &target_tag)
+                    .await?
+            }
+            None => None,
+        };
+        let record = self
+            .execute(ExecuteInput {
+                repo_url: request.repo_url.clone(),
+                branch: request.branch.clone(),
+                strategy: UpdateStrategy::Pull,
+                recovery_allowed,
+                from_tag,
+                original_previous_tag: tags.previous_tag.clone(),
+                to_tag: Some(target_tag),
+                from_commit,
+                from_branch: checkout.branch.clone(),
+                to_commit: Some(target_commit),
+                restore_remote_url: None,
+                steps,
+                restart_advice: format!(
+                    "The updater deployed {release_tag} from its full source-commit image tag and recreated the API, worker, and web containers. Migrations ran inside the new API container before it became healthy."
+                ),
+                computer_tags,
+                cached_computer_tag,
+            })
+            .await;
+        Ok(self.remember(record))
+    }
+
+    /// Cache the source computer image for recovery unless TS would
+    /// preserve computer history (unavailable source, or neither the app
+    /// nor the computer tag changes). Returns the cache tag when taken.
+    async fn cache_computer_tags(
+        &self,
+        env: &str,
+        tags: &ComputerTagChange,
+        from_tag: &str,
+        to_tag: &str,
+    ) -> Result<Option<String>, UpdaterError> {
+        let preserve = !tags.source_available
+            || (tags.from_tag == tags.to_tag && from_tag == to_tag);
+        if preserve {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::runtime_state::cache_computer_image(
+                &self.config,
+                env,
+                &tags.from_tag,
+                &self.runner,
+            )
+            .await?,
         ))
     }
 
@@ -587,11 +737,11 @@ impl Engine {
         let env_contents = self.read_env_file().await?;
         let tags = read_tag_state(&env_contents);
         let checkout = self.read_checkout().await;
-        // Manual computer-image state (TS readManualComputer) is deferred:
-        // the computer image is treated as current and uniform, so recovery
-        // stays allowed. See the module header.
-        let computer_current = true;
-        let recovery_allowed = true;
+        // Manual computer state (TS readManualComputer, below in the pull
+        // branch): an unmanaged computer service keeps today's defaults.
+        let mut computer_current = true;
+        let mut recovery_allowed = true;
+        let mut computer_tags: Option<ComputerTagChange> = None;
 
         if decision.strategy == UpdateStrategy::Build {
             if !checkout.present {
@@ -633,6 +783,22 @@ impl Engine {
                 release_tag = Some(tag);
                 target_tag = Some(image_tag);
                 target_commit = Some(commit);
+            }
+            // Both pull channels verify the running computer image (TS
+            // manual branch); inspection failure refuses before any
+            // mutation, and a non-uniform source disables recovery.
+            let target = target_tag.clone().expect("resolved above");
+            let computer = crate::runtime_state::read_manual_computer(
+                &self.config,
+                &env_contents,
+                &target,
+                &self.runner,
+            )
+            .await?;
+            if let Some(computer) = computer {
+                computer_current = computer.current;
+                recovery_allowed = computer.uniform;
+                computer_tags = Some(computer.tags);
             }
             if target_tag.as_deref() == Some(tags.current_tag.as_str()) && computer_current {
                 let tag = target_tag.clone().expect("set above");
@@ -695,6 +861,15 @@ impl Engine {
             "The updater built the fork and recreated the API, worker, and web containers. Migrations ran inside the new API container before it started serving.".to_string()
         };
 
+        let cached_computer_tag = match &computer_tags {
+            Some(ct) if decision.strategy == UpdateStrategy::Pull => {
+                let to_tag = ct.to_tag.clone();
+                self.cache_computer_tags(&env_contents, ct, &tags.current_tag, &to_tag)
+                    .await?
+            }
+            _ => None,
+        };
+
         let record = self
             .execute(ExecuteInput {
                 repo_url: request.repo_url.clone(),
@@ -710,6 +885,8 @@ impl Engine {
                 restore_remote_url,
                 steps,
                 restart_advice,
+                computer_tags,
+                cached_computer_tag,
             })
             .await;
         Ok(self.remember(record))
@@ -718,8 +895,11 @@ impl Engine {
     async fn rollback_locked(&self) -> Result<ServerUpdateRun, UpdaterError> {
         let env_contents = self.read_env_file().await?;
         let tags = read_tag_state(&env_contents);
-        // TS readRollbackComputer (runtime-state.ts) is deferred: no
-        // computer cache verification runs before rollback yet.
+        // TS order: rollback computer verification precedes the tag
+        // decision, and recovery is allowed only from a cached source.
+        let computer_tags =
+            crate::runtime_state::read_rollback_computer(&self.config, &env_contents, &self.runner)
+                .await?;
         let decision = rollback_target(Some(&tags.current_tag), tags.previous_tag.as_deref());
         let target = match decision {
             RollbackDecision::Tag(tag) => tag,
@@ -740,12 +920,27 @@ impl Engine {
         .into_iter()
         .filter(|step| step.id != "pull")
         .collect();
+        let cached_computer_tag = match &computer_tags {
+            Some(ct) => {
+                self.cache_computer_tags(
+                    &env_contents,
+                    ct,
+                    &tags.current_tag.clone(),
+                    &target.clone(),
+                )
+                .await?
+            }
+            None => None,
+        };
         let record = self
             .execute(ExecuteInput {
                 repo_url: String::new(),
                 branch: String::new(),
                 strategy: UpdateStrategy::Pull,
-                recovery_allowed: true,
+                recovery_allowed: computer_tags
+                    .as_ref()
+                    .map(|t| t.source_available)
+                    .unwrap_or(true),
                 from_tag: tags.current_tag.clone(),
                 original_previous_tag: tags.previous_tag.clone(),
                 to_tag: Some(target.clone()),
@@ -757,6 +952,8 @@ impl Engine {
                 restart_advice: format!(
                     "Rolled back to {target}. Database migrations are not reversed: if the newer version added a migration, roll forward again or restore a database backup."
                 ),
+                computer_tags,
+                cached_computer_tag,
             })
             .await;
         Ok(self.remember(record))
@@ -831,6 +1028,8 @@ struct ExecuteInput {
     restore_remote_url: Option<String>,
     steps: Vec<ComposeUpdateStep>,
     restart_advice: String,
+    computer_tags: Option<ComputerTagChange>,
+    cached_computer_tag: Option<String>,
 }
 
 struct ExecuteState<'a> {
@@ -937,7 +1136,27 @@ impl ExecuteState<'_> {
         };
         self.record.to_tag = Some(to_tag.clone());
 
-        let previous_pin = if self.from_tag == to_tag {
+        // Computer pin bookkeeping (TS execute): history is preserved
+        // when the source was unavailable or neither tag changes;
+        // otherwise the previous computer pin becomes the cache tag
+        // taken before this run.
+        let computer_tags = input.computer_tags.clone();
+        let preserve_computer_history = computer_tags.as_ref().is_some_and(|tags| {
+            !tags.source_available
+                || (tags.from_tag == tags.to_tag
+                    && input.to_tag.as_deref() == Some(self.from_tag.as_str()))
+        });
+        let cached_computer_tag = match &computer_tags {
+            Some(tags) => input
+                .cached_computer_tag
+                .clone()
+                .unwrap_or_else(|| tags.from_tag.clone()),
+            None => String::new(),
+        };
+        let source_unavailable = computer_tags
+            .as_ref()
+            .is_some_and(|tags| !tags.source_available);
+        let previous_pin = if self.from_tag == to_tag || source_unavailable {
             self.original_previous_tag
                 .clone()
                 .unwrap_or_else(|| self.from_tag.clone())
@@ -949,6 +1168,17 @@ impl ExecuteState<'_> {
             let mut pins = missing_secret_assignments_random(&contents);
             pins.insert(IMAGE_TAG_ENV.to_string(), to_tag.clone());
             pins.insert(PREVIOUS_IMAGE_TAG_ENV.to_string(), previous_pin);
+            if let Some(tags) = &computer_tags {
+                pins.insert(COMPUTER_TAG_ENV.to_string(), tags.to_tag.clone());
+                pins.insert(
+                    PREVIOUS_COMPUTER_TAG_ENV.to_string(),
+                    if preserve_computer_history {
+                        tags.previous_tag.clone().unwrap_or_default()
+                    } else {
+                        cached_computer_tag.clone()
+                    },
+                );
+            }
             self.engine.write_env_assignments(&pins).await
         }
         .await;
@@ -965,6 +1195,9 @@ impl ExecuteState<'_> {
 
         let mut compose_env: BTreeMap<String, String> = BTreeMap::new();
         compose_env.insert(IMAGE_TAG_ENV.to_string(), to_tag.clone());
+        if let Some(tags) = &computer_tags {
+            compose_env.insert(COMPUTER_TAG_ENV.to_string(), tags.to_tag.clone());
+        }
         if let Some(commit) = &self.record.to_commit {
             compose_env.insert("GIT_SHA".to_string(), commit.clone());
         }
@@ -988,6 +1221,13 @@ impl ExecuteState<'_> {
                         .clone()
                         .unwrap_or_else(|| self.from_tag.clone()),
                 );
+                if let Some(tags) = &computer_tags {
+                    revert.insert(COMPUTER_TAG_ENV.to_string(), tags.restore_tag.clone());
+                    revert.insert(
+                        PREVIOUS_COMPUTER_TAG_ENV.to_string(),
+                        tags.previous_tag.clone().unwrap_or_default(),
+                    );
+                }
                 let env_restored = self.engine.write_env_assignments(&revert).await.is_ok();
                 if step.id == "recreate" && !self.recovery_allowed {
                     self.record.restart = "manual".to_string();
@@ -1014,6 +1254,12 @@ impl ExecuteState<'_> {
                             };
                             let mut env: BTreeMap<String, String> = BTreeMap::new();
                             env.insert(IMAGE_TAG_ENV.to_string(), self.from_tag.clone());
+                            if computer_tags.is_some() {
+                                env.insert(
+                                    COMPUTER_TAG_ENV.to_string(),
+                                    cached_computer_tag.clone(),
+                                );
+                            }
                             checkout_restored && self.run_step(&step, Some(&env), false).await
                         }
                         Err(_) => false,

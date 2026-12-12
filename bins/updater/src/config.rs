@@ -27,11 +27,9 @@ pub const OFFICIAL_COMPUTER_IMAGE: &str = "ghcr.io/elie222/rakazo/computer";
 pub const DEFAULT_UPDATER_PORT: u16 = 7092;
 pub const DEFAULT_COMPOSE_FILE: &str = "infra/compose/docker-compose.prod.yml";
 pub const DEFAULT_COMPOSE_PATH_SEPARATOR: &str = ":";
-// Runtime-state computer-image pins (runtime-state.ts), deferred with that
-// module; kept here so the env names stay discoverable in one place.
-#[allow(dead_code)]
+// Runtime-state computer-image pins (runtime-state.ts); kept here so the
+// env names stay discoverable in one place.
 pub const COMPUTER_TAG_ENV: &str = "RAKAZO_COMPUTER_IMAGE_TAG";
-#[allow(dead_code)]
 pub const PREVIOUS_COMPUTER_TAG_ENV: &str = "RAKAZO_COMPUTER_IMAGE_TAG_PREVIOUS";
 
 #[derive(Debug, Clone)]
@@ -46,9 +44,6 @@ pub struct UpdaterConfig {
     /// Passed as `docker compose -p`.
     pub project_name: String,
     pub image: String,
-    // Read by the deferred scheduled/runtime-state paths.
-    #[allow(dead_code)]
-    pub computer_image: String,
     pub token: String,
     pub host: String,
     pub port: u16,
@@ -213,7 +208,6 @@ pub fn resolve_updater_config(env: &BTreeMap<String, String>) -> Result<UpdaterC
         env_file: deploy_dir.join(".env"),
         project_name,
         image,
-        computer_image,
         token,
         host,
         port,

@@ -1062,8 +1062,51 @@ mod tests {
         );
     }
 
+    const RUNTIME_SHA: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Answers the runtime-verification docker reads: every recreated
+    /// service runs `CURRENT` from the published image, and the
+    /// supervisor selects computer tag `comp_tag`.
+    fn managed_handler(comp_tag: &'static str) -> Handler {
+        Arc::new(move |command, args, _env| {
+            if command == "git" && args.iter().any(|arg| arg == "ls-remote") {
+                return ok(&tags_stdout());
+            }
+            if command != "docker" {
+                return ok("");
+            }
+            match args.first().map(String::as_str) {
+                Some("ps") => {
+                    let service = args
+                        .iter()
+                        .find_map(|a| a.strip_prefix("label=com.docker.compose.service="))
+                        .unwrap_or("");
+                    if service == "supervisor" {
+                        ok("abc123abc123\n")
+                    } else {
+                        ok("aaaa1111aaaa\n")
+                    }
+                }
+                Some("exec") => {
+                    if args.iter().any(|a| a.contains("RAKAZO_COMPUTER_IMAGE")) {
+                        ok(&format!(
+                            "{}:{comp_tag}\n",
+                            crate::config::OFFICIAL_COMPUTER_IMAGE
+                        ))
+                    } else {
+                        ok(&format!("{CURRENT}\n"))
+                    }
+                }
+                Some("inspect") => ok(RUNTIME_SHA),
+                Some("image") => ok(RUNTIME_SHA),
+                _ => ok(""),
+            }
+        })
+    }
+
     #[tokio::test]
-    async fn scheduled_apply_refuses_until_runtime_verification_lands() {
+    async fn scheduled_apply_refuses_unverifiable_runtime_and_manual_still_works() {
         use crate::engine::apply_stable_update;
         let (dir, _env, _config) = deployment("RAKAZO_IMAGE_TAG=v1.0.0\n");
         let config = config_for(dir.path(), &[("RAKAZO_AUTO_UPDATE_INTERVAL_HOURS", "6")]);
@@ -1072,21 +1115,127 @@ mod tests {
             config,
             Arc::new(FakeRunner::new(stable_handler())) as SharedRunner,
         ));
+        // No containers answer `docker ps`: the running API cannot be
+        // identified, so the scheduled apply refuses before touching
+        // anything (runtime-state verification).
         let error = engine.apply_scheduled().await.unwrap_err();
         assert_eq!(error.status_code(), 400);
         assert!(
-            error.message().contains("runtime-state.ts"),
+            error.message().contains("Could not identify the running API"),
             "{}",
             error.message()
         );
 
         let error = apply_stable_update(&engine).await.unwrap_err();
-        assert!(error.contains("runtime-state.ts"), "{error}");
+        assert!(error.contains("Could not identify the running API"), "{error}");
 
         // Manual apply stays independent of the scheduled safeguards.
         let app = build_router(Arc::clone(&engine));
         let (status, record) = call_authed(app, "POST", "/apply", Some(official_body())).await;
         assert_eq!(status, StatusCode::OK, "{record}");
         assert_eq!(record["ok"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn scheduled_apply_verifies_uniform_runtime_and_updates() {
+        let (dir, env_file, _config) = deployment("RAKAZO_IMAGE_TAG=v1.0.0\n");
+        let config = config_for(dir.path(), &[("RAKAZO_AUTO_UPDATE_INTERVAL_HOURS", "6")]);
+        let engine = Arc::new(Engine::new(
+            config,
+            Arc::new(FakeRunner::new(managed_handler("v1"))) as SharedRunner,
+        ));
+        let record = engine.apply_scheduled().await.expect("scheduled apply succeeds");
+        assert!(record.ok, "{record:?}");
+        let env = std::fs::read_to_string(&env_file).expect("read .env");
+        assert!(
+            env.contains(&format!("RAKAZO_IMAGE_TAG=sha-{TARGET}")),
+            "{env}"
+        );
+        assert!(
+            env.contains(&format!("RAKAZO_IMAGE_TAG_PREVIOUS=sha-{CURRENT}")),
+            "baseline pin recorded: {env}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_apply_stale_computer_reconciles_and_pins_computer() {
+        let (dir, env_file, _config) = deployment(&format!(
+            "RAKAZO_IMAGE_TAG=sha-{TARGET}\nRAKAZO_COMPUTER_IMAGE_TAG=old-comp\n"
+        ));
+        let config = config_for(
+            dir.path(),
+            &[("RAKAZO_UPDATE_SERVICES", "computer,supervisor")],
+        );
+        let (app, _runner) = app_for(config, FakeRunner::new(managed_handler("old-comp")));
+        // App tag already matches, but the computer image is stale: the
+        // apply must reconcile instead of reporting up-to-date.
+        let (status, record) = call_authed(app, "POST", "/apply", Some(official_body())).await;
+        assert_eq!(status, StatusCode::OK, "{record}");
+        assert_eq!(record["ok"], json!(true));
+        let env = std::fs::read_to_string(&env_file).expect("read .env");
+        assert!(
+            env.contains(&format!("RAKAZO_COMPUTER_IMAGE_TAG=sha-{TARGET}")),
+            "computer pin moved with the app: {env}"
+        );
+        assert!(
+            env.contains("RAKAZO_COMPUTER_IMAGE_TAG_PREVIOUS=cached-"),
+            "previous computer pin is the cache tag: {env}"
+        );
+    }
+
+    #[tokio::test]
+    async fn main_plan_up_to_date_requires_current_computer() {
+        let (dir, _env, _config) = deployment(&format!(
+            "RAKAZO_IMAGE_TAG=sha-{TARGET}\nRAKAZO_COMPUTER_IMAGE_TAG=old-comp\n"
+        ));
+        let config = config_for(
+            dir.path(),
+            &[("RAKAZO_UPDATE_SERVICES", "computer,supervisor")],
+        );
+        // Main-channel plan resolves the remote head via ls-remote on
+        // the branch ref; answer that alongside the tag listing.
+        let base = managed_handler("old-comp");
+        let handler: Handler = Arc::new(move |command, args, env| {
+            if command == "git"
+                && args.iter().any(|arg| arg == "ls-remote")
+                && args.iter().any(|arg| arg.contains("main"))
+            {
+                return ok(&format!("{TARGET}\trefs/heads/main\n"));
+            }
+            base(command, args, env)
+        });
+        let (app, _runner) = app_for(config, FakeRunner::new(handler));
+        let body = json!({
+            "repoUrl": "https://github.com/elie222/rakazo",
+            "branch": "main",
+            "channel": "main"
+        });
+        let (status, plan) = call_authed(app, "POST", "/plan", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(
+            plan["upToDate"],
+            json!(false),
+            "app tag matches but stale computer means not up to date: {plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_without_previous_computer_pin() {
+        let (dir, _env, _config) = deployment(&format!(
+            "RAKAZO_IMAGE_TAG=sha-{TARGET}\nRAKAZO_IMAGE_TAG_PREVIOUS=sha-{CURRENT}\n"
+        ));
+        let config = config_for(
+            dir.path(),
+            &[("RAKAZO_UPDATE_SERVICES", "computer,supervisor")],
+        );
+        let (app, _runner) = app_for(config, FakeRunner::new(managed_handler("v1")));
+        let (status, body) = call_authed(app, "POST", "/rollback", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("previous computer image pin")),
+            "{body}"
+        );
     }
 }

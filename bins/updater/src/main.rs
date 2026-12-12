@@ -7,10 +7,10 @@
 //! answers `/health /state /plan /apply /rollback` behind
 //! `RAKAZO_UPDATER_TOKEN`.
 //!
-//! Deferred by name: infra/updater/src/runtime-state.ts (computer-image
-//! caching/pruning and scheduled-run runtime verification). Scheduled
-//! applies refuse until that verification lands; manual apply/rollback
-//! treat the computer image as current (see engine.rs module header).
+//! Runtime verification lives in `runtime_state` (runtime-state.ts):
+//! manual plan/apply/rollback verify the supervisor's computer image,
+//! and scheduled applies verify the running fleet against published
+//! releases before touching anything. Image pruning stays deferred.
 
 #[allow(dead_code)]
 mod build_plan;
@@ -22,6 +22,7 @@ mod errors;
 mod http;
 mod releases;
 mod runner;
+mod runtime_state;
 mod secrets;
 #[cfg(test)]
 mod test_support;
