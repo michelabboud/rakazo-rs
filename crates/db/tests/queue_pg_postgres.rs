@@ -265,6 +265,49 @@ async fn enqueue_claim_ack_and_lease_reclaim() {
         "cancelled job never claimed"
     );
 
+    // Supported-task claim filter (H11): an unsupported task ahead in
+    // queue order is never claimed by a worker that does not support
+    // it; the supported job behind it still runs, and the row remains
+    // for a later capable worker.
+    let mut future = job(&qname, &key("future"), "future-1");
+    future.name = "future.task".into();
+    queue.enqueue(&future).await.expect("enqueue future task");
+    queue
+        .enqueue(&job(&qname, &key("known"), "known-1"))
+        .await
+        .expect("enqueue known task");
+    let supported = vec!["run.continue".to_string()];
+    let known_claim = queue
+        .claim_supported("w1", Some(&qname), &supported)
+        .await
+        .expect("supported claim")
+        .expect("supported job claimed behind unsupported one");
+    assert_eq!(known_claim.payload["runId"], "known-1");
+    assert!(queue.ack(&known_claim).await.expect("ack known"));
+    assert!(
+        queue
+            .claim_supported("w1", Some(&qname), &supported)
+            .await
+            .expect("supported claim after ack")
+            .is_none(),
+        "unsupported task is not claimed by an incapable worker"
+    );
+    assert!(
+        queue
+            .claim_supported("w1", Some(&qname), &[])
+            .await
+            .expect("empty supported claim")
+            .is_none(),
+        "empty supported list claims nothing"
+    );
+    let future_claim = queue
+        .claim_supported("capable", Some(&qname), &["future.task".to_string()])
+        .await
+        .expect("capable claim")
+        .expect("retained unsupported job claimable by capable worker");
+    assert_eq!(future_claim.payload["runId"], "future-1");
+    assert!(queue.ack(&future_claim).await.expect("ack future"));
+
     // Best-effort cleanup of this test's rows.
     sqlx::query("DELETE FROM public.rakazo_jobs WHERE key LIKE $1")
         .bind(prefix.as_str())

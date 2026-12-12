@@ -11,12 +11,10 @@
 //! `MemoryJobQueue::with_lease_secs` so tests can use short leases
 //! instead of manipulating rows.
 
-use sqlx::Row;
-
 pub use crate::queue::{ClaimedJob, Job, PgJobQueue};
 
 use crate::error::Result;
-use crate::queue::{CLAIM_JOB_SQL, EXPIRE_LEASES_SQL};
+use crate::queue::EXPIRE_LEASES_SQL;
 
 impl PgJobQueue {
     /// Claim the next due job for `worker` with an explicit lease
@@ -28,22 +26,7 @@ impl PgJobQueue {
         queue: Option<&str>,
         lease_secs: i64,
     ) -> Result<Option<ClaimedJob>> {
-        let row = sqlx::query(CLAIM_JOB_SQL)
-            .bind(worker)
-            .bind(queue)
-            .bind(lease_secs.to_string())
-            .fetch_optional(self.pool())
-            .await?;
-        Ok(row.map(|r| ClaimedJob {
-            id: r.get("id"),
-            name: r.get("task"),
-            payload: r.get("payload"),
-            queue_name: r.get("queue_name"),
-            attempts: r.get("attempts"),
-            max_attempts: r.get("max_attempts"),
-            replace_key: r.get("key"),
-            locked_by: worker.to_string(),
-        }))
+        self.claim_inner(worker, queue, lease_secs, None).await
     }
 
     /// Free leases older than `lease_secs`. Same SQL as `expire_leases`,

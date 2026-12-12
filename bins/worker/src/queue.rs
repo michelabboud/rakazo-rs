@@ -104,6 +104,20 @@ impl WorkerQueue {
         }
     }
 
+    /// Claim the next due job whose task is in `tasks` (`H11`):
+    /// unsupported work is never claimed, so it stays queued for a
+    /// capable worker instead of being dropped after claim.
+    pub async fn claim_supported(
+        &self,
+        worker: &str,
+        tasks: &[String],
+    ) -> QueueResult<Option<ClaimedJob>> {
+        match self {
+            Self::Memory(q) => Ok(q.claim_supported(worker, None, Some(tasks), Utc::now())),
+            Self::Pg(q) => Ok(q.claim_supported(worker, None, tasks).await?),
+        }
+    }
+
     pub async fn ack(&self, claimed: &ClaimedJob) -> QueueResult<bool> {
         match self {
             Self::Memory(q) => Ok(q.ack(claimed)),

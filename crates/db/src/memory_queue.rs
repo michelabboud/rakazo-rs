@@ -92,6 +92,19 @@ impl MemoryJobQueue {
         queue: Option<&str>,
         now: DateTime<Utc>,
     ) -> Option<ClaimedJob> {
+        self.claim_supported(worker, queue, None, now)
+    }
+
+    /// Claim the next due job whose task this worker supports (`H11`):
+    /// unsupported rows stay queued for a capable worker. `None` claims
+    /// any task; an empty supported list claims nothing.
+    pub fn claim_supported(
+        &self,
+        worker: &str,
+        queue: Option<&str>,
+        tasks: Option<&[String]>,
+        now: DateTime<Utc>,
+    ) -> Option<ClaimedJob> {
         let mut st = self.state.lock().expect("queue mutex poisoned");
         let lease = Duration::seconds(self.lease_secs);
         let idx = st.rows.iter().position(|r| {
@@ -101,6 +114,7 @@ impl MemoryJobQueue {
             due && r.attempts < max
                 && free
                 && queue.is_none_or(|q| r.job.queue_name.as_deref() == Some(q))
+                && tasks.is_none_or(|ts| ts.iter().any(|t| t == &r.job.name))
         })?;
         let row = &mut st.rows[idx];
         row.attempts += 1;
@@ -236,6 +250,26 @@ mod tests {
         assert!(q.ack(&c));
         assert!(q.is_empty());
         assert!(q.claim("w1", None, t0()).is_none());
+    }
+    #[test]
+    fn claim_supported_skips_unknown_tasks_and_retains_them() {
+        let q = MemoryJobQueue::new();
+        q.enqueue(job("future.task"));
+        q.enqueue(job("run.continue"));
+        let supported = vec!["run.continue".to_string()];
+        // The unknown row is first in queue order but never claimed.
+        let c = q
+            .claim_supported("w1", None, Some(&supported), t0())
+            .expect("supported job behind unknown one is claimed");
+        assert_eq!(c.name, "run.continue");
+        assert!(q.ack(&c));
+        assert_eq!(q.len(), 1, "unknown job retained, not dropped");
+        assert!(q.claim_supported("w1", None, Some(&supported), t0()).is_none());
+        assert!(q.claim_supported("w1", None, Some(&[]), t0()).is_none());
+        // A capable worker later claims it.
+        let capable = vec!["future.task".to_string()];
+        let c2 = q.claim_supported("w2", None, Some(&capable), t0()).expect("retained job claimable later");
+        assert_eq!(c2.name, "future.task");
     }
     #[test]
     fn lease_expiry_reclaims_after_5m() {

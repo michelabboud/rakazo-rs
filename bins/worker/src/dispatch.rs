@@ -25,8 +25,9 @@
 //! (see `crate::routines` / `crate::cleanup`). Still deferred: the
 //! reconciler/leadership loop, realtime handoff (`runs:ready`), and the
 //! remaining non-run handlers (email, messaging, computers, ...) —
-//! unregistered jobs are acked with a warning rather than retried
-//! forever, so a mixed-version queue drains cleanly.
+//! jobs with no registered handler are never claimed (review H11), so
+//! unsupported work stays queued for a capable worker while supported
+//! work progresses around it.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -130,6 +131,13 @@ impl HandlerRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
+    }
+
+    /// Registered task names, for claim-time filtering (`H11`): the
+    /// loop claims only supported work, so unsupported jobs stay
+    /// queued for a capable worker instead of being dropped.
+    pub fn supported_names(&self) -> Vec<String> {
+        self.handlers.keys().cloned().collect()
     }
 }
 
@@ -663,13 +671,17 @@ pub async fn run_dispatch_loop(
     health: HealthStatus,
     config: DispatchConfig,
 ) {
+    let supported = registry.supported_names();
     loop {
         if stopping.is_aborted() {
             tracing::info!("worker dispatch loop stopping; claiming no new jobs");
             break;
         }
         health.set_reconciled(now_ms());
-        let claimed = match queue.claim(&claim_token(&config.worker_id)).await {
+        let claimed = match queue
+            .claim_supported(&claim_token(&config.worker_id), &supported)
+            .await
+        {
             Ok(claimed) => {
                 health.mark_jobs_up();
                 claimed
@@ -687,10 +699,12 @@ pub async fn run_dispatch_loop(
         };
 
         let Some(handler) = registry.get(&job.name) else {
-            tracing::warn!(task = %job.name, job_id = job.id, "no handler registered; dropping job");
-            match queue.ack(&job).await {
+            // Unreachable while the claim filter holds, but never drop
+            // work on a registry mismatch: park it for a capable worker.
+            tracing::warn!(task = %job.name, job_id = job.id, "no handler registered; retaining job for a capable worker");
+            match queue.nack(&job, 3600).await {
                 Ok(true) | Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "ack of dropped job failed"),
+                Err(error) => tracing::warn!(%error, "nack of retained job failed"),
             }
             continue;
         };
@@ -858,6 +872,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_jobs_are_retained_while_supported_work_runs() {
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
+
+        // An unsupported job sits ahead of the run in queue order.
+        queue
+            .enqueue(&Job {
+                name: "future.task".to_string(),
+                payload: serde_json::json!({"x": 1}),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: Some("future:1".to_string()),
+            })
+            .await
+            .unwrap();
+        let record = RunRecord::new("run-1", "bot-1", "thread-1", "say hello").with_script(vec![
+            ScriptedTurn {
+                assistant: Some("hello back".to_string()),
+                complete: true,
+                ..Default::default()
+            },
+        ]);
+        enqueue_run(&queue, &store, record).await.unwrap();
+
+        let history = drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-1",
+            || at_status(&store, "run-1", RunStatus::Completed),
+        )
+        .await;
+        assert_eq!(history.last(), Some(&RunStatus::Completed));
+        assert_eq!(
+            queue.memory_len(),
+            Some(1),
+            "run job acked; unsupported job retained, not dropped"
+        );
+
+        // A later capable worker claims the retained row.
+        let claimed = queue
+            .claim_supported("capable", &["future.task".to_string()])
+            .await
+            .unwrap()
+            .expect("retained job claimable by a capable worker");
+        assert_eq!(claimed.name, "future.task");
+    }
+
+    #[tokio::test]
     async fn scripted_failure_marks_run_failed_and_acks() {
         let queue = Arc::new(WorkerQueue::memory());
         let store = Arc::new(RunStore::new());
@@ -943,7 +1008,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_run_and_unknown_job_are_dropped() {
+    async fn unknown_run_dropped_unknown_task_retained() {
         let queue = Arc::new(WorkerQueue::memory());
         let store = Arc::new(RunStore::new());
         let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
@@ -978,14 +1043,17 @@ mod tests {
             "gone",
             || {
                 let queue = Arc::clone(&queue);
-                async move { queue.memory_len() == Some(0) }
+                async move { queue.memory_len() == Some(1) }
             },
         )
         .await;
+        // The unknown run's job was acked by its handler (dropped); the
+        // bogus.task job was never claimed and stays queued (H11).
         assert!(
             store.is_empty().await.unwrap(),
             "no phantom runs created for dropped jobs"
         );
+        assert_eq!(queue.memory_len(), Some(1), "bogus.task retained");
     }
 
     #[tokio::test]

@@ -61,6 +61,7 @@ WHERE j.id = (\
   SELECT id FROM public.rakazo_jobs \
   WHERE run_at <= now() AND attempts < max_attempts \
     AND (queue_name IS NULL OR queue_name = $2) \
+    AND ($4::text[] IS NULL OR task = ANY($4::text[])) \
     AND (locked_at IS NULL OR locked_at < now() - ($3 || ' seconds')::interval) \
   ORDER BY run_at, priority, id \
   FOR UPDATE SKIP LOCKED \
@@ -164,10 +165,37 @@ impl PgJobQueue {
     /// Claim next due job for `worker`, optionally restricted to `queue`.
     /// Returns None when the queue is empty. Lease expiry is `LEASE_SECS`.
     pub async fn claim(&self, worker: &str, queue: Option<&str>) -> Result<Option<ClaimedJob>> {
+        self.claim_inner(worker, queue, LEASE_SECS, None).await
+    }
+
+    /// Claim the next due job whose task is in `tasks` (review H11):
+    /// unsupported work stays queued for a capable worker instead of
+    /// being claimed and dropped. An empty task list claims nothing.
+    pub async fn claim_supported(
+        &self,
+        worker: &str,
+        queue: Option<&str>,
+        tasks: &[String],
+    ) -> Result<Option<ClaimedJob>> {
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+        self.claim_inner(worker, queue, LEASE_SECS, Some(tasks.to_vec()))
+            .await
+    }
+
+    pub(crate) async fn claim_inner(
+        &self,
+        worker: &str,
+        queue: Option<&str>,
+        lease_secs: i64,
+        tasks: Option<Vec<String>>,
+    ) -> Result<Option<ClaimedJob>> {
         let row = sqlx::query(CLAIM_JOB_SQL)
             .bind(worker)
             .bind(queue)
-            .bind(LEASE_SECS.to_string())
+            .bind(lease_secs.to_string())
+            .bind(tasks)
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.map(|r| {
@@ -251,6 +279,10 @@ mod tests {
         assert!(CLAIM_JOB_SQL.contains("attempts < max_attempts"));
         assert!(CLAIM_JOB_SQL.contains("locked_at < now()"));
         assert_eq!(LEASE_SECS, 300);
+    }
+    #[test]
+    fn claim_filters_by_supported_task_before_ordering() {
+        assert!(CLAIM_JOB_SQL.contains("task = ANY($4::text[])"));
     }
     #[test]
     fn ack_is_owner_fenced() {
