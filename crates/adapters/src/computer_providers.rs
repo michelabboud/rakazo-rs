@@ -1944,7 +1944,9 @@ impl SandboxProvider for DockerSupervisorHttp {
             {
                 let text = &detail[start..];
                 let end = text.find(')').map(|i| i + 1).unwrap_or(text.len());
-                return Err(SandboxError::Other(text[..end].to_string()));
+                return Err(SandboxError::ProvisionLimitReached(
+                    text[..end].to_string(),
+                ));
             }
             let message = format!("sandbox provision failed: {} {}", reply.status, detail);
             return Err(SandboxError::Other(message.trim().to_string()));
@@ -2913,6 +2915,227 @@ impl SandboxProvider for CreatedProvider {
             CreatedProvider::DockerSupervisor(p) => {
                 p.destroy(computer, context, discard_unsaved).await
             }
+        }
+    }
+
+    // Remaining trait methods forward too (factory qualification:
+    // is_running/is_stopped probes must reach the real provider,
+    // not the trait defaults that answer "unknown").
+    async fn keeps_home(
+        &self,
+        computer: &ComputerRef,
+    ) -> Option<bool> {
+        match self {
+            CreatedProvider::Fake(p) => p.keeps_home(computer).await,
+            CreatedProvider::None(p) => p.keeps_home(computer).await,
+            CreatedProvider::DockerSupervisor(p) => p.keeps_home(computer).await,
+        }
+    }
+
+    async fn workspace_directories(
+        &self,
+        computer: &ComputerRef,
+        request: crate::computers::WorkspaceDirectoryRequest,
+        context: &AdapterContext,
+    ) -> Option<Result<Vec<String>, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.workspace_directories(computer, request, context).await,
+            CreatedProvider::None(p) => p.workspace_directories(computer, request, context).await,
+            CreatedProvider::DockerSupervisor(p) => {
+                p.workspace_directories(computer, request, context).await
+            }
+        }
+    }
+
+    async fn environment(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Option<Result<Option<crate::computers::NativeEnvironment>, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.environment(computer, context).await,
+            CreatedProvider::None(p) => p.environment(computer, context).await,
+            CreatedProvider::DockerSupervisor(p) => p.environment(computer, context).await,
+        }
+    }
+
+    async fn own_connection(
+        &self,
+        home_key: &str,
+    ) -> Option<Result<bool, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.own_connection(home_key).await,
+            CreatedProvider::None(p) => p.own_connection(home_key).await,
+            CreatedProvider::DockerSupervisor(p) => p.own_connection(home_key).await,
+        }
+    }
+
+    async fn is_running(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Option<Result<bool, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.is_running(computer, context).await,
+            CreatedProvider::None(p) => p.is_running(computer, context).await,
+            CreatedProvider::DockerSupervisor(p) => p.is_running(computer, context).await,
+        }
+    }
+
+    async fn is_stopped(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Option<Result<bool, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.is_stopped(computer, context).await,
+            CreatedProvider::None(p) => p.is_stopped(computer, context).await,
+            CreatedProvider::DockerSupervisor(p) => p.is_stopped(computer, context).await,
+        }
+    }
+
+    async fn has_mounted_home(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Option<Result<bool, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.has_mounted_home(computer, context).await,
+            CreatedProvider::None(p) => p.has_mounted_home(computer, context).await,
+            CreatedProvider::DockerSupervisor(p) => p.has_mounted_home(computer, context).await,
+        }
+    }
+
+    async fn cancel_run_work(
+        &self,
+        computer: &ComputerRef,
+        computer_id: &str,
+        run_id: &str,
+        context: &AdapterContext,
+    ) -> Result<(), SandboxError> {
+        match self {
+            CreatedProvider::Fake(p) => p.cancel_run_work(computer, computer_id, run_id, context).await,
+            CreatedProvider::None(p) => p.cancel_run_work(computer, computer_id, run_id, context).await,
+            CreatedProvider::DockerSupervisor(p) => {
+                p.cancel_run_work(computer, computer_id, run_id, context).await
+            }
+        }
+    }
+
+    async fn inspect_background_work(
+        &self,
+        computer: &ComputerRef,
+        marker_id: &str,
+        context: &AdapterContext,
+    ) -> crate::computers::BackgroundWorkState {
+        match self {
+            CreatedProvider::Fake(p) => p.inspect_background_work(computer, marker_id, context).await,
+            CreatedProvider::None(p) => p.inspect_background_work(computer, marker_id, context).await,
+            CreatedProvider::DockerSupervisor(p) => {
+                p.inspect_background_work(computer, marker_id, context).await
+            }
+        }
+    }
+
+    async fn set_screen_control(
+        &self,
+        computer: &ComputerRef,
+        interactive: bool,
+        context: &AdapterContext,
+        control_token: Option<&str>,
+    ) -> Result<(), SandboxError> {
+        match self {
+            CreatedProvider::Fake(p) => {
+                p.set_screen_control(computer, interactive, context, control_token).await
+            }
+            CreatedProvider::None(p) => {
+                p.set_screen_control(computer, interactive, context, control_token).await
+            }
+            CreatedProvider::DockerSupervisor(p) => {
+                p.set_screen_control(computer, interactive, context, control_token).await
+            }
+        }
+    }
+
+    async fn list_stopped_files(
+        &self,
+        computer: &ComputerRef,
+        path: &str,
+        context: &AdapterContext,
+        saved_at: Option<&str>,
+    ) -> Option<Result<Option<Vec<crate::computers::ComputerFileEntry>>, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.list_stopped_files(computer, path, context, saved_at).await,
+            CreatedProvider::None(p) => p.list_stopped_files(computer, path, context, saved_at).await,
+            CreatedProvider::DockerSupervisor(p) => {
+                p.list_stopped_files(computer, path, context, saved_at).await
+            }
+        }
+    }
+
+    async fn read_stopped_file(
+        &self,
+        computer: &ComputerRef,
+        path: &str,
+        context: &AdapterContext,
+        max_bytes: u64,
+        saved_at: Option<&str>,
+    ) -> Option<Result<Option<Vec<u8>>, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => {
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at).await
+            }
+            CreatedProvider::None(p) => {
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at).await
+            }
+            CreatedProvider::DockerSupervisor(p) => {
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at).await
+            }
+        }
+    }
+
+    async fn keep_alive(&self, computer: &ComputerRef) -> Result<(), SandboxError> {
+        match self {
+            CreatedProvider::Fake(p) => p.keep_alive(computer).await,
+            CreatedProvider::None(p) => p.keep_alive(computer).await,
+            CreatedProvider::DockerSupervisor(p) => p.keep_alive(computer).await,
+        }
+    }
+
+    async fn release_screen(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Result<(), SandboxError> {
+        match self {
+            CreatedProvider::Fake(p) => p.release_screen(computer, context).await,
+            CreatedProvider::None(p) => p.release_screen(computer, context).await,
+            CreatedProvider::DockerSupervisor(p) => p.release_screen(computer, context).await,
+        }
+    }
+
+    async fn page_browser(
+        &self,
+        computer: &ComputerRef,
+        request: crate::computers::PageBrowserCommand,
+        context: &AdapterContext,
+    ) -> Option<Result<crate::computers::PageBrowserResult, SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.page_browser(computer, request, context).await,
+            CreatedProvider::None(p) => p.page_browser(computer, request, context).await,
+            CreatedProvider::DockerSupervisor(p) => p.page_browser(computer, request, context).await,
+        }
+    }
+
+    async fn delete_machine(
+        &self,
+        machine: crate::computers::UnreferencedMachine,
+        signal: crate::types::AbortSignal,
+    ) -> Option<Result<(), SandboxError>> {
+        match self {
+            CreatedProvider::Fake(p) => p.delete_machine(machine, signal).await,
+            CreatedProvider::None(p) => p.delete_machine(machine, signal).await,
+            CreatedProvider::DockerSupervisor(p) => p.delete_machine(machine, signal).await,
         }
     }
 }

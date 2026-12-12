@@ -974,7 +974,11 @@ impl ComputerBackend for FakeBackend {
             let (program, args) = argv.split_first().expect("non-empty argv");
             let mut command = tokio::process::Command::new(program);
             command.args(args);
-            if let Some(cwd) = &request.cwd {
+            if let Some(cwd) = &request.cwd
+                && std::path::Path::new(cwd).exists()
+            {
+                // Container cwds (/home/rakazo) don't exist on this
+                // host; the fake then inherits the supervisor's cwd.
                 command.current_dir(cwd);
             }
             for (key, value) in &request.env {

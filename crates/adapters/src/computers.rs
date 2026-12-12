@@ -53,6 +53,10 @@ pub enum SandboxError {
     ScreenUnavailable,
     #[error("computer size unavailable: {0}")]
     SizeUnavailable(String),
+    /// Supervisor refused provisioning at the space computer limit
+    /// (HTTP 429 with the recognized limit detail, TS docker-sandbox).
+    #[error("{0}")]
+    ProvisionLimitReached(String),
     #[error("{0}")]
     Other(String),
 }

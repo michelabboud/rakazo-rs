@@ -2424,6 +2424,7 @@ dependencies = [
  "base64 0.22.1",
  "bollard",
  "futures-util",
+ "rakazo-adapters",
  "rakazo-logging",
  "reqwest",
  "serde",

@@ -22,3 +22,4 @@ rakazo-logging = { path = "../../crates/logging" }
 
 [dev-dependencies]
 reqwest = { workspace = true }
+rakazo-adapters = { path = "../../crates/adapters" }

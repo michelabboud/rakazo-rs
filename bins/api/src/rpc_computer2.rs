@@ -143,6 +143,10 @@ pub enum SupervisorError {
     Gone(String),
     NotFound(String),
     Unavailable(String),
+    /// Space computer limit reached at provision time (supervisor 429
+    /// with the recognized detail): distinct so handlers answer 429
+    /// with the limit text verbatim instead of a generic 500.
+    ProvisionLimit(String),
 }
 
 fn machine_error(error: &SupervisorError) -> RpcError {
@@ -156,6 +160,11 @@ fn machine_error(error: &SupervisorError) -> RpcError {
         SupervisorError::NotFound(message) => err(
             "NOT_FOUND",
             ClientErrorKind::NotFound,
+            message.clone(),
+        ),
+        SupervisorError::ProvisionLimit(message) => err(
+            "TOO_MANY_REQUESTS",
+            ClientErrorKind::TooManyRequests,
             message.clone(),
         ),
         SupervisorError::Unavailable(message) => RpcError {
@@ -435,6 +444,9 @@ impl ComputerSupervisor for FakeSupervisor {
 fn supervisor_error(error: rakazo_adapters::computers::SandboxError) -> SupervisorError {
     use rakazo_adapters::computers::SandboxError;
     match error {
+        SandboxError::ProvisionLimitReached(message) => {
+            SupervisorError::ProvisionLimit(message)
+        }
         SandboxError::ComputerNotFound => SupervisorError::Gone(error.to_string()),
         SandboxError::FileNotFound => SupervisorError::NotFound(error.to_string()),
         SandboxError::ScreenUnavailable => {
