@@ -25,9 +25,14 @@
 //! the real webauthn-rs verifier compiles under rakazo-auth's
 //! `passkey-real` feature; until the binary enables it, finish answers
 //! typed 501 and tests inject `FakePasskeyVerifier`.
-//! Deferred, typed 501: social sign-in (`socialProviders` google/apple in
-//! index.ts), SCIM directory (`apps/api/src/auth/directory-route.ts`).
-//! Blocked organization/api-key paths keep the mount's 404 shape.
+//! Social sign-in + SCIM directory (wave social-scim): google/apple
+//! (+ deployment OIDC) initiation, callback verification (RS256/JWKS
+//! behind the `SocialGateway` seam), account linking/creation per
+//! `validateUserInfo`, and SCIM user provisioning when
+//! `SCIM_BEARER_TOKEN` is set. Unconfigured providers answer Better
+//! Auth's `PROVIDER_NOT_FOUND` 404; unconfigured SCIM falls through
+//! to the mount 404 (directory unmounted in TS). Blocked
+//! organization/api-key paths keep the mount's 404 shape.
 //!
 //! Signed session cookies (Wave 8): with `BETTER_AUTH_SECRET` set, the
 //! session cookie and the sign-in body token carry
@@ -70,7 +75,8 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    body::Bytes,
+    extract::{Form, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -81,14 +87,22 @@ use rakazo_adapters::{
     configured_email_provider, email_emulator_from_env,
 };
 use rakazo_auth::{
-    CHALLENGE_EXPIRES_IN_SECONDS, Ceremony, CredentialRecord, MAX_PASSWORD_LENGTH,
-    MIN_PASSWORD_LENGTH, MOBILE_CHALLENGE_HEADER, MOBILE_CODE_EXPIRES_IN_SECONDS,
-    MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE, PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError,
-    PasskeyService, StoredChallenge, StoredMobileCode, StoredOtp, generate_otp,
-    generate_session_token, hash_password, hash_session_token, is_mobile_challenge,
-    mobile_challenge_matches, mobile_challenge_of, otp_is_expired, random_b64url_token,
-    raw_token_from_cookie, sign_or_raw, verify_password, verify_signed_value,
+    APPLE_AUTHORIZE_URL, APPLE_CLIENT_SECRET_LIFETIME_SECONDS, APPLE_JWKS_URL, APPLE_TOKEN_URL,
+    AppleProviderConfig, CHALLENGE_EXPIRES_IN_SECONDS, Ceremony, CredentialRecord,
+    DirectoryAccountChange, GOOGLE_AUTHORIZE_URL, GOOGLE_JWKS_URL, GOOGLE_TOKEN_URL,
+    MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, MOBILE_CHALLENGE_HEADER,
+    MOBILE_CODE_EXPIRES_IN_SECONDS, MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE,
+    PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError, PasskeyService, ResolveUserOutcome,
+    SocialAuthConfig, StoredAppleUser, StoredChallenge, StoredMobileCode, StoredOtp,
+    apple_user_info, display_name, generate_otp, generate_session_token, google_email_verified,
+    hash_password, hash_session_token, is_builtin_authorization_url, is_messaging_email,
+    is_mobile_challenge, mobile_challenge_matches, mobile_challenge_of, oidc_account_subject,
+    oidc_email_verified, oidc_from_env_vars, otp_is_expired, parse_eq_filter, parse_scim_active,
+    pkce_s256_challenge, public_sign_in_providers, random_b64url_token, raw_token_from_cookie,
+    reconcile_plan, resolve_user_action, sign_apple_client_secret, sign_or_raw,
+    social_from_env_vars, strict_true, verify_password, verify_signed_value,
 };
+use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
 
 use crate::auth_guard::{RequestAuthShape, SESSION_COOKIE_NAMES};
@@ -346,6 +360,59 @@ impl AuthError {
         Self::new("NOT_FOUND", "Auth route not found", 404)
     }
 
+    /// Better Auth unconfigured-provider answer (`PROVIDER_NOT_FOUND`,
+    /// "Provider not found", 404; better-auth 1.7.30 sign-in.ts).
+    pub fn provider_not_found() -> Self {
+        Self::new("PROVIDER_NOT_FOUND", "Provider not found", 404)
+    }
+
+    /// Rakazo hook: direct id-token sign-in for google/apple is refused
+    /// (index.ts:613-618).
+    pub fn browser_sign_in_required() -> Self {
+        Self::new("FORBIDDEN", "Browser sign-in required", 403)
+    }
+
+    pub fn forbidden_plain() -> Self {
+        Self::new("FORBIDDEN", "Forbidden", 403)
+    }
+
+    /// OIDC discovery unavailable (oidc.ts `unavailable()`).
+    pub fn sso_unavailable() -> Self {
+        Self::new(
+            "SSO_UNAVAILABLE",
+            "SSO is temporarily unavailable. Try again.",
+            503,
+        )
+    }
+
+    /// Session-create hook for directory-deactivated accounts
+    /// (index.ts session hook `ACCOUNT_DEACTIVATED`).
+    pub fn account_deactivated() -> Self {
+        Self::new("ACCOUNT_DEACTIVATED", "This account is deactivated", 403)
+    }
+
+    pub fn registration_closed() -> Self {
+        Self::new("REGISTRATION_CLOSED", "Registration is closed", 400)
+    }
+
+    pub fn email_not_allowed() -> Self {
+        Self::new("EMAIL_NOT_ALLOWED", "Email is not allowed to register", 400)
+    }
+
+    pub fn email_verification_required() -> Self {
+        Self::new(
+            "EMAIL_VERIFICATION_REQUIRED",
+            "Email verification required",
+            400,
+        )
+    }
+
+    /// TS `isUnusedEmailCodePath` block: Better Auth `APIError("NOT_FOUND")`
+    /// before the handler (index.ts:693).
+    pub fn route_not_found() -> Self {
+        Self::new("NOT_FOUND", "Not found", 404)
+    }
+
     /// Wave-8 deferred surface (social/SCIM).
     pub fn not_implemented(what: &str, ts_source: &str) -> Self {
         Self::new(
@@ -386,8 +453,51 @@ pub struct UserRecord {
     pub name: String,
     pub password_hash: Option<String>,
     pub email_verified: bool,
+    pub image: Option<String>,
+    /// Directory deactivation stamp (TS `deactivatedAt` additional
+    /// field, directory.ts `DEACTIVATED_AT_FIELD`); `None` is active.
+    pub deactivated_at_unix: Option<i64>,
     pub created_at_unix: i64,
     pub updated_at_unix: i64,
+}
+
+impl UserRecord {
+    pub fn is_deactivated(&self) -> bool {
+        self.deactivated_at_unix.is_some()
+    }
+}
+
+/// One linked OAuth provider account (Better Auth `account` row for
+/// google/apple/oidc; tokens stored plaintext here — TS encrypts them
+/// at rest via `encryptOAuthTokens`, a key seam this port does not
+/// wire yet).
+#[derive(Debug, Clone)]
+pub struct OauthAccountRecord {
+    pub provider_id: String,
+    pub account_id: String,
+    pub user_id: String,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub scope: Option<String>,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+/// SCIM user projection (TS `ScimUser` row, directory provisioning).
+#[derive(Debug, Clone)]
+pub struct ScimUserRecord {
+    pub id: String,
+    pub user_id: String,
+    pub external_id: Option<String>,
+    pub user_name: String,
+    pub primary_email: String,
+    pub display_name: String,
+    pub given_name: Option<String>,
+    pub family_name: Option<String>,
+    pub active: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +523,210 @@ struct Inner {
     sessions_by_hash: HashMap<String, SessionRecord>,
     otps: HashMap<String, StoredOtp>,
     reset_by_hash: HashMap<String, ResetRecord>,
+    oauth_accounts: HashMap<(String, String), OauthAccountRecord>,
+    scim_users: HashMap<String, ScimUserRecord>,
+    scim_by_external: HashMap<String, String>,
+    scim_tombstones: HashMap<String, String>,
+    scim_subjects: HashMap<String, Option<String>>,
+}
+
+/// One in-flight OAuth authorization request (Better Auth state +
+/// rakazo `identity-callback-*` marker, consumed at callback).
+#[derive(Debug, Clone)]
+pub struct PendingOAuth {
+    pub provider_id: String,
+    pub code_verifier: String,
+    pub nonce: Option<String>,
+    pub callback_url: String,
+    pub error_url: Option<String>,
+    pub new_user_url: Option<String>,
+    pub link_user_id: Option<String>,
+    pub reauth_user_id: Option<String>,
+    pub reauth_started_at_unix: Option<i64>,
+    pub expires_at_unix: i64,
+}
+
+/// Provider endpoint triple (prod defaults in `rakazo_auth` social
+/// constants; tests point these at a local fake provider server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub jwks_url: String,
+}
+
+/// A provider ready for initiation/exchange (config + endpoints).
+#[derive(Clone)]
+pub struct ResolvedProvider {
+    pub id: String,
+    pub name: String,
+    pub client_id: String,
+    /// Static client secret (google/oidc); `None` for Apple, whose
+    /// secret is a signed JWT minted per exchange.
+    pub client_secret: Option<String>,
+    pub apple: Option<AppleProviderConfig>,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub jwks_url: String,
+    pub issuers: Vec<String>,
+    pub audience: String,
+    pub scopes: Vec<String>,
+    /// OIDC fallback `email_verified` claim name (oidc.ts).
+    pub email_verified_claim: Option<String>,
+}
+
+/// Tokens from a provider code exchange (Better Auth `OAuth2Tokens`).
+#[derive(Debug, Clone, Default)]
+pub struct OAuthTokens {
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub scope: Option<String>,
+}
+
+/// Provider HTTP seam: code exchange, JWKS fetch, OIDC discovery.
+/// Production uses [`ReqwestSocialGateway`]; tests inject fakes or
+/// point the reqwest gateway at a local fake provider server.
+#[async_trait::async_trait]
+pub trait SocialGateway: Send + Sync {
+    async fn exchange_code(
+        &self,
+        provider: &ResolvedProvider,
+        code: &str,
+        code_verifier: &str,
+        redirect_uri: &str,
+        now_unix: i64,
+    ) -> Result<OAuthTokens, String>;
+    async fn fetch_jwks(
+        &self,
+        provider: &ResolvedProvider,
+    ) -> Result<Vec<serde_json::Value>, String>;
+    async fn fetch_discovery(&self, issuer: &str) -> Result<serde_json::Value, String>;
+}
+
+/// Reqwest-backed [`SocialGateway`] (8 s timeout like TS OIDC
+/// discovery; redirects refused like `fetchRefusingRedirects`).
+pub struct ReqwestSocialGateway {
+    client: reqwest::Client,
+}
+
+impl Default for ReqwestSocialGateway {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReqwestSocialGateway {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl SocialGateway for ReqwestSocialGateway {
+    async fn exchange_code(
+        &self,
+        provider: &ResolvedProvider,
+        code: &str,
+        code_verifier: &str,
+        redirect_uri: &str,
+        now_unix: i64,
+    ) -> Result<OAuthTokens, String> {
+        let client_secret = if let Some(apple) = &provider.apple {
+            sign_apple_client_secret(apple, now_unix, APPLE_CLIENT_SECRET_LIFETIME_SECONDS)?
+        } else {
+            provider.client_secret.clone().unwrap_or_default()
+        };
+        let form = [
+            ("grant_type", "authorization_code".to_string()),
+            ("code", code.to_string()),
+            ("redirect_uri", redirect_uri.to_string()),
+            ("code_verifier", code_verifier.to_string()),
+            ("client_id", provider.client_id.clone()),
+            ("client_secret", client_secret),
+        ];
+        let encoded = form
+            .iter()
+            .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let response = self
+            .client
+            .post(&provider.token_url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(encoded)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("token endpoint status {}", response.status()));
+        }
+        let body: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
+        Ok(OAuthTokens {
+            access_token: body
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            refresh_token: body
+                .get("refresh_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            id_token: body
+                .get("id_token")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            scope: body
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        })
+    }
+
+    async fn fetch_jwks(
+        &self,
+        provider: &ResolvedProvider,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let response = self
+            .client
+            .get(&provider.jwks_url)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("jwks endpoint status {}", response.status()));
+        }
+        let body: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
+        Ok(body
+            .get("keys")
+            .and_then(|keys| keys.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn fetch_discovery(&self, issuer: &str) -> Result<serde_json::Value, String> {
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            issuer.trim_end_matches('/')
+        );
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("discovery status {}", response.status()));
+        }
+        response.json().await.map_err(|error| error.to_string())
+    }
 }
 
 /// Cloneable handle over one auth database: in-memory by default, or
@@ -431,6 +745,27 @@ pub struct AuthStore {
     /// this twin (see the `auth_store_pg` module doc). Passkey mobile
     /// codes stay in the in-memory `PasskeyService` either way.
     pg: Option<Arc<crate::auth_store_pg::PgAuthStore>>,
+    /// Enabled builtin social providers (env `GOOGLE_*`/`APPLE_*`).
+    social: Arc<Mutex<Option<SocialAuthConfig>>>,
+    /// Deployment OIDC provider (env `OIDC_*`), when configured.
+    oidc: Arc<Mutex<Option<OidcConfig>>>,
+    /// SCIM operator bearer token (env `SCIM_BEARER_TOKEN`).
+    scim_token: Arc<Mutex<Option<String>>>,
+    /// Auth base URL for redirect URIs (env `BETTER_AUTH_URL`).
+    base_url: Arc<Mutex<String>>,
+    /// Provider HTTP seam (exchange/JWKS/discovery).
+    gateway: Arc<Mutex<Arc<dyn SocialGateway>>>,
+    /// Per-provider endpoint overrides (tests: fake provider server).
+    endpoints: Arc<Mutex<HashMap<String, ProviderEndpoints>>>,
+    /// Cached OIDC discovery endpoints by issuer.
+    oidc_discovery: Arc<Mutex<HashMap<String, ProviderEndpoints>>>,
+    /// In-flight OAuth states (memory in both modes, like mobile
+    /// passkey codes; TS stores them on `verification`).
+    pending_oauth: Arc<Mutex<HashMap<String, PendingOAuth>>>,
+    /// Signup policy (env `SIGNUPS_ENABLED`/`SIGNUP_ALLOWLIST`,
+    /// TS `signupPolicyFromEnv`).
+    signup_enabled: Arc<Mutex<bool>>,
+    signup_allowlist: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for AuthStore {
@@ -441,12 +776,152 @@ impl Default for AuthStore {
 
 impl AuthStore {
     pub fn new_in_memory() -> Self {
+        let social = match social_from_env_vars(|key| std::env::var(key).ok()) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::error!(error = %error, "social provider configuration failed; social sign-in disabled");
+                None
+            }
+        };
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             secret: Arc::new(Mutex::new(secret_from_env())),
             passkey: Arc::new(Mutex::new(PasskeyService::from_env())),
             pg: None,
+            social: Arc::new(Mutex::new(social)),
+            oidc: Arc::new(Mutex::new(oidc_from_env_vars(|key| {
+                std::env::var(key).ok()
+            }))),
+            scim_token: Arc::new(Mutex::new(scim_token_from_env())),
+            base_url: Arc::new(Mutex::new(base_url_from_env())),
+            gateway: Arc::new(Mutex::new(Arc::new(ReqwestSocialGateway::new()))),
+            endpoints: Arc::new(Mutex::new(HashMap::new())),
+            oidc_discovery: Arc::new(Mutex::new(HashMap::new())),
+            pending_oauth: Arc::new(Mutex::new(HashMap::new())),
+            signup_enabled: Arc::new(Mutex::new(signups_open_from_env())),
+            signup_allowlist: Arc::new(Mutex::new(signup_allowlist_from_env())),
         }
+    }
+
+    /// Builder: set enabled builtin social providers.
+    pub fn with_social_config(self, config: Option<SocialAuthConfig>) -> Self {
+        *self.social.lock().expect("social config poisoned") = config;
+        self
+    }
+
+    pub fn set_social_config(&self, config: Option<SocialAuthConfig>) {
+        *self.social.lock().expect("social config poisoned") = config;
+    }
+
+    pub fn social_config(&self) -> Option<SocialAuthConfig> {
+        self.social.lock().expect("social config poisoned").clone()
+    }
+
+    /// Builder: set the deployment OIDC provider.
+    pub fn with_oidc_config(self, config: Option<OidcConfig>) -> Self {
+        *self.oidc.lock().expect("oidc config poisoned") = config;
+        self
+    }
+
+    pub fn oidc_config(&self) -> Option<OidcConfig> {
+        self.oidc.lock().expect("oidc config poisoned").clone()
+    }
+
+    /// Builder: set the SCIM operator bearer token.
+    pub fn with_scim_token(self, token: Option<String>) -> Self {
+        self.set_scim_token(token);
+        self
+    }
+
+    pub fn set_scim_token(&self, token: Option<String>) {
+        *self.scim_token.lock().expect("scim token poisoned") =
+            token.filter(|value| !value.trim().is_empty());
+    }
+
+    pub fn scim_token(&self) -> Option<String> {
+        self.scim_token.lock().expect("scim token poisoned").clone()
+    }
+
+    /// Builder: set the auth base URL used for OAuth redirect URIs.
+    pub fn with_base_url(self, base_url: impl Into<String>) -> Self {
+        *self.base_url.lock().expect("base url poisoned") =
+            base_url.into().trim_end_matches('/').to_owned();
+        self
+    }
+
+    pub fn base_url(&self) -> String {
+        self.base_url.lock().expect("base url poisoned").clone()
+    }
+
+    /// Builder: install a provider HTTP gateway (tests inject fakes).
+    pub fn with_gateway(self, gateway: Arc<dyn SocialGateway>) -> Self {
+        self.set_gateway(gateway);
+        self
+    }
+
+    pub fn set_gateway(&self, gateway: Arc<dyn SocialGateway>) {
+        *self.gateway.lock().expect("gateway poisoned") = gateway;
+    }
+
+    pub fn gateway(&self) -> Arc<dyn SocialGateway> {
+        self.gateway.lock().expect("gateway poisoned").clone()
+    }
+
+    /// Builder: point one provider at custom endpoints (fake server).
+    pub fn with_provider_endpoints(self, provider_id: &str, endpoints: ProviderEndpoints) -> Self {
+        self.endpoints
+            .lock()
+            .expect("endpoints poisoned")
+            .insert(provider_id.to_string(), endpoints);
+        self
+    }
+
+    pub fn provider_endpoint_override(&self, provider_id: &str) -> Option<ProviderEndpoints> {
+        self.endpoints
+            .lock()
+            .expect("endpoints poisoned")
+            .get(provider_id)
+            .cloned()
+    }
+
+    /// Builder: set the signup policy (TS `signupPolicyFromEnv`).
+    pub fn with_signup_policy(self, enabled: bool, allowlist: Vec<String>) -> Self {
+        *self.signup_enabled.lock().expect("signup policy poisoned") = enabled;
+        *self
+            .signup_allowlist
+            .lock()
+            .expect("signup policy poisoned") = allowlist
+            .into_iter()
+            .map(|entry| entry.trim().to_lowercase())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn signup_policy(&self) -> (bool, Vec<String>) {
+        (
+            *self.signup_enabled.lock().expect("signup policy poisoned"),
+            self.signup_allowlist
+                .lock()
+                .expect("signup policy poisoned")
+                .clone(),
+        )
+    }
+
+    pub fn signup_allows(&self, email: &str) -> bool {
+        let (_enabled, allowlist) = self.signup_policy();
+        if allowlist.is_empty() {
+            return true;
+        }
+        let normalized = email.trim().to_lowercase();
+        let domain = normalized.split('@').nth(1);
+        allowlist.iter().any(|entry| {
+            if let Some(domain_entry) = entry.strip_prefix('@') {
+                domain == Some(domain_entry)
+            } else {
+                normalized == *entry
+            }
+        })
     }
 
     /// Builder: serve the email/password + session hot paths from the
@@ -530,6 +1005,15 @@ impl AuthStore {
             return pg.create_session(user_id, now_unix).await;
         }
         let mut inner = self.lock();
+        let owner = inner
+            .users_by_id
+            .get(user_id)
+            .and_then(|email| inner.users_by_email.get(email));
+        if let Some(owner) = owner
+            && owner.is_deactivated()
+        {
+            return Err(AuthError::account_deactivated());
+        }
         create_session(&mut inner, user_id, now_unix)
     }
 
@@ -567,6 +1051,8 @@ impl AuthStore {
                 .to_owned(),
             password_hash: Some(password_hash),
             email_verified: false,
+            image: None,
+            deactivated_at_unix: None,
             created_at_unix: now_unix,
             updated_at_unix: now_unix,
         };
@@ -603,6 +1089,9 @@ impl AuthStore {
             verify_password(password, stored).map_err(|e| AuthError::internal(e.to_string()))?;
         if !ok {
             return Err(AuthError::invalid_email_or_password());
+        }
+        if user.is_deactivated() {
+            return Err(AuthError::account_deactivated());
         }
         let mut inner = self.lock();
         let (token, session) = create_session(&mut inner, &user.id, now_unix)?;
@@ -673,6 +1162,8 @@ impl AuthStore {
                             .to_owned(),
                         password_hash: None,
                         email_verified: true,
+                        image: None,
+                        deactivated_at_unix: None,
                         created_at_unix: now_unix,
                         updated_at_unix: now_unix,
                     };
@@ -681,6 +1172,9 @@ impl AuthStore {
                     user
                 }
             };
+            if user.is_deactivated() {
+                return Err(AuthError::account_deactivated());
+            }
             let (token, session) = create_session(&mut inner, &user.id, now_unix)?;
             Ok((user, token, session))
         }
@@ -783,6 +1277,11 @@ impl AuthStore {
         let Some(user) = inner.users_by_email.get(&email).cloned() else {
             return Ok(None);
         };
+        // A directory-deactivated account is refused even when a
+        // session row raced the deactivation (TS `findSession`).
+        if user.is_deactivated() {
+            return Ok(None);
+        }
         Ok(Some((user, session)))
     }
 
@@ -904,6 +1403,806 @@ impl AuthStore {
             .store()
             .consume_challenge(token, now_unix))
     }
+
+    // -- social / SCIM ---------------------------------------------------
+    // Memory implementations; PG mode delegates user/account/scim rows
+    // to `auth_store_pg` (see module doc). Pending OAuth states stay
+    // in memory in both modes (like passkey mobile codes).
+
+    /// Users matching an email exactly (lowercased store key), then
+    /// case-insensitively (TS `resolveUser` exact-then-insensitive).
+    pub async fn users_by_email_matches(&self, email: &str) -> AuthResult<Vec<UserRecord>> {
+        let normalized = email.trim().to_lowercase();
+        if let Some(pg) = &self.pg {
+            return pg.users_by_email_insensitive(&normalized).await;
+        }
+        let inner = self.lock();
+        if let Some(user) = inner.users_by_email.get(&normalized) {
+            return Ok(vec![user.clone()]);
+        }
+        let matches: Vec<UserRecord> = inner
+            .users_by_email
+            .values()
+            .filter(|user| user.email.to_lowercase() == normalized)
+            .cloned()
+            .collect();
+        Ok(matches)
+    }
+
+    pub async fn oauth_account(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> AuthResult<Option<OauthAccountRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.oauth_account(provider_id, account_id).await;
+        }
+        Ok(self
+            .lock()
+            .oauth_accounts
+            .get(&(provider_id.to_string(), account_id.to_string()))
+            .cloned())
+    }
+
+    pub async fn oauth_accounts_for_user(
+        &self,
+        user_id: &str,
+    ) -> AuthResult<Vec<OauthAccountRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.oauth_accounts_for_user(user_id).await;
+        }
+        Ok(self
+            .lock()
+            .oauth_accounts
+            .values()
+            .filter(|account| account.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+
+    pub async fn link_oauth_account(&self, record: OauthAccountRecord) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.upsert_oauth_account(&record).await;
+        }
+        self.lock().oauth_accounts.insert(
+            (record.provider_id.clone(), record.account_id.clone()),
+            record,
+        );
+        Ok(())
+    }
+
+    /// Create a user plus its first OAuth account (social create-user
+    /// and SCIM create share the user-only insert; SCIM adds its own
+    /// rows afterwards).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_oauth_user(
+        &self,
+        email: &str,
+        name: &str,
+        image: Option<&str>,
+        email_verified: bool,
+        oauth: Option<OauthAccountRecord>,
+        now_unix: i64,
+    ) -> AuthResult<UserRecord> {
+        let email = normalize_email(email)?;
+        if let Some(pg) = &self.pg {
+            return pg
+                .create_user_with_oauth(
+                    email,
+                    name,
+                    image,
+                    email_verified,
+                    oauth.as_ref(),
+                    now_unix,
+                )
+                .await;
+        }
+        let mut inner = self.lock();
+        if inner.users_by_email.contains_key(&email) {
+            return Err(AuthError::user_already_exists());
+        }
+        let user = UserRecord {
+            id: new_id("user"),
+            email: email.clone(),
+            name: name.to_owned(),
+            password_hash: None,
+            email_verified,
+            image: image.map(str::to_owned),
+            deactivated_at_unix: None,
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+        };
+        inner.users_by_id.insert(user.id.clone(), email.clone());
+        inner.users_by_email.insert(email, user.clone());
+        if let Some(mut oauth) = oauth {
+            oauth.user_id.clone_from(&user.id);
+            inner
+                .oauth_accounts
+                .insert((oauth.provider_id.clone(), oauth.account_id.clone()), oauth);
+        }
+        Ok(user)
+    }
+
+    /// Update mutable user fields (social sign-in refresh, SCIM PUT).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_user_fields(
+        &self,
+        user_id: &str,
+        email: Option<&str>,
+        email_verified: Option<bool>,
+        name: Option<&str>,
+        image: Option<Option<String>>,
+        now_unix: i64,
+    ) -> AuthResult<Option<UserRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg
+                .update_user_fields(user_id, email, email_verified, name, image, now_unix)
+                .await;
+        }
+        let mut inner = self.lock();
+        let Some(old_email) = inner.users_by_id.get(user_id).cloned() else {
+            return Ok(None);
+        };
+        let mut user = match inner.users_by_email.get(&old_email).cloned() {
+            Some(user) => user,
+            None => return Ok(None),
+        };
+        let new_email = match email {
+            Some(candidate) => Some(normalize_email(candidate)?),
+            None => None,
+        };
+        if let Some(new_email) = &new_email
+            && *new_email != old_email
+            && inner.users_by_email.contains_key(new_email)
+        {
+            return Err(AuthError::user_already_exists());
+        }
+        if let Some(verified) = email_verified {
+            user.email_verified = verified;
+        }
+        if let Some(name) = name {
+            user.name = name.to_owned();
+        }
+        if let Some(image) = &image {
+            user.image.clone_from(image);
+        }
+        user.updated_at_unix = now_unix;
+        if let Some(new_email) = &new_email
+            && *new_email != old_email
+        {
+            user.email.clone_from(new_email);
+            inner.users_by_email.remove(&old_email);
+            inner.users_by_email.insert(new_email.clone(), user.clone());
+            inner
+                .users_by_id
+                .insert(user_id.to_string(), new_email.clone());
+        } else {
+            inner.users_by_email.insert(old_email, user.clone());
+        }
+        Ok(Some(user))
+    }
+
+    /// Directory reconcile (TS `reconcileUser`): stamp/clear
+    /// `deactivatedAt`; turning off ends every session. Returns the
+    /// change report (`changed || !active` notifies, caller decides).
+    pub async fn set_user_active(
+        &self,
+        user_id: &str,
+        active: bool,
+        now_unix: i64,
+    ) -> AuthResult<Option<DirectoryAccountChange>> {
+        if let Some(pg) = &self.pg {
+            return pg.set_user_active(user_id, active, now_unix).await;
+        }
+        let mut inner = self.lock();
+        let Some(email) = inner.users_by_id.get(user_id).cloned() else {
+            return Ok(None);
+        };
+        let Some(user) = inner.users_by_email.get_mut(&email) else {
+            return Ok(None);
+        };
+        let plan = reconcile_plan(
+            user_id,
+            active,
+            true,
+            user.deactivated_at_unix.map(|unix| unix * 1000),
+            now_unix * 1000,
+        );
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        user.deactivated_at_unix = plan.new_deactivated_at_ms.map(|ms| ms / 1000);
+        user.updated_at_unix = now_unix;
+        if !active {
+            inner
+                .sessions_by_hash
+                .retain(|_, session| session.user_id != user_id);
+        }
+        Ok(Some(plan.change))
+    }
+
+    pub async fn scim_user_by_id(&self, id: &str) -> AuthResult<Option<ScimUserRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_user_by_id(id).await;
+        }
+        Ok(self.lock().scim_users.get(id).cloned())
+    }
+
+    pub async fn scim_user_by_external(
+        &self,
+        external_id: &str,
+    ) -> AuthResult<Option<ScimUserRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_user_by_external(external_id).await;
+        }
+        let inner = self.lock();
+        Ok(inner
+            .scim_by_external
+            .get(&scim_external_key(external_id))
+            .and_then(|id| inner.scim_users.get(id))
+            .cloned())
+    }
+
+    pub async fn scim_tombstone_user(&self, external_id: &str) -> AuthResult<Option<String>> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_tombstone_user(external_id).await;
+        }
+        Ok(self
+            .lock()
+            .scim_tombstones
+            .get(&scim_external_key(external_id))
+            .cloned())
+    }
+
+    pub async fn scim_list_users(&self) -> AuthResult<Vec<ScimUserRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_list_users().await;
+        }
+        let mut rows: Vec<ScimUserRecord> = self.lock().scim_users.values().cloned().collect();
+        rows.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then(a.id.cmp(&b.id)));
+        Ok(rows)
+    }
+
+    pub async fn scim_insert_user(&self, record: ScimUserRecord) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_insert_user(&record).await;
+        }
+        let mut inner = self.lock();
+        if let Some(external_id) = &record.external_id {
+            inner
+                .scim_by_external
+                .insert(scim_external_key(external_id), record.id.clone());
+            inner
+                .scim_tombstones
+                .remove(&scim_external_key(external_id));
+        }
+        inner
+            .scim_subjects
+            .insert(record.user_id.clone(), Some(record.id.clone()));
+        inner.scim_users.insert(record.id.clone(), record);
+        Ok(())
+    }
+
+    pub async fn scim_replace_user(&self, record: ScimUserRecord) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_replace_user(&record).await;
+        }
+        let mut inner = self.lock();
+        if let Some(old) = inner.scim_users.get(&record.id).cloned()
+            && let Some(old_external) = &old.external_id
+            && old_external != record.external_id.as_ref().unwrap_or(&String::new())
+        {
+            inner
+                .scim_by_external
+                .remove(&scim_external_key(old_external));
+        }
+        if let Some(external_id) = &record.external_id {
+            inner
+                .scim_by_external
+                .insert(scim_external_key(external_id), record.id.clone());
+        }
+        inner
+            .scim_subjects
+            .insert(record.user_id.clone(), Some(record.id.clone()));
+        inner.scim_users.insert(record.id.clone(), record);
+        Ok(())
+    }
+
+    /// Delete a SCIM user, leaving a tombstone so a later create with
+    /// the same external id finds the (deactivated) account again.
+    pub async fn scim_delete_user(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> AuthResult<Option<ScimUserRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_delete_user(id, now_ms).await;
+        }
+        let mut inner = self.lock();
+        let Some(record) = inner.scim_users.remove(id) else {
+            return Ok(None);
+        };
+        if let Some(external_id) = &record.external_id {
+            let key = scim_external_key(external_id);
+            inner.scim_by_external.remove(&key);
+            inner.scim_tombstones.insert(key, record.user_id.clone());
+        }
+        Ok(Some(record))
+    }
+
+    /// The directory subject's profile source for a user, when known
+    /// (TS `claimable` reads `scimSubject.profileSourceId`).
+    pub async fn scim_profile_source(&self, user_id: &str) -> AuthResult<Option<String>> {
+        if let Some(pg) = &self.pg {
+            return pg.scim_profile_source(user_id).await;
+        }
+        Ok(self.lock().scim_subjects.get(user_id).cloned().flatten())
+    }
+
+    /// Pending OAuth state helpers (marker consumed exactly once).
+    pub fn put_pending_oauth(&self, state: String, pending: PendingOAuth) {
+        self.pending_oauth
+            .lock()
+            .expect("pending oauth poisoned")
+            .insert(state, pending);
+    }
+
+    pub fn take_pending_oauth(&self, state: &str, now_unix: i64) -> Option<PendingOAuth> {
+        let mut pending = self.pending_oauth.lock().expect("pending oauth poisoned");
+        let record = pending.remove(state)?;
+        if now_unix >= record.expires_at_unix {
+            None
+        } else {
+            Some(record)
+        }
+    }
+
+    pub fn peek_pending_oauth(&self, state: &str, now_unix: i64) -> Option<PendingOAuth> {
+        let pending = self.pending_oauth.lock().expect("pending oauth poisoned");
+        pending
+            .get(state)
+            .cloned()
+            .filter(|record| now_unix < record.expires_at_unix)
+    }
+
+    pub fn cached_oidc_endpoints(&self, issuer: &str) -> Option<ProviderEndpoints> {
+        self.oidc_discovery
+            .lock()
+            .expect("oidc discovery poisoned")
+            .get(issuer)
+            .cloned()
+    }
+
+    pub fn cache_oidc_endpoints(&self, issuer: &str, endpoints: ProviderEndpoints) {
+        self.oidc_discovery
+            .lock()
+            .expect("oidc discovery poisoned")
+            .insert(issuer.to_string(), endpoints);
+    }
+}
+
+pub fn scim_external_key(external_id: &str) -> String {
+    format!("directory:{external_id}")
+}
+
+/// Verified provider profile handed to account resolution
+/// (Better Auth `handleOAuthUserInfo` inputs after rakazo mapping).
+#[derive(Debug, Clone)]
+pub struct OAuthProfile {
+    pub provider_id: String,
+    /// Account key: provider subject (google/apple) or hashed
+    /// issuer+subject (oidc).
+    pub account_id: String,
+    pub email: Option<String>,
+    pub name: String,
+    pub image: Option<String>,
+    pub email_verified: bool,
+    /// Provider-hosted mailbox proof (googleEmailVerified / Apple
+    /// managed mailbox): the only implicit-link authority (index.ts
+    /// `providerHostedClaim`).
+    pub provider_hosted_verified: bool,
+    pub tokens: OAuthTokens,
+}
+
+/// Callback failure code (redirect `?error=<code>` values from
+/// `validateUserInfo` + Better Auth `OAUTH_CALLBACK_ERROR_CODES`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocialCallbackError(pub &'static str);
+
+pub enum SocialOutcome {
+    SignedIn {
+        user: UserRecord,
+        raw_token: String,
+        session: SessionRecord,
+        new_user: bool,
+    },
+    Linked {
+        user: UserRecord,
+    },
+}
+
+impl AuthStore {
+    fn oauth_record(profile: &OAuthProfile, user_id: &str, now_unix: i64) -> OauthAccountRecord {
+        OauthAccountRecord {
+            provider_id: profile.provider_id.clone(),
+            account_id: profile.account_id.clone(),
+            user_id: user_id.to_string(),
+            access_token: profile.tokens.access_token.clone(),
+            refresh_token: profile.tokens.refresh_token.clone(),
+            id_token: profile.tokens.id_token.clone(),
+            scope: profile.tokens.scope.clone(),
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+        }
+    }
+
+    /// Account resolution for a verified profile (TS
+    /// `validateUserInfo` + Better Auth link/create/sign-in rules,
+    /// index.ts:452-526). `link_user_id` is the authenticated linker
+    /// from `/link-social` state.
+    pub async fn complete_oauth(
+        &self,
+        profile: &OAuthProfile,
+        link_user_id: Option<&str>,
+        now_unix: i64,
+    ) -> Result<SocialOutcome, SocialCallbackError> {
+        let builtin = matches!(profile.provider_id.as_str(), "google" | "apple");
+        let email_lower = profile.email.as_ref().map(|e| e.trim().to_lowercase());
+        if let Some(email) = &email_lower
+            && is_messaging_email(email)
+        {
+            return Err(SocialCallbackError("EMAIL_NOT_AVAILABLE"));
+        }
+        if let Some(link_user_id) = link_user_id {
+            return self
+                .complete_oauth_link(profile, link_user_id, email_lower.as_deref(), now_unix)
+                .await;
+        }
+        // Sign-in path.
+        if let Some(existing) = self
+            .oauth_account(&profile.provider_id, &profile.account_id)
+            .await
+            .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?
+        {
+            let user = self
+                .get_user_by_id(&existing.user_id)
+                .await
+                .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?
+                .ok_or(SocialCallbackError("unable_to_get_user_info"))?;
+            if user.is_deactivated() {
+                return Err(SocialCallbackError("ACCOUNT_DEACTIVATED"));
+            }
+            if !builtin {
+                // OIDC sign-in collision + email refresh
+                // (index.ts:510-524).
+                if let Some(email) = &email_lower {
+                    let collisions = self
+                        .users_by_email_matches(email)
+                        .await
+                        .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                    if collisions.iter().any(|other| other.id != user.id) {
+                        return Err(SocialCallbackError("account_not_linked"));
+                    }
+                    let refreshed = if profile.email_verified || user.email.to_lowercase() == *email
+                    {
+                        Some(email.as_str())
+                    } else {
+                        None
+                    };
+                    let verified = if refreshed.is_some() {
+                        Some(profile.email_verified)
+                    } else {
+                        Some(false)
+                    };
+                    let _ = self
+                        .update_user_fields(&user.id, refreshed, verified, None, None, now_unix)
+                        .await;
+                }
+            }
+            let user = self
+                .get_user_by_id(&user.id)
+                .await
+                .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?
+                .unwrap_or(user);
+            let (raw_token, session) = self
+                .create_session_for_user(&user.id, now_unix)
+                .await
+                .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+            return Ok(SocialOutcome::SignedIn {
+                user,
+                raw_token,
+                session,
+                new_user: false,
+            });
+        }
+        let Some(email) = email_lower else {
+            return Err(SocialCallbackError("email_not_found"));
+        };
+        let matches = self
+            .users_by_email_matches(&email)
+            .await
+            .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+        match matches.first() {
+            None => {
+                // Create-user branch (index.ts:472-480).
+                let (enabled, allowlist) = self.signup_policy();
+                let bypass = profile.provider_id == "oidc"
+                    && self
+                        .oidc_config()
+                        .map(|config| config.allow_signup_bypass)
+                        .unwrap_or(false);
+                if !enabled && !bypass {
+                    return Err(SocialCallbackError("REGISTRATION_CLOSED"));
+                }
+                if !bypass && !self.signup_allows(&email) {
+                    return Err(SocialCallbackError("EMAIL_NOT_ALLOWED"));
+                }
+                let verified_required = builtin || (!bypass && !allowlist.is_empty());
+                if !profile.email_verified && verified_required {
+                    return Err(SocialCallbackError("EMAIL_VERIFICATION_REQUIRED"));
+                }
+                let name = {
+                    let displayed = display_name(Some(&profile.name), "");
+                    if displayed.is_empty() {
+                        email.split('@').next().unwrap_or("User").to_string()
+                    } else {
+                        displayed
+                    }
+                };
+                let record = Self::oauth_record(profile, "", now_unix);
+                let user = self
+                    .create_oauth_user(
+                        &email,
+                        &name,
+                        profile.image.as_deref(),
+                        profile.email_verified,
+                        Some(record),
+                        now_unix,
+                    )
+                    .await
+                    .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                let (raw_token, session) =
+                    self.create_session_for_user(&user.id, now_unix)
+                        .await
+                        .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                Ok(SocialOutcome::SignedIn {
+                    user,
+                    raw_token,
+                    session,
+                    new_user: true,
+                })
+            }
+            Some(existing) => {
+                if matches.len() > 1 {
+                    return Err(SocialCallbackError("account_not_linked"));
+                }
+                if existing.is_deactivated() {
+                    // A deactivated account takes no claim/link.
+                    return Err(SocialCallbackError("ACCOUNT_DEACTIVATED"));
+                }
+                let hosted_link = profile.provider_hosted_verified
+                    && existing.email_verified
+                    && existing.email.to_lowercase() == email;
+                let directory_claim = !builtin
+                    && self
+                        .scim_profile_source(&existing.id)
+                        .await
+                        .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?
+                        .is_some()
+                    && existing.email.to_lowercase() == email;
+                if !hosted_link && !directory_claim {
+                    return Err(SocialCallbackError("account_not_linked"));
+                }
+                let record = Self::oauth_record(profile, &existing.id, now_unix);
+                self.link_oauth_account(record)
+                    .await
+                    .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                let (raw_token, session) = self
+                    .create_session_for_user(&existing.id, now_unix)
+                    .await
+                    .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                Ok(SocialOutcome::SignedIn {
+                    user: existing.clone(),
+                    raw_token,
+                    session,
+                    new_user: false,
+                })
+            }
+        }
+    }
+
+    async fn complete_oauth_link(
+        &self,
+        profile: &OAuthProfile,
+        link_user_id: &str,
+        email_lower: Option<&str>,
+        now_unix: i64,
+    ) -> Result<SocialOutcome, SocialCallbackError> {
+        let builtin = matches!(profile.provider_id.as_str(), "google" | "apple");
+        let target = self
+            .get_user_by_id(link_user_id)
+            .await
+            .map_err(|_| SocialCallbackError("unable_to_link_account"))?
+            .ok_or(SocialCallbackError("unable_to_link_account"))?;
+        if let Some(existing) = self
+            .oauth_account(&profile.provider_id, &profile.account_id)
+            .await
+            .map_err(|_| SocialCallbackError("unable_to_link_account"))?
+        {
+            if existing.user_id != link_user_id {
+                return Err(SocialCallbackError(
+                    "account_already_linked_to_different_user",
+                ));
+            }
+            return Ok(SocialOutcome::Linked { user: target });
+        }
+        if builtin {
+            // index.ts:484-489.
+            if !profile.email_verified || !target.email_verified {
+                return Err(SocialCallbackError("unable_to_link_account"));
+            }
+            match email_lower {
+                Some(email) if target.email.to_lowercase() == email => {}
+                _ => return Err(SocialCallbackError("email_does_not_match")),
+            }
+        } else {
+            if !profile.email_verified || !target.email_verified {
+                return Err(SocialCallbackError("unable_to_link_account"));
+            }
+        }
+        let record = Self::oauth_record(profile, link_user_id, now_unix);
+        self.link_oauth_account(record)
+            .await
+            .map_err(|_| SocialCallbackError("unable_to_link_account"))?;
+        Ok(SocialOutcome::Linked { user: target })
+    }
+
+    /// Resolve the configured provider for an id, applying endpoint
+    /// overrides and (for OIDC) cached discovery. `Err(())` is the
+    /// unconfigured case; OIDC discovery failure is also `Err` here
+    /// and mapped to 503 by the initiation handler via
+    /// [`Self::oidc_discovery_failed`] marker config presence.
+    pub async fn resolve_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<ResolvedProvider>, String> {
+        let endpoints_for = |default_authorize: &str,
+                             default_token: &str,
+                             default_jwks: &str|
+         -> (String, String, String) {
+            match self.provider_endpoint_override(provider_id) {
+                Some(endpoints) => (
+                    endpoints.authorize_url,
+                    endpoints.token_url,
+                    endpoints.jwks_url,
+                ),
+                None => (
+                    default_authorize.to_string(),
+                    default_token.to_string(),
+                    default_jwks.to_string(),
+                ),
+            }
+        };
+        match provider_id {
+            "google" => {
+                let Some(config) = self.social_config().and_then(|s| s.google().cloned()) else {
+                    return Ok(None);
+                };
+                let (authorize_url, token_url, jwks_url) =
+                    endpoints_for(GOOGLE_AUTHORIZE_URL, GOOGLE_TOKEN_URL, GOOGLE_JWKS_URL);
+                Ok(Some(ResolvedProvider {
+                    id: "google".into(),
+                    name: "Google".into(),
+                    client_id: config.client_id,
+                    client_secret: Some(config.client_secret),
+                    apple: None,
+                    authorize_url,
+                    token_url,
+                    jwks_url,
+                    issuers: vec![
+                        "https://accounts.google.com".into(),
+                        "accounts.google.com".into(),
+                    ],
+                    audience: self
+                        .social_config()
+                        .and_then(|s| s.google().map(|g| g.client_id.clone()))
+                        .unwrap_or_default(),
+                    scopes: vec!["email".into(), "profile".into(), "openid".into()],
+                    email_verified_claim: None,
+                }))
+            }
+            "apple" => {
+                let Some(config) = self.social_config().and_then(|s| s.apple().cloned()) else {
+                    return Ok(None);
+                };
+                let (authorize_url, token_url, jwks_url) =
+                    endpoints_for(APPLE_AUTHORIZE_URL, APPLE_TOKEN_URL, APPLE_JWKS_URL);
+                Ok(Some(ResolvedProvider {
+                    id: "apple".into(),
+                    name: "Apple".into(),
+                    client_id: config.client_id.clone(),
+                    client_secret: None,
+                    audience: config.client_id.clone(),
+                    apple: Some(config),
+                    authorize_url,
+                    token_url,
+                    jwks_url,
+                    issuers: vec!["https://appleid.apple.com".into()],
+                    scopes: vec!["email".into(), "name".into()],
+                    email_verified_claim: None,
+                }))
+            }
+            "oidc" => {
+                let Some(config) = self.oidc_config() else {
+                    return Ok(None);
+                };
+                let endpoints = match self.cached_oidc_endpoints(&config.issuer) {
+                    Some(cached) => cached,
+                    None => {
+                        let discovery = self.gateway().fetch_discovery(&config.issuer).await?;
+                        let discovered_issuer = discovery
+                            .get("issuer")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&config.issuer)
+                            .trim_end_matches('/')
+                            .to_string();
+                        if discovered_issuer != config.issuer {
+                            return Err("discovery issuer mismatch".to_string());
+                        }
+                        let endpoints = ProviderEndpoints {
+                            authorize_url: discovery
+                                .get("authorization_endpoint")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| {
+                                    "discovery missing authorization_endpoint".to_string()
+                                })?
+                                .to_string(),
+                            token_url: discovery
+                                .get("token_endpoint")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "discovery missing token_endpoint".to_string())?
+                                .to_string(),
+                            jwks_url: discovery
+                                .get("jwks_uri")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| "discovery missing jwks_uri".to_string())?
+                                .to_string(),
+                        };
+                        self.cache_oidc_endpoints(&config.issuer, endpoints.clone());
+                        endpoints
+                    }
+                };
+                let (authorize_url, token_url, jwks_url) =
+                    match self.provider_endpoint_override("oidc") {
+                        Some(overridden) => (
+                            overridden.authorize_url,
+                            overridden.token_url,
+                            overridden.jwks_url,
+                        ),
+                        None => (
+                            endpoints.authorize_url,
+                            endpoints.token_url,
+                            endpoints.jwks_url,
+                        ),
+                    };
+                Ok(Some(ResolvedProvider {
+                    id: "oidc".into(),
+                    name: config.name.clone(),
+                    client_id: config.client_id.clone(),
+                    client_secret: Some(config.client_secret.clone()),
+                    apple: None,
+                    authorize_url,
+                    token_url,
+                    jwks_url,
+                    issuers: vec![config.issuer.clone()],
+                    audience: config.client_id.clone(),
+                    scopes: config.scopes.clone(),
+                    email_verified_claim: config.email_verified_claim.clone(),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 fn create_session(
@@ -966,6 +2265,62 @@ fn secret_from_env() -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+/// `SCIM_BEARER_TOKEN` (apps/api `env.ts:330`: at least 32 chars, no
+/// spaces; TS throws at boot, this port logs and disables SCIM).
+fn scim_token_from_env() -> Option<String> {
+    let token = std::env::var("SCIM_BEARER_TOKEN").ok()?;
+    let token = token.trim().to_owned();
+    if token.is_empty() {
+        return None;
+    }
+    if token.len() < 32 || token.contains(char::is_whitespace) {
+        tracing::error!(
+            "SCIM_BEARER_TOKEN must be at least 32 characters with no spaces; SCIM disabled"
+        );
+        return None;
+    }
+    Some(token)
+}
+
+/// `BETTER_AUTH_URL` (TS `env.authUrl`); default matches the TS API
+/// dev origin (`API_URL` fallback `http://127.0.0.1:3100`).
+fn base_url_from_env() -> String {
+    std::env::var("BETTER_AUTH_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:3100".to_string())
+}
+
+/// `SIGNUPS_ENABLED` (TS `signupsOpen`): unset/"true"/"1" open,
+/// "false"/"0" closed (trimmed, lowercased).
+fn signups_open_from_env() -> bool {
+    match std::env::var("SIGNUPS_ENABLED") {
+        Err(_) => true,
+        Ok(value) => {
+            let normalized = value.trim().to_lowercase();
+            normalized != "false" && normalized != "0"
+        }
+    }
+}
+
+/// `SIGNUP_ALLOWLIST` (TS `parseAllowlist`): comma-split, trimmed,
+/// lowercased, non-empty entries.
+fn signup_allowlist_from_env() -> Vec<String> {
+    std::env::var("SIGNUP_ALLOWLIST")
+        .unwrap_or_default()
+        .split(',')
+        .map(|item| item.trim().to_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn iso_ms(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
 fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -982,7 +2337,7 @@ fn user_dto(user: &UserRecord) -> AuthUser {
         email: user.email.clone(),
         name: user.name.clone(),
         email_verified: user.email_verified,
-        image: None,
+        image: user.image.clone(),
         created_at: iso(user.created_at_unix),
         updated_at: iso(user.updated_at_unix),
     }
@@ -1208,18 +2563,13 @@ async fn send_verification_otp(
     State(state): State<AuthState>,
     Json(body): Json<SendVerificationOtpRequest>,
 ) -> Result<Response, AuthError> {
-    // Rakazo keeps only sign-in codes open (TS `isUnusedEmailCodePath`:
-    // other OTP types are blocked before the handler).
+    // Rakazo keeps only sign-in codes open (TS `isUnusedEmailCodePath`,
+    // index.ts:185-188 + hook :693): every other type is blocked with
+    // Better Auth's NOT_FOUND before the handler — TS parity, not 501.
     match body.otp_type.as_deref() {
         Some("sign-in") | None => {}
-        Some(other) => {
-            return Err(AuthError::new(
-                "NOT_IMPLEMENTED",
-                format!(
-                    "email-otp type {other} is not available; Rakazo uses links outside sign-in codes (packages/auth/src/index.ts, Wave 8)"
-                ),
-                501,
-            ));
+        Some(_) => {
+            return Err(AuthError::route_not_found());
         }
     }
     // TS sends the raw code through `env.email` without awaiting
@@ -2053,6 +3403,1870 @@ const MOBILE_PASSKEY_JS: &str = r#"(() => {
   void run(true);
 })();"#;
 
+// ---------------------------------------------------------------------------
+// Social sign-in / account linking (social.ts, index.ts hooks,
+// social-callback-protection.ts; Better Auth 1.7.30 core routes)
+// ---------------------------------------------------------------------------
+
+const OAUTH_STATE_COOKIE: &str = "better-auth.oauth_state";
+const OAUTH_STATE_TTL_SECONDS: i64 = 10 * 60;
+const SCIM_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const SCIM_GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
+const SCIM_LIST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+const SCIM_ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
+#[allow(dead_code)]
+const SCIM_PATCH_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+
+#[derive(Debug, Deserialize)]
+pub struct SocialInitiateQuery {
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+fn body_str<'a>(body: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(|value| value.as_str())
+}
+
+fn callback_origin_allowed(store: &AuthStore, raw: &str) -> bool {
+    let value = raw.trim();
+    if value.is_empty() || value.starts_with('/') {
+        return true;
+    }
+    if value.starts_with("rakazo://") {
+        return true;
+    }
+    // App schemes the TS trust list carries (exact-sign-in return).
+    if value.contains("://") {
+        let scheme = value.split("://").next().unwrap_or("");
+        let federal = ["rakazo", "rakazo-exact"];
+        if federal.contains(&scheme) {
+            return true;
+        }
+    }
+    let Ok(url) = value.parse::<url::Url>() else {
+        return false;
+    };
+    let Ok(base) = store.base_url().parse::<url::Url>() else {
+        return false;
+    };
+    url.origin() == base.origin()
+}
+
+fn redirect_uri_for(store: &AuthStore, provider_id: &str) -> String {
+    format!(
+        "{}/api/auth/callback/{}",
+        store.base_url().trim_end_matches('/'),
+        provider_id
+    )
+}
+
+fn append_error_param(base: &str, error: &str, description: Option<&str>) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let mut url = format!("{base}{separator}error={}", form_encode(error));
+    if let Some(description) = description {
+        url.push_str(&format!("&error_description={}", form_encode(description)));
+    }
+    url
+}
+
+fn form_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+fn redirect_response(location: &str) -> Response {
+    let mut response = StatusCode::FOUND.into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+fn redirect_on_error(error_url: Option<&str>, error: &str, description: Option<&str>) -> Response {
+    let base = error_url
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "/api/auth/error".to_string());
+    redirect_response(&append_error_param(&base, error, description))
+}
+
+/// Shared initiation for `/sign-in/social` and `/link-social`
+/// (Better Auth handlers + rakazo before-hooks, index.ts:611-652).
+async fn social_initiate(
+    state: &AuthState,
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+    link: bool,
+) -> Result<Response, AuthError> {
+    let Some(provider_id) = body_str(body, "provider") else {
+        return Err(AuthError::new("BAD_REQUEST", "Validation Error", 400));
+    };
+    let provider_id = provider_id.to_owned();
+    // Rakazo hook: browser sign-in required for google/apple idToken.
+    if body.get("idToken").is_some() && matches!(provider_id.as_str(), "google" | "apple") {
+        return Err(AuthError::browser_sign_in_required());
+    }
+    let reauthenticate = body
+        .pointer("/additionalData/reauthenticate")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if reauthenticate && provider_id != "oidc" {
+        return Err(AuthError::forbidden_plain());
+    }
+    let mut reauth_user_id: Option<String> = None;
+    if reauthenticate {
+        let session_user = optional_session_user(&state.store, headers).await;
+        let Some(session_user) = session_user else {
+            return Err(AuthError::unauthorized());
+        };
+        if is_messaging_email(&session_user.email) {
+            return Err(AuthError::unauthorized());
+        }
+        let accounts = state
+            .store
+            .oauth_accounts_for_user(&session_user.id)
+            .await?;
+        if !accounts.iter().any(|account| account.provider_id == "oidc") {
+            return Err(AuthError::forbidden_plain());
+        }
+        reauth_user_id = Some(session_user.id.clone());
+    }
+    let link_user_id = if link {
+        let user = require_session_user(&state.store, headers).await?;
+        Some(user.id)
+    } else {
+        None
+    };
+    let resolved = match state.store.resolve_provider(&provider_id).await {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => return Err(AuthError::provider_not_found()),
+        Err(_) => {
+            return Err(if provider_id == "oidc" {
+                AuthError::sso_unavailable()
+            } else {
+                AuthError::provider_not_found()
+            });
+        }
+    };
+    // Direct OIDC id-token sign-in (google/apple blocked above).
+    if let Some(id_token_body) = body.get("idToken") {
+        return social_id_token_sign_in(state, &resolved, id_token_body, body).await;
+    }
+    // Callback allow-list (Better Auth origin check): untrusted
+    // absolute callback URLs are refused.
+    for key in ["callbackURL", "errorCallbackURL", "newUserCallbackURL"] {
+        if let Some(value) = body_str(body, key)
+            && !callback_origin_allowed(&state.store, value)
+        {
+            return Err(AuthError::new(
+                "INVALID_CALLBACK_URL",
+                "Invalid callbackURL",
+                403,
+            ));
+        }
+    }
+    if let Some(params) = body.get("additionalParams").and_then(|v| v.as_object()) {
+        const RESERVED: &[&str] = &[
+            "client_id",
+            "code_challenge",
+            "code_challenge_method",
+            "nonce",
+            "redirect_uri",
+            "request",
+            "request_uri",
+            "response_mode",
+            "response_type",
+            "scope",
+            "state",
+        ];
+        if params
+            .keys()
+            .any(|key| RESERVED.contains(&key.to_lowercase().as_str()))
+        {
+            return Err(AuthError::new("BAD_REQUEST", "Validation Error", 400));
+        }
+    }
+    let now = now_unix();
+    let state_token = generate_session_token().map_err(|e| AuthError::internal(e.to_string()))?;
+    let code_verifier = format!(
+        "{}{}{}",
+        random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?,
+        random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?,
+        random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?
+    );
+    let nonce = random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?;
+    let callback_url = body_str(body, "callbackURL")
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| state.store.base_url());
+    let pending = PendingOAuth {
+        provider_id: provider_id.clone(),
+        code_verifier: code_verifier.clone(),
+        nonce: Some(nonce.clone()),
+        callback_url: callback_url.clone(),
+        error_url: body_str(body, "errorCallbackURL").map(str::to_owned),
+        new_user_url: body_str(body, "newUserCallbackURL").map(str::to_owned),
+        link_user_id: link_user_id.clone(),
+        reauth_user_id,
+        reauth_started_at_unix: if reauthenticate { Some(now) } else { None },
+        expires_at_unix: now + OAUTH_STATE_TTL_SECONDS,
+    };
+    state.store.put_pending_oauth(state_token.clone(), pending);
+    let redirect_uri = redirect_uri_for(&state.store, &provider_id);
+    let mut params: Vec<(String, String)> = vec![
+        ("client_id".into(), resolved.client_id.clone()),
+        ("redirect_uri".into(), redirect_uri),
+        ("state".into(), state_token.clone()),
+        ("code_challenge".into(), pkce_s256_challenge(&code_verifier)),
+        ("code_challenge_method".into(), "S256".into()),
+        ("nonce".into(), nonce),
+    ];
+    let scopes = body
+        .get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| resolved.scopes.clone());
+    params.push(("scope".into(), scopes.join(" ")));
+    match provider_id.as_str() {
+        "apple" => {
+            params.push(("response_type".into(), "code id_token".into()));
+            params.push(("response_mode".into(), "form_post".into()));
+        }
+        "google" => {
+            params.push(("response_type".into(), "code".into()));
+            params.push(("include_granted_scopes".into(), "true".into()));
+        }
+        "oidc" => {
+            params.push(("response_type".into(), "code".into()));
+            if reauthenticate {
+                params.push(("prompt".into(), "login".into()));
+                params.push(("max_age".into(), "0".into()));
+            }
+        }
+        _ => params.push(("response_type".into(), "code".into())),
+    }
+    if let Some(login_hint) = body_str(body, "loginHint") {
+        params.push(("login_hint".into(), login_hint.to_owned()));
+    }
+    if let Some(extra) = body.get("additionalParams").and_then(|v| v.as_object()) {
+        for (key, value) in extra {
+            if let Some(text) = value.as_str() {
+                params.push((key.clone(), text.to_owned()));
+            }
+        }
+    }
+    let query = params
+        .iter()
+        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let url = format!("{}?{}", resolved.authorize_url.trim_end_matches('?'), query);
+    let disable_redirect = body
+        .get("disableRedirect")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut response = Json(serde_json::json!({
+        "url": url,
+        "redirect": !disable_redirect,
+    }))
+    .into_response();
+    let signed_state = state.store.sign_token(&state_token);
+    if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
+        "{OAUTH_STATE_COOKIE}={signed_state}; Path=/; HttpOnly; SameSite=Lax; Max-Age={OAUTH_STATE_TTL_SECONDS}"
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    if !disable_redirect && let Ok(value) = axum::http::HeaderValue::from_str(&url) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    Ok(response)
+}
+
+async fn sign_in_social(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, AuthError> {
+    social_initiate(&state, &headers, &body, false).await
+}
+
+async fn link_social(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, AuthError> {
+    social_initiate(&state, &headers, &body, true).await
+}
+
+/// OIDC direct id-token sign-in (the one id-token branch rakazo does
+/// not block; core remaps link errors to 401 `OAUTH_LINK_ERROR`).
+async fn social_id_token_sign_in(
+    state: &AuthState,
+    resolved: &ResolvedProvider,
+    id_token_body: &serde_json::Value,
+    body: &serde_json::Value,
+) -> Result<Response, AuthError> {
+    let token = id_token_body
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let expected_nonce = id_token_body.get("nonce").and_then(|v| v.as_str());
+    let Some(claims) = verify_id_token(
+        state.store.gateway().as_ref(),
+        resolved,
+        &token,
+        expected_nonce,
+        now_unix(),
+        false,
+    )
+    .await
+    else {
+        return Err(AuthError::new("UNAUTHORIZED", "Invalid token", 401));
+    };
+    let profile = profile_from_claims(
+        resolved,
+        &claims,
+        &OAuthTokens {
+            id_token: Some(token),
+            access_token: id_token_body
+                .get("accessToken")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            refresh_token: id_token_body
+                .get("refreshToken")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            scope: None,
+        },
+        false,
+        None,
+        None,
+    );
+    let Some(profile) = profile else {
+        return Err(AuthError::new(
+            "UNAUTHORIZED",
+            "Failed to get user info",
+            401,
+        ));
+    };
+    if profile.email.is_none() {
+        return Err(AuthError::new("UNAUTHORIZED", "User email not found", 401));
+    }
+    let _ = body;
+    match state.store.complete_oauth(&profile, None, now_unix()).await {
+        Ok(SocialOutcome::SignedIn {
+            user, raw_token, ..
+        }) => {
+            let signed = state.store.sign_token(&raw_token);
+            let mut response = Json(serde_json::json!({
+                "redirect": false,
+                "token": signed,
+                "user": user_dto(&user),
+            }))
+            .into_response();
+            response = session_cookie_and_bearer(response, &state.store, &raw_token);
+            Ok(response)
+        }
+        Ok(SocialOutcome::Linked { .. }) => Err(AuthError::internal("unexpected link outcome")),
+        Err(error) => {
+            if error.0 == "EMAIL_VERIFICATION_REQUIRED" {
+                Err(AuthError::new(
+                    "EMAIL_NOT_VERIFIED",
+                    "Email not verified",
+                    403,
+                ))
+            } else {
+                Err(AuthError::new("OAUTH_LINK_ERROR", error.0, 401))
+            }
+        }
+    }
+}
+
+/// Verify an RS256 id token against the provider JWKS (signature,
+/// issuer, audience, expiry, nonce; Apple allows sha256 nonce form).
+async fn verify_id_token(
+    gateway: &dyn SocialGateway,
+    provider: &ResolvedProvider,
+    token: &str,
+    expected_nonce: Option<&str>,
+    now_unix: i64,
+    apple_nonce_forms: bool,
+) -> Option<serde_json::Value> {
+    let claims = decode_jwt_payload(token)?;
+    let header = decode_jwt_header(token)?;
+    if header.get("alg").and_then(|v| v.as_str()) != Some("RS256") {
+        return None;
+    }
+    let keys = gateway.fetch_jwks(provider).await.ok()?;
+    let kid = header.get("kid").and_then(|v| v.as_str());
+    let signature_ok = keys.iter().any(|key| {
+        if let Some(kid) = kid
+            && key.get("kid").and_then(|v| v.as_str()) != Some(kid)
+        {
+            return false;
+        }
+        verify_rs256(key, token)
+    });
+    if !signature_ok {
+        return None;
+    }
+    let issuer = claims.get("iss")?.as_str()?;
+    if !provider.issuers.iter().any(|expected| expected == issuer) {
+        return None;
+    }
+    let audience = claims.get("aud");
+    let audience_ok = match audience {
+        Some(serde_json::Value::String(text)) => text == &provider.audience,
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .any(|item| item.as_str() == Some(provider.audience.as_str())),
+        _ => false,
+    };
+    if !audience_ok {
+        return None;
+    }
+    let exp = claims.get("exp")?.as_i64()?;
+    if now_unix >= exp {
+        return None;
+    }
+    if let Some(expected) = expected_nonce {
+        let nonce = claims.get("nonce").and_then(|v| v.as_str())?;
+        let exact = nonce == expected;
+        let hashed = if apple_nonce_forms {
+            let digest = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(expected.as_bytes())
+            };
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest) == nonce
+        } else {
+            false
+        };
+        if !exact && !hashed {
+            return None;
+        }
+    }
+    Some(claims)
+}
+
+fn decode_jwt_part(token: &str, index: usize) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let part = token.split('.').nth(index)?;
+    let mut padded = part.replace('-', "+").replace('_', "/");
+    while !padded.len().is_multiple_of(4) {
+        padded.push('=');
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(padded)
+        .ok()
+}
+
+fn decode_jwt_header(token: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&decode_jwt_part(token, 0)?).ok()
+}
+
+fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&decode_jwt_part(token, 1)?).ok()
+}
+
+fn verify_rs256(jwk: &serde_json::Value, token: &str) -> bool {
+    use base64::Engine;
+    let Some(n_text) = jwk.get("n").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(e_text) = jwk.get("e").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let decode = |text: &str| -> Option<Vec<u8>> {
+        let mut padded = text.replace('-', "+").replace('_', "/");
+        while !padded.len().is_multiple_of(4) {
+            padded.push('=');
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(padded)
+            .ok()
+    };
+    let (Some(n), Some(e)) = (decode(n_text), decode(e_text)) else {
+        return false;
+    };
+    let Some(signature_part) = token.rsplit('.').next() else {
+        return false;
+    };
+    let Some(signature) = decode(signature_part) else {
+        return false;
+    };
+    let signing_input = token.rsplit_once('.').map(|(input, _)| input.to_owned());
+    let Some(signing_input) = signing_input else {
+        return false;
+    };
+    let key = ring::signature::RsaPublicKeyComponents { n: &n, e: &e };
+    key.verify(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        signing_input.as_bytes(),
+        &signature,
+    )
+    .is_ok()
+}
+
+/// Map verified claims to a profile per provider (google
+/// `mapProfileToUser`, Apple `appleUserInfo`, OIDC claims).
+fn profile_from_claims(
+    provider: &ResolvedProvider,
+    claims: &serde_json::Value,
+    tokens: &OAuthTokens,
+    authenticated_link: bool,
+    apple_user_param: Option<&serde_json::Value>,
+    _stored: Option<&StoredAppleUser>,
+) -> Option<OAuthProfile> {
+    let provider_id = provider.id.as_str();
+    let text = |key: &str| {
+        claims
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    match provider_id {
+        "google" => {
+            let subject = text("sub")?;
+            let raw_verified = strict_true(claims.get("email_verified"));
+            let hosted = google_email_verified(
+                claims.get("email").and_then(|v| v.as_str()),
+                raw_verified,
+                claims.get("hd").and_then(|v| v.as_str()),
+            );
+            let email_verified = hosted || (raw_verified && authenticated_link);
+            Some(OAuthProfile {
+                provider_id: "google".into(),
+                account_id: subject,
+                email: text("email"),
+                name: text("name").unwrap_or_default(),
+                image: text("picture"),
+                email_verified,
+                provider_hosted_verified: hosted,
+                tokens: tokens.clone(),
+            })
+        }
+        "apple" => {
+            // Stored lookup is applied by the caller before this
+            // helper via `apple_profile_with_stored`; the plain path
+            // (shared with id-token branch rejection) resolves here.
+            let info = apple_user_info(claims, apple_user_param, None, authenticated_link)?;
+            Some(OAuthProfile {
+                provider_id: "apple".into(),
+                account_id: info.subject,
+                email: info.email,
+                name: info.name,
+                image: None,
+                email_verified: info.email_verified,
+                provider_hosted_verified: info.email_verified,
+                tokens: tokens.clone(),
+            })
+        }
+        "oidc" => {
+            let subject = text("sub")?;
+            let issuer = provider.issuers.first().cloned().unwrap_or_default();
+            let account_id = oidc_account_subject(&issuer, &subject);
+            Some(OAuthProfile {
+                provider_id: "oidc".into(),
+                account_id,
+                email: text("email"),
+                name: text("name").unwrap_or_default(),
+                image: text("picture"),
+                email_verified: oidc_email_verified(
+                    claims,
+                    provider.email_verified_claim.as_deref(),
+                ),
+                provider_hosted_verified: false,
+                tokens: tokens.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OAuthCallbackQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_description: Option<String>,
+    #[serde(default)]
+    pub iss: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+fn oauth_state_cookie(headers: &HeaderMap, store: &AuthStore) -> Option<String> {
+    let cookie = headers.get("cookie")?.to_str().ok()?;
+    for part in cookie.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if name.trim() == OAUTH_STATE_COOKIE || name.trim() == "__Secure-better-auth.oauth_state" {
+            let value = value.trim();
+            if !value.is_empty() {
+                return store.raw_session_token(value);
+            }
+        }
+    }
+    None
+}
+
+/// POST callback bounce (Apple `form_post`): Better Auth redirects
+/// POST to GET on the same callback path with merged params.
+async fn oauth_callback_post(
+    Path(provider_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let mut params = form;
+    for (key, value) in query {
+        params.insert(key, value);
+    }
+    let encoded = params
+        .iter()
+        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    redirect_response(&format!("/api/auth/callback/{provider_id}?{encoded}"))
+}
+
+/// GET callback: consume state+marker once, exchange the code,
+/// verify the id token, resolve the account, redirect.
+async fn oauth_callback(
+    State(state): State<AuthState>,
+    Path(provider_id): Path<String>,
+    Query(query): Query<OAuthCallbackQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let now = now_unix();
+    let Some(state_token) = query.state.clone() else {
+        return redirect_on_error(None, "state_not_found", None);
+    };
+    // State cookie must match the state param (Better Auth generic
+    // state security binding; the mobile proxy forwards it).
+    if let Some(cookie_state) = oauth_state_cookie(&headers, &state.store)
+        && cookie_state != state_token
+    {
+        return redirect_on_error(None, "state_mismatch", None);
+    }
+    let Some(pending) = state.store.take_pending_oauth(&state_token, now) else {
+        return redirect_on_error(None, "state_not_found", None);
+    };
+    if let Some(error) = &query.error {
+        return redirect_on_error(
+            pending.error_url.as_deref(),
+            error,
+            query.error_description.as_deref(),
+        );
+    }
+    let Some(code) = query.code.clone() else {
+        return redirect_on_error(pending.error_url.as_deref(), "no_code", None);
+    };
+    if pending.provider_id != provider_id {
+        return redirect_on_error(
+            pending.error_url.as_deref(),
+            "oauth_provider_not_found",
+            None,
+        );
+    }
+    let resolved = match state.store.resolve_provider(&provider_id).await {
+        Ok(Some(resolved)) => resolved,
+        _ => {
+            return redirect_on_error(
+                pending.error_url.as_deref(),
+                "oauth_provider_not_found",
+                None,
+            );
+        }
+    };
+    if let (Some(iss), Some(expected)) = (&query.iss, resolved.issuers.first())
+        && iss != expected
+    {
+        return redirect_on_error(pending.error_url.as_deref(), "issuer_mismatch", None);
+    }
+    // Nonce-binding marker (social-callback-protection): pending
+    // state consumption above is the single-use claim.
+    let Some(expected_nonce) = pending.nonce.clone() else {
+        return redirect_on_error(pending.error_url.as_deref(), "nonce_binding_missing", None);
+    };
+    let redirect_uri = redirect_uri_for(&state.store, &provider_id);
+    let tokens = match state
+        .store
+        .gateway()
+        .exchange_code(&resolved, &code, &pending.code_verifier, &redirect_uri, now)
+        .await
+    {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            return redirect_on_error(pending.error_url.as_deref(), "invalid_code", None);
+        }
+    };
+    let Some(id_token) = tokens.id_token.clone() else {
+        return redirect_on_error(
+            pending.error_url.as_deref(),
+            "unable_to_get_user_info",
+            None,
+        );
+    };
+    let Some(claims) = verify_id_token(
+        state.store.gateway().as_ref(),
+        &resolved,
+        &id_token,
+        Some(&expected_nonce),
+        now,
+        provider_id == "apple",
+    )
+    .await
+    else {
+        return redirect_on_error(
+            pending.error_url.as_deref(),
+            "unable_to_get_user_info",
+            None,
+        );
+    };
+    // OIDC reauthentication freshness (oidc.ts getUserInfo): the
+    // signed auth_time must be fresh for this request.
+    if provider_id == "oidc"
+        && let Some(started_at) = pending.reauth_started_at_unix
+    {
+        let auth_time = claims.get("auth_time").and_then(|v| v.as_f64());
+        let fresh = match auth_time {
+            Some(auth_time) => {
+                auth_time >= started_at as f64 - 60.0
+                    && auth_time <= now as f64 + 60.0
+                    && auth_time > now as f64 - 300.0
+            }
+            None => false,
+        };
+        if !fresh {
+            return redirect_on_error(
+                pending.error_url.as_deref(),
+                "unable_to_get_user_info",
+                None,
+            );
+        }
+    }
+    let authenticated_link = pending.link_user_id.is_some();
+    let profile = if provider_id == "apple" {
+        match apple_profile_for_callback(
+            &state,
+            &claims,
+            &tokens,
+            query.user.as_deref(),
+            authenticated_link,
+        )
+        .await
+        {
+            Some(profile) => profile,
+            None => {
+                return redirect_on_error(
+                    pending.error_url.as_deref(),
+                    "unable_to_get_user_info",
+                    None,
+                );
+            }
+        }
+    } else {
+        match profile_from_claims(&resolved, &claims, &tokens, authenticated_link, None, None) {
+            Some(profile) => profile,
+            None => {
+                return redirect_on_error(
+                    pending.error_url.as_deref(),
+                    "unable_to_get_user_info",
+                    None,
+                );
+            }
+        }
+    };
+    if profile.email.is_none() {
+        return redirect_on_error(pending.error_url.as_deref(), "email_not_found", None);
+    }
+    match state
+        .store
+        .complete_oauth(&profile, pending.link_user_id.as_deref(), now)
+        .await
+    {
+        Ok(SocialOutcome::SignedIn {
+            raw_token,
+            new_user,
+            ..
+        }) => {
+            let target = if new_user {
+                pending
+                    .new_user_url
+                    .clone()
+                    .unwrap_or_else(|| pending.callback_url.clone())
+            } else {
+                pending.callback_url.clone()
+            };
+            let response = redirect_response(&target);
+            session_cookie_and_bearer(response, &state.store, &raw_token)
+        }
+        Ok(SocialOutcome::Linked { .. }) => redirect_response(&pending.callback_url),
+        Err(SocialCallbackError(code)) => {
+            redirect_on_error(pending.error_url.as_deref(), code, None)
+        }
+    }
+}
+
+async fn apple_profile_for_callback(
+    state: &AuthState,
+    claims: &serde_json::Value,
+    tokens: &OAuthTokens,
+    user_json: Option<&str>,
+    authenticated_link: bool,
+) -> Option<OAuthProfile> {
+    let subject = claims.get("sub")?.as_str()?.trim().to_owned();
+    if subject.is_empty() {
+        return None;
+    }
+    let user_param: Option<serde_json::Value> =
+        user_json.and_then(|text| serde_json::from_str(text).ok());
+    // Stored fallback only when the claim omits the email
+    // (social.ts): look the subject's account up by provider+subject.
+    let stored = if claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .is_none_or(|e| e.trim().is_empty())
+    {
+        match state.store.oauth_account("apple", &subject).await {
+            Ok(Some(account)) => match state.store.get_user_by_id(&account.user_id).await {
+                Ok(Some(user)) => Some(StoredAppleUser {
+                    email: user.email,
+                    email_verified: user.email_verified,
+                    name: user.name,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let info = apple_user_info(
+        claims,
+        user_param.as_ref(),
+        stored.as_ref(),
+        authenticated_link,
+    )?;
+    Some(OAuthProfile {
+        provider_id: "apple".into(),
+        account_id: info.subject,
+        email: info.email,
+        name: info.name,
+        image: None,
+        email_verified: info.email_verified,
+        provider_hosted_verified: info.email_verified,
+        tokens: tokens.clone(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExpoProxyQuery {
+    #[serde(rename = "authorizationURL", default)]
+    pub authorization_url: Option<String>,
+    #[serde(default)]
+    pub oauth_state: Option<String>,
+}
+
+const EXPO_PROXY_HTML: &str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Continue signing in</title></head>
+<body><p><a id="continue" href="#">Continue signing in</a></p>
+<script>document.getElementById("continue").href=new URLSearchParams(location.search).get("authorizationURL")||"#";location.replace(document.getElementById("continue").href);</script>
+</body></html>"##;
+
+/// Mobile expo authorization proxy: only a configured provider's
+/// real authorization endpoint may be opened (index.ts hook:
+/// `BAD_REQUEST "Invalid authorizationURL"`).
+async fn expo_authorization_proxy(
+    State(state): State<AuthState>,
+    Query(query): Query<ExpoProxyQuery>,
+) -> Result<Response, AuthError> {
+    let authorization_url = query.authorization_url.unwrap_or_default();
+    let mut valid = false;
+    let social = state.store.social_config();
+    if let Some(social) = &social {
+        for provider in &social.providers {
+            if is_builtin_authorization_url(provider.id(), &authorization_url) {
+                valid = true;
+            }
+        }
+    }
+    if !valid
+        && state.store.oidc_config().is_some()
+        && let Ok(Some(resolved)) = state.store.resolve_provider("oidc").await
+    {
+        let valid_url = authorization_url.parse::<url::Url>().ok();
+        let expected_url = resolved.authorize_url.parse::<url::Url>().ok();
+        if let (Some(actual), Some(expected)) = (valid_url, expected_url)
+            && actual.origin() == expected.origin()
+            && actual.path() == expected.path()
+        {
+            valid = true;
+        }
+    }
+    if !valid {
+        return Err(AuthError::new(
+            "BAD_REQUEST",
+            "Invalid authorizationURL",
+            400,
+        ));
+    }
+    let mut response = (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        EXPO_PROXY_HTML,
+    )
+        .into_response();
+    if let Some(oauth_state) = query.oauth_state.filter(|value| !value.trim().is_empty()) {
+        let signed = state.store.sign_token(oauth_state.trim());
+        if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
+            "{OAUTH_STATE_COOKIE}={signed}; Path=/; HttpOnly; SameSite=Lax; Max-Age={OAUTH_STATE_TTL_SECONDS}"
+        )) {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+    Ok(response)
+}
+
+/// `GET /capabilities` (apps/api `auth-capabilities.ts`): providers
+/// are the social surface; remaining fields mirror the TS defaults
+/// for this port's always-on email/password configuration.
+async fn auth_capabilities(State(state): State<AuthState>) -> Response {
+    let oidc = state.store.oidc_config();
+    let providers = public_sign_in_providers(
+        state.store.social_config().as_ref(),
+        oidc.as_ref().map(|config| config.name.as_str()),
+    );
+    Json(serde_json::json!({
+        "sso": oidc.map(|config| serde_json::json!({ "name": config.name, "availability": "available" })),
+        "providers": providers,
+        "passwordAuth": true,
+        "passwordReset": true,
+        "resetUrl": serde_json::Value::Null,
+        "emailCode": true,
+        "billing": false,
+        "passkeyRpId": serde_json::Value::Null,
+        "passkeySignInUrl": serde_json::Value::Null,
+        "crispWebsiteId": serde_json::Value::Null,
+        "demoAccount": serde_json::Value::Null,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// SCIM 2.0 directory (directory.ts + @better-auth/scim routes;
+// operator token scopes: users read/write only)
+// ---------------------------------------------------------------------------
+
+fn scim_error_response(
+    status: u16,
+    detail: &str,
+    scim_type: Option<&str>,
+    extra_headers: &[(axum::http::HeaderName, axum::http::HeaderValue)],
+) -> Response {
+    let mut body = serde_json::json!({
+        "schemas": [SCIM_ERROR_SCHEMA],
+        "status": status.to_string(),
+        "detail": detail,
+    });
+    if let Some(scim_type) = scim_type {
+        body["scimType"] = serde_json::json!(scim_type);
+    }
+    let mut response = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        [(header::CONTENT_TYPE, "application/scim+json")],
+        Json(body),
+    )
+        .into_response();
+    for (name, value) in extra_headers {
+        response.headers_mut().insert(name.clone(), value.clone());
+    }
+    response
+}
+
+fn scim_json_response(status: StatusCode, body: serde_json::Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/scim+json")],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn scim_resource_json(store: &AuthStore, record: &ScimUserRecord) -> serde_json::Value {
+    let mut name = serde_json::json!({ "formatted": record.display_name });
+    if let Some(given) = &record.given_name {
+        name["givenName"] = serde_json::json!(given);
+    }
+    if let Some(family) = &record.family_name {
+        name["familyName"] = serde_json::json!(family);
+    }
+    let mut resource = serde_json::json!({
+        "schemas": [SCIM_USER_SCHEMA],
+        "id": record.id,
+        "userName": record.user_name,
+        "name": name,
+        "displayName": record.display_name,
+        "emails": [{ "value": record.primary_email, "type": "work", "primary": true }],
+        "active": record.active,
+        "meta": {
+            "resourceType": "User",
+            "created": iso_ms(record.created_at_ms),
+            "lastModified": iso_ms(record.updated_at_ms),
+            "location": format!("{}/api/auth/scim/v2/Users/{}", store.base_url().trim_end_matches('/'), record.id),
+        },
+    });
+    if let Some(external_id) = &record.external_id {
+        resource["externalId"] = serde_json::json!(external_id);
+    }
+    resource
+}
+
+fn scim_primary_email(body: &serde_json::Value) -> Option<String> {
+    let emails = body.get("emails").and_then(|v| v.as_array())?;
+    let primary = emails
+        .iter()
+        .find(|entry| entry.get("primary").and_then(|v| v.as_bool()) == Some(true))
+        .or_else(|| emails.first())?;
+    primary
+        .get("value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn scim_display_name(
+    body: &serde_json::Value,
+    user_name: &str,
+) -> (String, Option<String>, Option<String>) {
+    let given = body
+        .pointer("/name/givenName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let family = body
+        .pointer("/name/familyName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let formatted = body
+        .pointer("/name/formatted")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let from_parts = match (&given, &family) {
+        (Some(g), Some(f)) => format!("{g} {f}"),
+        (Some(g), None) => g.clone(),
+        (None, Some(f)) => f.clone(),
+        (None, None) => String::new(),
+    };
+    let raw = body
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| formatted.clone())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(from_parts);
+    let display = display_name(Some(&raw), "");
+    let display = if display.is_empty() {
+        user_name.split('@').next().unwrap_or(user_name).to_string()
+    } else {
+        display
+    };
+    (display, given, family)
+}
+
+async fn scim_apply_active(
+    store: &AuthStore,
+    user_id: &str,
+    active: bool,
+    now_unix: i64,
+) -> AuthResult<()> {
+    store.set_user_active(user_id, active, now_unix).await?;
+    Ok(())
+}
+
+/// Apply a replacement email (PUT/PATCH): changed address drops the
+/// verified flag until proven again (rakazo directory test).
+async fn scim_apply_email_change(
+    store: &AuthStore,
+    user: &UserRecord,
+    new_email: &str,
+    now_unix: i64,
+) -> Result<(), Response> {
+    let normalized = new_email.trim().to_lowercase();
+    if is_messaging_email(&normalized) {
+        return Err(scim_error_response(
+            400,
+            "Email is not available",
+            Some("invalidValue"),
+            &[],
+        ));
+    }
+    if normalize_email(&normalized).is_err() {
+        return Err(scim_error_response(
+            400,
+            "Invalid email address",
+            Some("invalidValue"),
+            &[],
+        ));
+    }
+    if normalized == user.email.to_lowercase() {
+        return Ok(());
+    }
+    let collisions = store.users_by_email_matches(&normalized).await;
+    match collisions {
+        Ok(matches) if matches.iter().any(|other| other.id != user.id) => {
+            return Err(scim_error_response(
+                409,
+                "The email is already in use",
+                Some("uniqueness"),
+                &[],
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error.into_response()),
+    }
+    match store
+        .update_user_fields(
+            &user.id,
+            Some(&normalized),
+            Some(false),
+            None,
+            None,
+            now_unix,
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.code == "USER_ALREADY_EXISTS_USE" => Err(scim_error_response(
+            409,
+            "The email is already in use",
+            Some("uniqueness"),
+            &[],
+        )),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
+fn parse_pagination(query: &HashMap<String, String>) -> (usize, usize) {
+    let start_index: usize = query
+        .get("startIndex")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let count: usize = query
+        .get("count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .min(100);
+    (start_index, count)
+}
+
+async fn scim_dispatch(
+    state: &AuthState,
+    method: axum::http::Method,
+    rest: &str,
+    query: &HashMap<String, String>,
+    body_bytes: &[u8],
+    headers: &HeaderMap,
+) -> Response {
+    let store = &state.store;
+    let Some(expected_token) = store.scim_token() else {
+        // Directory unmounted: the request falls through to the main
+        // auth handler's 404 (existing mount fallthrough shape).
+        return AuthError::new("NOT_FOUND", "Auth route not found", 404).into_response();
+    };
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let presented = authorization
+        .strip_prefix("Bearer ")
+        .or_else(|| authorization.strip_prefix("bearer "))
+        .unwrap_or("");
+    let www_authenticate = [(
+        header::WWW_AUTHENTICATE,
+        axum::http::HeaderValue::from_static("Bearer realm=\"SCIM\""),
+    )];
+    if presented.trim().is_empty() {
+        return scim_error_response(
+            401,
+            "SCIM bearer token is required",
+            None,
+            &www_authenticate,
+        );
+    }
+    // Constant-time-shaped comparison over digests.
+    let digest = |text: &str| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes())
+    };
+    if digest(presented.trim()) != digest(&expected_token) {
+        return scim_error_response(401, "Invalid SCIM bearer token", None, &www_authenticate);
+    }
+    let is_group = rest.contains("Groups");
+    let write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD);
+    let required_scope = match (is_group, write) {
+        (true, true) => "scim.groups.write",
+        (true, false) => "scim.groups.read",
+        (false, true) => "scim.users.write",
+        (false, false) => "scim.users.read",
+    };
+    if is_group {
+        return scim_error_response(
+            403,
+            &format!("The SCIM bearer token is missing the {required_scope} scope"),
+            None,
+            &[],
+        );
+    }
+    // Media + JSON gate for body mutations (plugin onRequest);
+    // DELETE carries no body.
+    let mut json_body: Option<serde_json::Value> = None;
+    let has_body = matches!(
+        method,
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+    );
+    if has_body {
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_lowercase();
+        if !content_type.contains("application/scim+json")
+            && !content_type.contains("application/json")
+        {
+            return scim_error_response(
+                415,
+                "SCIM requests must use application/scim+json or application/json",
+                None,
+                &[],
+            );
+        }
+        match serde_json::from_slice(body_bytes) {
+            Ok(value) => json_body = Some(value),
+            Err(_) => {
+                return scim_error_response(
+                    400,
+                    "SCIM request body must contain valid JSON",
+                    Some("invalidSyntax"),
+                    &[],
+                );
+            }
+        }
+    }
+    let now = now_unix();
+    let now_ms = now * 1000;
+    let base = store.base_url().trim_end_matches('/').to_string();
+    match (method.as_str(), rest) {
+        ("GET", "ServiceProviderConfig") => scim_json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
+                "patch": { "supported": true },
+                "bulk": { "supported": false, "maxOperations": 0, "maxPayloadSize": 0 },
+                "filter": { "supported": true, "maxResults": 100 },
+                "changePassword": { "supported": false },
+                "sort": { "supported": false },
+                "etag": { "supported": false },
+                "authenticationSchemes": [{
+                    "name": "OAuth Bearer Token",
+                    "description": "Authentication using a bearer token in the Authorization header.",
+                    "specUri": "https://www.rfc-editor.org/info/rfc6750",
+                    "type": "oauthbearertoken",
+                    "primary": true,
+                }],
+                "meta": {
+                    "resourceType": "ServiceProviderConfig",
+                    "location": format!("{base}/api/auth/scim/v2/ServiceProviderConfig"),
+                },
+            }),
+        ),
+        ("GET", "ResourceTypes") => scim_json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "schemas": [SCIM_LIST_SCHEMA],
+                "totalResults": 2,
+                "startIndex": 1,
+                "itemsPerPage": 2,
+                "Resources": [
+                    { "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"], "id": "User", "name": "User", "endpoint": "/Users", "description": "User Account", "schema": SCIM_USER_SCHEMA, "schemaExtensions": [], "meta": { "resourceType": "ResourceType", "location": format!("{base}/api/auth/scim/v2/ResourceTypes/User") } },
+                    { "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"], "id": "Group", "name": "Group", "endpoint": "/Groups", "description": "Group", "schema": SCIM_GROUP_SCHEMA, "schemaExtensions": [], "meta": { "resourceType": "ResourceType", "location": format!("{base}/api/auth/scim/v2/ResourceTypes/Group") } },
+                ],
+            }),
+        ),
+        ("GET", _) if rest.starts_with("ResourceTypes/") => {
+            let id = rest.trim_start_matches("ResourceTypes/");
+            let known = match id {
+                "User" => Some(("User", "/Users", "User Account", SCIM_USER_SCHEMA)),
+                "Group" => Some(("Group", "/Groups", "Group", SCIM_GROUP_SCHEMA)),
+                _ => None,
+            };
+            match known {
+                Some((name, endpoint, description, schema)) => scim_json_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],
+                        "id": name, "name": name, "endpoint": endpoint,
+                        "description": description, "schema": schema,
+                        "schemaExtensions": [],
+                        "meta": { "resourceType": "ResourceType", "location": format!("{base}/api/auth/scim/v2/ResourceTypes/{name}") },
+                    }),
+                ),
+                None => scim_error_response(404, "Resource type not found", None, &[]),
+            }
+        }
+        ("GET", "Schemas") => scim_json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "schemas": [SCIM_LIST_SCHEMA],
+                "totalResults": 2,
+                "startIndex": 1,
+                "itemsPerPage": 2,
+                "Resources": [
+                    { "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"], "id": SCIM_USER_SCHEMA, "name": "User", "description": "User Account", "attributes": [], "meta": { "resourceType": "Schema", "location": format!("{base}/api/auth/scim/v2/Schemas/{SCIM_USER_SCHEMA}") } },
+                    { "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"], "id": SCIM_GROUP_SCHEMA, "name": "Group", "description": "Group", "attributes": [], "meta": { "resourceType": "Schema", "location": format!("{base}/api/auth/scim/v2/Schemas/{SCIM_GROUP_SCHEMA}") } },
+                ],
+            }),
+        ),
+        ("GET", _) if rest.starts_with("Schemas/") => {
+            let id = rest.trim_start_matches("Schemas/");
+            let known = match id {
+                SCIM_USER_SCHEMA => Some("User"),
+                SCIM_GROUP_SCHEMA => Some("Group"),
+                _ => None,
+            };
+            match known {
+                Some(name) => scim_json_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Schema"],
+                        "id": id, "name": name, "description": name, "attributes": [],
+                        "meta": { "resourceType": "Schema", "location": format!("{base}/api/auth/scim/v2/Schemas/{id}") },
+                    }),
+                ),
+                None => scim_error_response(404, "Schema not found", None, &[]),
+            }
+        }
+        ("POST", "Users") => {
+            let body = json_body.unwrap_or(serde_json::Value::Null);
+            scim_create_user(state, &body, now, now_ms).await
+        }
+        ("GET", "Users") => {
+            let all = match store.scim_list_users().await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let filtered: Vec<ScimUserRecord> = match query.get("filter") {
+                Some(filter) => match parse_eq_filter(filter) {
+                    Some((attribute, value)) => all
+                        .into_iter()
+                        .filter(|record| match attribute.as_str() {
+                            "username" => record.user_name.eq_ignore_ascii_case(&value),
+                            "externalid" => record
+                                .external_id
+                                .as_deref()
+                                .map(|ext| ext.eq_ignore_ascii_case(&value))
+                                .unwrap_or(false),
+                            "id" => record.id == value,
+                            _ => false,
+                        })
+                        .collect(),
+                    None => {
+                        return scim_error_response(
+                            400,
+                            "Invalid filter",
+                            Some("invalidFilter"),
+                            &[],
+                        );
+                    }
+                },
+                None => all,
+            };
+            let (start_index, count) = parse_pagination(query);
+            let total = filtered.len();
+            let page: Vec<ScimUserRecord> = filtered
+                .into_iter()
+                .skip(start_index.saturating_sub(1))
+                .take(count.max(1))
+                .collect();
+            let resources: Vec<serde_json::Value> = page
+                .iter()
+                .map(|record| scim_resource_json(store, record))
+                .collect();
+            scim_json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "schemas": [SCIM_LIST_SCHEMA],
+                    "totalResults": total,
+                    "startIndex": start_index,
+                    "itemsPerPage": resources.len(),
+                    "Resources": resources,
+                }),
+            )
+        }
+        ("GET", _) if rest.starts_with("Users/") => {
+            let id = rest.trim_start_matches("Users/");
+            match store.scim_user_by_id(&percent_decode(id)).await {
+                Ok(Some(record)) => {
+                    scim_json_response(StatusCode::OK, scim_resource_json(store, &record))
+                }
+                Ok(None) => scim_error_response(404, "User not found", None, &[]),
+                Err(error) => error.into_response(),
+            }
+        }
+        ("PUT", _) if rest.starts_with("Users/") => {
+            let id = percent_decode(rest.trim_start_matches("Users/"));
+            let body = json_body.unwrap_or(serde_json::Value::Null);
+            scim_replace_user(state, &id, &body, now, now_ms).await
+        }
+        ("PATCH", _) if rest.starts_with("Users/") => {
+            let id = percent_decode(rest.trim_start_matches("Users/"));
+            let body = json_body.unwrap_or(serde_json::Value::Null);
+            scim_patch_user(state, &id, &body, now).await
+        }
+        ("DELETE", _) if rest.starts_with("Users/") => {
+            let id = percent_decode(rest.trim_start_matches("Users/"));
+            match store.scim_delete_user(&id, now_ms).await {
+                Ok(Some(record)) => {
+                    if let Err(error) = scim_apply_active(store, &record.user_id, false, now).await
+                    {
+                        return error.into_response();
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                Ok(None) => scim_error_response(404, "User not found", None, &[]),
+                Err(error) => error.into_response(),
+            }
+        }
+        _ => scim_error_response(404, "Not found", None, &[]),
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                decoded.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+async fn scim_create_user(
+    state: &AuthState,
+    body: &serde_json::Value,
+    now: i64,
+    now_ms: i64,
+) -> Response {
+    let store = &state.store;
+    let user_name = body
+        .get("userName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+    if user_name.is_empty() {
+        return scim_error_response(400, "userName is required", Some("invalidValue"), &[]);
+    }
+    let primary_email = scim_primary_email(body).unwrap_or_else(|| user_name.to_lowercase());
+    let external_id = body
+        .get("externalId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let active = parse_scim_active(body.get("active")).unwrap_or(true);
+    let (display, given, family) = scim_display_name(body, &user_name);
+
+    // Re-create after delete: the tombstone finds the account again.
+    if let Some(external) = &external_id {
+        match store.scim_user_by_external(external).await {
+            Ok(Some(_)) => {
+                return scim_error_response(
+                    409,
+                    "A SCIM user with this externalId already exists",
+                    Some("uniqueness"),
+                    &[],
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return error.into_response(),
+        }
+        if let Ok(Some(user_id)) = store.scim_tombstone_user(external).await
+            && let Ok(Some(_user)) = store.get_user_by_id(&user_id).await
+        {
+            let record = ScimUserRecord {
+                id: new_id("scimuser"),
+                user_id: user_id.clone(),
+                external_id: external_id.clone(),
+                user_name: user_name.clone(),
+                primary_email: primary_email.clone(),
+                display_name: display.clone(),
+                given_name: given.clone(),
+                family_name: family.clone(),
+                active,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            if let Err(error) = store.scim_insert_user(record.clone()).await {
+                return error.into_response();
+            }
+            if let Err(error) = scim_apply_active(store, &user_id, active, now).await {
+                return error.into_response();
+            }
+            return scim_created(store, &record);
+        }
+    }
+
+    // TS `resolveUser` (directory.ts:52-78) via the pure port.
+    let candidates = match store.users_by_email_matches(&primary_email).await {
+        Ok(rows) => rows,
+        Err(error) => return error.into_response(),
+    };
+    let verified_flags: Vec<bool> = candidates.iter().map(|u| u.email_verified).collect();
+    let single_id = if candidates.len() == 1 {
+        Some(candidates[0].id.clone())
+    } else {
+        None
+    };
+    let outcome = resolve_user_action(
+        single_id.as_deref(),
+        is_messaging_email(&primary_email),
+        &verified_flags,
+    );
+    let user = match outcome {
+        ResolveUserOutcome::Create => {
+            // User-data hook refuses messaging addresses on write.
+            if let Err(error) =
+                check_user_data(Some(&primary_email), is_messaging_email(&primary_email))
+            {
+                return scim_error_response(400, &error.to_string(), Some("invalidValue"), &[]);
+            }
+            let created_name = display_name(Some(&display), "");
+            match store
+                .create_oauth_user(&primary_email, &created_name, None, false, None, now)
+                .await
+            {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            }
+        }
+        ResolveUserOutcome::Link { user_id, .. } => match store.get_user_by_id(&user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                return scim_error_response(409, "More than one account has this email", None, &[]);
+            }
+            Err(error) => return error.into_response(),
+        },
+        ResolveUserOutcome::Conflict { message } => {
+            return scim_error_response(409, message, None, &[]);
+        }
+    };
+    let record = ScimUserRecord {
+        id: new_id("scimuser"),
+        user_id: user.id.clone(),
+        external_id: external_id.clone(),
+        user_name: user_name.clone(),
+        primary_email: primary_email.clone(),
+        display_name: display.clone(),
+        given_name: given.clone(),
+        family_name: family.clone(),
+        active,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    if let Err(error) = store.scim_insert_user(record.clone()).await {
+        return error.into_response();
+    }
+    if !active && let Err(error) = scim_apply_active(store, &user.id, false, now).await {
+        return error.into_response();
+    }
+    scim_created(store, &record)
+}
+
+fn scim_created(store: &AuthStore, record: &ScimUserRecord) -> Response {
+    let resource = scim_resource_json(store, record);
+    let location = format!(
+        "{}/api/auth/scim/v2/Users/{}",
+        store.base_url().trim_end_matches('/'),
+        record.id
+    );
+    let mut response = scim_json_response(StatusCode::CREATED, resource);
+    if let Ok(value) = axum::http::HeaderValue::from_str(&location) {
+        response
+            .headers_mut()
+            .insert(header::LOCATION, value.clone());
+        response.headers_mut().insert("content-location", value);
+    }
+    response
+}
+
+async fn scim_replace_user(
+    state: &AuthState,
+    id: &str,
+    body: &serde_json::Value,
+    now: i64,
+    now_ms: i64,
+) -> Response {
+    let store = &state.store;
+    let existing = match store.scim_user_by_id(id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return scim_error_response(404, "User not found", None, &[]),
+        Err(error) => return error.into_response(),
+    };
+    let user = match store.get_user_by_id(&existing.user_id).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return scim_error_response(404, "User not found", None, &[]),
+        Err(error) => return error.into_response(),
+    };
+    let user_name = body
+        .get("userName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| existing.user_name.clone());
+    let primary_email = scim_primary_email(body).unwrap_or_else(|| existing.primary_email.clone());
+    let external_id = body
+        .get("externalId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing.external_id.clone());
+    let active = parse_scim_active(body.get("active")).unwrap_or(existing.active);
+    let (display, given, family) =
+        if body.get("name").is_some() || body.get("displayName").is_some() {
+            scim_display_name(body, &user_name)
+        } else {
+            (
+                existing.display_name.clone(),
+                existing.given_name.clone(),
+                existing.family_name.clone(),
+            )
+        };
+    if let Err(response) = scim_apply_email_change(store, &user, &primary_email, now).await {
+        return response;
+    }
+    let new_name = display_name(Some(&display), "");
+    if let Err(error) = store
+        .update_user_fields(&existing.user_id, None, None, Some(&new_name), None, now)
+        .await
+    {
+        return error.into_response();
+    }
+    if let Err(error) = scim_apply_active(store, &existing.user_id, active, now).await {
+        return error.into_response();
+    }
+    let record = ScimUserRecord {
+        external_id,
+        user_name,
+        primary_email,
+        display_name: display,
+        given_name: given,
+        family_name: family,
+        active,
+        updated_at_ms: now_ms,
+        ..existing
+    };
+    match store.scim_replace_user(record.clone()).await {
+        Ok(()) => scim_json_response(StatusCode::OK, scim_resource_json(store, &record)),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn scim_patch_user(
+    state: &AuthState,
+    id: &str,
+    body: &serde_json::Value,
+    now: i64,
+) -> Response {
+    let store = &state.store;
+    let existing = match store.scim_user_by_id(id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return scim_error_response(404, "User not found", None, &[]),
+        Err(error) => return error.into_response(),
+    };
+    let operations = body
+        .get("Operations")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut user_name = existing.user_name.clone();
+    let mut primary_email = existing.primary_email.clone();
+    let mut display = existing.display_name.clone();
+    let mut given = existing.given_name.clone();
+    let mut family = existing.family_name.clone();
+    let mut active = existing.active;
+    let mut touched_name = false;
+    for operation in &operations {
+        let op = operation
+            .get("op")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if op != "replace" && op != "add" {
+            return scim_error_response(
+                400,
+                "Unsupported patch operation",
+                Some("invalidSyntax"),
+                &[],
+            );
+        }
+        let path = operation.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let value = operation.get("value");
+        match path.to_lowercase().as_str() {
+            "active" => match parse_scim_active(value) {
+                Some(parsed) => active = parsed,
+                None => {
+                    return scim_error_response(
+                        400,
+                        "Invalid active value",
+                        Some("invalidValue"),
+                        &[],
+                    );
+                }
+            },
+            "username" => {
+                if let Some(text) = value.and_then(|v| v.as_str()) {
+                    user_name = text.trim().to_owned();
+                }
+            }
+            "emails" => {
+                let synthetic = serde_json::json!({ "emails": value.cloned().unwrap_or(serde_json::Value::Null) });
+                if let Some(email) = scim_primary_email(&synthetic) {
+                    primary_email = email;
+                }
+            }
+            "displayname" => {
+                if let Some(text) = value.and_then(|v| v.as_str()) {
+                    display = text.trim().to_owned();
+                    touched_name = true;
+                }
+            }
+            "name" => {
+                if let Some(name_value) = value {
+                    let merged = serde_json::json!({ "name": name_value, "displayName": display });
+                    let (new_display, new_given, new_family) =
+                        scim_display_name(&merged, &user_name);
+                    display = new_display;
+                    given = new_given;
+                    family = new_family;
+                    touched_name = true;
+                }
+            }
+            "" => {
+                // Whole-object replace value.
+                if let Some(object) = value {
+                    if let Some(parsed) = parse_scim_active(object.get("active")) {
+                        active = parsed;
+                    }
+                    if let Some(text) = object.get("userName").and_then(|v| v.as_str()) {
+                        user_name = text.trim().to_owned();
+                    }
+                    if let Some(email) = scim_primary_email(object) {
+                        primary_email = email;
+                    }
+                    if object.get("name").is_some() || object.get("displayName").is_some() {
+                        let (new_display, new_given, new_family) =
+                            scim_display_name(object, &user_name);
+                        display = new_display;
+                        given = new_given;
+                        family = new_family;
+                        touched_name = true;
+                    }
+                }
+            }
+            other => {
+                return scim_error_response(
+                    400,
+                    &format!("Unsupported patch path: {other}"),
+                    Some("invalidPath"),
+                    &[],
+                );
+            }
+        }
+    }
+    let _ = touched_name;
+    let now_ms = now * 1000;
+    match store.get_user_by_id(&existing.user_id).await {
+        Ok(Some(user)) => {
+            if let Err(response) = scim_apply_email_change(store, &user, &primary_email, now).await
+            {
+                return response;
+            }
+        }
+        Ok(None) => return scim_error_response(404, "User not found", None, &[]),
+        Err(error) => return error.into_response(),
+    }
+    let new_name = display_name(Some(&display), "");
+    if let Err(error) = store
+        .update_user_fields(&existing.user_id, None, None, Some(&new_name), None, now)
+        .await
+    {
+        return error.into_response();
+    }
+    if let Err(error) = scim_apply_active(store, &existing.user_id, active, now).await {
+        return error.into_response();
+    }
+    let record = ScimUserRecord {
+        user_name,
+        primary_email,
+        display_name: display,
+        given_name: given,
+        family_name: family,
+        active,
+        updated_at_ms: now_ms,
+        ..existing
+    };
+    match store.scim_replace_user(record.clone()).await {
+        Ok(()) => scim_json_response(StatusCode::OK, scim_resource_json(store, &record)),
+        Err(error) => error.into_response(),
+    }
+}
+
 /// Mount-parity fallthrough (app.ts:837-839): blocked organization/api-key
 /// paths answer the mount's 404 body; anything else is a typed 404.
 async fn auth_fallthrough(Path(rest): Path<String>) -> Response {
@@ -2087,8 +5301,14 @@ pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router
         .route("/sign-in/email-otp", post(sign_in_email_otp))
         .route("/request-password-reset", post(request_password_reset))
         .route("/reset-password", post(reset_password))
-        .route("/sign-in/social", post(not_implemented_passkey_social))
-        .route("/link-social", post(not_implemented_passkey_social))
+        .route("/sign-in/social", post(sign_in_social))
+        .route("/link-social", post(link_social))
+        .route(
+            "/callback/{id}",
+            get(oauth_callback).post(oauth_callback_post),
+        )
+        .route("/expo-authorization-proxy", get(expo_authorization_proxy))
+        .route("/capabilities", get(auth_capabilities))
         // Compat alias: the passkey client drives generate+verify; a
         // direct assertion POST here lands on the same finish handler.
         .route("/sign-in/passkey", post(verify_authentication))
@@ -2117,23 +5337,27 @@ pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router
         .route("/mobile-passkey", get(mobile_passkey_page))
         .route("/mobile-passkey.css", get(mobile_passkey_css))
         .route("/mobile-passkey.js", get(mobile_passkey_js))
-        .route("/scim/v2/{*rest}", get(scim_501).post(scim_501))
+        .route(
+            "/scim/v2/{*rest}",
+            get(scim_handler)
+                .post(scim_handler)
+                .put(scim_handler)
+                .patch(scim_handler)
+                .delete(scim_handler),
+        )
         .route("/{*rest}", get(auth_fallthrough).post(auth_fallthrough))
         .with_state(AuthState { store, mailer })
 }
 
-async fn not_implemented_passkey_social() -> Result<Response, AuthError> {
-    Err(AuthError::not_implemented(
-        "Social sign-in",
-        "packages/auth/src/index.ts + social.ts",
-    ))
-}
-
-async fn scim_501() -> Result<Response, AuthError> {
-    Err(AuthError::not_implemented(
-        "SCIM directory",
-        "apps/api/src/auth/directory-route.ts",
-    ))
+async fn scim_handler(
+    State(state): State<AuthState>,
+    Path(rest): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    scim_dispatch(&state, method, &rest, &query, &body, &headers).await
 }
 
 #[cfg(test)]
@@ -2476,15 +5700,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_surfaces_are_typed_501_and_blocked_paths_404() {
-        let router = app(AuthStore::new_in_memory());
-        for path in ["/api/auth/sign-in/social", "/api/auth/scim/v2/Users"] {
-            let response = post_json(&router, path, json!({})).await;
-            assert_eq!(response.status().as_u16(), 501, "{path}");
-            let body = body_json(response).await;
-            assert_eq!(body["code"], "NOT_IMPLEMENTED", "{path}");
-            assert_eq!(body["status"], 501, "{path}");
+    async fn unconfigured_social_and_scim_match_ts_and_blocked_paths_404() {
+        let store = AuthStore::new_in_memory().with_scim_token(None);
+        let router = app(store);
+        // Unconfigured social provider: Better Auth 1.7.30 answers
+        // 404 {code: PROVIDER_NOT_FOUND, message: "Provider not found"}.
+        for path in ["/api/auth/sign-in/social", "/api/auth/link-social"] {
+            // link-social without a session answers 401 first
+            // (sensitiveSessionMiddleware), like TS.
+            let response = post_json(&router, path, json!({ "provider": "google" })).await;
+            if path.ends_with("link-social") {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(
+                body_json(response).await,
+                json!({ "code": "PROVIDER_NOT_FOUND", "message": "Provider not found", "status": 404 }),
+                "{path}"
+            );
         }
+        // Unconfigured SCIM: directory unmounted in TS, so the mount
+        // fallthrough 404 answers (existing Rust shape).
+        let scim = post_json(&router, "/api/auth/scim/v2/Users", json!({})).await;
+        assert_eq!(scim.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(scim).await["code"], "NOT_FOUND");
+
+        // Capabilities advertise no providers when unconfigured.
+        let capabilities = get_cookie(&router, "/api/auth/capabilities", None).await;
+        assert_eq!(capabilities.status(), StatusCode::OK);
+        let body = body_json(capabilities).await;
+        assert_eq!(body["providers"], json!([]));
+        assert_eq!(body["sso"], Value::Null);
 
         let blocked = post_json(&router, "/api/auth/organization/create", json!({})).await;
         assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
@@ -2493,6 +5740,675 @@ mod tests {
             json!({ "error": "Not available in version 1" }),
             "mount-parity blocked body (app.ts:838)"
         );
+
+        // OTP non-sign-in types are blocked by TS itself with
+        // NOT_FOUND (isUnusedEmailCodePath), not 501.
+        let otp = post_json(
+            &router,
+            "/api/auth/email-otp/send-verification-otp",
+            json!({ "email": "ada@example.test", "type": "email-verification" }),
+        )
+        .await;
+        assert_eq!(otp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(otp).await["code"], "NOT_FOUND");
+    }
+
+    const TEST_RSA_PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCZfC/bKtLK+tKw
+D3r/L8GeuPOUrApFxDp4Qal2lE+pZP9P6QliBQJ2k4tsgQfFSRqF57+RAej2PJ7V
+gd7edhfKvqSDtQL+esX/Eoe6itGOd2uS/0YAIFv8BFTTb8MiRsWrdt+8iSfqhFrW
+OMp7/ZkawG5TUqT9wMB45BmoMew/4qdsEvkIgyGNdK2lWRPqWeFaiLk4NriBCKwP
+JIUdjpRGa7b2hlXijZgCwNq4u+CPBUJipTCzoHON/GtTifX8MZGJvdvThRqBTE1X
+EDgwUM3a/+JW9vYUhS0ZzIF8jIclWt4CEOaD0RpFg7+DO1fojCWhJRvNe3zrIsfd
+ipFwxT2ZAgMBAAECggEAA3R1Lt90O+zJr8NSVVjeL6l3P4XSGHybS+LNm6HTsMk8
+4ujTbcyjvFUgWcKUdIhPERaS7+ZY/uShxVRcgWKO6eDdYg2XJ1RrDThFAagSE0t0
+pwFueWWWaOzcCNib+KT+hPvkXvbcTCjLNqlCKD3nsdE9+L2ESJfEfV7SaQdiNiLJ
+l/AwartMqRVo36kd3QFSKwklCHkLozPiT4rRvFBAi0kES75kqQ4MSH6L4Yx3foZh
+vqX8Si25rx5/pDhgCphIFPdGcZPbI9gDYT6sd/eNuUHiJSgN7t4oBCRZ8zjxOrlt
+j/2ORm00xG5EZZr+JiDLLr1lBovJcM9JasjUQNzARQKBgQDSO6Tbetfob/tBHTkp
+g6u/Gw0Zf6TmGRB6p8CIeXdPROdU+4gzu2qIRBMoV9AXQial23MipiRCtlKPOZSa
+9qf7oR2qUv1P4h41Uiy4pL+dcSoYuUs3U0KrjYqJwJbyqXu28BQkBbLDm3gq+P0T
+JH9kpUdFsmwyBQqFjw+q+G9DFwKBgQC65fbbFavyEtaKox7Sc5/pnUCSdr+TssSp
+M+fhuGV7CSbTG5gBqbkb6er3SxeHTR9ZsXzvgGtX5SXrcL3Mf41mzLiq54mxB5AG
+LXKT7iFQW2dU0jeAPRbQqnJPRNZ6TLX5uYrCnITc7R6VRolHDwG/gMUZspFFb15E
+6p4BWBiyzwKBgAl1v5xUscR2zYKHkxvoHeFSkUtVcBEejZxHUiWR+alqe1Jaoy1Y
+wJlzHr2Q/f8d7elGr66edUE/PQXO3H4AnVx4SoJwi499qEhT80k3uJuYDQHhzJ2n
+tHdNvi8mqGQw9i0sLmvUic+9fjHI1HJ5EPZxbXyYY7/4dBnAbz8NQMxvAoGAZaQU
+mNbzWMXH6UOGyprY95pueHid/Tv2WbKBw66decjjVWGnTBg6NCUFhJFQ7WMSzpuI
+v1NOjVFwStdYUPN5OdPSBhe/OQhM2h8zNaIGegYLbwSX7GTMmJRpcBSWs5IuUO4H
+uYiXdPJ7dGEU3REbOUNVbYFAIcvML5yMa1y2qd8CgYALdT4GCDXd+40cxgjF6lF5
+4ONA3ajFvq5ElvmxDWE8/InuI2wGSdczaAO2UeWou22di7+6azbpkXsLL8P1baTp
+FPbbh+n9Ccs62zOChZv/jMzQRq2WhEcSkI9dqTLpGzXVx3NbyS7eoQpViLWz+2NR
+AQamIY4FCjPCPIckwY66AA==
+-----END PRIVATE KEY-----
+";
+    const TEST_JWKS_N: &str = "mXwv2yrSyvrSsA96_y_BnrjzlKwKRcQ6eEGpdpRPqWT_T-kJYgUCdpOLbIEHxUkahee_kQHo9jye1YHe3nYXyr6kg7UC_nrF_xKHuorRjndrkv9GACBb_ARU02_DIkbFq3bfvIkn6oRa1jjKe_2ZGsBuU1Kk_cDAeOQZqDHsP-KnbBL5CIMhjXStpVkT6lnhWoi5ODa4gQisDySFHY6URmu29oZV4o2YAsDauLvgjwVCYqUws6BzjfxrU4n1_DGRib3b04UagUxNVxA4MFDN2v_iVvb2FIUtGcyBfIyHJVreAhDmg9EaRYO_gztX6IwloSUbzXt86yLH3YqRcMU9mQ";
+
+    struct FakeProvider {
+        base_url: String,
+        claims: std::sync::Arc<Mutex<Value>>,
+        handle: tokio::task::AbortHandle,
+    }
+
+    fn mint_fake_id_token(claims: &Value) -> String {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some("test-key-1".to_string());
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes())
+            .expect("test RSA PEM parses");
+        jsonwebtoken::encode(&header, claims, &key).expect("mint fake id token")
+    }
+
+    async fn start_fake_provider() -> FakeProvider {
+        let claims: std::sync::Arc<Mutex<Value>> = std::sync::Arc::new(Mutex::new(Value::Null));
+        let claims_for_token = claims.clone();
+        let token_route = axum::routing::post(
+            move |axum::extract::Form(_form): axum::extract::Form<
+                std::collections::HashMap<String, String>,
+            >| {
+                let claims_for_token = claims_for_token.clone();
+                async move {
+                    let current = claims_for_token.lock().expect("fake claims").clone();
+                    axum::Json(json!({
+                        "access_token": "fake-access",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "id_token": mint_fake_id_token(&current),
+                    }))
+                }
+            },
+        );
+        let app = Router::new().route("/token", token_route).route(
+            "/jwks",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "keys": [{
+                        "kty": "RSA", "kid": "test-key-1", "use": "sig", "alg": "RS256",
+                        "n": TEST_JWKS_N, "e": "AQAB",
+                    }],
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        FakeProvider {
+            base_url: format!("http://{addr}"),
+            claims,
+            handle: handle.abort_handle(),
+        }
+    }
+
+    fn google_store(fake_base: &str) -> AuthStore {
+        AuthStore::new_in_memory()
+            .with_base_url("https://rakazo.example.test")
+            .with_social_config(Some(SocialAuthConfig {
+                providers: vec![rakazo_auth::BuiltinSocialProvider::Google(
+                    rakazo_auth::GoogleProviderConfig {
+                        client_id: "offline-client".into(),
+                        client_secret: "offline-secret".into(),
+                    },
+                )],
+            }))
+            .with_provider_endpoints(
+                "google",
+                ProviderEndpoints {
+                    authorize_url: format!("{fake_base}/authorize"),
+                    token_url: format!("{fake_base}/token"),
+                    jwks_url: format!("{fake_base}/jwks"),
+                },
+            )
+    }
+
+    fn fake_google_claims(nonce: &str, sub: &str, email: &str) -> Value {
+        let now = now_unix();
+        json!({
+            "iss": "https://accounts.google.com",
+            "aud": "offline-client",
+            "sub": sub,
+            "email": email,
+            "email_verified": true,
+            "name": "Ada Lovelace",
+            "picture": "https://example.test/ada.png",
+            "nonce": nonce,
+            "iat": now,
+            "exp": now + 300,
+        })
+    }
+
+    /// Drive initiation -> fake provider claims -> callback; returns
+    /// (callback response, authorize url, oauth-state cookie value).
+    async fn drive_social_callback<F>(
+        router: &Router,
+        fake: &FakeProvider,
+        claims_for_nonce: F,
+        initiate_path: &str,
+        cookie: Option<&str>,
+        callback_url: &str,
+    ) -> (Response, url::Url, String)
+    where
+        F: Fn(&str) -> Value,
+    {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "https://rakazo.example.test/api/auth{initiate_path}"
+            ))
+            .header("content-type", "application/json")
+            .header("origin", "https://rakazo.example.test");
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let body = json!({
+            "provider": "google",
+            "callbackURL": callback_url,
+            "errorCallbackURL": "https://rakazo.example.test/sign-in",
+            "disableRedirect": true,
+        });
+        let initiate = router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            initiate.status(),
+            StatusCode::OK,
+            "initiate {initiate_path}"
+        );
+        let state_cookie = initiate
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let body = body_json(initiate).await;
+        assert_eq!(body["redirect"], false);
+        let authorize: url::Url = body["url"].as_str().unwrap().parse().unwrap();
+        let state_param = authorize
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let nonce = authorize
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        *fake.claims.lock().expect("fake claims") = claims_for_nonce(&nonce);
+        let callback = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "https://rakazo.example.test/api/auth/callback/google?code=fake-code&state={state_param}"
+                    ))
+                    .header("cookie", &state_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (callback, authorize, state_cookie)
+    }
+
+    #[tokio::test]
+    async fn google_sign_in_end_to_end_against_fake_provider() {
+        let fake = start_fake_provider().await;
+        let store = google_store(&fake.base_url);
+        let router = app(store.clone());
+
+        let (callback, authorize, _cookie) = drive_social_callback(
+            &router,
+            &fake,
+            |nonce| fake_google_claims(nonce, "google-subject-1", "ada@gmail.com"),
+            "/sign-in/social",
+            None,
+            "https://rakazo.example.test/app",
+        )
+        .await;
+        assert_eq!(
+            authorize
+                .query_pairs()
+                .find(|(k, _)| k == "code_challenge_method")
+                .unwrap()
+                .1,
+            "S256"
+        );
+        assert_eq!(callback.status(), StatusCode::FOUND);
+        assert_eq!(
+            callback
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://rakazo.example.test/app")
+        );
+        let set_cookie = callback
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            set_cookie.contains("better-auth.session_token="),
+            "{set_cookie}"
+        );
+        let session_cookie = set_cookie.split(';').next().unwrap().to_owned();
+
+        // Account + session landed end to end through the router.
+        let session = get_cookie(&router, "/api/auth/get-session", Some(&session_cookie)).await;
+        assert_eq!(session.status(), StatusCode::OK);
+        let body = body_json(session).await;
+        assert_eq!(body["user"]["email"], "ada@gmail.com");
+        assert_eq!(body["user"]["emailVerified"], true);
+        let user_id = body["user"]["id"].as_str().unwrap().to_owned();
+
+        // Direct id-token sign-in stays blocked for google (TS hook).
+        let direct = post_json(
+            &router,
+            "/api/auth/sign-in/social",
+            json!({ "provider": "google", "idToken": { "token": "offline" }, "callbackURL": "https://rakazo.example.test/app" }),
+        )
+        .await;
+        assert_eq!(direct.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(direct).await["message"],
+            "Browser sign-in required"
+        );
+
+        // Second sign-in reuses the same account via the link.
+        let (callback2, _, _) = drive_social_callback(
+            &router,
+            &fake,
+            |nonce| fake_google_claims(nonce, "google-subject-1", "ada@gmail.com"),
+            "/sign-in/social",
+            None,
+            "https://rakazo.example.test/app",
+        )
+        .await;
+        assert_eq!(callback2.status(), StatusCode::FOUND);
+        let set_cookie2 = callback2
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let cookie2 = set_cookie2.split(';').next().unwrap().to_owned();
+        let session2 = get_cookie(&router, "/api/auth/get-session", Some(&cookie2)).await;
+        assert_eq!(body_json(session2).await["user"]["id"], user_id.as_str());
+        fake.handle.abort();
+    }
+
+    #[tokio::test]
+    async fn google_unproven_mailbox_and_link_rules_match_ts() {
+        let fake = start_fake_provider().await;
+        let store = google_store(&fake.base_url);
+        let router = app(store.clone());
+
+        // Third-party mailbox claimed verified by Google's raw flag:
+        // rakazo only trusts hosted mailboxes, so creation refuses.
+        let (callback, _, _) = drive_social_callback(
+            &router,
+            &fake,
+            |nonce| fake_google_claims(nonce, "former-owner", "former@example.test"),
+            "/sign-in/social",
+            None,
+            "https://rakazo.example.test/app",
+        )
+        .await;
+        assert_eq!(callback.status(), StatusCode::FOUND);
+        let location = callback
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            location.contains("error=EMAIL_VERIFICATION_REQUIRED"),
+            "{location}"
+        );
+        assert!(
+            store
+                .users_by_email_matches("former@example.test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Local verified account + explicit link with matching email.
+        let signup = post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "owner@gmail.com", "password": "test-password-123", "name": "Owner" }),
+        )
+        .await;
+        let signup_body = body_json(signup).await;
+        let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
+        let session_cookie = format!(
+            "better-auth.session_token={}",
+            signup_body["token"].as_str().unwrap()
+        );
+        store
+            .update_user_fields(&user_id, None, Some(true), None, None, now_unix())
+            .await
+            .unwrap();
+
+        // Unauthenticated link initiation is 401.
+        let unauth = post_json(
+            &router,
+            "/api/auth/link-social",
+            json!({ "provider": "google", "callbackURL": "https://rakazo.example.test/app" }),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let (linked, _, _) = drive_social_callback(
+            &router,
+            &fake,
+            |nonce| fake_google_claims(nonce, "owner-subject", "owner@gmail.com"),
+            "/link-social",
+            Some(&session_cookie),
+            "https://rakazo.example.test/app",
+        )
+        .await;
+        assert_eq!(linked.status(), StatusCode::FOUND);
+        assert_eq!(
+            linked
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://rakazo.example.test/app")
+        );
+        let accounts = store.oauth_accounts_for_user(&user_id).await.unwrap();
+        assert!(
+            accounts
+                .iter()
+                .any(|a| a.provider_id == "google" && a.account_id == "owner-subject")
+        );
+
+        // Mismatched provider email cannot link to this account.
+        let (mismatched, _, _) = drive_social_callback(
+            &router,
+            &fake,
+            |nonce| fake_google_claims(nonce, "other-subject", "other@gmail.com"),
+            "/link-social",
+            Some(&session_cookie),
+            "https://rakazo.example.test/app",
+        )
+        .await;
+        let location = mismatched
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            location.contains("error=email_does_not_match"),
+            "{location}"
+        );
+        fake.handle.abort();
+    }
+
+    const SCIM_TOKEN: &str = "scim-test-token-0123456789abcdef0123456789";
+
+    async fn scim_request(
+        router: &Router,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+    ) -> Response {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(format!(
+                "https://rakazo.example.test/api/auth/scim/v2{path}"
+            ))
+            .header("content-type", "application/scim+json");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let payload = body.map(|value| value.to_string()).unwrap_or_default();
+        router
+            .clone()
+            .oneshot(builder.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn scim_user_body(user_name: &str, external_id: &str, active: bool) -> Value {
+        json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": user_name,
+            "externalId": external_id,
+            "name": { "givenName": "Ada", "familyName": "Lovelace" },
+            "emails": [{ "value": user_name, "type": "work", "primary": true }],
+            "active": active,
+        })
+    }
+
+    #[tokio::test]
+    async fn scim_directory_lifecycle_matches_ts() {
+        let store = AuthStore::new_in_memory()
+            .with_scim_token(Some(SCIM_TOKEN.to_string()))
+            .with_base_url("https://rakazo.example.test");
+        let router = app(store.clone());
+
+        // Auth: missing/wrong token 401, groups scope 403.
+        assert_eq!(
+            scim_request(&router, "GET", "/Users", None, None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            scim_request(
+                &router,
+                "GET",
+                "/Users",
+                None,
+                Some("wrong-token-0123456789abcdef01234")
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            scim_request(&router, "GET", "/Users", None, Some(SCIM_TOKEN))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            scim_request(&router, "GET", "/Groups", None, Some(SCIM_TOKEN))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            scim_request(
+                &router,
+                "GET",
+                "/ServiceProviderConfig",
+                None,
+                Some(SCIM_TOKEN)
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // Create provisions an unverified, active account.
+        let created = scim_request(
+            &router,
+            "POST",
+            "/Users",
+            Some(scim_user_body("ada@example.test", "directory-ada", true)),
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let resource = body_json(created).await;
+        assert_eq!(resource["active"], true);
+        let scim_id = resource["id"].as_str().unwrap().to_owned();
+        let users = store
+            .users_by_email_matches("ada@example.test")
+            .await
+            .unwrap();
+        assert_eq!(users.len(), 1);
+        assert!(!users[0].email_verified);
+        assert!(
+            store
+                .scim_profile_source(&users[0].id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Filtered list finds her.
+        let filter = format!("/Users?filter={}", urlencoding_user_name());
+        let found = scim_request(&router, "GET", &filter, None, Some(SCIM_TOKEN)).await;
+        assert_eq!(found.status(), StatusCode::OK);
+        let found = body_json(found).await;
+        assert_eq!(found["totalResults"], 1);
+        assert_eq!(found["Resources"][0]["id"], scim_id.as_str());
+
+        // Full replace off: sessions die, deactivated refuses sign-in.
+        let off = scim_request(
+            &router,
+            "PUT",
+            &format!("/Users/{scim_id}"),
+            Some(scim_user_body("ada@example.test", "directory-ada", false)),
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(off.status(), StatusCode::OK);
+        assert_eq!(body_json(off).await["active"], false);
+        let after_off = store.get_user_by_id(&users[0].id).await.unwrap().unwrap();
+        assert!(after_off.is_deactivated());
+        let code = store
+            .issue_otp("ada@example.test", now_unix())
+            .await
+            .unwrap();
+        let refused = post_json(
+            &router,
+            "/api/auth/sign-in/email-otp",
+            json!({ "email": "ada@example.test", "otp": code }),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(refused).await["code"], "ACCOUNT_DEACTIVATED");
+
+        // String-boolean patch back on.
+        let on = scim_request(
+            &router,
+            "PATCH",
+            &format!("/Users/{scim_id}"),
+            Some(json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations": [{ "op": "Replace", "path": "active", "value": "True" }],
+            })),
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(on.status(), StatusCode::OK);
+        assert!(
+            !store
+                .get_user_by_id(&users[0].id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_deactivated()
+        );
+
+        // Unverified squatted account is left to the operator (409).
+        post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "squatted@example.test", "password": "test-password-123", "name": "X" }),
+        )
+        .await;
+        let refused_create = scim_request(
+            &router,
+            "POST",
+            "/Users",
+            Some(scim_user_body(
+                "squatted@example.test",
+                "directory-squatted",
+                true,
+            )),
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(refused_create.status(), StatusCode::CONFLICT);
+
+        // Delete keeps the account; re-create with same external id
+        // finds it again, active.
+        let deleted = scim_request(
+            &router,
+            "DELETE",
+            &format!("/Users/{scim_id}"),
+            None,
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let gone = scim_request(
+            &router,
+            "GET",
+            &format!("/Users/{scim_id}"),
+            None,
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        let recreated = scim_request(
+            &router,
+            "POST",
+            "/Users",
+            Some(scim_user_body("ada@example.test", "directory-ada", true)),
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert_eq!(recreated.status(), StatusCode::CREATED);
+        let recreated_users = store
+            .users_by_email_matches("ada@example.test")
+            .await
+            .unwrap();
+        assert_eq!(recreated_users.len(), 1);
+        assert_eq!(recreated_users[0].id, users[0].id);
+        assert!(!recreated_users[0].is_deactivated());
+
+        // Messaging addresses are refused.
+        let chat = scim_request(
+            &router,
+            "POST",
+            "/Users",
+            Some(scim_user_body(
+                "someone@messaging.invalid",
+                "directory-chat",
+                true,
+            )),
+            Some(SCIM_TOKEN),
+        )
+        .await;
+        assert!(chat.status().as_u16() >= 400 && chat.status().as_u16() < 500);
+        assert!(
+            store
+                .users_by_email_matches("someone@messaging.invalid")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn urlencoding_user_name() -> String {
+        "userName%20eq%20%22ada%40example.test%22".to_string()
     }
 
     #[tokio::test]

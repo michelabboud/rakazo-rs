@@ -353,6 +353,41 @@ pub struct ScimGroupMember {
     pub created_at: i64,
 }
 
+/// Parse a SCIM `active` value: JSON boolean or the string forms
+/// providers send (`"True"`/`"False"`, any case; the plugin's
+/// active-normalization accepts both, rakazo test patches with
+/// `value: "True"`).
+pub fn parse_scim_active(value: Option<&serde_json::Value>) -> Option<bool> {
+    match value {
+        Some(serde_json::Value::Bool(active)) => Some(*active),
+        Some(serde_json::Value::String(text)) => match text.trim().to_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Extract the `eq` value from the list filters providers use
+/// (`userName eq "x"`, `externalId eq "x"`); returns the attribute
+/// (lowercased) and value. Anything else is `None` (the caller then
+/// lists unfiltered or rejects as `invalidFilter`).
+pub fn parse_eq_filter(filter: &str) -> Option<(String, String)> {
+    let (attribute, rest) = filter.trim().split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    let (operator, value) = rest.split_once(char::is_whitespace)?;
+    if !operator.eq_ignore_ascii_case("eq") {
+        return None;
+    }
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(value);
+    Some((attribute.trim().to_lowercase(), value.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

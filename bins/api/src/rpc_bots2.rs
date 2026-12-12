@@ -27,13 +27,11 @@
 //! `bot_template_shares`/`agent_imports`/`chat_groups` tables plus the
 //! `secrets` webhook rows) instead of the shared memory store, so a bot
 //! created by `bots.create` on PG archives/imports/shares against the
-//! same rows. Typed 501 remains on PG for:
-//! - `bots.setComputer` switches: TS `switchBotComputer`/
-//!   `setBotComputer` provision/link a `computers` row
-//!   (packages/adapters/src/computers/bot-computer-switch.ts,
-//!   packages/db/src/bots/bot-repository.ts `setBotComputer`); bots
-//!   created on PG carry `computerId = NULL` until the computer
-//!   subsystem links one, so only the same-mode no-op answers.
+//! same rows. `bots.setComputer` switches link a `computers` row
+//! (`PgStore::set_bot_computer`: TS `switchBotComputer`/
+//! `setBotComputer` schema-backed half — claim, active-run/control
+//! guards, ensure + link; the provider checkpoint/stop and the
+//! per-user quota have no twin here). Typed 501 remains on PG for:
 //! - Webhook secret sealing: TS `storeBotWebhookKey` seals through the
 //!   SecretStore (packages/adapters/src/routines/routine-triggers.ts);
 //!   `secrets.ciphertext` here holds the memory store's plaintext form
@@ -2424,8 +2422,9 @@ impl PgBots2Store {
         self.get_bot2(actor, &input.bot_id, false).await
     }
 
-    /// Same-mode switches answer the bot (TS early return); real
-    /// switches need computer provisioning — typed 501 (module doc).
+    /// Same-mode switches answer the bot unchanged (the TS early
+    /// return); a real switch links the ensured `computers` row in
+    /// `PgStore::set_bot_computer` and re-reads the bot view.
     pub async fn set_computer_pg(
         &self,
         actor: &Actor,
@@ -2436,7 +2435,8 @@ impl PgBots2Store {
         if bot.computer_mode == mode {
             return Ok(bot);
         }
-        Err(Bots2Err::NotImplemented("bots.setComputer"))
+        self.inner.set_bot_computer(actor, bot_id, mode).await?;
+        self.get_bot2(actor, bot_id, false).await
     }
 
     pub async fn browser_egress_for_pg(

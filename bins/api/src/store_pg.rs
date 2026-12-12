@@ -171,6 +171,65 @@ fn enum_to_text<T: serde::Serialize>(value: &T) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
+/// First 32 hex chars of the SHA-256 digest (TS `computerHomeKey` slice).
+fn sha256_hex32(text: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// TS `computerScopeKey` (computers.ts) for the two `setComputer` modes:
+/// the Space's one team computer per owner, or one dedicated per bot.
+pub fn computer_scope_key(
+    mode: ComputerMode,
+    space_id: &str,
+    user_id: &str,
+    bot_id: &str,
+) -> String {
+    match mode {
+        ComputerMode::Team => format!("team:{space_id}:{user_id}"),
+        ComputerMode::Dedicated => format!("bot:{bot_id}"),
+    }
+}
+
+/// TS `computerHomeKey` for a team computer: a fixed-length digest of
+/// space + owner, distinct per Space/user.
+pub fn team_computer_home_key(space_id: &str, user_id: &str) -> String {
+    format!("team-{}", sha256_hex32(&format!("{space_id}:{user_id}")))
+}
+
+/// TS `availableHomeKey` fallback: another computer already holds the
+/// canonical team home key, so this one gets a randomised digest.
+fn fallback_team_home_key(space_id: &str, user_id: &str) -> String {
+    format!(
+        "team-{}",
+        sha256_hex32(&format!("{space_id}:{user_id}:{}", new_id("home")))
+    )
+}
+
+/// TS `newComputerKind` for a freshly linked computer: the current
+/// computer's kind wins on a switch (`setBotComputer` passes it
+/// through); with no current computer the deployment host decides
+/// (`this-mac` -> `desktop`), else the sandbox provider env, else
+/// `docker` (the TS create-path default).
+pub fn new_computer_kind(
+    current_kind: Option<&str>,
+    computer_host: Option<&str>,
+    env_kind: Option<&str>,
+) -> String {
+    if let Some(kind) = current_kind.filter(|k| !k.is_empty()) {
+        return kind.to_owned();
+    }
+    if computer_host == Some("this-mac") {
+        return "desktop".to_owned();
+    }
+    env_kind
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .unwrap_or("docker")
+        .to_owned()
+}
+
 // ---------------------------------------------------------------------------
 // SQL builders (pure constants so offline tests pin the tenant wall and
 // ordering without a database).
@@ -321,6 +380,76 @@ pub const DELETE_GROUP_MEMBER_ROWS_SQL: &str =
 /// Direct thread of a bot / group thread (removal cleanup targets).
 pub const BOT_THREAD_ID_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "botId" = $1"#;
 pub const GROUP_THREAD_ID_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "groupId" = $1"#;
+
+/// `bots.setComputer` switch lock (TS `lockBotForSettings`): the bot
+/// row inside the actor's space, non-archived, held for the switch.
+pub const BOT_FOR_SWITCH_SQL: &str = r#"SELECT "userId" AS owner_id,
+  "computerId" AS computer_id, "computerSwitching" AS computer_switching
+  FROM "bots" WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL
+  FOR UPDATE"#;
+
+/// Current computer row lock (TS `SELECT ... FROM computers FOR UPDATE`
+/// in the claim transaction).
+pub const CURRENT_COMPUTER_SQL: &str = r#"SELECT "id" AS id, "scope" AS scope,
+  "kind" AS kind, "controlHolder" AS control_holder,
+  "controlLeaseId" AS control_lease_id,
+  "controlLeaseExpiresAt" AS control_lease_expires_at,
+  "controlBotId" AS control_bot_id, "maintenanceId" AS maintenance_id
+  FROM "computers" WHERE "id" = $1 FOR UPDATE"#;
+
+/// Switch claim (TS `bot.updateMany`): refused while another switch
+/// runs or the current computer is in maintenance. Zero rows is the
+/// `CONFLICT` busy answer.
+pub const CLAIM_BOT_COMPUTER_SWITCH_SQL: &str = r#"UPDATE "bots"
+  SET "computerSwitching" = TRUE
+  WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL
+    AND "computerSwitching" = FALSE
+    AND NOT EXISTS (
+      SELECT 1 FROM "computers" c
+      WHERE c."id" = "bots"."computerId" AND c."maintenanceId" IS NOT NULL
+    )"#;
+
+/// Active computer-using run probe (TS `ACTIVE_RUN_STATUSES` +
+/// `computerUsingRuns`: non-helper triggers always count; a helper
+/// counts only while its computer lease is live). $2 statuses, $3 now.
+pub const ACTIVE_COMPUTER_RUN_SQL: &str = r#"SELECT EXISTS(
+  SELECT 1 FROM "runs" r
+  WHERE r."botId" = $1 AND r."status" = ANY($2::text[])
+    AND (r."trigger" <> 'helper'
+      OR (r."computerUseStartedAt" IS NOT NULL
+        AND r."leaseExpiresAt" IS NOT NULL AND r."leaseExpiresAt" > $3))
+) AS active"#;
+
+/// Space owner the team computer is kept for (TS
+/// `teamComputerUserId`: role containing `owner`, oldest first).
+pub const TEAM_COMPUTER_OWNER_SQL: &str = r#"SELECT "userId" AS user_id
+  FROM "space_members" WHERE "spaceId" = $1 AND "role" LIKE '%owner%'
+  ORDER BY "createdAt" ASC, "id" ASC LIMIT 1"#;
+
+/// Deployment host for `new_computer_kind` when no computer is linked.
+pub const DEPLOYMENT_COMPUTER_HOST_SQL: &str =
+    r#"SELECT "computerHost" AS computer_host FROM "deployment_settings" WHERE "id" = 'default'"#;
+
+/// Existing computer by scope key (the upsert's reuse probe).
+pub const COMPUTER_BY_SCOPE_KEY_SQL: &str =
+    r#"SELECT "id" AS id FROM "computers" WHERE "scopeKey" = $1"#;
+
+/// Scope key holding a home key (the `availableHomeKey` probe).
+pub const COMPUTER_HOME_HOLDER_SQL: &str =
+    r#"SELECT "scopeKey" AS scope_key FROM "computers" WHERE "homeKey" = $1"#;
+
+/// Insert one computer row unless its scope/home key is taken (the
+/// upsert's create half; the caller re-reads by scope key on a miss).
+pub const INSERT_COMPUTER_SQL: &str = r#"INSERT INTO "computers"
+  ("id", "spaceId", "userId", "scope", "scopeKey", "homeKey", "kind",
+   "createdAt", "updatedAt")
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+  ON CONFLICT DO NOTHING RETURNING "id""#;
+
+/// Link the ensured computer and clear the switch claim (+ touch).
+pub const LINK_BOT_COMPUTER_SQL: &str = r#"UPDATE "bots"
+  SET "computerId" = $3, "computerSwitching" = FALSE, "updatedAt" = $4
+  WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL"#;
 
 /// TS `destroyBot` tombstone (`bot_deletions` row, `id` is the bot id).
 pub const INSERT_BOT_DELETION_SQL: &str = r#"INSERT INTO "bot_deletions"
@@ -1059,6 +1188,190 @@ impl PgStore {
         }
         tx.commit().await?;
         self.get_bot(actor, &input.bot_id).await
+    }
+
+    /// `bots.setComputer` real switch (TS `switchBotComputer` +
+    /// `setBotComputer`, schema-backed half): claim the switch
+    /// (`computerSwitching`, refused while the current computer is in
+    /// maintenance), refuse while the bot has an active computer-using
+    /// run or holds live user control of its computer, ensure the
+    /// target computer row (team: the Space owner's shared row;
+    /// dedicated: this bot's own row) and link it, clearing the claim.
+    /// One transaction: a refusal rolls the claim back, which is the
+    /// state TS's `finally` restores. The provider checkpoint/stop of
+    /// a leaving dedicated computer and the per-user computer quota
+    /// have no twin in this binary (see the module doc), so a linked
+    /// computer row is the provisioned state here. A bot with no
+    /// linked computer yet (PG-created) switches by provisioning its
+    /// first row instead of TS's `IsolationError`.
+    pub async fn set_bot_computer(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        mode: ComputerMode,
+    ) -> PgStoreResult<()> {
+        let space_id = actor.space_id.as_str();
+        let now = Utc::now();
+        let mut tx = self.pool.begin().await?;
+        let bot_row = sqlx::query(BOT_FOR_SWITCH_SQL)
+            .bind(bot_id)
+            .bind(space_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(bot_row) = bot_row else {
+            return not_found();
+        };
+        let owner_id: Option<String> = bot_row.try_get("owner_id").map_err(db_err)?;
+        let owner_id = owner_id.unwrap_or_else(|| actor.user_id.as_str().to_owned());
+        let current_computer_id: Option<String> = bot_row.try_get("computer_id").map_err(db_err)?;
+
+        // Current computer facts (kind for the ensure, control guard).
+        let mut current_kind: Option<String> = None;
+        let mut controlled_by_bot = false;
+        if let Some(computer_id) = current_computer_id.as_deref() {
+            let row = sqlx::query(CURRENT_COMPUTER_SQL)
+                .bind(computer_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = row {
+                current_kind = row.try_get::<Option<String>, _>("kind").map_err(db_err)?;
+                let holder: String = row.try_get("control_holder").map_err(db_err)?;
+                let lease_id: Option<String> = row.try_get("control_lease_id").map_err(db_err)?;
+                let lease_expires: Option<DateTime<Utc>> =
+                    row.try_get("control_lease_expires_at").map_err(db_err)?;
+                let control_bot: Option<String> = row.try_get("control_bot_id").map_err(db_err)?;
+                controlled_by_bot = holder == "user"
+                    && lease_id.is_some()
+                    && lease_expires.is_some_and(|t| t > now)
+                    && control_bot.as_deref() == Some(bot_id);
+            }
+        }
+
+        let claimed = sqlx::query(CLAIM_BOT_COMPUTER_SWITCH_SQL)
+            .bind(bot_id)
+            .bind(space_id)
+            .execute(&mut *tx)
+            .await?;
+        if claimed.rows_affected() != 1 {
+            return Err(PgStoreError::Conflict(
+                "The computer is busy; try again in a moment.".into(),
+            ));
+        }
+
+        let statuses: Vec<&str> = vec![
+            "queued",
+            "leased",
+            "running",
+            "waiting_input",
+            "waiting_takeover",
+        ];
+        let active: bool = sqlx::query(ACTIVE_COMPUTER_RUN_SQL)
+            .bind(bot_id)
+            .bind(&statuses)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?
+            .try_get("active")
+            .map_err(db_err)?;
+        if active {
+            return Err(PgStoreError::BadRequest("Stop the bot first".into()));
+        }
+        if controlled_by_bot {
+            return Err(PgStoreError::BadRequest(
+                "Release the computer first".into(),
+            ));
+        }
+
+        let target_user_id = match mode {
+            ComputerMode::Team => {
+                let row = sqlx::query(TEAM_COMPUTER_OWNER_SQL)
+                    .bind(space_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                row.and_then(|r| r.try_get::<String, _>("user_id").ok())
+                    .unwrap_or_else(|| owner_id.clone())
+            }
+            ComputerMode::Dedicated => owner_id.clone(),
+        };
+        let kind = if current_kind.is_some() {
+            new_computer_kind(current_kind.as_deref(), None, None)
+        } else {
+            let host = sqlx::query(DEPLOYMENT_COMPUTER_HOST_SQL)
+                .fetch_optional(&mut *tx)
+                .await?
+                .and_then(|r| {
+                    r.try_get::<Option<String>, _>("computer_host")
+                        .ok()
+                        .flatten()
+                });
+            new_computer_kind(
+                None,
+                host.as_deref(),
+                std::env::var("SANDBOX_PROVIDER").ok().as_deref(),
+            )
+        };
+        let scope_key = computer_scope_key(mode, space_id, &target_user_id, bot_id);
+        let scope_text = enum_to_text(&mode).unwrap_or_else(|| "team".into());
+        let mut home_key = match mode {
+            ComputerMode::Team => team_computer_home_key(space_id, &target_user_id),
+            ComputerMode::Dedicated => bot_id.to_owned(),
+        };
+        let mut computer_id: Option<String> = None;
+        for _ in 0..3 {
+            let inserted = sqlx::query(INSERT_COMPUTER_SQL)
+                .bind(new_id("computer"))
+                .bind(space_id)
+                .bind(&target_user_id)
+                .bind(&scope_text)
+                .bind(&scope_key)
+                .bind(&home_key)
+                .bind(&kind)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = inserted {
+                computer_id = Some(row.try_get::<String, _>("id").map_err(db_err)?);
+                break;
+            }
+            let existing = sqlx::query(COMPUTER_BY_SCOPE_KEY_SQL)
+                .bind(&scope_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = existing {
+                computer_id = Some(row.try_get::<String, _>("id").map_err(db_err)?);
+                break;
+            }
+            // The home key is held by a different computer: TS hands
+            // this one a fresh home (team) — mirror with a new digest.
+            let holder = sqlx::query(COMPUTER_HOME_HOLDER_SQL)
+                .bind(&home_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if holder.is_none() {
+                break;
+            }
+            home_key = match mode {
+                ComputerMode::Team => fallback_team_home_key(space_id, &target_user_id),
+                ComputerMode::Dedicated => format!("{}-{}", bot_id, new_id("home")),
+            };
+        }
+        let Some(computer_id) = computer_id else {
+            return Err(PgStoreError::Db(
+                "could not allocate a computer for the bot".into(),
+            ));
+        };
+        let linked = sqlx::query(LINK_BOT_COMPUTER_SQL)
+            .bind(bot_id)
+            .bind(space_id)
+            .bind(&computer_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        if linked.rows_affected() == 0 {
+            return not_found();
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// `bots.reorder` (bot-repository.ts): `expectedBotIds` must equal
@@ -2200,6 +2513,90 @@ mod tests {
             "{READ_STATE_SQL}"
         );
         assert!(LATEST_SEQ_SQL.contains("MAX(\"seq\")"), "{LATEST_SEQ_SQL}");
+    }
+
+    #[test]
+    fn computer_switch_keys_match_ts_derivations() {
+        // TS computerScopeKey / computerHomeKey (computers.ts).
+        assert_eq!(
+            computer_scope_key(ComputerMode::Team, "space_1", "user_1", "bot_1"),
+            "team:space_1:user_1"
+        );
+        assert_eq!(
+            computer_scope_key(ComputerMode::Dedicated, "space_1", "user_1", "bot_1"),
+            "bot:bot_1"
+        );
+        // sha256("space_1:user_1")[..32]
+        assert_eq!(
+            team_computer_home_key("space_1", "user_1"),
+            "team-5d127f194c584a8e03b01b8f60fffd2a"
+        );
+        let fallback = fallback_team_home_key("space_1", "user_1");
+        assert!(fallback.starts_with("team-"), "{fallback}");
+        assert_eq!(fallback.len(), "team-".len() + 32, "{fallback}");
+        assert_ne!(fallback, team_computer_home_key("space_1", "user_1"));
+    }
+
+    #[test]
+    fn new_computer_kind_prefers_current_then_host_then_env() {
+        assert_eq!(
+            new_computer_kind(Some("cloud"), Some("this-mac"), Some("docker")),
+            "cloud"
+        );
+        assert_eq!(
+            new_computer_kind(None, Some("this-mac"), Some("docker")),
+            "desktop"
+        );
+        assert_eq!(
+            new_computer_kind(None, Some("docker"), Some("podman")),
+            "podman"
+        );
+        assert_eq!(new_computer_kind(None, None, Some("  ")), "docker");
+        assert_eq!(new_computer_kind(None, None, None), "docker");
+    }
+
+    #[test]
+    fn computer_switch_sql_pins_claim_guards_and_link() {
+        assert!(
+            BOT_FOR_SWITCH_SQL.contains("FOR UPDATE"),
+            "{BOT_FOR_SWITCH_SQL}"
+        );
+        assert!(
+            BOT_FOR_SWITCH_SQL.contains("\"spaceId\" = $2"),
+            "{BOT_FOR_SWITCH_SQL}"
+        );
+        assert!(
+            CLAIM_BOT_COMPUTER_SWITCH_SQL.contains("\"computerSwitching\" = FALSE"),
+            "{CLAIM_BOT_COMPUTER_SWITCH_SQL}"
+        );
+        assert!(
+            CLAIM_BOT_COMPUTER_SWITCH_SQL.contains("\"maintenanceId\" IS NOT NULL"),
+            "{CLAIM_BOT_COMPUTER_SWITCH_SQL}"
+        );
+        assert!(
+            ACTIVE_COMPUTER_RUN_SQL.contains("\"trigger\" <> 'helper'"),
+            "{ACTIVE_COMPUTER_RUN_SQL}"
+        );
+        assert!(
+            ACTIVE_COMPUTER_RUN_SQL.contains("\"leaseExpiresAt\" > $3"),
+            "{ACTIVE_COMPUTER_RUN_SQL}"
+        );
+        assert!(
+            TEAM_COMPUTER_OWNER_SQL.contains("\"role\" LIKE '%owner%'"),
+            "{TEAM_COMPUTER_OWNER_SQL}"
+        );
+        assert!(
+            INSERT_COMPUTER_SQL.contains("ON CONFLICT DO NOTHING"),
+            "{INSERT_COMPUTER_SQL}"
+        );
+        assert!(
+            LINK_BOT_COMPUTER_SQL.contains("\"computerSwitching\" = FALSE"),
+            "{LINK_BOT_COMPUTER_SQL}"
+        );
+        assert!(
+            LINK_BOT_COMPUTER_SQL.contains("\"spaceId\" = $2"),
+            "{LINK_BOT_COMPUTER_SQL}"
+        );
     }
 
     #[test]

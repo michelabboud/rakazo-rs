@@ -1,5 +1,14 @@
 # Changelog
 
+## checkpoint/0.2.6 — setComputer PG switch, social/SCIM parity
+
+- `bots.setComputer` real mode-switch implemented on Postgres (schema-backed half; provider checkpoint/stop + per-user quota documented at the seam). The PG 501 inventory for rpc_bts/rpc_bots2 is now empty.
+- Social sign-in (Google/Apple/OIDC) and SCIM directory implemented to TS/Better Auth parity: initiation, callback with state+marker single-use, account linking/creation rules, unconfigured-provider 404 `PROVIDER_NOT_FOUND`, full SCIM Users CRUD + discovery with operator token scopes, deactivated-account refusal. Non-sign-in OTP types now return the TS-parity 404 (TS blocks them itself) instead of 501. Proven end-to-end vs a local fake provider (RS256/JWKS) and on real PG18 (gated test).
+- Remaining typed-501 surface, fully inventoried: passkey finish `Unavailable` mapping (reachable only for credentials lacking a native blob in the shipped passkey-real build; fallback-only otherwise), dead `Bots2Err::NotImplemented` variant (unreachable), supervisor Docker screen/browser `NotYetPorted` routes. Known depth gaps: OIDC reauth proof endpoint, OAuth token encryption at rest, exact SCIM resource-key derivation.
+- Tests: 1229 passed, 0 failed, 0 ignored; clippy clean; registry 494 pin intact.
+
+# Changelog
+
 ## checkpoint/0.2.5 — PG twins, binary lifecycle, ops rows
 
 - Postgres twins for bots.update/remove/reorder and spaces.list/get/create (all six former typed-501 sites wired to PgStore; gated HTTP proof on real PG18, one group-dissolve scoping bug found and fixed by the test). Zero 501 sites remain in rpc_bts.rs.

@@ -17,6 +17,7 @@ pub mod password;
 pub mod scim;
 pub mod sessions;
 pub mod signed_cookie;
+pub mod social;
 
 pub use api_keys::{
     API_KEY_ENTROPY_BYTES, API_KEY_NAME_LIMIT, API_KEY_PREFIX, API_KEY_RATE_LIMIT,
@@ -67,8 +68,8 @@ pub use scim::{
     DirectoryAccountChange, LinkProfile, ReconcilePlan, ResolveUserOutcome, SCIM_CONNECTION_ID,
     SCIM_CREDENTIAL_ID, SCIM_RATE_LIMIT, SCIM_SCOPES, ScimConnectionBinding, ScimConnectionConfig,
     ScimGroup, ScimGroupMember, ScimIdentityTombstone, ScimProjectionGrant, ScimRateLimit,
-    ScimSubject, ScimUser, ScimValidationError, check_user_data, reconcile_plan,
-    resolve_user_action,
+    ScimSubject, ScimUser, ScimValidationError, check_user_data, parse_eq_filter,
+    parse_scim_active, reconcile_plan, resolve_user_action,
 };
 pub use sessions::{
     SESSION_TOKEN_BYTES, SessionError, generate_session_token, hash_session_token,
@@ -77,6 +78,18 @@ pub use sessions::{
 pub use signed_cookie::{
     percent_decode, raw_token_from_bearer, raw_token_from_cookie, sign_or_raw, sign_session_token,
     sign_value, sign_value_signature, verify_signed_session_token, verify_signed_value,
+};
+pub use social::{
+    APPLE_AUTHORIZE_URL, APPLE_CLIENT_SECRET_AUDIENCE, APPLE_CLIENT_SECRET_LIFETIME_SECONDS,
+    APPLE_CLIENT_SECRET_MAX_AGE_SECONDS, APPLE_CLIENT_SECRET_REFRESH_MARGIN_SECONDS,
+    APPLE_JWKS_URL, APPLE_TOGETHER, APPLE_TOKEN_URL, AppleProviderConfig, AppleUserInfo,
+    BuiltinSocialProvider, GOOGLE_AUTHORIZE_URL, GOOGLE_JWKS_URL, GOOGLE_TOGETHER,
+    GOOGLE_TOKEN_URL, GoogleProviderConfig, OidcConfig, PublicSignInProvider, SocialAuthConfig,
+    SocialAuthFields, StoredAppleUser, apple_signing_key, apple_user_info, display_name,
+    google_email_verified, is_builtin_authorization_url, is_messaging_email, is_opaque_name,
+    normalize_apple_private_key, oidc_account_subject, oidc_email_verified, oidc_from_env_vars,
+    pkce_s256_challenge, public_sign_in_providers, sign_apple_client_secret,
+    social_auth_from_fields, social_fields_from_vars, social_from_env_vars, strict_true,
 };
 
 /// Identifies the originating TypeScript module for this crate.

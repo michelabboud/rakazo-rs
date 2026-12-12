@@ -13,9 +13,9 @@
 //! `TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55442/rakazo_qa`.
 //! Schema comes from the project's own migrate path
 //! (`rakazo_db::migrate::migrate_all`), never hand-rolled DDL.
-//! `bots.setComputer` switches answer typed 501 on PG (computer
-//! provisioning is not ported — see `rpc_bots2` module doc); the
-//! same-mode `team` no-op is asserted instead.
+//! `bots.setComputer` switches link a `computers` row on PG (the
+//! same-mode `team` no-op and a real `dedicated` switch are asserted
+//! below; the deep switch proof lives in `pg_set_computer.rs`).
 
 use rakazo_api::app::{AppState, live_router, selected_pg_stores};
 use rakazo_api::auth_store_pg::PgAuthStore;
@@ -217,8 +217,9 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
     let dup_id = body["json"]["id"].as_str().unwrap().to_owned();
     assert_ne!(dup_id, bot_id);
 
-    // setComputer: same-mode (team) no-op answers; a switch is the
-    // documented typed 501 on PG.
+    // setComputer: same-mode (team) no-op answers; a real switch to
+    // dedicated links a computers row on PG (deep proof in
+    // pg_set_computer.rs).
     let (status, body) = rpc(
         &client,
         &base,
@@ -228,6 +229,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
     )
     .await;
     assert_eq!(status, 200, "setComputer team no-op: {body}");
+    assert_eq!(body["json"]["computerMode"], "team", "{body}");
     let (status, body) = rpc(
         &client,
         &base,
@@ -236,12 +238,19 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         serde_json::json!({"json": {"botId": bot_id, "mode": "dedicated"}}),
     )
     .await;
-    assert_eq!(status, 501, "setComputer switch is typed 501 on PG: {body}");
-    assert_eq!(
-        body["code"].as_str().or(body["json"]["code"].as_str()),
-        Some("NOT_IMPLEMENTED"),
-        "{body}"
-    );
+    assert_eq!(status, 200, "setComputer switch to dedicated: {body}");
+    assert_eq!(body["json"]["computerMode"], "dedicated", "{body}");
+    let scope: String = sqlx::query(
+        r#"SELECT c."scope" AS s FROM "bots" b
+           JOIN "computers" c ON c."id" = b."computerId" WHERE b."id" = $1"#,
+    )
+    .bind(&bot_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .try_get("s")
+    .unwrap();
+    assert_eq!(scope, "dedicated", "dedicated computer linked in PG");
 
     // Email claim persists in bot_email_addresses.
     let (status, body) = rpc(

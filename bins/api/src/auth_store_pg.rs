@@ -37,9 +37,11 @@ use rakazo_auth::{
 use sqlx::{PgPool, Row};
 
 use crate::auth_routes::{
-    AuthError, RESET_TOKEN_EXPIRES_IN_SECONDS, SESSION_EXPIRES_IN_SECONDS, SessionRecord,
-    UserRecord,
+    AuthError, OauthAccountRecord, RESET_TOKEN_EXPIRES_IN_SECONDS, SESSION_EXPIRES_IN_SECONDS,
+    ScimUserRecord, SessionRecord, UserRecord, scim_external_key,
 };
+use rakazo_auth::DirectoryAccountChange;
+use sha2::{Digest, Sha256};
 
 pub type PgAuthResult<T> = Result<T, AuthError>;
 
@@ -93,7 +95,8 @@ fn dt_to_unix(ts: DateTime<Utc>) -> i64 {
 pub const USER_BY_EMAIL_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
   u."name" AS name, a."password" AS password_hash,
   u."emailVerified" AS email_verified, u."createdAt" AS created_at,
-  u."updatedAt" AS updated_at
+  u."updatedAt" AS updated_at, u."image" AS image,
+  u."deactivatedAt" AS deactivated_at
   FROM "user" u
   LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
   WHERE u."email" = $1"#;
@@ -102,7 +105,8 @@ pub const USER_BY_EMAIL_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
 pub const USER_BY_ID_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
   u."name" AS name, a."password" AS password_hash,
   u."emailVerified" AS email_verified, u."createdAt" AS created_at,
-  u."updatedAt" AS updated_at
+  u."updatedAt" AS updated_at, u."image" AS image,
+  u."deactivatedAt" AS deactivated_at
   FROM "user" u
   LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
   WHERE u."id" = $1"#;
@@ -129,7 +133,8 @@ pub const SESSION_BY_TOKEN_SQL: &str = r#"SELECT s."id" AS session_id,
   s."updatedAt" AS session_updated_at,
   u."id" AS id, u."email" AS email, u."name" AS name,
   a."password" AS password_hash, u."emailVerified" AS email_verified,
-  u."createdAt" AS created_at, u."updatedAt" AS updated_at
+  u."createdAt" AS created_at, u."updatedAt" AS updated_at,
+  u."image" AS image, u."deactivatedAt" AS deactivated_at
   FROM "session" s
   JOIN "user" u ON u."id" = s."userId"
   LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
@@ -170,6 +175,127 @@ pub const UPDATE_ACCOUNT_PASSWORD_SQL: &str = r#"UPDATE "account"
 /// Touch the user row on reset (`updatedAt` only).
 pub const UPDATE_USER_UPDATED_AT_SQL: &str =
     r#"UPDATE "user" SET "updatedAt" = $2 WHERE "id" = $1"#;
+
+/// Case-insensitive email matches (TS `resolveUser` fallback), cap 2.
+pub const USERS_BY_EMAIL_INSENSITIVE_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
+  u."name" AS name, a."password" AS password_hash,
+  u."emailVerified" AS email_verified, u."createdAt" AS created_at,
+  u."updatedAt" AS updated_at, u."image" AS image,
+  u."deactivatedAt" AS deactivated_at
+  FROM "user" u
+  LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
+  WHERE lower(u."email") = $1 LIMIT 2"#;
+
+/// Insert a user row with image (social/SCIM create).
+pub const INSERT_USER_WITH_IMAGE_SQL: &str = r#"INSERT INTO "user"
+  ("id", "name", "email", "emailVerified", "image", "createdAt", "updatedAt")
+  VALUES ($1, $2, $3, $4, $5, $6, $7)"#;
+
+/// OAuth account projection (social link rows on `account`).
+pub const OAUTH_ACCOUNT_COLUMNS: &str = r#""accountId" AS account_id,
+  "providerId" AS provider_id, "userId" AS user_id,
+  "accessToken" AS access_token, "refreshToken" AS refresh_token,
+  "idToken" AS id_token, "scope" AS scope,
+  "createdAt" AS created_at, "updatedAt" AS updated_at"#;
+
+pub const OAUTH_ACCOUNT_SQL: &str = r#"SELECT "accountId" AS account_id,
+  "providerId" AS provider_id, "userId" AS user_id,
+  "accessToken" AS access_token, "refreshToken" AS refresh_token,
+  "idToken" AS id_token, "scope" AS scope,
+  "createdAt" AS created_at, "updatedAt" AS updated_at
+  FROM "account" WHERE "providerId" = $1 AND "accountId" = $2
+  ORDER BY "createdAt" DESC LIMIT 1"#;
+
+pub const OAUTH_ACCOUNTS_FOR_USER_SQL: &str = r#"SELECT "accountId" AS account_id,
+  "providerId" AS provider_id, "userId" AS user_id,
+  "accessToken" AS access_token, "refreshToken" AS refresh_token,
+  "idToken" AS id_token, "scope" AS scope,
+  "createdAt" AS created_at, "updatedAt" AS updated_at
+  FROM "account" WHERE "userId" = $1 ORDER BY "createdAt" ASC"#;
+
+pub const INSERT_OAUTH_ACCOUNT_SQL: &str = r#"INSERT INTO "account"
+  ("id", "accountId", "providerId", "userId", "accessToken",
+   "refreshToken", "idToken", "scope", "createdAt", "updatedAt")
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#;
+
+pub const UPDATE_OAUTH_ACCOUNT_SQL: &str = r#"UPDATE "account"
+  SET "userId" = $1, "accessToken" = $2, "refreshToken" = $3,
+  "idToken" = $4, "scope" = $5, "updatedAt" = $6
+  WHERE "providerId" = $7 AND "accountId" = $8"#;
+
+pub const UPDATE_USER_FIELDS_SQL: &str = r#"UPDATE "user"
+  SET "email" = $1, "emailVerified" = $2, "name" = $3, "image" = $4,
+  "updatedAt" = $5 WHERE "id" = $6"#;
+
+pub const UPDATE_USER_DEACTIVATED_SQL: &str = r#"UPDATE "user"
+  SET "deactivatedAt" = $1, "updatedAt" = $2 WHERE "id" = $3"#;
+
+/// SCIM user projection (`scim_users` snake-case aliases).
+pub const SCIM_USER_COLUMNS: &str = r#""id" AS id, "userId" AS user_id,
+  "externalId" AS external_id, "userName" AS user_name,
+  "primaryEmail" AS primary_email, "displayName" AS display_name,
+  "givenName" AS given_name, "familyName" AS family_name,
+  "active" AS active, "createdAt" AS created_at, "updatedAt" AS updated_at"#;
+
+pub const SCIM_USER_BY_ID_SQL: &str = r#"SELECT "id" AS id, "userId" AS user_id,
+  "externalId" AS external_id, "userName" AS user_name,
+  "primaryEmail" AS primary_email, "displayName" AS display_name,
+  "givenName" AS given_name, "familyName" AS family_name,
+  "active" AS active, "createdAt" AS created_at, "updatedAt" AS updated_at
+  FROM "scim_users" WHERE "id" = $1"#;
+
+pub const SCIM_USER_BY_EXTERNAL_SQL: &str = r#"SELECT "id" AS id, "userId" AS user_id,
+  "externalId" AS external_id, "userName" AS user_name,
+  "primaryEmail" AS primary_email, "displayName" AS display_name,
+  "givenName" AS given_name, "familyName" AS family_name,
+  "active" AS active, "createdAt" AS created_at, "updatedAt" AS updated_at
+  FROM "scim_users" WHERE "externalId" = $1"#;
+
+pub const SCIM_LIST_USERS_SQL: &str = r#"SELECT "id" AS id, "userId" AS user_id,
+  "externalId" AS external_id, "userName" AS user_name,
+  "primaryEmail" AS primary_email, "displayName" AS display_name,
+  "givenName" AS given_name, "familyName" AS family_name,
+  "active" AS active, "createdAt" AS created_at, "updatedAt" AS updated_at
+  FROM "scim_users" ORDER BY "createdAt" ASC, "id" ASC"#;
+
+pub const SCIM_INSERT_SQL: &str = r#"INSERT INTO "scim_users"
+  ("id", "connectionId", "provisioningDomainId", "userId",
+   "connectionUserKey", "userName", "userNameKey", "primaryEmail",
+   "workEmailValueIndex", "emailValueIndex", "displayName",
+   "formattedName", "givenName", "familyName", "serializedEmails",
+   "externalId", "externalIdKey", "active", "orderKey", "createdAt",
+   "updatedAt")
+  VALUES ($1, 'directory', 'directory', $2, $3, $4, $5, $6, $7, $8,
+  $9, $10, $11, $12, $13, $14, $15, $16, $1, $17, $18)"#;
+
+pub const SCIM_REPLACE_SQL: &str = r#"UPDATE "scim_users"
+  SET "userName" = $1, "userNameKey" = $2, "primaryEmail" = $3,
+  "workEmailValueIndex" = $4, "emailValueIndex" = $5,
+  "displayName" = $6, "formattedName" = $7, "givenName" = $8,
+  "familyName" = $9, "serializedEmails" = $10, "externalId" = $11,
+  "externalIdKey" = $12, "active" = $13, "updatedAt" = $14
+  WHERE "id" = $15"#;
+
+pub const SCIM_DELETE_SQL: &str = r#"DELETE FROM "scim_users" WHERE "id" = $1"#;
+
+pub const SCIM_INSERT_TOMBSTONE_SQL: &str = r#"INSERT INTO "scim_identity_tombstones"
+  ("id", "connectionId", "provisioningDomainId", "externalId",
+   "externalIdKey", "userId", "profile", "deletedAt")
+  VALUES ($1, 'directory', 'directory', $2, $3, $4, 'preserve', $5)
+  ON CONFLICT ("externalIdKey") DO NOTHING"#;
+
+pub const SCIM_TOMBSTONE_SQL: &str =
+    r#"SELECT "userId" AS user_id FROM "scim_identity_tombstones" WHERE "externalId" = $1"#;
+
+pub const SCIM_SUBJECT_SQL: &str =
+    r#"SELECT "profileSourceId" AS profile_source_id FROM "scim_subjects" WHERE "userId" = $1"#;
+
+pub const SCIM_UPSERT_SUBJECT_SQL: &str = r#"INSERT INTO "scim_subjects"
+  ("id", "userId", "profileSourceId", "revision", "createdAt", "updatedAt")
+  VALUES ($1, $2, $3, 1, $4, $4)
+  ON CONFLICT ("userId") DO UPDATE SET
+  "profileSourceId" = EXCLUDED."profileSourceId",
+  "revision" = "scim_subjects"."revision" + 1, "updatedAt" = EXCLUDED."updatedAt""#;
 
 /// Passkey credential projection (`passkey` table; `publicKey` holds the
 /// standard-base64 form the DTO emits — TS stores `base64.encode(publicKey)`).
@@ -249,9 +375,160 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> PgAuthResult<UserRecord> {
         email_verified: row
             .try_get("email_verified")
             .map_err(|e| AuthError::internal(e.to_string()))?,
+        image: row.try_get::<Option<String>, _>("image").unwrap_or(None),
+        deactivated_at_unix: row
+            .try_get::<Option<DateTime<Utc>>, _>("deactivated_at")
+            .unwrap_or(None)
+            .map(dt_to_unix),
         created_at_unix: dt_to_unix(created),
         updated_at_unix: dt_to_unix(updated),
     })
+}
+
+fn unix_ms_to_dt(ms: i64) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_default()
+}
+
+fn ms_to_dt(ms: i64) -> DateTime<Utc> {
+    unix_ms_to_dt(ms)
+}
+
+fn oauth_row_to_record(row: &sqlx::postgres::PgRow) -> PgAuthResult<OauthAccountRecord> {
+    let created: DateTime<Utc> = row
+        .try_get("created_at")
+        .map_err(|e| AuthError::internal(e.to_string()))?;
+    let updated: DateTime<Utc> = row
+        .try_get("updated_at")
+        .map_err(|e| AuthError::internal(e.to_string()))?;
+    Ok(OauthAccountRecord {
+        provider_id: row
+            .try_get("provider_id")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        account_id: row
+            .try_get("account_id")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        user_id: row
+            .try_get("user_id")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        access_token: row
+            .try_get("access_token")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        refresh_token: row
+            .try_get("refresh_token")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        id_token: row
+            .try_get("id_token")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        scope: row
+            .try_get("scope")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        created_at_unix: dt_to_unix(created),
+        updated_at_unix: dt_to_unix(updated),
+    })
+}
+
+fn scim_row_to_record(row: &sqlx::postgres::PgRow) -> PgAuthResult<ScimUserRecord> {
+    let created: DateTime<Utc> = row
+        .try_get("created_at")
+        .map_err(|e| AuthError::internal(e.to_string()))?;
+    let updated: DateTime<Utc> = row
+        .try_get("updated_at")
+        .map_err(|e| AuthError::internal(e.to_string()))?;
+    Ok(ScimUserRecord {
+        id: row
+            .try_get("id")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        user_id: row
+            .try_get("user_id")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        external_id: row
+            .try_get("external_id")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        user_name: row
+            .try_get("user_name")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        primary_email: row
+            .try_get("primary_email")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        display_name: row
+            .try_get("display_name")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        given_name: row
+            .try_get("given_name")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        family_name: row
+            .try_get("family_name")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        active: row
+            .try_get("active")
+            .map_err(|e| AuthError::internal(e.to_string()))?,
+        created_at_ms: created.timestamp_millis(),
+        updated_at_ms: updated.timestamp_millis(),
+    })
+}
+
+/// Derived SCIM uniqueness keys (plugin `resource-key.ts` shapes are
+/// internal; these stay stable and unique per connection).
+fn scim_key_hash(input: &str) -> String {
+    Sha256::digest(input.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn scim_user_name_key(user_name: &str) -> String {
+    user_name.trim().to_lowercase()
+}
+
+fn scim_external_id_key(external_id: &str) -> String {
+    scim_key_hash(&scim_external_key(external_id))
+}
+
+fn scim_serialized_emails(primary_email: &str) -> String {
+    serde_json::json!([{ "value": primary_email, "type": "work", "primary": true }]).to_string()
+}
+
+fn bind_scim_insert<'a>(
+    query: sqlx::query::Query<'a, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    record: &'a ScimUserRecord,
+) -> sqlx::query::Query<'a, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    query
+        .bind(&record.id)
+        .bind(&record.user_id)
+        .bind(scim_key_hash(&format!(
+            "directory:{}",
+            scim_user_name_key(&record.user_name)
+        )))
+        .bind(&record.user_name)
+        .bind(scim_user_name_key(&record.user_name))
+        .bind(&record.primary_email)
+        .bind(scim_key_hash(&record.primary_email.to_lowercase()))
+        .bind(scim_key_hash(&record.primary_email.to_lowercase()))
+        .bind(&record.display_name)
+        .bind(&record.display_name)
+        .bind(&record.given_name)
+        .bind(&record.family_name)
+        .bind(scim_serialized_emails(&record.primary_email))
+        .bind(&record.external_id)
+        .bind(record.external_id.as_deref().map(scim_external_id_key))
+        .bind(record.active)
+        .bind(ms_to_dt(record.created_at_ms))
+        .bind(ms_to_dt(record.updated_at_ms))
+}
+
+async fn upsert_scim_subject(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    record: &ScimUserRecord,
+) -> PgAuthResult<()> {
+    sqlx::query(SCIM_UPSERT_SUBJECT_SQL)
+        .bind(new_id("scim_subject"))
+        .bind(&record.user_id)
+        .bind(&record.id)
+        .bind(ms_to_dt(record.updated_at_ms))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AuthError::internal(e.to_string()))?;
+    Ok(())
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -332,6 +609,8 @@ impl PgAuthStore {
             name: display_name.clone(),
             password_hash: Some(password_hash.clone()),
             email_verified: false,
+            image: None,
+            deactivated_at_unix: None,
             created_at_unix: now_unix,
             updated_at_unix: now_unix,
         };
@@ -392,6 +671,9 @@ impl PgAuthStore {
         if !ok {
             return Err(AuthError::invalid_email_or_password());
         }
+        if user.is_deactivated() {
+            return Err(AuthError::account_deactivated());
+        }
         let (token, session) = self.create_session(&user.id, now_unix).await?;
         Ok((user, token, session))
     }
@@ -403,6 +685,11 @@ impl PgAuthStore {
         user_id: &str,
         now_unix: i64,
     ) -> PgAuthResult<(String, SessionRecord)> {
+        if let Some(user) = self.user_by_id(user_id).await?
+            && user.is_deactivated()
+        {
+            return Err(AuthError::account_deactivated());
+        }
         let mut conn = self
             .pool
             .acquire()
@@ -450,6 +737,9 @@ impl PgAuthStore {
         let Some(found) = self.session_by_token(token).await? else {
             return Ok(None);
         };
+        if found.0.is_deactivated() {
+            return Ok(None);
+        }
         if now_unix >= found.1.expires_at_unix {
             let _ = self.delete_session(token).await;
             return Ok(None);
@@ -515,6 +805,378 @@ impl PgAuthStore {
     pub async fn sign_out(&self, token: &str) -> PgAuthResult<()> {
         self.delete_session(token).await?;
         Ok(())
+    }
+
+    // -- social / SCIM delegates -----------------------------------------
+
+    /// Case-insensitive email matches, capped at 2 like TS
+    /// `resolveUser` (exact-then-insensitive lookup).
+    pub async fn users_by_email_insensitive(
+        &self,
+        email_lower: &str,
+    ) -> PgAuthResult<Vec<UserRecord>> {
+        let rows = sqlx::query(USERS_BY_EMAIL_INSENSITIVE_SQL)
+            .bind(email_lower)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        rows.iter().map(row_to_user).collect()
+    }
+
+    pub async fn oauth_account(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> PgAuthResult<Option<OauthAccountRecord>> {
+        let row = sqlx::query(OAUTH_ACCOUNT_SQL)
+            .bind(provider_id)
+            .bind(account_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(oauth_row_to_record(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn oauth_accounts_for_user(
+        &self,
+        user_id: &str,
+    ) -> PgAuthResult<Vec<OauthAccountRecord>> {
+        let rows = sqlx::query(OAUTH_ACCOUNTS_FOR_USER_SQL)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        rows.iter().map(oauth_row_to_record).collect()
+    }
+
+    pub async fn upsert_oauth_account(&self, record: &OauthAccountRecord) -> PgAuthResult<()> {
+        let now = unix_to_dt(record.updated_at_unix);
+        let updated = sqlx::query(UPDATE_OAUTH_ACCOUNT_SQL)
+            .bind(&record.user_id)
+            .bind(&record.access_token)
+            .bind(&record.refresh_token)
+            .bind(&record.id_token)
+            .bind(&record.scope)
+            .bind(now)
+            .bind(&record.provider_id)
+            .bind(&record.account_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        if updated.rows_affected() == 0 {
+            self.insert_oauth_account_on_pool(record).await?;
+        }
+        Ok(())
+    }
+
+    async fn insert_oauth_account_on_pool(&self, record: &OauthAccountRecord) -> PgAuthResult<()> {
+        sqlx::query(INSERT_OAUTH_ACCOUNT_SQL)
+            .bind(new_id("account"))
+            .bind(&record.account_id)
+            .bind(&record.provider_id)
+            .bind(&record.user_id)
+            .bind(&record.access_token)
+            .bind(&record.refresh_token)
+            .bind(&record.id_token)
+            .bind(&record.scope)
+            .bind(unix_to_dt(record.created_at_unix))
+            .bind(unix_to_dt(record.updated_at_unix))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Insert a user (image included) plus optional OAuth account in
+    /// one transaction; mirrors memory `create_oauth_user`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_user_with_oauth(
+        &self,
+        email: String,
+        name: &str,
+        image: Option<&str>,
+        email_verified: bool,
+        oauth: Option<&OauthAccountRecord>,
+        now_unix: i64,
+    ) -> PgAuthResult<UserRecord> {
+        if self.user_by_email(&email).await?.is_some() {
+            return Err(AuthError::user_already_exists());
+        }
+        let user = UserRecord {
+            id: new_id("user"),
+            email: email.clone(),
+            name: name.to_owned(),
+            password_hash: None,
+            email_verified,
+            image: image.map(str::to_owned),
+            deactivated_at_unix: None,
+            created_at_unix: now_unix,
+            updated_at_unix: now_unix,
+        };
+        let now = unix_to_dt(now_unix);
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        sqlx::query(INSERT_USER_WITH_IMAGE_SQL)
+            .bind(&user.id)
+            .bind(name)
+            .bind(&email)
+            .bind(email_verified)
+            .bind(image)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                if is_unique_violation(&e) {
+                    AuthError::user_already_exists()
+                } else {
+                    AuthError::internal(e.to_string())
+                }
+            })?;
+        if let Some(oauth) = oauth {
+            sqlx::query(INSERT_OAUTH_ACCOUNT_SQL)
+                .bind(new_id("account"))
+                .bind(&oauth.account_id)
+                .bind(&oauth.provider_id)
+                .bind(&user.id)
+                .bind(&oauth.access_token)
+                .bind(&oauth.refresh_token)
+                .bind(&oauth.id_token)
+                .bind(&oauth.scope)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AuthError::internal(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(user)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_user_fields(
+        &self,
+        user_id: &str,
+        email: Option<&str>,
+        email_verified: Option<bool>,
+        name: Option<&str>,
+        image: Option<Option<String>>,
+        now_unix: i64,
+    ) -> PgAuthResult<Option<UserRecord>> {
+        let Some(current) = self.user_by_id(user_id).await? else {
+            return Ok(None);
+        };
+        let new_email = match email {
+            Some(candidate) => normalize_email(candidate)?,
+            None => current.email.clone(),
+        };
+        sqlx::query(UPDATE_USER_FIELDS_SQL)
+            .bind(&new_email)
+            .bind(email_verified.unwrap_or(current.email_verified))
+            .bind(name.unwrap_or(&current.name))
+            .bind(image.clone().unwrap_or_else(|| current.image.clone()))
+            .bind(unix_to_dt(now_unix))
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                if is_unique_violation(&e) {
+                    AuthError::user_already_exists()
+                } else {
+                    AuthError::internal(e.to_string())
+                }
+            })?;
+        self.user_by_id(user_id).await
+    }
+
+    /// Directory reconcile on `"user"."deactivatedAt"`; turning off
+    /// deletes every session (adapter-layer settle; run/workspace
+    /// settlement lives with the account-status slice).
+    pub async fn set_user_active(
+        &self,
+        user_id: &str,
+        active: bool,
+        now_unix: i64,
+    ) -> PgAuthResult<Option<DirectoryAccountChange>> {
+        let Some(current) = self.user_by_id(user_id).await? else {
+            return Ok(None);
+        };
+        let Some(plan) = rakazo_auth::reconcile_plan(
+            user_id,
+            active,
+            true,
+            current.deactivated_at_unix.map(|unix| unix * 1000),
+            now_unix * 1000,
+        ) else {
+            return Ok(None);
+        };
+        sqlx::query(UPDATE_USER_DEACTIVATED_SQL)
+            .bind(plan.new_deactivated_at_ms.map(unix_ms_to_dt))
+            .bind(unix_to_dt(now_unix))
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        if !active {
+            self.delete_user_sessions(user_id).await?;
+        }
+        Ok(Some(plan.change))
+    }
+
+    pub async fn scim_user_by_id(&self, id: &str) -> PgAuthResult<Option<ScimUserRecord>> {
+        let row = sqlx::query(SCIM_USER_BY_ID_SQL)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(scim_row_to_record(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn scim_user_by_external(
+        &self,
+        external_id: &str,
+    ) -> PgAuthResult<Option<ScimUserRecord>> {
+        let row = sqlx::query(SCIM_USER_BY_EXTERNAL_SQL)
+            .bind(external_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(scim_row_to_record(&r)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn scim_tombstone_user(&self, external_id: &str) -> PgAuthResult<Option<String>> {
+        let row = sqlx::query(SCIM_TOMBSTONE_SQL)
+            .bind(external_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(
+                r.try_get("user_id")
+                    .map_err(|e| AuthError::internal(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn scim_list_users(&self) -> PgAuthResult<Vec<ScimUserRecord>> {
+        let rows = sqlx::query(SCIM_LIST_USERS_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        rows.iter().map(scim_row_to_record).collect()
+    }
+
+    pub async fn scim_profile_source(&self, user_id: &str) -> PgAuthResult<Option<String>> {
+        let row = sqlx::query(SCIM_SUBJECT_SQL)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => Ok(r
+                .try_get::<Option<String>, _>("profile_source_id")
+                .map_err(|e| AuthError::internal(e.to_string()))?),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn scim_insert_user(&self, record: &ScimUserRecord) -> PgAuthResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        bind_scim_insert(sqlx::query(SCIM_INSERT_SQL), record)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        upsert_scim_subject(&mut tx, record).await?;
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn scim_replace_user(&self, record: &ScimUserRecord) -> PgAuthResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        sqlx::query(SCIM_REPLACE_SQL)
+            .bind(&record.user_name)
+            .bind(scim_user_name_key(&record.user_name))
+            .bind(&record.primary_email)
+            .bind(scim_key_hash(&record.primary_email.to_lowercase()))
+            .bind(scim_key_hash(&record.primary_email.to_lowercase()))
+            .bind(&record.display_name)
+            .bind(&record.display_name)
+            .bind(&record.given_name)
+            .bind(&record.family_name)
+            .bind(scim_serialized_emails(&record.primary_email))
+            .bind(&record.external_id)
+            .bind(record.external_id.as_deref().map(scim_external_id_key))
+            .bind(record.active)
+            .bind(ms_to_dt(record.updated_at_ms))
+            .bind(&record.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        upsert_scim_subject(&mut tx, record).await?;
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn scim_delete_user(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> PgAuthResult<Option<ScimUserRecord>> {
+        let Some(record) = self.scim_user_by_id(id).await? else {
+            return Ok(None);
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        sqlx::query(SCIM_DELETE_SQL)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        if let Some(external_id) = &record.external_id {
+            sqlx::query(SCIM_INSERT_TOMBSTONE_SQL)
+                .bind(new_id("scim_tombstone"))
+                .bind(external_id)
+                .bind(scim_external_id_key(external_id))
+                .bind(&record.user_id)
+                .bind(ms_to_dt(now_ms))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AuthError::internal(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(Some(record))
     }
 
     /// Revoke every session of a user (reset-password shape).
@@ -660,6 +1322,8 @@ impl PgAuthStore {
                         name: display_name.clone(),
                         password_hash: None,
                         email_verified: true,
+                        image: None,
+                        deactivated_at_unix: None,
                         created_at_unix: now_unix,
                         updated_at_unix: now_unix,
                     };

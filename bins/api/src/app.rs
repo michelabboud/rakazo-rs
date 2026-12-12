@@ -62,10 +62,9 @@ impl AppState {
 /// passkey persistence), bots/threads, the bots2 archive/import/
 /// template class, and subscribe resolution from Postgres
 /// (`rpc_bts::BtsStore::Postgres`, `rpc_bots2::Bots2Store::Postgres`,
-/// the PG-delegating `AuthStore`); bots update/remove/reorder and
-/// spaces.* have full PG twins. The one remaining typed 501 on PG is
-/// the `bots.setComputer` real mode-switch (documented cut at that
-/// seam) — never a silent split-brain for create/list/send.
+/// the PG-delegating `AuthStore`); bots update/remove/reorder,
+/// spaces.*, and the `bots.setComputer` mode-switch have full PG
+/// twins — never a silent split-brain for create/list/send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreKind {
     Memory,

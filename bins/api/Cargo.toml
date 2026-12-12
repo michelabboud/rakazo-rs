@@ -16,6 +16,7 @@ futures-util = "0.3"
 thiserror = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true }
+sha2 = "0.10"
 tower = { workspace = true, features = ["util"] }
 rakazo-contracts = { path = "../../crates/contracts" }
 rakazo-core = { path = "../../crates/core" }
@@ -26,3 +27,9 @@ rakazo-memory = { path = "../../crates/memory" }
 rakazo-logging = { path = "../../crates/logging" }
 reqwest = { workspace = true }
 base64 = "0.22"
+ring = "0.17"
+async-trait = "0.1"
+url = "2"
+
+[dev-dependencies]
+jsonwebtoken = "9"
