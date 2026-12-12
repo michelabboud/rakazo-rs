@@ -1,6 +1,8 @@
 //! HTTP tests for the Wave 7 control surface (TS routes.ts from :530):
-//! files round-trip, terminal echo flow, screen lease fences, and the
-//! Docker backend's typed 501s. All offline against the fake backend.
+//! files round-trip, terminal echo flow, screen lease fences, the bearer
+//! gate on every control route, and the Docker backend reaching the
+//! daemon layer (never a 501). Offline against the fake backend, except
+//! the Docker-backend test which points bollard at a dead TCP endpoint.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -459,7 +461,10 @@ async fn screen_lease_fence_conflicts_over_http() {
 }
 
 #[tokio::test]
-async fn docker_backend_answers_501_for_screen_paths() {
+async fn docker_backend_screen_paths_reach_the_daemon_not_501() {
+    // No daemon is assumed at 127.0.0.1:2375 and no container "any"
+    // exists, so each path fails at the daemon/lookup layer with its
+    // TS route shape — never the retired 501 {error, todo}.
     let server = spawn_docker().await;
     let client = client();
 
@@ -469,19 +474,25 @@ async fn docker_backend_answers_501_for_screen_paths() {
     .send()
     .await
     .unwrap();
-    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.status(), 500);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "not implemented");
-    assert!(body["todo"].as_str().unwrap().contains("routes.ts"));
+    assert_ne!(body["error"], "not implemented");
+    assert!(body.get("todo").is_none(), "{body}");
 
+    // TS GET screen catch-all: every failure reads as not found.
     let resp = identity(authed(
         client.get(format!("{}/computers/any/screen", server.base)),
     ))
     .send()
     .await
     .unwrap();
-    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.status(), 404);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["error"],
+        "computer not found"
+    );
 
+    // TS browser catch: a 200 fallback reply naming the failure.
     let resp = identity(authed(
         client.post(format!("{}/computers/any/browser", server.base)),
     ))
@@ -489,7 +500,29 @@ async fn docker_backend_answers_501_for_screen_paths() {
     .send()
     .await
     .unwrap();
-    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["fallback"], "computer_act");
+    assert_eq!(body["uncertain"], false);
+    assert!(
+        body["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{body}"
+    );
+
+    // Invalid browser bodies are refused by route validation (400)
+    // before the backend or daemon is touched.
+    let resp = identity(authed(
+        client.post(format!("{}/computers/any/browser", server.base)),
+    ))
+    .json(&json!({ "command": "navigate", "url": "ftp://example.test" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], "invalid_browser_request");
+    assert_eq!(body["error"], "Invalid page browser request");
 
     let resp = identity(authed(
         client.delete(format!("{}/computers/any/screen", server.base)),
@@ -497,7 +530,87 @@ async fn docker_backend_answers_501_for_screen_paths() {
     .send()
     .await
     .unwrap();
-    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.status(), 500);
+
+    let resp = identity(authed(
+        client.post(format!("{}/computers/any/actions", server.base)),
+    ))
+    .json(&json!({ "actions": [] }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 500);
+
+    let resp = identity(authed(
+        client.post(format!("{}/computers/any/screen-mode", server.base)),
+    ))
+    .json(&json!({ "interactive": false }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    let resp = identity(authed(
+        client.post(format!("{}/computers/any/terminal", server.base)),
+    ))
+    .json(&json!({ "controlToken": "tok-1" }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    let resp = identity(authed(
+        client.post(format!("{}/computers/any/input", server.base)),
+    ))
+    .json(&json!({ "input": { "kind": "key", "key": "a" } }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 500);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+}
+
+#[tokio::test]
+async fn control_routes_require_the_supervisor_token() {
+    let server = spawn_fake().await;
+    let client = client();
+    let id = create_computer(&server, &client).await;
+
+    // No Authorization header: the bearer gate answers 401 before any
+    // screen/browser handler runs (TS routes.ts auth middleware).
+    for (method, suffix, body) in [
+        ("POST", "observe", None),
+        ("POST", "browser", Some(json!({ "command": "snapshot" }))),
+        ("POST", "actions", Some(json!({ "actions": [] }))),
+        ("POST", "screen-mode", Some(json!({ "interactive": false }))),
+        ("POST", "terminal", Some(json!({ "controlToken": "tok-1" }))),
+        (
+            "POST",
+            "input",
+            Some(json!({ "input": { "kind": "key", "key": "a" } })),
+        ),
+        ("GET", "screen", None),
+        ("DELETE", "screen", None),
+    ] {
+        let url = format!("{}/computers/{id}/{suffix}", server.base);
+        let request = match method {
+            "POST" => identity(client.post(&url)),
+            "GET" => identity(client.get(&url)),
+            _ => identity(client.delete(&url)),
+        };
+        let request = match body {
+            Some(body) => request.json(&body),
+            None => request,
+        };
+        let resp = request.send().await.unwrap();
+        assert_eq!(resp.status(), 401, "{method} {suffix}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "unauthorized",
+            "{method} {suffix}"
+        );
+    }
 }
 
 #[tokio::test]

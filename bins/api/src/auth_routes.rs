@@ -23,8 +23,12 @@
 //! (`mobile-passkey.ts` start/page/exchange) over the in-memory store in
 //! `rakazo-auth::passkey`. Ceremony finish sits behind `PasskeyVerifier`:
 //! the real webauthn-rs verifier compiles under rakazo-auth's
-//! `passkey-real` feature; until the binary enables it, finish answers
-//! typed 501 and tests inject `FakePasskeyVerifier`.
+//! `passkey-real` feature (enabled by this binary); production wiring
+//! that cannot build a real verifier stays disabled (404) instead of
+//! generating options it cannot finish, and a credential with no
+//! usable native key fails verification with the Better Auth error
+//! (`AUTHENTICATION_FAILED`), never 501. Tests inject
+//! `FakePasskeyVerifier` for ceremony plumbing.
 //! Social sign-in + SCIM directory (wave social-scim): google/apple
 //! (+ deployment OIDC) initiation, callback verification (RS256/JWKS
 //! behind the `SocialGateway` seam), account linking/creation per
@@ -33,6 +37,18 @@
 //! Auth's `PROVIDER_NOT_FOUND` 404; unconfigured SCIM falls through
 //! to the mount 404 (directory unmounted in TS). Blocked
 //! organization/api-key paths keep the mount's 404 shape.
+//!
+//! Identity confirmation + OAuth token sealing: `/confirm-identity`,
+//! `/request-identity-code` and `/account-security` port
+//! identity-confirmation.ts/account-security.ts over `verification`
+//! rows (`identity-confirmed-*`, `oidc-reauth-*`, `identity-code-*`,
+//! `identity-attempt-*`); a fresh OIDC reauth callback mints the
+//! `oidc-reauth-*` proof for the new session (index.ts session-after
+//! hook, oidc.ts `auth_time` freshness). OAuth access/refresh/ID
+//! tokens seal at rest under the `rkz1` content cipher when a data
+//! key is configured (`ENCRYPTION_KEY`, else `BETTER_AUTH_SECRET`,
+//! else plaintext — the TS key-absent shape), and open on every
+//! `AuthStore` read path.
 //!
 //! Signed session cookies (Wave 8): with `BETTER_AUTH_SECRET` set, the
 //! session cookie and the sign-in body token carry
@@ -88,19 +104,25 @@ use rakazo_adapters::{
 };
 use rakazo_auth::{
     APPLE_AUTHORIZE_URL, APPLE_CLIENT_SECRET_LIFETIME_SECONDS, APPLE_JWKS_URL, APPLE_TOKEN_URL,
-    AppleProviderConfig, CHALLENGE_EXPIRES_IN_SECONDS, Ceremony, CredentialRecord,
+    AppleProviderConfig, CHALLENGE_EXPIRES_IN_SECONDS, Ceremony, CredentialRecord, DataKey,
     DirectoryAccountChange, GOOGLE_AUTHORIZE_URL, GOOGLE_JWKS_URL, GOOGLE_TOKEN_URL,
-    MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, MOBILE_CHALLENGE_HEADER,
-    MOBILE_CODE_EXPIRES_IN_SECONDS, MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE,
-    PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError, PasskeyService, ResolveUserOutcome,
-    SocialAuthConfig, StoredAppleUser, StoredChallenge, StoredMobileCode, StoredOtp,
-    apple_user_info, display_name, generate_otp, generate_session_token, google_email_verified,
-    hash_password, hash_session_token, is_builtin_authorization_url, is_messaging_email,
-    is_mobile_challenge, mobile_challenge_matches, mobile_challenge_of, oidc_account_subject,
-    oidc_email_verified, oidc_from_env_vars, otp_is_expired, parse_eq_filter, parse_scim_active,
-    pkce_s256_challenge, public_sign_in_providers, random_b64url_token, raw_token_from_cookie,
-    reconcile_plan, resolve_user_action, sign_apple_client_secret, sign_or_raw,
-    social_from_env_vars, strict_true, verify_password, verify_signed_value,
+    IDENTITY_CODE_ATTEMPTS, IDENTITY_CODE_EXPIRES_MS, IDENTITY_CONFIRMATION_MS,
+    IDENTITY_PASSWORD_FAILURES, IDENTITY_PASSWORD_LOCKOUT_MS, MAX_PASSWORD_LENGTH,
+    MIN_PASSWORD_LENGTH, MOBILE_CHALLENGE_HEADER, MOBILE_CODE_EXPIRES_IN_SECONDS,
+    MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE, PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError,
+    PasskeyService, ResolveUserOutcome, SocialAuthConfig, StoredAppleUser, StoredChallenge,
+    StoredMobileCode, StoredOtp, apple_user_info, display_name, generate_otp,
+    generate_session_token, google_email_verified, hash_identity_code, hash_password,
+    hash_session_token, identity_attempt_key, identity_code_hash_matches, identity_code_key,
+    identity_code_value, identity_confirmation_key, is_builtin_authorization_url,
+    is_current_oidc_account, is_messaging_email, is_mobile_challenge, mobile_challenge_matches,
+    mobile_challenge_of, oauth_token_key_from_env, oidc_account_subject, oidc_auth_time_fresh,
+    oidc_email_verified, oidc_from_env_vars, oidc_proof_expiry_ms, oidc_proof_key,
+    open_oauth_tokens, otp_is_expired, parse_eq_filter, parse_identity_code_value,
+    parse_scim_active, pkce_s256_challenge, proof_is_current, public_sign_in_providers,
+    random_b64url_token, raw_token_from_cookie, reconcile_plan, resolve_user_action,
+    seal_oauth_tokens, sign_apple_client_secret, sign_or_raw, social_from_env_vars, strict_true,
+    verify_password, verify_signed_value,
 };
 use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
@@ -372,6 +394,45 @@ impl AuthError {
         Self::new("FORBIDDEN", "Browser sign-in required", 403)
     }
 
+    /// TS identity-confirmation `invalidPassword()` (:77-78).
+    pub fn invalid_password() -> Self {
+        Self::new("INVALID_PASSWORD", "Invalid password", 400)
+    }
+
+    /// TS identity-confirmation `expiredCode()` (:79-80): missing,
+    /// consumed, expired or foreign-session email codes.
+    pub fn identity_code_expired() -> Self {
+        Self::new("OTP_EXPIRED", "Request a new code", 400)
+    }
+
+    /// TS identity-confirmation wrong-code answer (:161).
+    pub fn identity_code_invalid() -> Self {
+        Self::new("INVALID_OTP", "Invalid code", 400)
+    }
+
+    /// TS identity-confirmation exhausted-code answer (:151-154).
+    pub fn identity_code_too_many_attempts() -> Self {
+        Self::new("TOO_MANY_ATTEMPTS", "Request a new code", 400)
+    }
+
+    /// TS identity-confirmation password lockout (:129-132).
+    pub fn identity_too_many_requests() -> Self {
+        Self::new(
+            "TOO_MANY_REQUESTS",
+            "Too many attempts. Try again later.",
+            429,
+        )
+    }
+
+    /// TS `/request-identity-code` unavailable guard (:100-103).
+    pub fn email_code_unavailable() -> Self {
+        Self::new(
+            "EMAIL_CODE_UNAVAILABLE",
+            "Email codes are not available",
+            400,
+        )
+    }
+
     pub fn forbidden_plain() -> Self {
         Self::new("FORBIDDEN", "Forbidden", 403)
     }
@@ -468,9 +529,10 @@ impl UserRecord {
 }
 
 /// One linked OAuth provider account (Better Auth `account` row for
-/// google/apple/oidc; tokens stored plaintext here — TS encrypts them
-/// at rest via `encryptOAuthTokens`, a key seam this port does not
-/// wire yet).
+/// google/apple/oidc). Records handed to and returned from
+/// [`AuthStore`] carry plaintext tokens; the stored form seals them
+/// under the configured data key (`rkz1`, TS `encryptOAuthTokens` +
+/// `sealIdToken`).
 #[derive(Debug, Clone)]
 pub struct OauthAccountRecord {
     pub provider_id: String,
@@ -516,6 +578,14 @@ struct ResetRecord {
     expires_at_unix: i64,
 }
 
+/// One generic `verification` row (identity proofs/codes/attempts,
+/// TS `internalAdapter` verification values) as the store carries it.
+#[derive(Debug, Clone)]
+pub struct VerificationRecord {
+    pub value: String,
+    pub expires_at_ms: i64,
+}
+
 #[derive(Default)]
 struct Inner {
     users_by_email: HashMap<String, UserRecord>,
@@ -523,6 +593,7 @@ struct Inner {
     sessions_by_hash: HashMap<String, SessionRecord>,
     otps: HashMap<String, StoredOtp>,
     reset_by_hash: HashMap<String, ResetRecord>,
+    verifications: HashMap<String, VerificationRecord>,
     oauth_accounts: HashMap<(String, String), OauthAccountRecord>,
     scim_users: HashMap<String, ScimUserRecord>,
     scim_by_external: HashMap<String, String>,
@@ -542,6 +613,12 @@ pub struct PendingOAuth {
     pub new_user_url: Option<String>,
     pub link_user_id: Option<String>,
     pub reauth_user_id: Option<String>,
+    /// Raw token of the session that started reauth
+    /// (TS `reauthSessionToken` server context).
+    pub reauth_session_token: Option<String>,
+    /// Current OIDC account ids at initiation
+    /// (TS `reauthAccountIds` server context).
+    pub reauth_account_ids: Vec<String>,
     pub reauth_started_at_unix: Option<i64>,
     pub expires_at_unix: i64,
 }
@@ -766,6 +843,15 @@ pub struct AuthStore {
     /// TS `signupPolicyFromEnv`).
     signup_enabled: Arc<Mutex<bool>>,
     signup_allowlist: Arc<Mutex<Vec<String>>>,
+    /// OAuth-token sealing key (`rkz1`): derived from `ENCRYPTION_KEY`
+    /// else `BETTER_AUTH_SECRET`; `None` stores plaintext (TS
+    /// key-absent shape). Synced into the PG twin by
+    /// [`Self::with_pg_backend`].
+    token_key: Arc<Mutex<Option<DataKey>>>,
+    /// Whether account mail can be delivered (TS `Boolean(env.email)`:
+    /// configured provider or local emulator; the dev console sink
+    /// does not count).
+    email_enabled: Arc<Mutex<bool>>,
 }
 
 impl Default for AuthStore {
@@ -800,6 +886,10 @@ impl AuthStore {
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
             signup_enabled: Arc::new(Mutex::new(signups_open_from_env())),
             signup_allowlist: Arc::new(Mutex::new(signup_allowlist_from_env())),
+            token_key: Arc::new(Mutex::new(oauth_token_key_from_env(|key| {
+                std::env::var(key).ok()
+            }))),
+            email_enabled: Arc::new(Mutex::new(email_enabled_from_env())),
         }
     }
 
@@ -926,11 +1016,57 @@ impl AuthStore {
 
     /// Builder: serve the email/password + session hot paths from the
     /// Postgres twin (`RAKAZO_STORE=postgres` selection in `app.rs`).
+    /// The OAuth-token sealing key is unified across both twins: an
+    /// explicitly set key on either side wins and is synced into the
+    /// other, so rows sealed by one twin open through the other.
     pub fn with_pg_backend(self, pg: Arc<crate::auth_store_pg::PgAuthStore>) -> Self {
+        let key = self.oauth_token_key().or_else(|| pg.oauth_token_key());
+        pg.set_oauth_token_key(key.clone());
+        self.set_oauth_token_key(key);
         Self {
             pg: Some(pg),
             ..self
         }
+    }
+
+    /// Builder: install the OAuth-token sealing key (`rkz1` data key).
+    pub fn with_oauth_token_key(self, key: Option<DataKey>) -> Self {
+        self.set_oauth_token_key(key);
+        self
+    }
+
+    pub fn set_oauth_token_key(&self, key: Option<DataKey>) {
+        *self.token_key.lock().expect("oauth token key poisoned") = key.clone();
+        if let Some(pg) = &self.pg {
+            pg.set_oauth_token_key(key);
+        }
+    }
+
+    pub fn oauth_token_key(&self) -> Option<DataKey> {
+        self.token_key
+            .lock()
+            .expect("oauth token key poisoned")
+            .clone()
+    }
+
+    /// Builder: declare account mail deliverable (TS `env.email` set).
+    pub fn with_email_enabled(self, enabled: bool) -> Self {
+        self.set_email_enabled(enabled);
+        self
+    }
+
+    pub fn set_email_enabled(&self, enabled: bool) {
+        *self
+            .email_enabled
+            .lock()
+            .expect("email capability poisoned") = enabled;
+    }
+
+    pub fn email_enabled(&self) -> bool {
+        *self
+            .email_enabled
+            .lock()
+            .expect("email capability poisoned")
     }
 
     /// The installed Postgres backend, when any (the live session
@@ -1404,6 +1540,233 @@ impl AuthStore {
             .consume_challenge(token, now_unix))
     }
 
+    // -- generic verification rows (identity proofs) ---------------------
+    // TS `internalAdapter` verification values over the `verification`
+    // table (PG) or the in-memory map. Expiries are millisecond-precise.
+
+    pub async fn find_verification(
+        &self,
+        identifier: &str,
+    ) -> AuthResult<Option<VerificationRecord>> {
+        if let Some(pg) = &self.pg {
+            return Ok(pg
+                .find_verification(identifier)
+                .await?
+                .map(|(value, expires_at_ms)| VerificationRecord {
+                    value,
+                    expires_at_ms,
+                }));
+        }
+        Ok(self.lock().verifications.get(identifier).cloned())
+    }
+
+    /// Replace-point create (identity flows delete before creating;
+    /// this keeps exactly one live row per identifier either way).
+    pub async fn create_verification(
+        &self,
+        identifier: &str,
+        value: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg
+                .put_verification(identifier, value, expires_at_ms, now_ms)
+                .await;
+        }
+        self.lock().verifications.insert(
+            identifier.to_string(),
+            VerificationRecord {
+                value: value.to_string(),
+                expires_at_ms,
+            },
+        );
+        Ok(())
+    }
+
+    pub async fn delete_verification(&self, identifier: &str) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.delete_verification(identifier).await;
+        }
+        self.lock().verifications.remove(identifier);
+        Ok(())
+    }
+
+    /// Atomic consume: the row is gone before the caller judges it
+    /// (TS `consumeVerificationValue`, single-use codes).
+    pub async fn consume_verification(
+        &self,
+        identifier: &str,
+    ) -> AuthResult<Option<VerificationRecord>> {
+        if let Some(pg) = &self.pg {
+            return Ok(pg
+                .consume_verification(identifier)
+                .await?
+                .map(|(value, expires_at_ms)| VerificationRecord {
+                    value,
+                    expires_at_ms,
+                }));
+        }
+        Ok(self.lock().verifications.remove(identifier))
+    }
+
+    /// First-writer-wins reserve (TS `reserveVerificationValue`).
+    pub async fn reserve_verification(
+        &self,
+        identifier: &str,
+        value: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> AuthResult<bool> {
+        if let Some(pg) = &self.pg {
+            return pg
+                .reserve_verification(identifier, value, expires_at_ms, now_ms)
+                .await;
+        }
+        let mut inner = self.lock();
+        if let Some(held) = inner.verifications.get(identifier)
+            && held.expires_at_ms > now_ms
+        {
+            return Ok(false);
+        }
+        inner.verifications.insert(
+            identifier.to_string(),
+            VerificationRecord {
+                value: value.to_string(),
+                expires_at_ms,
+            },
+        );
+        Ok(true)
+    }
+
+    /// TS `hasRecentIdentityConfirmation`: password/email confirmation
+    /// or fresh OIDC reauth proof for this session+user within window.
+    pub async fn has_recent_identity_confirmation(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        now_ms: i64,
+    ) -> AuthResult<bool> {
+        let mut proofs = Vec::new();
+        for key in [
+            identity_confirmation_key(session_id),
+            oidc_proof_key(session_id),
+        ] {
+            if let Some(row) = self.find_verification(&key).await? {
+                proofs.push((row.value, row.expires_at_ms));
+            }
+        }
+        Ok(rakazo_auth::has_recent_identity_confirmation(
+            &proofs, user_id, now_ms,
+        ))
+    }
+
+    /// TS `/account-security` `freshOidcAuth`: only the OIDC proof
+    /// counts there, not a password/email confirmation.
+    pub async fn fresh_oidc_auth(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        now_ms: i64,
+    ) -> AuthResult<bool> {
+        Ok(
+            match self.find_verification(&oidc_proof_key(session_id)).await? {
+                Some(row) => proof_is_current(&row.value, row.expires_at_ms, user_id, now_ms),
+                None => false,
+            },
+        )
+    }
+
+    /// Mints the OIDC reauth proof for a fresh callback session
+    /// (index.ts session-after hook).
+    pub async fn record_oidc_proof(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> AuthResult<()> {
+        self.create_verification(&oidc_proof_key(session_id), user_id, expires_at_ms, now_ms)
+            .await
+    }
+
+    /// Encrypts OAuth tokens stored before sealing was enabled
+    /// (TS `encryptStoredOAuthTokens`). Safe to rerun; rows changed.
+    pub async fn encrypt_stored_oauth_tokens(&self, now_unix: i64) -> AuthResult<u64> {
+        let Some(key) = self.oauth_token_key() else {
+            return Ok(0);
+        };
+        if let Some(pg) = &self.pg {
+            return pg.encrypt_stored_oauth_tokens(&key, now_unix).await;
+        }
+        let mut changed = 0u64;
+        let mut inner = self.lock();
+        for record in inner.oauth_accounts.values_mut() {
+            let sealed = seal_oauth_tokens(
+                Some(&key),
+                &record.user_id.clone(),
+                &record.provider_id.clone(),
+                &record.account_id.clone(),
+                record.access_token.clone(),
+                record.refresh_token.clone(),
+                record.id_token.clone(),
+            );
+            if sealed.0 != record.access_token
+                || sealed.1 != record.refresh_token
+                || sealed.2 != record.id_token
+            {
+                record.access_token = sealed.0;
+                record.refresh_token = sealed.1;
+                record.id_token = sealed.2;
+                record.updated_at_unix = now_unix;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Seals a record's tokens for storage (identity for already-sealed
+    /// values and when no key is configured).
+    fn seal_oauth_record(&self, record: &OauthAccountRecord) -> OauthAccountRecord {
+        let key = self.oauth_token_key();
+        let (access, refresh, id) = seal_oauth_tokens(
+            key.as_ref(),
+            &record.user_id,
+            &record.provider_id,
+            &record.account_id,
+            record.access_token.clone(),
+            record.refresh_token.clone(),
+            record.id_token.clone(),
+        );
+        OauthAccountRecord {
+            access_token: access,
+            refresh_token: refresh,
+            id_token: id,
+            ..record.clone()
+        }
+    }
+
+    /// Opens a stored record's tokens for callers; legacy plaintext
+    /// passes through, unopenable ciphertext reads as absent.
+    fn open_oauth_record(&self, record: &OauthAccountRecord) -> OauthAccountRecord {
+        let key = self.oauth_token_key();
+        let (access, refresh, id) = open_oauth_tokens(
+            key.as_ref(),
+            &record.user_id,
+            &record.provider_id,
+            &record.account_id,
+            record.access_token.clone(),
+            record.refresh_token.clone(),
+            record.id_token.clone(),
+        );
+        OauthAccountRecord {
+            access_token: access,
+            refresh_token: refresh,
+            id_token: id,
+            ..record.clone()
+        }
+    }
+
     // -- social / SCIM ---------------------------------------------------
     // Memory implementations; PG mode delegates user/account/scim rows
     // to `auth_store_pg` (see module doc). Pending OAuth states stay
@@ -1434,33 +1797,39 @@ impl AuthStore {
         provider_id: &str,
         account_id: &str,
     ) -> AuthResult<Option<OauthAccountRecord>> {
-        if let Some(pg) = &self.pg {
-            return pg.oauth_account(provider_id, account_id).await;
-        }
-        Ok(self
-            .lock()
-            .oauth_accounts
-            .get(&(provider_id.to_string(), account_id.to_string()))
-            .cloned())
+        let stored = if let Some(pg) = &self.pg {
+            pg.oauth_account(provider_id, account_id).await?
+        } else {
+            self.lock()
+                .oauth_accounts
+                .get(&(provider_id.to_string(), account_id.to_string()))
+                .cloned()
+        };
+        Ok(stored.map(|record| self.open_oauth_record(&record)))
     }
 
     pub async fn oauth_accounts_for_user(
         &self,
         user_id: &str,
     ) -> AuthResult<Vec<OauthAccountRecord>> {
-        if let Some(pg) = &self.pg {
-            return pg.oauth_accounts_for_user(user_id).await;
-        }
-        Ok(self
-            .lock()
-            .oauth_accounts
-            .values()
-            .filter(|account| account.user_id == user_id)
-            .cloned()
+        let stored = if let Some(pg) = &self.pg {
+            pg.oauth_accounts_for_user(user_id).await?
+        } else {
+            self.lock()
+                .oauth_accounts
+                .values()
+                .filter(|account| account.user_id == user_id)
+                .cloned()
+                .collect()
+        };
+        Ok(stored
+            .iter()
+            .map(|record| self.open_oauth_record(record))
             .collect())
     }
 
     pub async fn link_oauth_account(&self, record: OauthAccountRecord) -> AuthResult<()> {
+        let record = self.seal_oauth_record(&record);
         if let Some(pg) = &self.pg {
             return pg.upsert_oauth_account(&record).await;
         }
@@ -1516,6 +1885,9 @@ impl AuthStore {
         inner.users_by_email.insert(email, user.clone());
         if let Some(mut oauth) = oauth {
             oauth.user_id.clone_from(&user.id);
+            // Seal under the minted owner; the PG twin seals inside
+            // `create_user_with_oauth` once its own id exists.
+            let oauth = self.seal_oauth_record(&oauth);
             inner
                 .oauth_accounts
                 .insert((oauth.provider_id.clone(), oauth.account_id.clone()), oauth);
@@ -1822,6 +2194,27 @@ pub enum SocialOutcome {
 }
 
 impl AuthStore {
+    /// Persists freshly exchanged tokens over the stored account
+    /// (Better Auth account update on sign-in/link; sealed at rest by
+    /// `link_oauth_account`). No-op when the provider sent no tokens.
+    async fn persist_profile_tokens(
+        &self,
+        profile: &OAuthProfile,
+        user_id: &str,
+        created_at_unix: i64,
+        now_unix: i64,
+    ) -> AuthResult<()> {
+        if profile.tokens.access_token.is_none()
+            && profile.tokens.refresh_token.is_none()
+            && profile.tokens.id_token.is_none()
+        {
+            return Ok(());
+        }
+        let mut record = Self::oauth_record(profile, user_id, now_unix);
+        record.created_at_unix = created_at_unix;
+        self.link_oauth_account(record).await
+    }
+
     fn oauth_record(profile: &OAuthProfile, user_id: &str, now_unix: i64) -> OauthAccountRecord {
         OauthAccountRecord {
             provider_id: profile.provider_id.clone(),
@@ -1904,6 +2297,16 @@ impl AuthStore {
                 .await
                 .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?
                 .unwrap_or(user);
+            // Refresh the stored tokens from this exchange (sealed at
+            // rest; the reauth proof binds to the session below).
+            self.persist_profile_tokens(
+                profile,
+                &existing.user_id,
+                existing.created_at_unix,
+                now_unix,
+            )
+            .await
+            .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
             let (raw_token, session) = self
                 .create_session_for_user(&user.id, now_unix)
                 .await
@@ -2034,6 +2437,9 @@ impl AuthStore {
                     "account_already_linked_to_different_user",
                 ));
             }
+            self.persist_profile_tokens(profile, link_user_id, existing.created_at_unix, now_unix)
+                .await
+                .map_err(|_| SocialCallbackError("unable_to_link_account"))?;
             return Ok(SocialOutcome::Linked { user: target });
         }
         if builtin {
@@ -2258,6 +2664,19 @@ fn validate_password(password: &str) -> AuthResult<()> {
     Ok(())
 }
 
+/// Whether account mail exists at all (TS `Boolean(env.email)` =
+/// configured provider or local emulator, apps/api email.ts
+/// `apiEmail`; the dev console sink is not delivery).
+fn email_enabled_from_env() -> bool {
+    let configured = configured_email_provider(&EmailProviderConfig::from_process_env())
+        .map(|provider| provider.is_some())
+        .unwrap_or(false);
+    configured
+        || email_emulator_from_env(|key| std::env::var(key).ok())
+            .map(|emulator| emulator.is_some())
+            .unwrap_or(false)
+}
+
 /// `BETTER_AUTH_SECRET` (the env name TS reads for the auth secret).
 fn secret_from_env() -> Option<String> {
     std::env::var("BETTER_AUTH_SECRET")
@@ -2323,6 +2742,10 @@ fn iso_ms(ms: i64) -> String {
 
 fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 fn iso(unix: i64) -> String {
@@ -2433,6 +2856,22 @@ fn password_reset_email(email: &str, reset_url: &str) -> TransactionalEmail {
     message
 }
 
+/// TS `identityCodeEmail` (packages/auth email.tsx, en copy).
+fn identity_code_email(email: &str, code: &str) -> TransactionalEmail {
+    let mut message = TransactionalEmail::new(
+        email,
+        "Your Rakazo confirmation code",
+        format!(
+            "Enter this code in Rakazo to confirm it's you:\n\n{code}\n\nThis code expires in ten minutes. If you did not request it, ignore this email."
+        ),
+    );
+    message.html = Some(format!(
+        "<p>Enter this code in Rakazo to confirm it's you:</p><p><strong>{}</strong></p><p>This code expires in ten minutes. If you did not request it, ignore this email.</p>",
+        escape_html(code)
+    ));
+    message
+}
+
 /// Better Auth appends the token to the caller's redirect target; without
 /// one the link targets the web reset page path.
 fn password_reset_url(redirect_to: Option<&str>, token: &str) -> String {
@@ -2495,6 +2934,187 @@ fn signed_in_response(store: &AuthStore, user: UserRecord, token: String) -> Res
 
 fn presented_token(headers: &HeaderMap, store: &AuthStore) -> Option<String> {
     RequestAuthShape::from_headers(headers).presented_raw_token(store.secret().as_deref())
+}
+
+/// TS `reservePasswordAttempt` (identity-confirmation.ts:27-49): each
+/// slot is claimed first-writer-wins before the password is checked;
+/// an expired attempt frees its slot.
+async fn reserve_password_attempt(
+    store: &AuthStore,
+    user_id: &str,
+    now_ms: i64,
+) -> AuthResult<bool> {
+    for slot in 0..IDENTITY_PASSWORD_FAILURES {
+        let identifier = identity_attempt_key(user_id, slot);
+        if let Some(held) = store.find_verification(&identifier).await?
+            && held.expires_at_ms <= now_ms
+        {
+            store.delete_verification(&identifier).await?;
+        }
+        if store
+            .reserve_verification(
+                &identifier,
+                user_id,
+                now_ms + IDENTITY_PASSWORD_LOCKOUT_MS,
+                now_ms,
+            )
+            .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `POST /confirm-identity` (identity-confirmation.ts:117-178).
+/// Password accounts confirm with their password; accounts without
+/// one consume a single-use emailed code. Either way the session
+/// gains the `identity-confirmed-*` proof for five minutes.
+async fn confirm_identity(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, AuthError> {
+    let (user, session) = require_session(&state.store, &headers).await?;
+    let now = now_ms();
+    if let Some(hash) = &user.password_hash {
+        let password = body
+            .get("password")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(AuthError::invalid_password)?;
+        if !reserve_password_attempt(&state.store, &user.id, now).await? {
+            return Err(AuthError::identity_too_many_requests());
+        }
+        // A wrong password keeps its reserved attempt until lockout.
+        let ok = verify_password(password, hash)
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        if !ok {
+            return Err(AuthError::invalid_password());
+        }
+        for slot in 0..IDENTITY_PASSWORD_FAILURES {
+            state
+                .store
+                .delete_verification(&identity_attempt_key(&user.id, slot))
+                .await?;
+        }
+    } else {
+        let code = body
+            .get("code")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if code.is_empty() {
+            return Err(AuthError::identity_code_expired());
+        }
+        let code_key = identity_code_key(&session.id);
+        // Consuming first makes each stored code single-use.
+        let stored = state.store.consume_verification(&code_key).await?;
+        let Some(stored) = stored else {
+            return Err(AuthError::identity_code_expired());
+        };
+        let Some((code_user_id, code_hash, attempts)) = parse_identity_code_value(&stored.value)
+        else {
+            return Err(AuthError::identity_code_expired());
+        };
+        if stored.expires_at_ms <= now || code_user_id != user.id {
+            return Err(AuthError::identity_code_expired());
+        }
+        if !identity_code_hash_matches(&code_hash, code) {
+            let next = attempts + 1;
+            if next >= IDENTITY_CODE_ATTEMPTS {
+                return Err(AuthError::identity_code_too_many_attempts());
+            }
+            state
+                .store
+                .create_verification(
+                    &code_key,
+                    &identity_code_value(&code_user_id, &code_hash, next),
+                    stored.expires_at_ms,
+                    now,
+                )
+                .await?;
+            return Err(AuthError::identity_code_invalid());
+        }
+    }
+    let confirmation_key = identity_confirmation_key(&session.id);
+    state.store.delete_verification(&confirmation_key).await?;
+    state
+        .store
+        .create_verification(
+            &confirmation_key,
+            &user.id,
+            now + IDENTITY_CONFIRMATION_MS,
+            now,
+        )
+        .await?;
+    Ok(Json(SuccessResponse { success: true }).into_response())
+}
+
+/// `POST /request-identity-code` (identity-confirmation.ts:93-116):
+/// only passwordless accounts with mail delivery may take a code.
+async fn request_identity_code(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> Result<Response, AuthError> {
+    let (user, session) = require_session(&state.store, &headers).await?;
+    if !state.store.email_enabled() || user.password_hash.is_some() {
+        return Err(AuthError::email_code_unavailable());
+    }
+    let now = now_ms();
+    let code = generate_otp().map_err(|error| AuthError::internal(error.to_string()))?;
+    let code_key = identity_code_key(&session.id);
+    state.store.delete_verification(&code_key).await?;
+    state
+        .store
+        .create_verification(
+            &code_key,
+            &identity_code_value(&user.id, &hash_identity_code(&code), 0),
+            now + IDENTITY_CODE_EXPIRES_MS,
+            now,
+        )
+        .await?;
+    deliver_email(&state.mailer, identity_code_email(&user.email, &code)).await;
+    Ok(Json(SuccessResponse { success: true }).into_response())
+}
+
+/// `GET /account-security` (account-security.ts:28-62).
+async fn account_security(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> Result<Response, AuthError> {
+    let (user, session) = require_session(&state.store, &headers).await?;
+    let now = now_ms();
+    let fresh = state
+        .store
+        .fresh_oidc_auth(&session.id, &user.id, now)
+        .await?;
+    let accounts = state.store.oauth_accounts_for_user(&user.id).await?;
+    let issuer = state.store.oidc_config().map(|config| config.issuer);
+    let sso_linked = accounts.iter().any(|account| {
+        account.provider_id == "oidc"
+            && is_current_oidc_account(
+                &account.account_id,
+                account.id_token.as_deref(),
+                issuer.as_deref(),
+            )
+    });
+    let mut linked_provider_ids: Vec<String> = Vec::new();
+    for account in &accounts {
+        if !linked_provider_ids.contains(&account.provider_id) {
+            linked_provider_ids.push(account.provider_id.clone());
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "freshOidcAuth": fresh,
+        "ssoLinked": sso_linked,
+        "linkedProviderIds": linked_provider_ids,
+        "hasPassword": user.password_hash.is_some(),
+        "passwordChangeEnabled": true,
+        "emailDeletion": state.store.email_enabled(),
+        "sso": state.store.oidc_config().map(|config| serde_json::json!({ "name": config.name })),
+    }))
+    .into_response())
 }
 
 async fn sign_up(
@@ -2695,6 +3315,32 @@ async fn optional_session_user(store: &AuthStore, headers: &HeaderMap) -> Option
         .map(|(user, _)| user)
 }
 
+/// Session + user + raw token when the request carries a live one
+/// (TS `sessionForAuthHook` shape for the reauth initiation guard).
+async fn optional_session(
+    store: &AuthStore,
+    headers: &HeaderMap,
+) -> Option<(UserRecord, SessionRecord, String)> {
+    let token = presented_token(headers, store)?;
+    let (user, session) = store
+        .resolve_session_token(&token, now_unix())
+        .await
+        .ok()
+        .flatten()?;
+    Some((user, session, token))
+}
+
+async fn require_session(
+    store: &AuthStore,
+    headers: &HeaderMap,
+) -> AuthResult<(UserRecord, SessionRecord)> {
+    let token = presented_token(headers, store).ok_or_else(AuthError::unauthorized)?;
+    store
+        .resolve_session_token(&token, now_unix())
+        .await?
+        .ok_or_else(AuthError::unauthorized)
+}
+
 /// The signed challenge-cookie value (`better-auth-passkey=<token>.<sig>`;
 /// unsigned in dev mode without a secret, TS `setSignedCookie`).
 fn challenge_cookie_value(store: &AuthStore, token: &str) -> String {
@@ -2777,29 +3423,27 @@ fn passkey_generate_error(error: PasskeyError) -> AuthError {
     }
 }
 
+/// Finish failures answer with the Better Auth plugin's own errors,
+/// never 501: whatever the verifier could not finish (options-only
+/// verifier, or a stored credential with no usable native key) is a
+/// failed verification from the client's point of view. The
+/// unconfigured-plugin 404 stays with the `config().is_none()` guards
+/// in the handlers, which run before finish is ever attempted.
 fn registration_finish_error(error: PasskeyError) -> AuthError {
     match error {
-        PasskeyError::Unavailable => AuthError::not_implemented(
-            "Passkey verification",
-            "@better-auth/passkey verify-registration (enable rakazo-auth/passkey-real)",
-        ),
         PasskeyError::Internal(detail) => AuthError::internal(detail),
-        PasskeyError::InvalidResponse(_) | PasskeyError::VerificationFailed => {
-            AuthError::failed_to_verify_registration()
-        }
+        PasskeyError::InvalidResponse(_)
+        | PasskeyError::VerificationFailed
+        | PasskeyError::Unavailable => AuthError::failed_to_verify_registration(),
     }
 }
 
 fn authentication_finish_error(error: PasskeyError) -> AuthError {
     match error {
-        PasskeyError::Unavailable => AuthError::not_implemented(
-            "Passkey verification",
-            "@better-auth/passkey verify-authentication (enable rakazo-auth/passkey-real)",
-        ),
         PasskeyError::Internal(detail) => AuthError::internal(detail),
-        PasskeyError::InvalidResponse(_) | PasskeyError::VerificationFailed => {
-            AuthError::authentication_failed()
-        }
+        PasskeyError::InvalidResponse(_)
+        | PasskeyError::VerificationFailed
+        | PasskeyError::Unavailable => AuthError::authentication_failed(),
     }
 }
 
@@ -3514,30 +4158,53 @@ async fn social_initiate(
     if body.get("idToken").is_some() && matches!(provider_id.as_str(), "google" | "apple") {
         return Err(AuthError::browser_sign_in_required());
     }
-    let reauthenticate = body
-        .pointer("/additionalData/reauthenticate")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false);
+    // TS binds reauth server context only on `/sign-in/social`
+    // (index.ts:627-652); `/link-social` ignores the flag.
+    let reauthenticate = !link
+        && body
+            .pointer("/additionalData/reauthenticate")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
     if reauthenticate && provider_id != "oidc" {
         return Err(AuthError::forbidden_plain());
     }
     let mut reauth_user_id: Option<String> = None;
+    let mut reauth_session_token: Option<String> = None;
+    let mut reauth_account_ids: Vec<String> = Vec::new();
     if reauthenticate {
-        let session_user = optional_session_user(&state.store, headers).await;
-        let Some(session_user) = session_user else {
+        let Some((session_user, _session, raw_token)) =
+            optional_session(&state.store, headers).await
+        else {
             return Err(AuthError::unauthorized());
         };
         if is_messaging_email(&session_user.email) {
             return Err(AuthError::unauthorized());
         }
+        // Only currently-bound OIDC accounts may reauthenticate
+        // (TS `isCurrentOidcAccount` over decrypted stored tokens).
         let accounts = state
             .store
             .oauth_accounts_for_user(&session_user.id)
             .await?;
-        if !accounts.iter().any(|account| account.provider_id == "oidc") {
+        let issuer = state.store.oidc_config().map(|config| config.issuer);
+        let current: Vec<String> = accounts
+            .iter()
+            .filter(|account| {
+                account.provider_id == "oidc"
+                    && is_current_oidc_account(
+                        &account.account_id,
+                        account.id_token.as_deref(),
+                        issuer.as_deref(),
+                    )
+            })
+            .map(|account| account.account_id.clone())
+            .collect();
+        if current.is_empty() || body.get("idToken").is_some() {
             return Err(AuthError::forbidden_plain());
         }
         reauth_user_id = Some(session_user.id.clone());
+        reauth_session_token = Some(raw_token);
+        reauth_account_ids = current;
     }
     let link_user_id = if link {
         let user = require_session_user(&state.store, headers).await?;
@@ -3616,6 +4283,8 @@ async fn social_initiate(
         new_user_url: body_str(body, "newUserCallbackURL").map(str::to_owned),
         link_user_id: link_user_id.clone(),
         reauth_user_id,
+        reauth_session_token,
+        reauth_account_ids,
         reauth_started_at_unix: if reauthenticate { Some(now) } else { None },
         expires_at_unix: now + OAUTH_STATE_TTL_SECONDS,
     };
@@ -4146,27 +4815,63 @@ async fn oauth_callback(
             None,
         );
     };
-    // OIDC reauthentication freshness (oidc.ts getUserInfo): the
-    // signed auth_time must be fresh for this request.
+    // OIDC reauthentication (oidc.ts getUserInfo): the verified
+    // subject must name a currently-bound account of the session
+    // that started this flow, that session must still be live, and
+    // the signed auth_time must be fresh for this request. The
+    // proof expiry rides on auth_time, skew-capped (see below).
+    let mut reauth_expires_at_ms: Option<i64> = None;
     if provider_id == "oidc"
-        && let Some(started_at) = pending.reauth_started_at_unix
+        && let Some(expected_user) = pending.reauth_user_id.as_deref()
     {
-        let auth_time = claims.get("auth_time").and_then(|v| v.as_f64());
-        let fresh = match auth_time {
-            Some(auth_time) => {
-                auth_time >= started_at as f64 - 60.0
-                    && auth_time <= now as f64 + 60.0
-                    && auth_time > now as f64 - 300.0
+        let account_id = claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .filter(|sub| !sub.trim().is_empty())
+            .map(|sub| {
+                oidc_account_subject(
+                    resolved
+                        .issuers
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default(),
+                    sub,
+                )
+            });
+        let account_ok = match &account_id {
+            Some(account_id) => {
+                pending.reauth_account_ids.iter().any(|id| id == account_id)
+                    && matches!(
+                        state.store.oauth_account("oidc", account_id).await,
+                        Ok(Some(account)) if account.user_id == expected_user
+                    )
             }
             None => false,
         };
-        if !fresh {
+        let session_ok = match &pending.reauth_session_token {
+            Some(token) => matches!(
+                state.store.resolve_session_token(token, now).await,
+                Ok(Some((user, _))) if user.id == expected_user
+            ),
+            None => false,
+        };
+        let auth_time = claims
+            .get("auth_time")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite());
+        let fresh = match (pending.reauth_started_at_unix, auth_time) {
+            (Some(started_at), Some(auth_time)) => oidc_auth_time_fresh(auth_time, started_at, now),
+            _ => false,
+        };
+        if !account_ok || !session_ok || !fresh {
             return redirect_on_error(
                 pending.error_url.as_deref(),
                 "unable_to_get_user_info",
                 None,
             );
         }
+        reauth_expires_at_ms =
+            auth_time.map(|auth_time| oidc_proof_expiry_ms(auth_time, now as f64));
     }
     let authenticated_link = pending.link_user_id.is_some();
     let profile = if provider_id == "apple" {
@@ -4209,10 +4914,28 @@ async fn oauth_callback(
         .await
     {
         Ok(SocialOutcome::SignedIn {
+            user,
             raw_token,
+            session,
             new_user,
             ..
         }) => {
+            // Fresh-reauth proof for the new session (index.ts
+            // session-after hook): only a sign-in landing on the
+            // user who started the flow, inside the auth_time window.
+            // Fail closed on record error: no proof row, sensitive
+            // routes refuse.
+            if let (Some(expires_at_ms), Some(expected_user)) =
+                (reauth_expires_at_ms, pending.reauth_user_id.as_deref())
+                && user.id == expected_user
+                && expires_at_ms > now_ms()
+                && let Err(error) = state
+                    .store
+                    .record_oidc_proof(&session.id, &user.id, expires_at_ms, now_ms())
+                    .await
+            {
+                tracing::error!(code = error.code, message = %error.message, "failed to record OIDC reauth proof");
+            }
             let target = if new_user {
                 pending
                     .new_user_url
@@ -5303,6 +6026,9 @@ pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router
         .route("/reset-password", post(reset_password))
         .route("/sign-in/social", post(sign_in_social))
         .route("/link-social", post(link_social))
+        .route("/account-security", get(account_security))
+        .route("/confirm-identity", post(confirm_identity))
+        .route("/request-identity-code", post(request_identity_code))
         .route(
             "/callback/{id}",
             get(oauth_callback).post(oauth_callback_post),
@@ -5810,6 +6536,7 @@ AQamIY4FCjPCPIckwY66AA==
                     let current = claims_for_token.lock().expect("fake claims").clone();
                     axum::Json(json!({
                         "access_token": "fake-access",
+                        "refresh_token": "fake-refresh",
                         "token_type": "Bearer",
                         "expires_in": 3600,
                         "id_token": mint_fake_id_token(&current),
@@ -5817,19 +6544,42 @@ AQamIY4FCjPCPIckwY66AA==
                 }
             },
         );
-        let app = Router::new().route("/token", token_route).route(
-            "/jwks",
-            axum::routing::get(|| async {
+        // Discovery document for OIDC tests; the issuer is the bound
+        // address, filled in right after bind below.
+        let issuer_cell: std::sync::Arc<Mutex<String>> =
+            std::sync::Arc::new(Mutex::new(String::new()));
+        let issuer_for_discovery = issuer_cell.clone();
+        let discovery_route = move || {
+            let issuer = issuer_for_discovery.lock().expect("issuer cell").clone();
+            async move {
                 axum::Json(json!({
-                    "keys": [{
-                        "kty": "RSA", "kid": "test-key-1", "use": "sig", "alg": "RS256",
-                        "n": TEST_JWKS_N, "e": "AQAB",
-                    }],
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "jwks_uri": format!("{issuer}/jwks"),
                 }))
-            }),
-        );
+            }
+        };
+        let app = Router::new()
+            .route("/token", token_route)
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(discovery_route),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "keys": [{
+                            "kty": "RSA", "kid": "test-key-1", "use": "sig", "alg": "RS256",
+                            "n": TEST_JWKS_N, "e": "AQAB",
+                        }],
+                    }))
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        *issuer_cell.lock().expect("issuer cell") = format!("http://{addr}");
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -7087,5 +7837,1043 @@ AQamIY4FCjPCPIckwY66AA==
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("Sign in to Rakazo"));
+    }
+
+    #[tokio::test]
+    async fn passkey_authentication_with_unusable_native_key_is_authentication_failed() {
+        // Real verifier + a stored credential with no native blob and
+        // a public key that is not rebuildable COSE JSON (legacy /
+        // foreign row): finish must answer the Better Auth
+        // `AUTHENTICATION_FAILED` 401, never the old 501.
+        let config = rakazo_auth::PasskeyConfig::localhost();
+        let store = AuthStore::new_in_memory()
+            .with_secret(Some(TEST_SECRET.to_owned()))
+            .with_passkey_service(PasskeyService::with_verifier(std::sync::Arc::new(
+                rakazo_auth::WebauthnPasskeyVerifier::new(&config).unwrap(),
+            )));
+        let router = app(store.clone());
+        post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "ada@example.test", "password": "correct horse 1", "name": "Ada" }),
+        )
+        .await;
+        let user_id = store
+            .sign_in("ada@example.test", "correct horse 1", NOW)
+            .await
+            .unwrap()
+            .0
+            .id;
+        let now = now_unix();
+        assert!(
+            store
+                .passkey_service()
+                .store()
+                .insert_credential(CredentialRecord {
+                    id: "passkey_legacy".to_owned(),
+                    name: None,
+                    user_id: user_id.clone(),
+                    credential_id: "cred-legacy".to_owned(),
+                    public_key: b"public-key-bytes".to_vec(),
+                    counter: 0,
+                    device_type: "singleDevice".to_owned(),
+                    backed_up: false,
+                    transports: String::new(),
+                    aaguid: None,
+                    created_at_unix: now,
+                    updated_at_unix: now,
+                    native: None,
+                })
+        );
+
+        // Real-verifier options are bare (Better Auth shape): the
+        // challenge sits at the top level, no `publicKey` wrapper.
+        let options_resp = get_cookie(
+            &router,
+            "/api/auth/passkey/generate-authenticate-options",
+            None,
+        )
+        .await;
+        assert_eq!(options_resp.status(), StatusCode::OK);
+        let challenge_cookie = cookie_pair(
+            options_resp
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap(),
+        );
+        let options = body_json(options_resp).await;
+        assert!(options.get("publicKey").is_none(), "{options}");
+        let challenge = options["challenge"].as_str().unwrap().to_owned();
+
+        let verify = post_json_cookie(
+            &router,
+            "/api/auth/passkey/verify-authentication",
+            json!({ "response": {
+                "id": "cred-legacy",
+                "rawId": "cred-legacy",
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": client_data_b64url(&challenge, "webauthn.get"),
+                    "authenticatorData": b64url_encode(b"auth-data"),
+                    "signature": b64url_encode(b"sig"),
+                },
+            }}),
+            &challenge_cookie,
+        )
+        .await;
+        assert_eq!(verify.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(verify.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(body_json(verify).await["code"], "AUTHENTICATION_FAILED");
+    }
+
+    #[tokio::test]
+    async fn passkey_registration_with_options_only_verifier_is_failed_to_verify() {
+        // Options-only verifier (no attestation finish): registration
+        // finish answers Better Auth `FAILED_TO_VERIFY_REGISTRATION`
+        // 400, never the old 501.
+        let store = AuthStore::new_in_memory()
+            .with_secret(Some(TEST_SECRET.to_owned()))
+            .with_passkey_service(PasskeyService::with_verifier(std::sync::Arc::new(
+                rakazo_auth::HandRolledOptionsVerifier,
+            )));
+        let router = app(store);
+        let sign_up = post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "ada@example.test", "password": "correct horse 1", "name": "Ada" }),
+        )
+        .await;
+        let signed = body_json(sign_up).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let session_cookie = format!("better-auth.session_token={signed}");
+        let options_resp = get_cookie(
+            &router,
+            "/api/auth/passkey/generate-register-options",
+            Some(&session_cookie),
+        )
+        .await;
+        assert_eq!(options_resp.status(), StatusCode::OK);
+        let challenge_cookie = cookie_pair(
+            options_resp
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap(),
+        );
+        let challenge = body_json(options_resp).await["challenge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let both_cookies = format!("{session_cookie}; {challenge_cookie}");
+        let verify = post_json_cookie(
+            &router,
+            "/api/auth/passkey/verify-registration",
+            json!({ "response": {
+                "id": "cred-1",
+                "rawId": "cred-1",
+                "type": "public-key",
+                "response": {
+                    "clientDataJSON": client_data_b64url(&challenge, "webauthn.create"),
+                    "attestationObject": b64url_encode(b"attested"),
+                    "transports": ["internal"],
+                },
+            }}),
+            &both_cookies,
+        )
+        .await;
+        assert_eq!(verify.status(), StatusCode::BAD_REQUEST);
+        assert_ne!(verify.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            body_json(verify).await["code"],
+            "FAILED_TO_VERIFY_REGISTRATION"
+        );
+    }
+
+    fn test_token_key() -> DataKey {
+        rakazo_auth::oauth_token_key_from_material(b"test-auth-secret").expect("key derives")
+    }
+
+    #[tokio::test]
+    async fn oauth_tokens_seal_at_rest_and_open_on_read() {
+        let store = AuthStore::new_in_memory().with_oauth_token_key(Some(test_token_key()));
+        let (user, _, _) = store
+            .sign_up("ada@example.test", "correct horse 1", Some("Ada"), NOW)
+            .await
+            .unwrap();
+        store
+            .link_oauth_account(OauthAccountRecord {
+                provider_id: "oidc".into(),
+                account_id: "acct-1".into(),
+                user_id: user.id.clone(),
+                access_token: Some("access-plain".into()),
+                refresh_token: Some("refresh-plain".into()),
+                id_token: Some("id.plain.token".into()),
+                scope: Some("openid".into()),
+                created_at_unix: NOW,
+                updated_at_unix: NOW,
+            })
+            .await
+            .unwrap();
+        // Stored form is rkz1 ciphertext in every token column.
+        {
+            let inner = store.lock();
+            let stored = &inner.oauth_accounts[&("oidc".to_string(), "acct-1".to_string())];
+            for token in [
+                &stored.access_token,
+                &stored.refresh_token,
+                &stored.id_token,
+            ] {
+                let token = token.as_deref().expect("token present");
+                assert!(token.starts_with("rkz1:oauth-v1:"), "{token}");
+                assert!(!token.contains("plain"), "{token}");
+            }
+        }
+        // Read path opens them back (link-social initiation reads here).
+        let opened = store
+            .oauth_account("oidc", "acct-1")
+            .await
+            .unwrap()
+            .expect("account");
+        assert_eq!(opened.access_token.as_deref(), Some("access-plain"));
+        assert_eq!(opened.refresh_token.as_deref(), Some("refresh-plain"));
+        assert_eq!(opened.id_token.as_deref(), Some("id.plain.token"));
+        // Sealed rows need no sweep.
+        assert_eq!(
+            store.encrypt_stored_oauth_tokens(NOW + 60).await.unwrap(),
+            0
+        );
+        // Tampering one stored value makes only that column unreadable.
+        {
+            let mut inner = store.lock();
+            let stored = inner
+                .oauth_accounts
+                .get_mut(&("oidc".to_string(), "acct-1".to_string()))
+                .expect("account");
+            let mut tampered = stored.access_token.clone().unwrap();
+            let mid = tampered.len() / 2;
+            let replacement = if tampered.as_bytes()[mid] == b'A' {
+                "B"
+            } else {
+                "A"
+            };
+            tampered.replace_range(mid..mid + 1, replacement);
+            stored.access_token = Some(tampered);
+        }
+        let opened = store
+            .oauth_account("oidc", "acct-1")
+            .await
+            .unwrap()
+            .expect("account");
+        assert_eq!(
+            opened.access_token, None,
+            "tampered ciphertext reads as absent"
+        );
+        assert_eq!(opened.refresh_token.as_deref(), Some("refresh-plain"));
+    }
+
+    #[tokio::test]
+    async fn oauth_tokens_plaintext_without_key_then_sweep_seals_legacy() {
+        let store = AuthStore::new_in_memory();
+        store.set_oauth_token_key(None);
+        let (user, _, _) = store
+            .sign_up("ada@example.test", "correct horse 1", Some("Ada"), NOW)
+            .await
+            .unwrap();
+        store
+            .link_oauth_account(OauthAccountRecord {
+                provider_id: "google".into(),
+                account_id: "sub-1".into(),
+                user_id: user.id.clone(),
+                access_token: Some("legacy-access".into()),
+                refresh_token: None,
+                id_token: None,
+                scope: None,
+                created_at_unix: NOW,
+                updated_at_unix: NOW,
+            })
+            .await
+            .unwrap();
+        {
+            let inner = store.lock();
+            let stored = &inner.oauth_accounts[&("google".to_string(), "sub-1".to_string())];
+            assert_eq!(stored.access_token.as_deref(), Some("legacy-access"));
+        }
+        assert_eq!(
+            store.encrypt_stored_oauth_tokens(NOW + 60).await.unwrap(),
+            0,
+            "no key configured: TS key-absent plaintext shape, sweep is a no-op"
+        );
+        store.set_oauth_token_key(Some(test_token_key()));
+        assert_eq!(
+            store.encrypt_stored_oauth_tokens(NOW + 120).await.unwrap(),
+            1
+        );
+        let opened = store
+            .oauth_account("google", "sub-1")
+            .await
+            .unwrap()
+            .expect("account");
+        assert_eq!(opened.access_token.as_deref(), Some("legacy-access"));
+        assert_eq!(
+            store.encrypt_stored_oauth_tokens(NOW + 180).await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_identity_password_flow_attempt_cap_and_lockout() {
+        let store = AuthStore::new_in_memory();
+        let router = app(store.clone());
+        let sign_up = post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "ada@example.test", "password": "correct horse 1", "name": "Ada" }),
+        )
+        .await;
+        let body = body_json(sign_up).await;
+        let token = body["token"].as_str().unwrap().to_owned();
+        let cookie = format!("better-auth.session_token={token}");
+        let (user, session) = store
+            .resolve_session_token(&token, now_unix())
+            .await
+            .unwrap()
+            .expect("session");
+
+        // Missing password is refused before any attempt is reserved.
+        let missing =
+            post_json_cookie(&router, "/api/auth/confirm-identity", json!({}), &cookie).await;
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(missing).await["code"], "INVALID_PASSWORD");
+
+        // Five wrong guesses reserve the five slots (TS PASSWORD_FAILURES).
+        for _ in 0..5 {
+            let wrong = post_json_cookie(
+                &router,
+                "/api/auth/confirm-identity",
+                json!({ "password": "wrong horse 99" }),
+                &cookie,
+            )
+            .await;
+            assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(wrong).await;
+            assert_eq!(body["code"], "INVALID_PASSWORD");
+            assert_eq!(body["message"], "Invalid password");
+        }
+        assert!(
+            !store
+                .has_recent_identity_confirmation(&session.id, &user.id, now_ms())
+                .await
+                .unwrap()
+        );
+        // Sixth attempt (even the right password) hits the lockout.
+        let locked = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "password": "correct horse 1" }),
+            &cookie,
+        )
+        .await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body_json(locked).await["code"], "TOO_MANY_REQUESTS");
+
+        // Fresh account: one wrong guess, then the right password mints
+        // the five-minute proof and clears the attempts.
+        let store2 = AuthStore::new_in_memory();
+        let router2 = app(store2.clone());
+        let sign_up2 = post_json(
+            &router2,
+            "/api/auth/sign-up/email",
+            json!({ "email": "bob@example.test", "password": "correct horse 1", "name": "Bob" }),
+        )
+        .await;
+        let body2 = body_json(sign_up2).await;
+        let token2 = body2["token"].as_str().unwrap().to_owned();
+        let cookie2 = format!("better-auth.session_token={token2}");
+        let (user2, session2) = store2
+            .resolve_session_token(&token2, now_unix())
+            .await
+            .unwrap()
+            .expect("session");
+        let wrong = post_json_cookie(
+            &router2,
+            "/api/auth/confirm-identity",
+            json!({ "password": "wrong horse 99" }),
+            &cookie2,
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        let ok = post_json_cookie(
+            &router2,
+            "/api/auth/confirm-identity",
+            json!({ "password": "correct horse 1" }),
+            &cookie2,
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(body_json(ok).await, json!({ "success": true }));
+        assert!(
+            store2
+                .has_recent_identity_confirmation(&session2.id, &user2.id, now_ms())
+                .await
+                .unwrap()
+        );
+        for slot in 0..IDENTITY_PASSWORD_FAILURES {
+            assert!(
+                store2
+                    .find_verification(&identity_attempt_key(&user2.id, slot))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "attempt slot {slot} cleared on success"
+            );
+        }
+        // Unauthenticated confirmation is refused (sessionMiddleware).
+        let anon = post_json(
+            &router2,
+            "/api/auth/confirm-identity",
+            json!({ "password": "correct horse 1" }),
+        )
+        .await;
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn confirm_identity_email_code_single_use_and_attempts() {
+        let now = now_unix();
+        let store = AuthStore::new_in_memory().with_email_enabled(true);
+        let router = app(store.clone());
+        let code = store.issue_otp("ada@example.test", now).await.unwrap();
+        let (user, raw_token, session) = store
+            .verify_otp("ada@example.test", &code, Some("Ada"), now)
+            .await
+            .unwrap();
+        assert!(user.password_hash.is_none());
+        let cookie = format!("better-auth.session_token={raw_token}");
+        let seed_code = |attempts: usize, _expires_at_ms: i64| {
+            identity_code_value(&user.id, &hash_identity_code("424242"), attempts)
+        };
+        let seed_store = store.clone();
+        let seed_session_id = session.id.clone();
+        let seed = move |value: String, expires_at_ms: i64| {
+            let store = seed_store.clone();
+            let session_id = seed_session_id.clone();
+            async move {
+                store
+                    .create_verification(
+                        &identity_code_key(&session_id),
+                        &value,
+                        expires_at_ms,
+                        now_ms(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Wrong guesses burn attempts; the third kills the code.
+        seed(seed_code(0, 0), now_ms() + 600_000).await;
+        for expected_attempts in [1usize, 2] {
+            let wrong = post_json_cookie(
+                &router,
+                "/api/auth/confirm-identity",
+                json!({ "code": "000000" }),
+                &cookie,
+            )
+            .await;
+            assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+            let body = body_json(wrong).await;
+            assert_eq!(body["code"], "INVALID_OTP");
+            assert_eq!(body["message"], "Invalid code");
+            let stored = store
+                .find_verification(&identity_code_key(&session.id))
+                .await
+                .unwrap()
+                .expect("code survives a wrong guess");
+            assert_eq!(
+                parse_identity_code_value(&stored.value).map(|(_, _, attempts)| attempts),
+                Some(expected_attempts)
+            );
+        }
+        let third = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "code": "000000" }),
+            &cookie,
+        )
+        .await;
+        let body = body_json(third).await;
+        assert_eq!(body["code"], "TOO_MANY_ATTEMPTS");
+        assert_eq!(body["message"], "Request a new code");
+        assert!(
+            store
+                .find_verification(&identity_code_key(&session.id))
+                .await
+                .unwrap()
+                .is_none(),
+            "exhausted code is consumed"
+        );
+        // Even the right code now reads as expired (single-use consume).
+        let replay = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "code": "424242" }),
+            &cookie,
+        )
+        .await;
+        let body = body_json(replay).await;
+        assert_eq!(body["code"], "OTP_EXPIRED");
+        assert_eq!(body["message"], "Request a new code");
+
+        // Reseeded code: correct guess confirms exactly once.
+        seed(seed_code(0, 0), now_ms() + 600_000).await;
+        let ok = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "code": "424242" }),
+            &cookie,
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(body_json(ok).await, json!({ "success": true }));
+        assert!(
+            store
+                .has_recent_identity_confirmation(&session.id, &user.id, now_ms())
+                .await
+                .unwrap()
+        );
+        let replay = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "code": "424242" }),
+            &cookie,
+        )
+        .await;
+        assert_eq!(body_json(replay).await["code"], "OTP_EXPIRED");
+
+        // Expired and foreign-user codes refuse identically.
+        seed(seed_code(0, 0), now_ms() - 1_000).await;
+        let expired = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "code": "424242" }),
+            &cookie,
+        )
+        .await;
+        assert_eq!(body_json(expired).await["code"], "OTP_EXPIRED");
+        seed(
+            identity_code_value("user_other", &hash_identity_code("424242"), 0),
+            now_ms() + 600_000,
+        )
+        .await;
+        let foreign = post_json_cookie(
+            &router,
+            "/api/auth/confirm-identity",
+            json!({ "code": "424242" }),
+            &cookie,
+        )
+        .await;
+        assert_eq!(body_json(foreign).await["code"], "OTP_EXPIRED");
+        // Missing code refuses the same way.
+        let missing =
+            post_json_cookie(&router, "/api/auth/confirm-identity", json!({}), &cookie).await;
+        assert_eq!(body_json(missing).await["code"], "OTP_EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn request_identity_code_guards() {
+        let now = now_unix();
+        let store = AuthStore::new_in_memory();
+        store.set_email_enabled(false);
+        let router = app(store.clone());
+        // Passwordless user without mail delivery: unavailable.
+        let code = store.issue_otp("ada@example.test", now).await.unwrap();
+        let (user, raw_token, session) = store
+            .verify_otp("ada@example.test", &code, Some("Ada"), now)
+            .await
+            .unwrap();
+        let cookie = format!("better-auth.session_token={raw_token}");
+        let refused = post_json_cookie(
+            &router,
+            "/api/auth/request-identity-code",
+            json!({}),
+            &cookie,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(refused).await;
+        assert_eq!(body["code"], "EMAIL_CODE_UNAVAILABLE");
+        assert_eq!(body["message"], "Email codes are not available");
+        // With mail delivery the code row lands (hash only).
+        store.set_email_enabled(true);
+        let issued = post_json_cookie(
+            &router,
+            "/api/auth/request-identity-code",
+            json!({}),
+            &cookie,
+        )
+        .await;
+        assert_eq!(issued.status(), StatusCode::OK);
+        assert_eq!(body_json(issued).await, json!({ "success": true }));
+        let stored = store
+            .find_verification(&identity_code_key(&session.id))
+            .await
+            .unwrap()
+            .expect("code row");
+        let (code_user, code_hash, attempts) =
+            parse_identity_code_value(&stored.value).expect("code value parses");
+        assert_eq!(code_user, user.id);
+        assert_eq!(attempts, 0);
+        assert_eq!(code_hash.len(), 64);
+        assert!(stored.expires_at_ms > now_ms());
+
+        // Password accounts never take email codes.
+        let sign_up = post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "bob@example.test", "password": "correct horse 1", "name": "Bob" }),
+        )
+        .await;
+        let token = body_json(sign_up).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pw_cookie = format!("better-auth.session_token={token}");
+        let refused = post_json_cookie(
+            &router,
+            "/api/auth/request-identity-code",
+            json!({}),
+            &pw_cookie,
+        )
+        .await;
+        assert_eq!(body_json(refused).await["code"], "EMAIL_CODE_UNAVAILABLE");
+        // Unauthenticated is refused first.
+        let anon = post_json(&router, "/api/auth/request-identity-code", json!({})).await;
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn account_security_shape_and_fresh_oidc_proof() {
+        let issuer = "https://idp.example.test";
+        let store = AuthStore::new_in_memory()
+            .with_oidc_config(Some(OidcConfig {
+                issuer: issuer.into(),
+                client_id: "offline-client".into(),
+                client_secret: "offline-secret".into(),
+                name: "Example SSO".into(),
+                scopes: vec!["openid".into()],
+                allow_signup_bypass: false,
+                email_verified_claim: None,
+            }))
+            .with_email_enabled(false);
+        let router = app(store.clone());
+        let sign_up = post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "ada@example.test", "password": "correct horse 1", "name": "Ada" }),
+        )
+        .await;
+        let body = body_json(sign_up).await;
+        let token = body["token"].as_str().unwrap().to_owned();
+        let user_id = body["user"]["id"].as_str().unwrap().to_owned();
+        let cookie = format!("better-auth.session_token={token}");
+        let (_, session) = store
+            .resolve_session_token(&token, now_unix())
+            .await
+            .unwrap()
+            .expect("session");
+
+        let anon = get_cookie(&router, "/api/auth/account-security", None).await;
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        let security = get_cookie(&router, "/api/auth/account-security", Some(&cookie)).await;
+        assert_eq!(security.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(security).await,
+            json!({
+                "freshOidcAuth": false,
+                "ssoLinked": false,
+                "linkedProviderIds": [],
+                "hasPassword": true,
+                "passwordChangeEnabled": true,
+                "emailDeletion": false,
+                "sso": { "name": "Example SSO" },
+            })
+        );
+
+        // Fresh OIDC proof flips only freshOidcAuth.
+        store
+            .record_oidc_proof(&session.id, &user_id, now_ms() + 300_000, now_ms())
+            .await
+            .unwrap();
+        let security = get_cookie(&router, "/api/auth/account-security", Some(&cookie)).await;
+        assert_eq!(body_json(security).await["freshOidcAuth"], true);
+        assert!(
+            store
+                .has_recent_identity_confirmation(&session.id, &user_id, now_ms())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_recent_identity_confirmation(&session.id, &user_id, now_ms() + 300_001)
+                .await
+                .unwrap(),
+            "proof dies with its window (exclusive expiry)"
+        );
+        // Tampered proof (another user's id) refuses.
+        store
+            .create_verification(
+                &oidc_proof_key(&session.id),
+                "user_someone_else",
+                now_ms() + 300_000,
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let security = get_cookie(&router, "/api/auth/account-security", Some(&cookie)).await;
+        assert_eq!(body_json(security).await["freshOidcAuth"], false);
+        assert!(
+            !store
+                .has_recent_identity_confirmation(&session.id, &user_id, now_ms())
+                .await
+                .unwrap()
+        );
+        // Expired proof refuses identically.
+        store
+            .record_oidc_proof(&session.id, &user_id, now_ms() - 1_000, now_ms())
+            .await
+            .unwrap();
+        let security = get_cookie(&router, "/api/auth/account-security", Some(&cookie)).await;
+        assert_eq!(body_json(security).await["freshOidcAuth"], false);
+
+        // A currently-bound OIDC link shows in ssoLinked/providers.
+        let account_id = oidc_account_subject(issuer, "subject-1");
+        let encode = |value: &Value| {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(value).unwrap())
+        };
+        let id_token = format!(
+            "{}.{}.sig",
+            encode(&json!({ "alg": "RS256" })),
+            encode(&json!({ "iss": issuer, "sub": "subject-1" }))
+        );
+        store
+            .link_oauth_account(OauthAccountRecord {
+                provider_id: "oidc".into(),
+                account_id,
+                user_id: user_id.clone(),
+                access_token: Some("access-plain".into()),
+                refresh_token: None,
+                id_token: Some(id_token),
+                scope: None,
+                created_at_unix: NOW,
+                updated_at_unix: NOW,
+            })
+            .await
+            .unwrap();
+        let security = get_cookie(&router, "/api/auth/account-security", Some(&cookie)).await;
+        let body = body_json(security).await;
+        assert_eq!(body["ssoLinked"], true);
+        assert_eq!(body["linkedProviderIds"], json!(["oidc"]));
+    }
+
+    /// OIDC reauth initiation -> callback driver (the google helper
+    /// above is provider-fixed; this one carries `reauthenticate`).
+    async fn drive_oidc_reauth<F>(
+        router: &Router,
+        fake: &FakeProvider,
+        cookie: &str,
+        claims_for_nonce: F,
+    ) -> (Response, url::Url)
+    where
+        F: Fn(&str) -> Value,
+    {
+        let initiate = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("https://rakazo.example.test/api/auth/sign-in/social")
+                    .header("content-type", "application/json")
+                    .header("origin", "https://rakazo.example.test")
+                    .header("cookie", cookie)
+                    .body(Body::from(
+                        json!({
+                            "provider": "oidc",
+                            "callbackURL": "https://rakazo.example.test/app",
+                            "errorCallbackURL": "https://rakazo.example.test/sign-in",
+                            "disableRedirect": true,
+                            "additionalData": { "reauthenticate": true },
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initiate.status(), StatusCode::OK, "reauth initiation");
+        let state_cookie = initiate
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let body = body_json(initiate).await;
+        let authorize: url::Url = body["url"].as_str().unwrap().parse().unwrap();
+        let state_param = authorize
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let nonce = authorize
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        *fake.claims.lock().expect("fake claims") = claims_for_nonce(&nonce);
+        let callback = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "https://rakazo.example.test/api/auth/callback/oidc?code=fake-code&state={state_param}"
+                    ))
+                    .header("cookie", &state_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (callback, authorize)
+    }
+
+    #[tokio::test]
+    async fn oidc_reauth_callback_issues_proof_and_rejects_stale_or_foreign() {
+        let fake = start_fake_provider().await;
+        let issuer = fake.base_url.clone();
+        let store = AuthStore::new_in_memory()
+            .with_base_url("https://rakazo.example.test")
+            .with_oidc_config(Some(OidcConfig {
+                issuer: issuer.clone(),
+                client_id: "offline-oidc-client".into(),
+                client_secret: "offline-secret".into(),
+                name: "Example SSO".into(),
+                scopes: vec!["openid".into(), "email".into(), "profile".into()],
+                allow_signup_bypass: false,
+                email_verified_claim: None,
+            }))
+            .with_oauth_token_key(Some(test_token_key()))
+            .with_email_enabled(false);
+        let router = app(store.clone());
+        let sign_up = post_json(
+            &router,
+            "/api/auth/sign-up/email",
+            json!({ "email": "ada@example.test", "password": "correct horse 1", "name": "Ada" }),
+        )
+        .await;
+        assert_eq!(sign_up.status(), StatusCode::OK);
+        let sign_up_body = body_json(sign_up).await;
+        let user_id = sign_up_body["user"]["id"].as_str().unwrap().to_owned();
+        let cookie = format!(
+            "better-auth.session_token={}",
+            sign_up_body["token"].as_str().unwrap()
+        );
+        store
+            .update_user_fields(&user_id, None, Some(true), None, None, now_unix())
+            .await
+            .unwrap();
+
+        // Initiation guard: no current OIDC link yet -> 403 FORBIDDEN.
+        let refused = post_json_cookie(
+            &router,
+            "/api/auth/sign-in/social",
+            json!({
+                "provider": "oidc",
+                "callbackURL": "https://rakazo.example.test/app",
+                "additionalData": { "reauthenticate": true },
+            }),
+            &cookie,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(refused).await["code"], "FORBIDDEN");
+
+        // Link the current OIDC account (tokens seal at rest here).
+        let account_id = oidc_account_subject(&issuer, "subject-1");
+        let stored_id_token = mint_fake_id_token(&json!({
+            "iss": issuer, "sub": "subject-1", "aud": "offline-oidc-client",
+            "exp": now_unix() + 300,
+        }));
+        store
+            .link_oauth_account(OauthAccountRecord {
+                provider_id: "oidc".into(),
+                account_id: account_id.clone(),
+                user_id: user_id.clone(),
+                access_token: Some("link-access".into()),
+                refresh_token: Some("link-refresh".into()),
+                id_token: Some(stored_id_token),
+                scope: Some("openid".into()),
+                created_at_unix: now_unix(),
+                updated_at_unix: now_unix(),
+            })
+            .await
+            .unwrap();
+        {
+            let inner = store.lock();
+            let stored = &inner.oauth_accounts[&("oidc".to_string(), account_id.clone())];
+            assert!(
+                stored
+                    .access_token
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("rkz1:oauth-v1:"),
+                "linked tokens seal at rest behind the initiation guard"
+            );
+        }
+
+        let claims = |sub: &str, auth_time: i64| {
+            let sub = sub.to_string();
+            let issuer = issuer.clone();
+            move |nonce: &str| {
+                json!({
+                    "iss": issuer.clone(), "aud": "offline-oidc-client", "sub": sub.clone(),
+                    "email": "ada@example.test", "email_verified": true,
+                    "name": "Ada", "nonce": nonce,
+                    "auth_time": auth_time, "iat": now_unix(), "exp": now_unix() + 300,
+                })
+            }
+        };
+
+        // Fresh auth_time: prompt=login&max_age=0, proof on the new session.
+        let (callback, authorize) =
+            drive_oidc_reauth(&router, &fake, &cookie, claims("subject-1", now_unix())).await;
+        let param = |name: &str| {
+            authorize
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        };
+        assert_eq!(param("prompt").as_deref(), Some("login"));
+        assert_eq!(param("max_age").as_deref(), Some("0"));
+        assert_eq!(callback.status(), StatusCode::FOUND);
+        assert_eq!(
+            callback
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://rakazo.example.test/app")
+        );
+        let new_cookie = callback
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let presented = new_cookie
+            .split_once('=')
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let (proof_user, proof_session) = store
+            .resolve_session_token(presented, now_unix())
+            .await
+            .unwrap()
+            .expect("new session");
+        assert_eq!(proof_user.id, user_id);
+        let proof = store
+            .find_verification(&oidc_proof_key(&proof_session.id))
+            .await
+            .unwrap()
+            .expect("oidc proof row");
+        assert_eq!(proof.value, user_id);
+        assert!(proof.expires_at_ms > now_ms(), "proof live");
+        assert!(
+            proof.expires_at_ms <= now_ms() + 300_000 + 5_000,
+            "proof rides auth_time + 5min: {}",
+            proof.expires_at_ms
+        );
+        assert!(
+            store
+                .has_recent_identity_confirmation(&proof_session.id, &user_id, now_ms())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .fresh_oidc_auth(&proof_session.id, &user_id, now_ms())
+                .await
+                .unwrap()
+        );
+        // Exchange tokens refreshed the stored account (sealed, openable).
+        let refreshed = store
+            .oauth_account("oidc", &account_id)
+            .await
+            .unwrap()
+            .expect("account");
+        assert_eq!(refreshed.access_token.as_deref(), Some("fake-access"));
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("fake-refresh"));
+        {
+            let inner = store.lock();
+            let stored = &inner.oauth_accounts[&("oidc".to_string(), account_id.clone())];
+            assert!(
+                stored
+                    .access_token
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("rkz1:oauth-v1:")
+            );
+            assert!(
+                stored
+                    .refresh_token
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("rkz1:oauth-v1:")
+            );
+        }
+
+        // Stale auth_time (10 min old) is refused before any proof.
+        let (stale, _) = drive_oidc_reauth(
+            &router,
+            &fake,
+            &cookie,
+            claims("subject-1", now_unix() - 600),
+        )
+        .await;
+        let location = stale
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            location.contains("error=unable_to_get_user_info"),
+            "{location}"
+        );
+
+        // A different subject (not a bound account) is refused too.
+        let (foreign, _) =
+            drive_oidc_reauth(&router, &fake, &cookie, claims("subject-2", now_unix())).await;
+        let location = foreign
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            location.contains("error=unable_to_get_user_info"),
+            "{location}"
+        );
+        fake.handle.abort();
     }
 }

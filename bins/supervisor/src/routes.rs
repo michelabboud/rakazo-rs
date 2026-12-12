@@ -21,11 +21,11 @@
 //! Wave 7 completes the routes.ts control surface from :530 on behind the
 //! backend trait: browser, observe, actions, files read/write, screen,
 //! screen-mode, terminal, input, and screen release. Per-route status and
-//! error shapes follow the TS handlers (see each handler). The Docker
-//! backend answers screen/browser paths with a typed NotYetPorted (501
-//! {error, todo}); the fake backend serves everything in memory. The
-//! 1 MiB request cap still applies to file writes here, where TS allows a
-//! larger per-route limit (request-limits.ts) — deferred.
+//! error shapes follow the TS handlers (see each handler). Both backends
+//! serve every path: the fake in memory, Docker through the screens.ts
+//! desktop runtime (docker.rs). The 1 MiB request cap still applies to
+//! file writes here, where TS allows a larger per-route limit
+//! (request-limits.ts) — deferred.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -480,6 +480,9 @@ struct BrowserBody {
     downloads: Option<String>,
     actions: Option<Vec<Value>>,
     points: Option<Vec<BrowserPoint>>,
+    desktop: Option<bool>,
+    enter: Option<bool>,
+    unplaced: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,11 +626,16 @@ fn validated_browser_request(body: BrowserBody) -> Option<BrowserRequest> {
             if !downloads_ok || !valid_navigate_url(&url) {
                 return None;
             }
+            let mut payload = json!({ "command": "navigate", "url": url });
+            if let Some(downloads) = &body.downloads {
+                payload["downloads"] = json!(downloads);
+            }
             Some(BrowserRequest {
                 command: body.command,
                 url: Some(url),
                 downloads: body.downloads,
                 action_count: 0,
+                payload,
             })
         }
         "snapshot" => {
@@ -635,11 +643,19 @@ fn validated_browser_request(body: BrowserBody) -> Option<BrowserRequest> {
             if !downloads_ok || !query_ok {
                 return None;
             }
+            let mut payload = json!({ "command": "snapshot" });
+            if let Some(query) = &body.query {
+                payload["query"] = json!(query);
+            }
+            if let Some(downloads) = &body.downloads {
+                payload["downloads"] = json!(downloads);
+            }
             Some(BrowserRequest {
                 command: body.command,
                 url: None,
                 downloads: body.downloads,
                 action_count: 0,
+                payload,
             })
         }
         "purchase_check" => {
@@ -666,11 +682,35 @@ fn validated_browser_request(body: BrowserBody) -> Option<BrowserRequest> {
             if !actions_ok || !points_ok {
                 return None;
             }
+            // TS purchase_check has no downloads field; the helper body
+            // carries only the schema fields that were supplied.
+            let mut payload = json!({ "command": "purchase_check" });
+            if let Some(actions) = &body.actions {
+                payload["actions"] = json!(actions);
+            }
+            if let Some(desktop) = body.desktop {
+                payload["desktop"] = json!(desktop);
+            }
+            if let Some(enter) = body.enter {
+                payload["enter"] = json!(enter);
+            }
+            if let Some(unplaced) = body.unplaced {
+                payload["unplaced"] = json!(unplaced);
+            }
+            if let Some(points) = &body.points {
+                payload["points"] = json!(
+                    points
+                        .iter()
+                        .map(|point| json!({ "x": point.x, "y": point.y }))
+                        .collect::<Vec<_>>()
+                );
+            }
             Some(BrowserRequest {
                 command: body.command,
                 url: None,
                 downloads: body.downloads,
                 action_count: body.actions.as_ref().map_or(0, Vec::len),
+                payload,
             })
         }
         "act" => {
@@ -681,11 +721,16 @@ fn validated_browser_request(body: BrowserBody) -> Option<BrowserRequest> {
             if !actions.iter().all(valid_browser_act_step) {
                 return None;
             }
+            let mut payload = json!({ "command": "act", "actions": actions });
+            if let Some(downloads) = &body.downloads {
+                payload["downloads"] = json!(downloads);
+            }
             Some(BrowserRequest {
                 command: body.command,
                 url: None,
                 downloads: body.downloads,
                 action_count: actions.len(),
+                payload,
             })
         }
         _ => None,
@@ -714,12 +759,15 @@ async fn browser_computer(
         // replaced by the inspect-the-screen sentence.
         Err(e) => {
             let message = e.message();
-            let error = if message.is_empty() {
-                "Page browser unavailable or interrupted. Inspect the screen before continuing."
-                    .to_string()
-            } else {
-                message
-            };
+            // TS catch: the bare unavailable sentinel gains the
+            // inspect-the-screen sentence; any other detail passes through.
+            let error =
+                if message.is_empty() || message == "Page browser unavailable or interrupted" {
+                    "Page browser unavailable or interrupted. Inspect the screen before continuing."
+                        .to_string()
+                } else {
+                    message
+                };
             (
                 StatusCode::OK,
                 Json(json!({

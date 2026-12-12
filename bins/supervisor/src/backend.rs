@@ -14,10 +14,12 @@
 //! and screen release. The fake backend implements all of them in memory
 //! (files map, terminal sessions, screen slots with lease fences, a 1x1 PNG
 //! placeholder observation). The Docker backend serves files through exec
-//! (the TS python scripts) and answers the screen/browser paths with a
-//! typed `BackendError::NotYetPorted` until the screens.ts desktop runtime
-//! (ensure-screen, published ports, computer-control endpoint) is ported;
-//! routes.rs maps that variant to the 501 `{error, todo}` shape.
+//! (the TS python scripts) and drives the screen/browser paths through the
+//! screens.ts desktop runtime port (ensure-screen shell commands, the
+//! screen registry with lease fences, published screen/control URLs, and
+//! the computer-control HTTP endpoint) in docker.rs. The
+//! `BackendError::NotYetPorted` variant remains for routes.rs's 501
+//! `{error, todo}` mapping, but no current backend path returns it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -196,10 +198,15 @@ pub struct BrowserRequest {
     pub downloads: Option<String>,
     /// Number of `act` / `purchase_check` steps supplied.
     pub action_count: usize,
+    /// The full validated request body (TS `JSON.stringify(body)`), which
+    /// the Docker backend forwards to the page-browser helper over exec
+    /// stdin. `Value::Null` when a direct caller did not supply it; the
+    /// Docker backend then synthesizes the command from the fields above.
+    pub payload: serde_json::Value,
 }
 
 /// One screen capture (TS `parseObservation` in supervisor-logic.ts).
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Observation {
     /// Base64-encoded PNG (TS `image` field).
     pub image: String,
@@ -207,24 +214,28 @@ pub struct Observation {
     pub mime_type: String,
     pub width: u64,
     pub height: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<CursorPosition>,
-    #[serde(rename = "activeWindow", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "activeWindow",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub active_window: Option<ActiveWindow>,
 }
 
 /// TS observation `cursor` (`{x, y}`).
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CursorPosition {
     pub x: i64,
     pub y: i64,
 }
 
 /// TS observation `activeWindow` (`{id, title?}`).
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ActiveWindow {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
 
@@ -277,8 +288,10 @@ pub enum BackendError {
     MissingIdentity,
     #[error("computer is not running")]
     NotRunning,
-    /// Screen/browser path the backend cannot serve yet (Docker without the
-    /// screens.ts runtime). Routes answer 501 {error, todo} with this text.
+    /// Screen/browser path the backend cannot serve yet. Routes answer
+    /// 501 {error, todo} with this text. No current backend returns it:
+    /// the Docker screen/browser paths are ported (docker.rs), kept so a
+    /// future partial backend maps to the same 501 shape.
     #[error("{0}")]
     NotYetPorted(String),
     /// Screen lease fence refused the caller (supervisor-logic.ts
@@ -651,7 +664,7 @@ impl FakeBackend {
 }
 
 /// TS screen key: the request's screen id, else the bot, else the computer.
-fn screen_key(computer_id: &str, identity: &ComputerIdentity) -> String {
+pub(crate) fn screen_key(computer_id: &str, identity: &ComputerIdentity) -> String {
     identity
         .screen_id
         .clone()
@@ -1689,6 +1702,7 @@ mod tests {
                         url: Some(EXPORT_FIXTURE_URL.to_string()),
                         downloads: None,
                         action_count: 0,
+                        payload: serde_json::Value::Null,
                     },
                 )
                 .await
@@ -1703,6 +1717,7 @@ mod tests {
                         url: None,
                         downloads: None,
                         action_count: 0,
+                        payload: serde_json::Value::Null,
                     },
                 )
                 .await
@@ -1717,6 +1732,7 @@ mod tests {
                         url: None,
                         downloads: None,
                         action_count: 1,
+                        payload: serde_json::Value::Null,
                     },
                 )
                 .await

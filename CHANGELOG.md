@@ -1,5 +1,16 @@
 # Changelog
 
+## checkpoint/0.2.7 — final micro-gaps closed
+
+- Passkey finish no longer 501s: native-missing credentials are rebuilt from stored COSE JSON (fail-closed 401 only when unrebuildable), the no-real-verifier fallback now disables the plugin (404, TS parity) instead of pairing an options-only verifier, and a latent bug was fixed where the real verifier serialized options under a `publicKey` wrapper so generation always errored.
+- Registration now derives `deviceType`/`backedUp` from the credential backup flags instead of hardcoded synced defaults; device-bound (BE=0) passkeys registered in PG mode round-trip through stored-column reconstruction (new test). Residual: passkeys registered under the TS system (raw COSE bytes in `publicKey`) fail closed 401 and need re-registration after a DB cutover.
+- OIDC reauth proof endpoints ported (`/confirm-identity`, `/request-identity-code`, `/account-security`) with TS-exact errors; OAuth access/refresh/id tokens sealed at rest (rkz1 AES-GCM, ENCRYPTION_KEY else BETTER_AUTH_SECRET), legacy plaintext sweep included; gated PG proof.
+- Supervisor Docker screen/browser routes implemented (fake + Docker backends); the `NotYetPorted` 501 seam is now unreachable in shipped builds.
+- Final 501 inventory: zero reachable 501s in api/auth/supervisor shipped builds. Remaining typed cuts are 503-class and documented: marketplace clients, credential pairing mint, updater check/apply sidecar, meetings.ask, releaseFreshness, pluginPreview; plus 15 live cloud computer provider kinds (typed library error, need provider accounts).
+- Tests: 1264 passed, 0 failed, 0 ignored; clippy clean; registry 494 pin intact.
+
+# Changelog
+
 ## checkpoint/0.2.6 — setComputer PG switch, social/SCIM parity
 
 - `bots.setComputer` real mode-switch implemented on Postgres (schema-backed half; provider checkpoint/stop + per-user quota documented at the seam). The PG 501 inventory for rpc_bts/rpc_bots2 is now empty.

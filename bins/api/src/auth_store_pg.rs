@@ -30,11 +30,13 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use rakazo_auth::{
-    Ceremony, CredentialRecord, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, StoredChallenge,
+    Ceremony, CredentialRecord, DataKey, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, StoredChallenge,
     StoredOtp, generate_otp, generate_session_token, hash_password, hash_session_token,
-    otp_is_expired, verify_password,
+    oauth_token_key_from_env, oauth_token_needs_sealing, otp_is_expired, seal_oauth_tokens,
+    verify_password,
 };
 use sqlx::{PgPool, Row};
+use std::sync::{Arc, Mutex};
 
 use crate::auth_routes::{
     AuthError, OauthAccountRecord, RESET_TOKEN_EXPIRES_IN_SECONDS, SESSION_EXPIRES_IN_SECONDS,
@@ -222,6 +224,32 @@ pub const UPDATE_OAUTH_ACCOUNT_SQL: &str = r#"UPDATE "account"
   SET "userId" = $1, "accessToken" = $2, "refreshToken" = $3,
   "idToken" = $4, "scope" = $5, "updatedAt" = $6
   WHERE "providerId" = $7 AND "accountId" = $8"#;
+
+/// Legacy-token sweep batch (TS `encryptStoredOAuthTokens`, BATCH=100):
+/// OAuth rows still holding any plaintext token, id-ordered for cursoring.
+pub const OAUTH_TOKEN_SWEEP_SQL: &str = r#"SELECT "id" AS id, "userId" AS user_id,
+  "providerId" AS provider_id, "accountId" AS account_id,
+  "accessToken" AS access_token, "refreshToken" AS refresh_token,
+  "idToken" AS id_token
+  FROM "account"
+  WHERE "providerId" <> 'credential'
+  AND ("accessToken" IS NOT NULL OR "refreshToken" IS NOT NULL OR "idToken" IS NOT NULL)
+  AND ($1::text IS NULL OR "id" > $1)
+  ORDER BY "id" ASC LIMIT 100"#;
+
+/// Conditional sweep update: applies only while the row still holds the
+/// values that were read (TS `updateMany` where-shape).
+pub const OAUTH_TOKEN_SWEEP_UPDATE_SQL: &str = r#"UPDATE "account"
+  SET "accessToken" = $5, "refreshToken" = $6, "idToken" = $7, "updatedAt" = $8
+  WHERE "id" = $1
+  AND "accessToken" IS NOT DISTINCT FROM $2
+  AND "refreshToken" IS NOT DISTINCT FROM $3
+  AND "idToken" IS NOT DISTINCT FROM $4"#;
+
+/// Atomic consume of every row for one identifier (proof/code rows are
+/// singletons by construction; the latest-expiry row wins on read-back).
+pub const CONSUME_VERIFICATION_SQL: &str =
+    r#"DELETE FROM "verification" WHERE "identifier" = $1 RETURNING "value", "expiresAt""#;
 
 pub const UPDATE_USER_FIELDS_SQL: &str = r#"UPDATE "user"
   SET "email" = $1, "emailVerified" = $2, "name" = $3, "image" = $4,
@@ -544,15 +572,63 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 #[derive(Clone)]
 pub struct PgAuthStore {
     pool: PgPool,
+    /// OAuth-token sealing key (`rkz1`); env-derived like the
+    /// `AuthStore` twin, and synced from it by `with_pg_backend`.
+    /// `None` stores tokens plaintext (TS key-absent shape).
+    token_key: Arc<Mutex<Option<DataKey>>>,
 }
 
 impl PgAuthStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            token_key: Arc::new(Mutex::new(oauth_token_key_from_env(|key| {
+                std::env::var(key).ok()
+            }))),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Builder: install the OAuth-token sealing key explicitly.
+    pub fn with_oauth_token_key(self, key: Option<DataKey>) -> Self {
+        self.set_oauth_token_key(key);
+        self
+    }
+
+    pub fn set_oauth_token_key(&self, key: Option<DataKey>) {
+        *self.token_key.lock().expect("pg token key poisoned") = key;
+    }
+
+    pub fn oauth_token_key(&self) -> Option<DataKey> {
+        self.token_key
+            .lock()
+            .expect("pg token key poisoned")
+            .clone()
+    }
+
+    /// Seals one account record's token columns under the configured
+    /// key (plaintext pass-through when none). Owner is the record's
+    /// user (the real id once `create_user_with_oauth` mints it).
+    fn sealed(&self, record: &OauthAccountRecord) -> OauthAccountRecord {
+        let key = self.oauth_token_key();
+        let (access, refresh, id) = seal_oauth_tokens(
+            key.as_ref(),
+            &record.user_id,
+            &record.provider_id,
+            &record.account_id,
+            record.access_token.clone(),
+            record.refresh_token.clone(),
+            record.id_token.clone(),
+        );
+        OauthAccountRecord {
+            access_token: access,
+            refresh_token: refresh,
+            id_token: id,
+            ..record.clone()
+        }
     }
 
     /// User by (normalized) email, with credential password hash if any.
@@ -853,6 +929,8 @@ impl PgAuthStore {
     }
 
     pub async fn upsert_oauth_account(&self, record: &OauthAccountRecord) -> PgAuthResult<()> {
+        // Tokens seal at rest here (idempotent when the caller sealed).
+        let record = &self.sealed(record);
         let now = unix_to_dt(record.updated_at_unix);
         let updated = sqlx::query(UPDATE_OAUTH_ACCOUNT_SQL)
             .bind(&record.user_id)
@@ -940,6 +1018,11 @@ impl PgAuthStore {
                 }
             })?;
         if let Some(oauth) = oauth {
+            // Seal under the minted user id (the caller's placeholder
+            // user_id never reaches the AAD owner).
+            let mut owned = oauth.clone();
+            owned.user_id.clone_from(&user.id);
+            let oauth = self.sealed(&owned);
             sqlx::query(INSERT_OAUTH_ACCOUNT_SQL)
                 .bind(new_id("account"))
                 .bind(&oauth.account_id)
@@ -1244,6 +1327,223 @@ impl PgAuthStore {
             .await
             .map_err(|e| AuthError::internal(e.to_string()))?;
         Ok(())
+    }
+
+    // -- generic verification rows (identity proofs, TS internalAdapter) --
+    // Millisecond expiries: identity-confirmation windows are sub-second
+    // precise in TS (`expiresAt.getTime()`), unlike the second-based
+    // OTP/reset rows above.
+
+    async fn insert_verification_ms(
+        &self,
+        identifier: &str,
+        value: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> PgAuthResult<()> {
+        let expires = DateTime::<Utc>::from_timestamp_millis(expires_at_ms).unwrap_or_default();
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_default();
+        sqlx::query(INSERT_VERIFICATION_SQL)
+            .bind(new_id("verification"))
+            .bind(identifier)
+            .bind(value)
+            .bind(expires)
+            .bind(now)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Latest row for an identifier as `(value, expires_at_ms)`; expired
+    /// rows still read (callers compare expiry, TS `findVerificationValue`).
+    pub async fn find_verification(&self, identifier: &str) -> PgAuthResult<Option<(String, i64)>> {
+        let row = sqlx::query(VERIFICATION_BY_IDENTIFIER_SQL)
+            .bind(identifier)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => {
+                let expires: DateTime<Utc> = r
+                    .try_get("expires_at")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                Ok(Some((
+                    r.try_get("value")
+                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                    expires.timestamp_millis(),
+                )))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Replace-point create (delete + insert in one transaction), the
+    /// singleton shape every proof/code identifier keeps.
+    pub async fn put_verification(
+        &self,
+        identifier: &str,
+        value: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> PgAuthResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        sqlx::query(DELETE_VERIFICATION_BY_IDENTIFIER_SQL)
+            .bind(identifier)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        let expires = DateTime::<Utc>::from_timestamp_millis(expires_at_ms).unwrap_or_default();
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_default();
+        sqlx::query(INSERT_VERIFICATION_SQL)
+            .bind(new_id("verification"))
+            .bind(identifier)
+            .bind(value)
+            .bind(expires)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn delete_verification(&self, identifier: &str) -> PgAuthResult<()> {
+        self.delete_verification_by_identifier(identifier).await
+    }
+
+    /// Atomic consume (TS `consumeVerificationValue`): rows are deleted
+    /// before the caller judges expiry or value.
+    pub async fn consume_verification(
+        &self,
+        identifier: &str,
+    ) -> PgAuthResult<Option<(String, i64)>> {
+        let row = sqlx::query(CONSUME_VERIFICATION_SQL)
+            .bind(identifier)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => {
+                let expires: DateTime<Utc> = r
+                    .try_get("expiresAt")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                Ok(Some((
+                    r.try_get("value")
+                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                    expires.timestamp_millis(),
+                )))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// First-writer-wins reserve (TS `reserveVerificationValue`): an
+    /// unexpired holder refuses; an expired holder frees its slot.
+    pub async fn reserve_verification(
+        &self,
+        identifier: &str,
+        value: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> PgAuthResult<bool> {
+        if let Some((_, expires_at)) = self.find_verification(identifier).await? {
+            if expires_at > now_ms {
+                return Ok(false);
+            }
+            self.delete_verification_by_identifier(identifier).await?;
+        }
+        self.insert_verification_ms(identifier, value, expires_at_ms, now_ms)
+            .await?;
+        Ok(true)
+    }
+
+    /// Encrypts OAuth tokens written before sealing was enabled
+    /// (TS `encryptStoredOAuthTokens`): idempotent batches of 100,
+    /// each update conditional on the values read. Returns rows changed.
+    pub async fn encrypt_stored_oauth_tokens(
+        &self,
+        key: &DataKey,
+        now_unix: i64,
+    ) -> PgAuthResult<u64> {
+        let mut changed = 0u64;
+        let mut cursor: Option<String> = None;
+        loop {
+            let rows = sqlx::query(OAUTH_TOKEN_SWEEP_SQL)
+                .bind(cursor.as_deref())
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| AuthError::internal(e.to_string()))?;
+            if rows.is_empty() {
+                return Ok(changed);
+            }
+            let exhausted = rows.len() < 100;
+            for row in &rows {
+                let row_id: String = row
+                    .try_get("id")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                let user_id: String = row
+                    .try_get("user_id")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                let provider_id: String = row
+                    .try_get("provider_id")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                let account_id: String = row
+                    .try_get("account_id")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                let access: Option<String> = row.try_get("access_token").unwrap_or(None);
+                let refresh: Option<String> = row.try_get("refresh_token").unwrap_or(None);
+                let id_token: Option<String> = row.try_get("id_token").unwrap_or(None);
+                if !oauth_token_needs_sealing(access.as_deref())
+                    && !oauth_token_needs_sealing(refresh.as_deref())
+                    && !oauth_token_needs_sealing(id_token.as_deref())
+                {
+                    continue;
+                }
+                let (sealed_access, sealed_refresh, sealed_id) = seal_oauth_tokens(
+                    Some(key),
+                    &user_id,
+                    &provider_id,
+                    &account_id,
+                    access.clone(),
+                    refresh.clone(),
+                    id_token.clone(),
+                );
+                if sealed_access == access && sealed_refresh == refresh && sealed_id == id_token {
+                    continue;
+                }
+                let done = sqlx::query(OAUTH_TOKEN_SWEEP_UPDATE_SQL)
+                    .bind(&row_id)
+                    .bind(&access)
+                    .bind(&refresh)
+                    .bind(&id_token)
+                    .bind(&sealed_access)
+                    .bind(&sealed_refresh)
+                    .bind(&sealed_id)
+                    .bind(unix_to_dt(now_unix))
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                changed += done.rows_affected();
+            }
+            if exhausted {
+                return Ok(changed);
+            }
+            cursor = rows
+                .last()
+                .and_then(|row| row.try_get::<String, _>("id").ok());
+            if cursor.is_none() {
+                return Ok(changed);
+            }
+        }
     }
 
     /// Issue a fresh sign-in code (replaces any outstanding one); mirrors
@@ -1816,6 +2116,7 @@ mod tests {
 #[cfg(test)]
 mod pg_tests {
     use super::*;
+    use crate::auth_routes::AuthStore;
     use sqlx::postgres::PgPoolOptions;
 
     const SUBSET_DDL: &[&str] = &[
@@ -1955,6 +2256,251 @@ mod pg_tests {
             .sign_out(&token)
             .await
             .expect("sign_out twice is fine");
+
+        cleanup(pool.clone(), email.clone()).await;
+        pool.close().await;
+    }
+
+    /// Gated: OAuth tokens are `rkz1` ciphertext in the raw PG columns,
+    /// round-trip through `AuthStore` reads, the legacy sweep seals a
+    /// plaintext row, and identity-proof verification rows round-trip.
+    #[tokio::test]
+    async fn pg_oauth_tokens_seal_at_rest_and_proofs_roundtrip() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("skipping: TEST_DATABASE_URL unset");
+            return;
+        };
+        if url.trim().is_empty() {
+            eprintln!("skipping: TEST_DATABASE_URL empty");
+            return;
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect TEST_DATABASE_URL");
+        for ddl in SUBSET_DDL {
+            sqlx::query(*ddl).execute(&pool).await.expect("subset DDL");
+        }
+        for ddl in [
+            r#"ALTER TABLE "user" ADD COLUMN IF NOT EXISTS "image" TEXT"#,
+            r#"ALTER TABLE "user" ADD COLUMN IF NOT EXISTS "deactivatedAt" TIMESTAMPTZ"#,
+            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "accessToken" TEXT"#,
+            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "refreshToken" TEXT"#,
+            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "idToken" TEXT"#,
+            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "scope" TEXT"#,
+            r#"CREATE TABLE IF NOT EXISTS "verification" (
+              "id" TEXT PRIMARY KEY, "identifier" TEXT NOT NULL,
+              "value" TEXT NOT NULL, "expiresAt" TIMESTAMPTZ NOT NULL,
+              "createdAt" TIMESTAMPTZ DEFAULT now(), "updatedAt" TIMESTAMPTZ)"#,
+        ] {
+            sqlx::query(ddl).execute(&pool).await.expect("token DDL");
+        }
+        let key =
+            rakazo_auth::oauth_token_key_from_material(b"pg-test-secret").expect("key derives");
+        let pg = Arc::new(PgAuthStore::new(pool.clone()));
+        let store = AuthStore::new_in_memory()
+            .with_oauth_token_key(Some(key))
+            .with_pg_backend(pg);
+        let nonce = new_id("pgtest");
+        let email = format!("{nonce}@example.com");
+        let now = chrono::Utc::now().timestamp();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cleanup = |pool: PgPool, email: String| async move {
+            let _ = sqlx::query(
+                "DELETE FROM \"verification\" WHERE \"identifier\" = 'oidc-reauth-test-session'",
+            )
+            .execute(&pool)
+            .await;
+            // Sweep-count hygiene across reruns on a shared test DB.
+            let _ = sqlx::query(
+                "DELETE FROM \"account\" WHERE \"accountId\" IN ('acct-pg-1', 'legacy-1')",
+            )
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query(
+                "DELETE FROM \"session\" WHERE \"userId\" IN \
+                 (SELECT \"id\" FROM \"user\" WHERE \"email\" = $1)",
+            )
+            .bind(&email)
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query(
+                "DELETE FROM \"account\" WHERE \"userId\" IN \
+                 (SELECT \"id\" FROM \"user\" WHERE \"email\" = $1)",
+            )
+            .bind(&email)
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query("DELETE FROM \"user\" WHERE \"email\" = $1")
+                .bind(&email)
+                .execute(&pool)
+                .await;
+        };
+        cleanup(pool.clone(), email.clone()).await;
+
+        let (user, _, _) = store
+            .sign_up(&email, "correct horse battery", Some("Pg User"), now)
+            .await
+            .expect("sign_up");
+        store
+            .link_oauth_account(OauthAccountRecord {
+                provider_id: "oidc".into(),
+                account_id: "acct-pg-1".into(),
+                user_id: user.id.clone(),
+                access_token: Some("pg-access-plain".into()),
+                refresh_token: Some("pg-refresh-plain".into()),
+                id_token: Some("pg.id.token".into()),
+                scope: Some("openid".into()),
+                created_at_unix: now,
+                updated_at_unix: now,
+            })
+            .await
+            .expect("link oauth account");
+
+        // Raw columns hold rkz1 ciphertext only.
+        let raw = sqlx::query(
+            r#"SELECT "accessToken" AS access_token, "refreshToken" AS refresh_token,
+               "idToken" AS id_token FROM "account"
+               WHERE "providerId" = 'oidc' AND "accountId" = 'acct-pg-1'"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("raw account row");
+        for (column, plain) in [
+            ("access_token", "pg-access-plain"),
+            ("refresh_token", "pg-refresh-plain"),
+            ("id_token", "pg.id.token"),
+        ] {
+            let stored: Option<String> = raw.try_get(column).expect("token column");
+            let stored = stored.expect("token present");
+            assert!(stored.starts_with("rkz1:oauth-v1:"), "{column}: {stored}");
+            assert!(!stored.contains(plain), "{column} leaks plaintext");
+        }
+        // AuthStore reads open the sealed values back.
+        let opened = store
+            .oauth_account("oidc", "acct-pg-1")
+            .await
+            .expect("oauth_account")
+            .expect("account row");
+        assert_eq!(opened.access_token.as_deref(), Some("pg-access-plain"));
+        assert_eq!(opened.refresh_token.as_deref(), Some("pg-refresh-plain"));
+        assert_eq!(opened.id_token.as_deref(), Some("pg.id.token"));
+        let for_user = store
+            .oauth_accounts_for_user(&user.id)
+            .await
+            .expect("oauth_accounts_for_user");
+        // The PG twin also returns the credential row (TS findAccounts
+        // parity); pick the OIDC row out of the list.
+        let oidc_row = for_user
+            .iter()
+            .find(|account| account.provider_id == "oidc")
+            .expect("oidc row listed");
+        assert_eq!(oidc_row.access_token.as_deref(), Some("pg-access-plain"));
+
+        // Legacy plaintext row inserted behind the store's back: the
+        // sweep seals it (TS encryptStoredOAuthTokens), idempotently.
+        sqlx::query(
+            r#"INSERT INTO "account"
+               ("id", "accountId", "providerId", "userId", "accessToken", "createdAt", "updatedAt")
+               VALUES ($1, 'legacy-1', 'google', $2, 'legacy-plain', $3, $3)"#,
+        )
+        .bind(new_id("account"))
+        .bind(&user.id)
+        .bind(unix_to_dt(now))
+        .execute(&pool)
+        .await
+        .expect("insert legacy row");
+        assert_eq!(
+            store
+                .encrypt_stored_oauth_tokens(now + 60)
+                .await
+                .expect("sweep"),
+            1
+        );
+        let raw = sqlx::query(
+            r#"SELECT "accessToken" AS access_token FROM "account"
+               WHERE "providerId" = 'google' AND "accountId" = 'legacy-1'"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("raw legacy row");
+        let stored: Option<String> = raw.try_get("access_token").expect("access_token");
+        assert!(stored.expect("present").starts_with("rkz1:"));
+        assert_eq!(
+            store
+                .oauth_account("google", "legacy-1")
+                .await
+                .expect("legacy read")
+                .expect("legacy row")
+                .access_token
+                .as_deref(),
+            Some("legacy-plain")
+        );
+        assert_eq!(
+            store
+                .encrypt_stored_oauth_tokens(now + 120)
+                .await
+                .expect("sweep again"),
+            0
+        );
+
+        // Identity-proof verification rows: create/find/consume/reserve.
+        let identifier = "oidc-reauth-test-session";
+        store
+            .create_verification(identifier, &user.id, now_ms + 300_000, now_ms)
+            .await
+            .expect("create proof");
+        let found = store
+            .find_verification(identifier)
+            .await
+            .expect("find proof")
+            .expect("proof row");
+        assert_eq!(found.value, user.id);
+        assert_eq!(found.expires_at_ms, now_ms + 300_000);
+        assert!(
+            store
+                .has_recent_identity_confirmation("test-session", &user.id, now_ms)
+                .await
+                .expect("has_recent")
+        );
+        assert!(
+            !store
+                .has_recent_identity_confirmation("test-session", "user_other", now_ms)
+                .await
+                .expect("has_recent foreign")
+        );
+        let consumed = store
+            .consume_verification(identifier)
+            .await
+            .expect("consume proof")
+            .expect("proof row");
+        assert_eq!(consumed.value, user.id);
+        assert!(
+            store
+                .consume_verification(identifier)
+                .await
+                .expect("consume again")
+                .is_none(),
+            "consume is single-use"
+        );
+        assert!(
+            store
+                .reserve_verification(identifier, &user.id, now_ms + 60_000, now_ms)
+                .await
+                .expect("reserve first")
+        );
+        assert!(
+            !store
+                .reserve_verification(identifier, &user.id, now_ms + 60_000, now_ms)
+                .await
+                .expect("reserve second"),
+            "unexpired holder refuses a second reserve"
+        );
+        store
+            .delete_verification(identifier)
+            .await
+            .expect("delete proof");
 
         cleanup(pool.clone(), email.clone()).await;
         pool.close().await;

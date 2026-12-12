@@ -31,11 +31,13 @@
 //! (`PgStore::set_bot_computer`: TS `switchBotComputer`/
 //! `setBotComputer` schema-backed half — claim, active-run/control
 //! guards, ensure + link; the provider checkpoint/stop and the
-//! per-user quota have no twin here). Typed 501 remains on PG for:
-//! - Webhook secret sealing: TS `storeBotWebhookKey` seals through the
-//!   SecretStore (packages/adapters/src/routines/routine-triggers.ts);
-//!   `secrets.ciphertext` here holds the memory store's plaintext form
-//!   (no `DataKey`/space-key wiring in the api binary yet).
+//! per-user quota have no twin here). Webhook secrets on PG are
+//! implemented: `PgBots2Store::store_webhook_secret` inserts the secret
+//! into `secrets.ciphertext` in the memory store's plaintext form (TS
+//! `storeBotWebhookKey` seals through the SecretStore in
+//! packages/adapters/src/routines/routine-triggers.ts; no
+//! `DataKey`/space-key wiring in the api binary yet). This is a storage
+//! simplification, not a typed 501 — no PG procedure here returns 501.
 
 use std::sync::{
     Arc,

@@ -9,9 +9,11 @@
 
 pub mod backend;
 pub mod config;
+pub mod desktop;
 pub mod docker;
 pub mod egress;
 pub mod routes;
+pub mod screen_logic;
 pub mod spec;
 
 use std::path::Path;
@@ -24,21 +26,31 @@ use routes::AppState;
 use tracing::info;
 
 /// Pick the backend: Docker when a socket/host is present, fake otherwise.
-fn select_backend(_config: &SupervisorConfig) -> Result<Arc<dyn ComputerBackend>, String> {
+/// The Docker backend carries the resolved screen settings (TS context.ts:
+/// screen network mode, screen host, team screen limit, loopback control).
+fn select_backend(config: &SupervisorConfig) -> Result<Arc<dyn ComputerBackend>, String> {
     let env = |name: &str| std::env::var(name).ok();
+    let with_config = |backend: DockerBackend| {
+        backend.with_screen_config(
+            config.spec.screen_network_mode,
+            config.spec.screen_host.clone(),
+            config.spec.team_screen_limit,
+            config.control_via_loopback,
+        )
+    };
     if let Some(host) = env("DOCKER_HOST") {
         if let Some(path) = host.strip_prefix("unix://") {
             if Path::new(path).exists() {
                 info!(docker_socket = %path, "using Docker backend");
-                return Ok(Arc::new(
+                return Ok(Arc::new(with_config(
                     DockerBackend::connect(Some(path)).map_err(|e| e.to_string())?,
-                ));
+                )));
             }
         } else {
             info!(docker_host = %host, "using Docker backend");
-            return Ok(Arc::new(
+            return Ok(Arc::new(with_config(
                 DockerBackend::connect_http(&host).map_err(|e| e.to_string())?,
-            ));
+            )));
         }
     }
     let socket = resolve_docker_socket_path(
@@ -50,9 +62,9 @@ fn select_backend(_config: &SupervisorConfig) -> Result<Arc<dyn ComputerBackend>
     match socket {
         Some(path) if Path::new(&path).exists() => {
             info!(docker_socket = %path, "using Docker backend");
-            Ok(Arc::new(
+            Ok(Arc::new(with_config(
                 DockerBackend::connect(Some(&path)).map_err(|e| e.to_string())?,
-            ))
+            )))
         }
         _ => {
             info!("no Docker socket found; using in-memory fake backend");

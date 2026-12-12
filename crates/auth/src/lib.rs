@@ -11,6 +11,7 @@ pub mod better_auth_stub;
 pub mod content_crypto;
 pub mod kdf;
 pub mod mcp_oauth;
+pub mod oauth_tokens;
 pub mod otp;
 pub mod passkey;
 pub mod password;
@@ -44,6 +45,17 @@ pub use mcp_oauth::{
     REGISTER_RATE_LIMIT, REQUIRED_CLAIMS, RegisterRateLimit, StoredTokenForm,
     is_mcp_oauth_endpoint, mcp_fixed_window_retry_after_seconds, mcp_oauth_config,
     mcp_rate_limit_key, registration_metadata_forbidden, validate_access_token_claims,
+};
+pub use oauth_tokens::{
+    IDENTITY_CODE_ATTEMPTS, IDENTITY_CODE_EXPIRES_MS, IDENTITY_CONFIRMATION_MS,
+    IDENTITY_PASSWORD_FAILURES, IDENTITY_PASSWORD_LOCKOUT_MS, OAUTH_TOKEN_KEY_ID,
+    OIDC_CLOCK_SKEW_SECONDS, OIDC_FRESH_AGE_SECONDS, has_recent_identity_confirmation,
+    hash_identity_code, identity_attempt_key, identity_code_hash_matches, identity_code_key,
+    identity_code_value, identity_confirmation_key, is_current_oidc_account,
+    oauth_token_key_from_encryption_key_hex, oauth_token_key_from_env,
+    oauth_token_key_from_material, oauth_token_location, oauth_token_needs_sealing,
+    oidc_auth_time_fresh, oidc_proof_expiry_ms, oidc_proof_key, open_oauth_tokens,
+    parse_identity_code_value, proof_is_current, seal_oauth_tokens,
 };
 pub use otp::{
     OTP_ALLOWED_ATTEMPTS, OTP_EXPIRES_IN_SECONDS, OTP_LENGTH, OtpError, StoredOtp, generate_otp,

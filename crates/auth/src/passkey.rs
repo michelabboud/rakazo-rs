@@ -11,8 +11,10 @@
 //! Ceremony *finish* (attestation/assertion verification) sits behind
 //! [`PasskeyVerifier`] so tests drive the full flow with
 //! [`FakePasskeyVerifier`]. The real webauthn-rs verifier compiles only
-//! under the `passkey-real` feature; without it the default verifier
-//! generates options but refuses to finish ceremonies.
+//! under the `passkey-real` feature; production wiring
+//! ([`PasskeyService::from_env`]) stays disabled — no RP config, the
+//! unconfigured-plugin 404 — whenever no real verifier can be built,
+//! rather than generating options no ceremony could finish.
 
 use std::{
     collections::HashMap,
@@ -764,20 +766,25 @@ impl PasskeyService {
     }
 
     /// Production wiring: config derived from `WEB_ORIGIN`; verifier is
-    /// the real webauthn-rs one under `passkey-real`, else options-only.
+    /// the real webauthn-rs one under `passkey-real`. When no real
+    /// verifier can be built (feature off, or webauthn-rs rejects the
+    /// RP/origins) the service is *disabled* instead: `config()` is
+    /// `None`, so every passkey route answers the unconfigured-plugin
+    /// 404 exactly like TS mounting no plugin (`index.ts`:
+    /// `relyingParty ? passkey(...) : []`). Options are never generated
+    /// by a verifier that cannot finish a ceremony — the previous
+    /// hand-rolled fallback paired a `Some(config)` with a finish that
+    /// always refused, which surfaced in api/auth scope as a 501.
     pub fn from_env() -> Self {
-        let config = PasskeyConfig::from_env();
         #[cfg(feature = "passkey-real")]
-        let verifier: Arc<dyn PasskeyVerifier> = match config.as_ref() {
-            Some(cfg) => match WebauthnPasskeyVerifier::new(cfg) {
-                Ok(real) => Arc::new(real),
-                Err(_) => Arc::new(HandRolledOptionsVerifier),
-            },
-            None => Arc::new(HandRolledOptionsVerifier),
-        };
-        #[cfg(not(feature = "passkey-real"))]
-        let verifier: Arc<dyn PasskeyVerifier> = Arc::new(HandRolledOptionsVerifier);
-        Self::new(config, verifier)
+        if let Some((config, real)) = PasskeyConfig::from_env().and_then(|config| {
+            WebauthnPasskeyVerifier::new(&config)
+                .ok()
+                .map(|real| (config, real))
+        }) {
+            return Self::new(Some(config), Arc::new(real));
+        }
+        Self::disabled()
     }
 
     /// Test/scripted wiring: loopback RP with the given verifier.
@@ -898,6 +905,17 @@ impl WebauthnPasskeyVerifier {
         })
     }
 
+    /// webauthn-rs serializes ceremony options as `{"publicKey": {...}}`
+    /// (the `navigator.credentials.create/get` argument object);
+    /// Better Auth serves the bare options, and the bundled clients
+    /// spread the response into `{ publicKey }` themselves (mobile
+    /// passkey page: `options.challenge` at the top level). Unwrap so
+    /// the HTTP shape matches TS — and so `challenge` is where both
+    /// [`Self::challenge_of`] and clients look for it.
+    fn unwrap_public_key_options(options: serde_json::Value) -> serde_json::Value {
+        options.get("publicKey").cloned().unwrap_or(options)
+    }
+
     fn challenge_of(options: &serde_json::Value) -> PasskeyResult<String> {
         options
             .get("challenge")
@@ -905,6 +923,58 @@ impl WebauthnPasskeyVerifier {
             .map(str::to_owned)
             .ok_or_else(|| PasskeyError::Internal("options without challenge".into()))
     }
+}
+
+/// Rebuild the webauthn-rs [`Passkey`](webauthn_rs::prelude::Passkey) for
+/// a stored credential whose native blob is absent. Rows read back from
+/// Postgres carry no native column (`auth_store_pg` decodes
+/// `native: None`), but the `publicKey` column round-trips the exact
+/// COSE-key JSON bytes `finish_registration` stored in
+/// `public_key`, and the credential id/counter/device type rode along
+/// in their own columns — enough to rebuild a verifiable credential.
+///
+/// Returns `None` when the stored public key is not in that form (for
+/// example credentials registered by the TS system, whose `publicKey`
+/// is raw COSE bytes): the caller maps that to a verification failure,
+/// never to "unavailable".
+#[cfg(feature = "passkey-real")]
+fn passkey_from_record(credential: &CredentialRecord) -> Option<webauthn_rs::prelude::Passkey> {
+    if let Some(native) = &credential.native {
+        return serde_json::from_value(native.clone()).ok();
+    }
+    // The stored b64url string must decode; it is also the serde form
+    // of webauthn-rs `HumanBinaryData` used for `cred_id` below.
+    b64url_decode(&credential.credential_id)?;
+    let cose_key: serde_json::Value = serde_json::from_slice(&credential.public_key).ok()?;
+    // Backup eligibility is not a stored column (registration records
+    // the synced-platform defaults); synced passkeys assert BE=1 and
+    // webauthn-rs rejects an BE mismatch, so infer it from the device
+    // type the registration path recorded. A mismatch fails closed as
+    // a verification failure, never as an acceptance.
+    let backup_eligible = credential.backed_up || credential.device_type == "multiDevice";
+    let blob = serde_json::json!({
+        "cred": {
+            "cred_id": credential.credential_id,
+            "cred": cose_key,
+            "counter": u32::try_from(credential.counter).unwrap_or(u32::MAX),
+            "transports": null,
+            "user_verified": true,
+            "backup_eligible": backup_eligible,
+            "backup_state": credential.backed_up,
+            // Matches the `WebauthnBuilder` default policy our
+            // registrations record in the native blob.
+            "registration_policy": "required",
+            "extensions": {
+                "appid": "NotRequested",
+                "cred_props": "Ignored",
+                "cred_protect": "Ignored",
+                "hmac_create_secret": "NotRequested",
+            },
+            "attestation": { "data": "None", "metadata": "None" },
+            "attestation_format": "none",
+        }
+    });
+    serde_json::from_value(blob).ok()
 }
 
 #[cfg(feature = "passkey-real")]
@@ -936,8 +1006,9 @@ impl PasskeyVerifier for WebauthnPasskeyVerifier {
                 },
             )
             .map_err(|e| PasskeyError::Internal(e.to_string()))?;
-        let options =
-            serde_json::to_value(&creation).map_err(|e| PasskeyError::Internal(e.to_string()))?;
+        let options = Self::unwrap_public_key_options(
+            serde_json::to_value(&creation).map_err(|e| PasskeyError::Internal(e.to_string()))?,
+        );
         let challenge = Self::challenge_of(&options)?;
         self.registrations
             .lock()
@@ -955,8 +1026,9 @@ impl PasskeyVerifier for WebauthnPasskeyVerifier {
             .webauthn
             .start_discoverable_authentication()
             .map_err(|e| PasskeyError::Internal(e.to_string()))?;
-        let options =
-            serde_json::to_value(&request).map_err(|e| PasskeyError::Internal(e.to_string()))?;
+        let options = Self::unwrap_public_key_options(
+            serde_json::to_value(&request).map_err(|e| PasskeyError::Internal(e.to_string()))?,
+        );
         let challenge = Self::challenge_of(&options)?;
         self.authentications
             .lock()
@@ -983,17 +1055,44 @@ impl PasskeyVerifier for WebauthnPasskeyVerifier {
             .webauthn
             .finish_passkey_registration(&credential, &state)
             .map_err(|_| PasskeyError::VerificationFailed)?;
+        let native = serde_json::to_value(&passkey).ok();
+        // Derive device type/backed-up from the credential's actual
+        // backup flags in the native blob (SimpleWebAuthn semantics:
+        // backup-eligible credentials are `multiDevice`/synced).
+        // Hardcoding synced defaults here made device-bound (BE=0)
+        // credentials unrebuildable from stored columns, because
+        // `passkey_from_record` infers eligibility from these fields.
+        let (device_type, backed_up) = native
+            .as_ref()
+            .and_then(|n| n.get("cred"))
+            .map(|cred| {
+                let eligible = cred
+                    .get("backup_eligible")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let state = cred
+                    .get("backup_state")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                (
+                    if eligible {
+                        "multiDevice".to_owned()
+                    } else {
+                        "singleDevice".to_owned()
+                    },
+                    state,
+                )
+            })
+            .unwrap_or_else(|| ("multiDevice".to_owned(), false));
         Ok(VerifiedRegistration {
             credential_id: b64url(passkey.cred_id().as_ref()),
             public_key: serde_json::to_vec(passkey.get_public_key()).unwrap_or_default(),
-            // A fresh credential's counter starts at 0, and webauthn-rs
-            // exposes no counter/backup split on `Passkey`; record the
-            // synced-platform defaults (finish updates the counter).
+            // A fresh credential's counter starts at 0 (finish updates it).
             counter: 0,
-            device_type: "multiDevice".to_owned(),
-            backed_up: false,
+            device_type,
+            backed_up,
             aaguid: None,
-            native: serde_json::to_value(&passkey).ok(),
+            native,
         })
     }
 
@@ -1010,12 +1109,12 @@ impl PasskeyVerifier for WebauthnPasskeyVerifier {
             .expect("authentications poisoned")
             .remove(expected_challenge)
             .ok_or(PasskeyError::VerificationFailed)?;
-        let native = credential
-            .native
-            .as_ref()
-            .ok_or(PasskeyError::Unavailable)?;
-        let passkey: Passkey = serde_json::from_value(native.clone())
-            .map_err(|e| PasskeyError::Internal(e.to_string()))?;
+        // A credential without a usable native key (no blob and a
+        // stored public key that is not rebuildable COSE JSON) can
+        // never verify; report a verification failure — the HTTP
+        // layer maps it to Better Auth `AUTHENTICATION_FAILED`, not
+        // a 501.
+        let passkey = passkey_from_record(credential).ok_or(PasskeyError::VerificationFailed)?;
         let assertion: PublicKeyCredential = serde_json::from_value(response.clone())
             .map_err(|e| PasskeyError::InvalidResponse(e.to_string()))?;
         let result = self
@@ -1314,5 +1413,291 @@ mod tests {
         let stored = store.consume_mobile_code("code-1", NOW).unwrap();
         assert!(!mobile_challenge_matches(&stored.challenge, "wrong"));
         assert!(store.consume_mobile_code("code-1", NOW).is_none());
+    }
+
+    // -- real-verifier ceremony helpers (passkey-real) -----------------------
+
+    #[cfg(feature = "passkey-real")]
+    fn cbor_head(major: u8, arg: u64, out: &mut Vec<u8>) {
+        let mt = major << 5;
+        if arg < 24 {
+            out.push(mt | arg as u8);
+        } else if arg < 256 {
+            out.push(mt | 24);
+            out.push(arg as u8);
+        } else if arg < 65_536 {
+            out.push(mt | 25);
+            out.extend((arg as u16).to_be_bytes());
+        } else if arg < 4_294_967_296 {
+            out.push(mt | 26);
+            out.extend((arg as u32).to_be_bytes());
+        } else {
+            out.push(mt | 27);
+            out.extend(arg.to_be_bytes());
+        }
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn cbor_int(value: i64, out: &mut Vec<u8>) {
+        if value >= 0 {
+            cbor_head(0, value as u64, out);
+        } else {
+            cbor_head(1, (-1 - value) as u64, out);
+        }
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn cbor_text(text: &str, out: &mut Vec<u8>) {
+        cbor_head(3, text.len() as u64, out);
+        out.extend(text.as_bytes());
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn cbor_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+        cbor_head(2, bytes.len() as u64, out);
+        out.extend(bytes);
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn test_signing_key() -> p256::ecdsa::SigningKey {
+        p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap()
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn cose_key_cbor(key: &p256::ecdsa::SigningKey) -> Vec<u8> {
+        let point = key.verifying_key().to_encoded_point(false);
+        let x = &point.as_bytes()[1..33];
+        let y = &point.as_bytes()[33..65];
+        let mut out = Vec::new();
+        cbor_head(5, 5, &mut out);
+        cbor_int(1, &mut out);
+        cbor_int(2, &mut out);
+        cbor_int(3, &mut out);
+        cbor_int(-7, &mut out);
+        cbor_int(-1, &mut out);
+        cbor_int(1, &mut out);
+        cbor_int(-2, &mut out);
+        cbor_bytes(x, &mut out);
+        cbor_int(-3, &mut out);
+        cbor_bytes(y, &mut out);
+        out
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn registration_response(challenge: &str, cred_id: &[u8], cose: &[u8]) -> serde_json::Value {
+        let mut auth = Vec::new();
+        auth.extend(Sha256::digest(b"localhost"));
+        // UP | UV | BE | AT: a synced passkey, matching the
+        // `multiDevice` device type the real registration records.
+        auth.push(0x4d);
+        auth.extend(0u32.to_be_bytes());
+        auth.extend([0u8; 16]);
+        auth.extend((cred_id.len() as u16).to_be_bytes());
+        auth.extend(cred_id);
+        auth.extend(cose);
+        let mut att = Vec::new();
+        cbor_head(5, 3, &mut att);
+        cbor_text("fmt", &mut att);
+        cbor_text("none", &mut att);
+        cbor_text("attStmt", &mut att);
+        cbor_head(5, 0, &mut att);
+        cbor_text("authData", &mut att);
+        cbor_bytes(&auth, &mut att);
+        json!({
+            "id": b64url(cred_id),
+            "rawId": b64url(cred_id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": client_data_json(challenge, "webauthn.create"),
+                "attestationObject": b64url(&att),
+                "transports": ["internal"],
+            },
+            "clientExtensionResults": {},
+        })
+    }
+
+    #[cfg(feature = "passkey-real")]
+    fn assertion_response(
+        challenge: &str,
+        cred_id: &[u8],
+        key: &p256::ecdsa::SigningKey,
+        counter: u32,
+        der: bool,
+    ) -> serde_json::Value {
+        use p256::ecdsa::signature::Signer;
+        let mut auth = Vec::new();
+        auth.extend(Sha256::digest(b"localhost"));
+        // UP | UV | BE (synced passkey assertion; counter = `counter`).
+        auth.push(0x0d);
+        auth.extend(counter.to_be_bytes());
+        let client = client_data_json(challenge, "webauthn.get");
+        let client_bytes = b64url_decode(&client).unwrap();
+        let mut msg = auth.clone();
+        msg.extend(Sha256::digest(&client_bytes));
+        let sig: p256::ecdsa::Signature = key.sign(&msg);
+        let sig_bytes = if der {
+            sig.to_der().as_bytes().to_vec()
+        } else {
+            sig.to_bytes().to_vec()
+        };
+        json!({
+            "id": b64url(cred_id),
+            "rawId": b64url(cred_id),
+            "type": "public-key",
+            "response": {
+                "authenticatorData": b64url(&auth),
+                "clientDataJSON": client,
+                "signature": b64url(&sig_bytes),
+                "userHandle": null,
+            },
+            "clientExtensionResults": {},
+        })
+    }
+
+    #[cfg(feature = "passkey-real")]
+    #[test]
+    fn real_verifier_round_trip_through_native_missing_fallback() {
+        let config = PasskeyConfig::localhost();
+        let verifier = WebauthnPasskeyVerifier::new(&config).unwrap();
+        let key = test_signing_key();
+        let cose = cose_key_cbor(&key);
+        let cred_id = b"fallback-round-trip-cred".to_vec();
+
+        // Bare Better-Auth-shaped options: `challenge` at the top
+        // level, no `publicKey` wrapper.
+        let (options, chal) = verifier
+            .generate_registration_options(&config, "user_1", "ada@example.test", "Ada", &[], None)
+            .unwrap();
+        assert_eq!(options["challenge"], chal);
+        assert!(options.get("publicKey").is_none());
+
+        let resp = registration_response(&chal, &cred_id, &cose);
+        let verified = verifier.finish_registration(&chal, &resp).unwrap();
+        assert!(verified.native.is_some(), "registration persists a blob");
+
+        // The record exactly as the HTTP layer stores it — then with
+        // the native blob dropped, as a Postgres row read-back yields
+        // (`native: None`, public key JSON preserved).
+        let mut rec = record(&verified.credential_id, "user_1");
+        rec.public_key = verified.public_key.clone();
+        rec.counter = verified.counter;
+        rec.device_type = verified.device_type.clone();
+        rec.backed_up = verified.backed_up;
+        rec.native = None;
+
+        let (auth_options, chal2) = verifier
+            .generate_authentication_options(&config, &[])
+            .unwrap();
+        assert_eq!(auth_options["challenge"], chal2);
+        let assertion = assertion_response(&chal2, &cred_id, &key, 1, true);
+        let auth = verifier
+            .finish_authentication(&chal2, &assertion, &rec)
+            .unwrap();
+        assert_eq!(auth.new_counter, 1);
+    }
+
+    #[cfg(feature = "passkey-real")]
+    #[test]
+    fn real_verifier_device_bound_round_trip_through_native_missing_fallback() {
+        use p256::ecdsa::signature::Signer;
+        let config = PasskeyConfig::localhost();
+        let verifier = WebauthnPasskeyVerifier::new(&config).unwrap();
+        let key = test_signing_key();
+        let cose = cose_key_cbor(&key);
+        let cred_id = b"device-bound-cred".to_vec();
+
+        let (_options, chal) = verifier
+            .generate_registration_options(&config, "user_1", "ada@example.test", "Ada", &[], None)
+            .unwrap();
+        // Device-bound registration: UP | UV | AT, no BE/BS flags.
+        let mut auth = Vec::new();
+        auth.extend(Sha256::digest(b"localhost"));
+        auth.push(0x45);
+        auth.extend(0u32.to_be_bytes());
+        auth.extend([0u8; 16]);
+        auth.extend((cred_id.len() as u16).to_be_bytes());
+        auth.extend(&cred_id);
+        auth.extend(&cose);
+        let mut att = Vec::new();
+        cbor_head(5, 3, &mut att);
+        cbor_text("fmt", &mut att);
+        cbor_text("none", &mut att);
+        cbor_text("attStmt", &mut att);
+        cbor_head(5, 0, &mut att);
+        cbor_text("authData", &mut att);
+        cbor_bytes(&auth, &mut att);
+        let resp = json!({
+            "id": b64url(&cred_id),
+            "rawId": b64url(&cred_id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": client_data_json(&chal, "webauthn.create"),
+                "attestationObject": b64url(&att),
+                "transports": ["internal"],
+            },
+            "clientExtensionResults": {},
+        });
+        let verified = verifier.finish_registration(&chal, &resp).unwrap();
+        assert_eq!(verified.device_type, "singleDevice");
+        assert!(!verified.backed_up);
+
+        let mut rec = record(&verified.credential_id, "user_1");
+        rec.public_key = verified.public_key.clone();
+        rec.counter = verified.counter;
+        rec.device_type = verified.device_type.clone();
+        rec.backed_up = verified.backed_up;
+        rec.native = None;
+
+        let (_auth_options, chal2) = verifier
+            .generate_authentication_options(&config, &[])
+            .unwrap();
+        // Device-bound assertion: UP | UV, no BE/BS flags.
+        let mut auth = Vec::new();
+        auth.extend(Sha256::digest(b"localhost"));
+        auth.push(0x05);
+        auth.extend(1u32.to_be_bytes());
+        let client = client_data_json(&chal2, "webauthn.get");
+        let client_bytes = b64url_decode(&client).unwrap();
+        let mut msg = auth.clone();
+        msg.extend(Sha256::digest(&client_bytes));
+        let sig: p256::ecdsa::Signature = key.sign(&msg);
+        let assertion = json!({
+            "id": b64url(&cred_id),
+            "rawId": b64url(&cred_id),
+            "type": "public-key",
+            "response": {
+                "authenticatorData": b64url(&auth),
+                "clientDataJSON": client,
+                "signature": b64url(sig.to_der().as_bytes()),
+                "userHandle": null,
+            },
+            "clientExtensionResults": {},
+        });
+        let auth = verifier
+            .finish_authentication(&chal2, &assertion, &rec)
+            .unwrap();
+        assert_eq!(auth.new_counter, 1);
+    }
+
+    #[cfg(feature = "passkey-real")]
+    #[test]
+    fn real_verifier_native_missing_garbage_key_is_verification_failure() {
+        let config = PasskeyConfig::localhost();
+        let verifier = WebauthnPasskeyVerifier::new(&config).unwrap();
+        // Legacy/foreign row: no native blob and a stored public key
+        // that is not rebuildable COSE JSON. This must read as a
+        // verification failure (HTTP `AUTHENTICATION_FAILED`), never
+        // `Unavailable` (the old 501 path).
+        let mut rec = record("cred-legacy", "user_1");
+        rec.public_key = b"public-key-bytes".to_vec();
+        rec.native = None;
+        let (_opts, chal) = verifier
+            .generate_authentication_options(&config, &[])
+            .unwrap();
+        let assertion = assertion_response(&chal, b"cred-legacy", &test_signing_key(), 1, true);
+        assert!(matches!(
+            verifier.finish_authentication(&chal, &assertion, &rec),
+            Err(PasskeyError::VerificationFailed)
+        ));
     }
 }
