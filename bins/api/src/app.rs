@@ -447,10 +447,11 @@ fn build_router(
         (crate::rpc_bots2::Bots2Store::Memory(_), None) => crate::rpc_bots2::router(store.clone()),
     };
     let fill_router = match &guard {
-        Some(guard) => crate::rpc_registry_fill::router_with_guard_and_store(
+        Some(guard) => crate::rpc_registry_fill::router_with_guard_and_store_and_auth(
             store.clone(),
             std::sync::Arc::new(crate::rpc_registry_fill::FillStore::new()),
             guard.clone(),
+            std::sync::Arc::new(auth_store.clone()),
         ),
         None => crate::rpc_registry_fill::router_with_store(
             store.clone(),

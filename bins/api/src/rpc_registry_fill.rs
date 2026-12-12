@@ -43,8 +43,10 @@
 //!
 //! Honest non-success answers, mirroring TS where the TS handler
 //! refuses and 503 where the Rust port has no backing service yet:
-//! - `credentialProviders.createPairing` stays 503 (it would mint a
-//!   pairing secret). `updater.status|check|apply` are wired to the
+//! - `credentialProviders.createPairing` is wired (M5): identity-
+//!   confirmed minting against the shared auth store, conditional
+//!   persist, and the `credential.changed` security event.
+//!   `updater.status|check|apply` are wired to the
 //!   real sidecar client (`crate::updater_client`, M5): unconfigured
 //!   reads answer the TS unavailable status / 400s, outages answer 503.
 //! - `deployment.get|update` and `security.events` answer 403: the TS
@@ -130,6 +132,20 @@ pub fn router_with_guard_state(state: FillState, guard: SignedInGuard) -> Router
     build_router(state, Some(guard))
 }
 
+/// Router with the `signedIn` guard, caller stores, and the shared
+/// auth store (identity-confirmation reads for pairing).
+pub fn router_with_guard_and_store_and_auth(
+    bts: Arc<InMemoryStore>,
+    fill: Arc<FillStore>,
+    guard: SignedInGuard,
+    auth: Arc<crate::auth_routes::AuthStore>,
+) -> Router {
+    build_router(
+        FillState::fresh().with_stores(bts, fill).with_auth(auth),
+        Some(guard),
+    )
+}
+
 /// Router with the `signedIn` guard over caller-supplied stores.
 pub fn router_with_guard_and_store(
     bts: Arc<InMemoryStore>,
@@ -153,6 +169,10 @@ pub struct FillState {
     pub updater: crate::updater_client::UpdaterClient,
     pub release_freshness: Arc<crate::release_freshness::ReleaseFreshnessService>,
     pub skill_directory: Arc<crate::skill_directory::SkillDirectoryService>,
+    /// Shared auth store for fresh-identity-confirmation checks
+    /// (credential pairing). `None` refuses confirmation-gated
+    /// procedures closed.
+    pub auth: Option<Arc<crate::auth_routes::AuthStore>>,
 }
 
 impl FillState {
@@ -171,6 +191,7 @@ impl FillState {
                 crate::release_freshness::ReleaseFreshnessService::default(),
             ),
             skill_directory: Arc::new(crate::skill_directory::SkillDirectoryService::default()),
+            auth: None,
         }
     }
 
@@ -178,6 +199,12 @@ impl FillState {
     /// `fresh`; tests point this at a stub sidecar).
     pub fn with_updater_client(mut self, updater: crate::updater_client::UpdaterClient) -> Self {
         self.updater = updater;
+        self
+    }
+
+    /// Attach the shared auth store (identity-confirmation reads).
+    pub fn with_auth(mut self, auth: Arc<crate::auth_routes::AuthStore>) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -639,6 +666,10 @@ struct ProviderConnectionRecord {
     label: String,
     origin: String,
     paired: bool,
+    /// Pairing master key (base64url, 32 bytes) once minted; `paired`
+    /// mirrors key-present and not revoked (TS `connectionKey` rules).
+    key: Option<String>,
+    revoked_at: Option<String>,
     created_at: String,
 }
 
@@ -735,6 +766,9 @@ struct FillInner {
     mcp_servers: BTreeSet<(String, String, String)>,
     mcp_assignments: BTreeMap<(String, String, String), Vec<BotMcpServer>>,
     org_connections: BTreeMap<String, OrgConnectionRecord>,
+    /// Audit rows recorded by mutating handlers (TS `recordSecurityEvent`
+    /// writes; the `security.events` list read stays the TS 403 stub).
+    security_events: Vec<Value>,
     connection_org_by_user: BTreeMap<String, String>,
     calls: BTreeMap<(String, String), CallRecord>,
     removed_page_apps: BTreeSet<(String, String)>,
@@ -766,6 +800,12 @@ impl FillStore {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FillInner> {
         self.inner.lock().expect("fill store lock poisoned")
+    }
+
+    /// Recorded security audit rows in insertion order (TS
+    /// `recordSecurityEvent` writes; pairs with the 403 list stub).
+    pub fn security_events(&self) -> Vec<Value> {
+        self.lock().security_events.clone()
     }
 
     fn next_id(inner: &mut FillInner, prefix: &str) -> String {
@@ -2115,6 +2155,8 @@ async fn credential_providers_connect(
             label: label.to_owned(),
             origin: origin.clone(),
             paired: false,
+            key: None,
+            revoked_at: None,
             created_at: now_iso(),
         };
         inner.provider_connections.insert(id, record.clone());
@@ -2124,22 +2166,97 @@ async fn credential_providers_connect(
 }
 
 async fn credential_providers_create_pairing(
-    State(_state): State<FillState>,
+    State(state): State<FillState>,
     actor: ActorArg,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
-        require_actor(&actor)?;
-        let input: CredentialProviderConnectionInput =
-            parse(&body, "credentialProviders.createPairing")?;
-        validate_connection_input(&input, "credentialProviders.createPairing")?;
-        // Kept 503: minting would create a real pairing secret (and
-        // TS additionally requires identity confirmation).
-        Err(service_unavailable(
-            "credentialProviders.createPairing is not available in the Rust port yet",
-        ))
-    })
-    .await
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    let input: CredentialProviderConnectionInput =
+        match parse(&body, "credentialProviders.createPairing") {
+            Ok(input) => input,
+            Err(error) => return error_response(error),
+        };
+    if let Err(error) = validate_connection_input(&input, "credentialProviders.createPairing") {
+        return error_response(error);
+    }
+    // TS order: availability (404) -> identity confirmation (403) ->
+    // owned connection (404) -> allowed + not revoked (400).
+    let origins = {
+        let inner = state.fill.lock();
+        match require_provider_origins(&inner, &ctx.actor) {
+            Ok(origins) => origins,
+            Err(error) => return error_response(error),
+        }
+    };
+    let confirmed = match (&state.auth, &ctx.session_id) {
+        (Some(auth), Some(session_id)) => auth
+            .has_recent_identity_confirmation(
+                session_id,
+                ctx.actor.user_id.as_str(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    if !confirmed {
+        return error_response(RpcError {
+            code: rakazo_contracts::account::IDENTITY_CONFIRMATION_REQUIRED,
+            message: "Confirm it's you".into(),
+            status: 403,
+        });
+    }
+    let pairing = {
+        let mut inner = state.fill.lock();
+        let connection = match own_provider_connection(&inner, &ctx.actor, &input.connection_id) {
+            Ok(connection) => connection,
+            Err(error) => return error_response(error),
+        };
+        if !origins.iter().any(|o| o == &connection.origin) || connection.revoked_at.is_some() {
+            return error_response(RpcError::bad_request(
+                "This provider isn't available here.",
+            ));
+        }
+        let mut key_bytes = [0u8; 32];
+        if getrandom::fill(&mut key_bytes).is_err() {
+            return error_response(service_unavailable(
+                "credentialProviders.createPairing could not mint a pairing key",
+            ));
+        }
+        use base64::Engine;
+        let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_bytes);
+        // Conditional persist (TS `saveConnection` existing-only): a
+        // connection disconnected meanwhile stays gone.
+        if let Some(row) = inner.provider_connections.get_mut(&connection.id) {
+            row.key = Some(key_b64.clone());
+            row.paired = true;
+        }
+        inner.security_events.push(json!({
+            "type": "credential.changed",
+            "userId": ctx.actor.user_id.to_string(),
+            "spaceId": ctx.actor.space_id.to_string(),
+            "metadata": {
+                "procedure": "credentialProviders.createPairing",
+                "kind": "credential_provider",
+                "connectionId": connection.id,
+            },
+            "createdAt": now_iso(),
+        }));
+        // Returned once; never stored readable elsewhere or logged.
+        format!(
+            "ecp1.{}.{}.{}",
+            connection.id,
+            ctx.actor.user_id,
+            key_b64
+        )
+    };
+    match respond(json!({ "pairing": pairing })) {
+        Ok(response) => response,
+        Err(error) => error_response(error),
+    }
 }
 
 async fn credential_providers_sync(
@@ -3196,7 +3313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn minting_procedures_answer_service_unavailable() {
+    async fn minting_procedures_refuse_before_minting() {
         let app = guarded_app();
         // updater.apply is admin-gated (TS requireAdmin) before any
         // sidecar contact: the fixture actor is not an admin.
@@ -3210,6 +3327,8 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["code"], "FORBIDDEN");
 
+        // Pairing with no provider origins configured: TS availability
+        // gate answers 404 before confirmation/minting.
         let (status, body) = call(
             &app,
             "/rpc/credentialProviders/createPairing",
@@ -3217,7 +3336,7 @@ mod tests {
             json!({ "json": { "connectionId": "conn_1" } }),
         )
         .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["code"], "SERVICE_UNAVAILABLE");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "NOT_FOUND");
     }
 }

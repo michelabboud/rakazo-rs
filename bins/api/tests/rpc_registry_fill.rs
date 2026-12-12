@@ -1146,6 +1146,7 @@ fn updater_harness(client: rakazo_api::updater_client::UpdaterClient) -> Harness
         skill_directory: Arc::new(
             rakazo_api::skill_directory::SkillDirectoryService::default(),
         ),
+        auth: None,
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1268,6 +1269,7 @@ async fn release_freshness_admin_behind_notice_over_http() {
         skill_directory: Arc::new(
             rakazo_api::skill_directory::SkillDirectoryService::default(),
         ),
+        auth: None,
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1323,6 +1325,7 @@ async fn skill_directory_search_over_stub_http() {
                 "http://127.0.0.1:{port}/api/search"
             )),
         ),
+        auth: None,
     };
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1412,4 +1415,137 @@ async fn updater_unsupported_and_outage_mapping() {
             .is_some_and(|m| m.contains("not enabled")),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn credential_pairing_requires_confirmation_and_persists_key() {
+    let auth = Arc::new(rakazo_api::auth_routes::AuthStore::new_in_memory());
+    let bts = Arc::new(InMemoryStore::new());
+    let fill = Arc::new(FillStore::new());
+    fill.seed_provider_origins("user_1", &["https://vault.example.com"]);
+    let state = rakazo_api::rpc_registry_fill::FillState {
+        bts: Arc::clone(&bts),
+        fill: Arc::clone(&fill),
+        updater: rakazo_api::updater_client::UpdaterClient::from_getters(&|_| None, None),
+        release_freshness: Arc::new(
+            rakazo_api::release_freshness::ReleaseFreshnessService::disabled(),
+        ),
+        skill_directory: Arc::new(
+            rakazo_api::skill_directory::SkillDirectoryService::default(),
+        ),
+        auth: Some(Arc::clone(&auth)),
+    };
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tok1".to_owned(),
+        ActorContext {
+            actor: actor("user_1", "space_1"),
+            session_id: Some("session_1".into()),
+            space_paused: Some(false),
+            user_labs: vec![],
+            browser_session_cookie: None,
+            native_session_id: None,
+        },
+    );
+    let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
+        state,
+        SignedInGuard::new(ActorResolver::static_map(tokens)),
+    );
+
+    // Connect an unpaired provider connection.
+    let (status, body) = call(
+        &app,
+        "/rpc/credentialProviders/connect",
+        Some("tok1"),
+        json!({ "json": { "label": "Vault", "origin": "https://vault.example.com" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let connection_id = body["json"]["id"].as_str().expect("connection id").to_owned();
+    assert_eq!(body["json"]["paired"], false);
+
+    // Unconfirmed session: pairing refuses 403 before minting.
+    let (status, body) = call(
+        &app,
+        "/rpc/credentialProviders/createPairing",
+        Some("tok1"),
+        json!({ "json": { "connectionId": connection_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "IDENTITY_CONFIRMATION_REQUIRED", "{body}");
+
+    // Fresh confirmation proof for this session + user.
+    let now = chrono::Utc::now().timestamp_millis();
+    auth.create_verification(
+        &rakazo_auth::identity_confirmation_key("session_1"),
+        "user_1",
+        now + 300_000,
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Unknown connection still 404s after confirmation.
+    let (status, body) = call(
+        &app,
+        "/rpc/credentialProviders/createPairing",
+        Some("tok1"),
+        json!({ "json": { "connectionId": "conn_missing" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, body) = call(
+        &app,
+        "/rpc/credentialProviders/createPairing",
+        Some("tok1"),
+        json!({ "json": { "connectionId": connection_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pairing = body["json"]["pairing"].as_str().expect("pairing string");
+    let prefix = format!("ecp1.{connection_id}.user_1.");
+    assert!(pairing.starts_with(&prefix), "{pairing}");
+    let key_segment = &pairing[prefix.len()..];
+    assert_eq!(key_segment.len(), 43, "32-byte base64url key, no pad: {pairing}");
+
+    // Sync now sees the persisted pairing.
+    let (status, body) = call(
+        &app,
+        "/rpc/credentialProviders/sync",
+        Some("tok1"),
+        json!({ "json": { "connectionId": connection_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["paired"], true);
+
+    // Security event recorded without the key material.
+    let events = fill.security_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "credential.changed");
+    assert_eq!(events[0]["metadata"]["connectionId"], connection_id);
+    assert!(
+        !serde_json::to_string(&events).unwrap().contains(key_segment),
+        "pairing key never lands in audit rows"
+    );
+
+    // Disconnect is final: pairing afterwards 404s (no resurrection).
+    let (status, _) = call(
+        &app,
+        "/rpc/credentialProviders/disconnect",
+        Some("tok1"),
+        json!({ "json": { "connectionId": connection_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        "/rpc/credentialProviders/createPairing",
+        Some("tok1"),
+        json!({ "json": { "connectionId": connection_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
