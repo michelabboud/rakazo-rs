@@ -33,16 +33,17 @@
 
 #![allow(dead_code)]
 
-mod cleanup;
-mod config;
-mod dispatch;
-mod drain;
-mod health;
-mod queue;
-mod routines;
-mod run_store;
-mod runtime;
-mod telemetry;
+// Consume the library facade (lib.rs) instead of redeclaring the
+// modules: the binary and lib previously compiled every module twice,
+// double-counting tests and splitting warning surfaces (review L1).
+use rakazo_worker::cleanup;
+use rakazo_worker::config;
+use rakazo_worker::dispatch;
+use rakazo_worker::drain;
+use rakazo_worker::health;
+use rakazo_worker::routines;
+use rakazo_worker::runtime;
+use rakazo_worker::telemetry;
 
 use std::process::ExitCode;
 use std::sync::Arc;

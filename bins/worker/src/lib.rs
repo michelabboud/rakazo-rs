@@ -1,10 +1,10 @@
 //! Library surface of the `rakazo-worker` binary crate.
 //!
-//! The binary (`main.rs`) declares the same modules privately; this
-//! facade re-compiles them as the library so integration tests under
-//! `tests/` can drive the real dispatch path (queue, registry, run
-//! store, runtime selection) from outside the binary, and so library
-//! consumers never depend on binary-only entry points. `main.rs`
+//! The binary (`main.rs`) consumes these modules through this facade
+//! (single compilation; review L1 removed the previous duplicate
+//! module declarations in the binary). Integration tests under
+//! `tests/` drive the real dispatch path (queue, registry, run
+//! store, runtime selection) from outside the binary. `main.rs`
 //! remains the source of truth for boot wiring.
 
 #![allow(dead_code)]

@@ -1,5 +1,12 @@
 # Changelog
 
+## checkpoint/0.2.14 — L1 worker single compilation
+
+- `bins/worker/src/main.rs` consumes the library facade (`rakazo_worker::…`) instead of redeclaring all ten modules privately. The binary and lib previously compiled every module twice: 45 tests ran twice and warning surfaces split. Workspace test count drops 1291 → 1246 with zero behavior change; the count is now the unique-test count. `lib.rs` doc updated to match.
+- Tests: 1246 passed, 0 failed, 0 ignored; clippy clean.
+
+# Changelog
+
 ## checkpoint/0.2.13 — H6 durable task reads, M1 nonce recheck, hexe fix plan
 
 - H6 (high, read path): `own_task` resolves tasks from `rakazo_runs` when the in-memory map misses (fresh state / other replica / after restart), gated by bot ownership (`bots.userId`) or space membership, then mirrors via the PG poller. Durable callback job delivery remains outstanding (initial cell records callback fields in memory only).
