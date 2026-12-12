@@ -9,6 +9,7 @@ pub mod auth_store_pg;
 pub mod env;
 pub mod health;
 pub mod meeting_answers;
+pub mod plugin_preview_client;
 pub mod monitoring;
 pub mod public_api;
 pub mod release_freshness;

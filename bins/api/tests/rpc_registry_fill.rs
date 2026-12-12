@@ -1011,16 +1011,25 @@ async fn honest_refusals_for_unwired_and_forbidden_procedures() {
     );
 
     // Unwired remote-backed procedures answer 503, never fixtures.
-    for (path, payload) in [
-        ("/rpc/marketplace/catalog", json!({ "json": {} })),
-        (
-            "/rpc/capabilities/pluginPreview",
-            json!({ "json": { "source": "https://github.com/example/plugin" } }),
-        ),
-    ] {
+    for (path, payload) in [("/rpc/marketplace/catalog", json!({ "json": {} }))] {
         let (status, body) = call(&h.app, path, Some("tok1"), payload).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
     }
+
+    // capabilities.pluginPreview is wired to the bounded GitHub preview:
+    // a non-HTTPS source refuses before any fetch with the TS BAD_REQUEST.
+    let (status, body) = call(
+        &h.app,
+        "/rpc/capabilities/pluginPreview",
+        Some("tok1"),
+        json!({ "json": { "source": "http://github.com/example/plugin" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["message"],
+        "Could not preview a supported plugin from this repository"
+    );
 
     // meetings.ask: seeded transcript exists -> answers dep missing (503);
     // unknown meeting -> 404 before that.

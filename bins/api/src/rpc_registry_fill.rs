@@ -53,9 +53,11 @@
 //!   app-router handlers throw FORBIDDEN for app accounts
 //!   (`routes/account.ts` deployment/security stubs).
 //! - `integrationSetup.save` answers 403 (TS handler throws FORBIDDEN).
-//! - `marketplace.catalog` and `capabilities.pluginPreview` answer
-//!   503: TS fetches remote
-//!   registries/repos, and the Rust port wires no such client yet.
+//! - `marketplace.catalog` answers 503: TS fetches remote registries and
+//!   the Rust port wires no such client yet.
+//!   `capabilities.pluginPreview` runs the bounded GitHub preview
+//!   (`crate::plugin_preview_client` over `rakazo_adapters::plugin_preview`)
+//!   with endpoint-safety and OAuth inspection, minus browse marking.
 //!   `meetings.ask` runs the TS answerer (`crate::meeting_answers`)
 //!   over the shared meetings store. `releaseFreshness` runs the TS
 //!   admin gate, then
@@ -1765,25 +1767,146 @@ async fn page_reviews_draft(
 
 // -- integrations -------------------------------------------------------------
 
+fn preview_bad_request() -> RpcError {
+    RpcError::bad_request("Could not preview a supported plugin from this repository")
+}
+
 async fn capabilities_plugin_preview(
     State(_state): State<FillState>,
     actor: ActorArg,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    let preview_result = async {
         require_actor(&actor)?;
         let input: PluginPreviewInput = parse(&body, "capabilities.pluginPreview")?;
-        let source = input.source.trim();
-        if source.is_empty() || char_len(source) > 2048 {
+        let source = input.source.trim().to_string();
+        if source.is_empty() || char_len(&source) > 2048 {
             return Err(bad_input("capabilities.pluginPreview", "source"));
         }
-        // TS fetches and parses the plugin repo; the port wires no
-        // repo fetcher yet, so there is no honest preview to return.
-        Err(service_unavailable(
-            "capabilities.pluginPreview is not available in the Rust port yet",
-        ))
-    })
-    .await
+        // TS: previewPluginInstall over the bounded GitHub fetcher, then an
+        // endpoint-safety assertion per MCP server, browse marking via the
+        // marketplace service (not ported yet; catalog slice), OAuth
+        // inspection for header-less servers, and the DTO with pinned and
+        // installed source strings. Fetch/parse/endpoint failures surface
+        // as the TS BAD_REQUEST text.
+        let reader = crate::plugin_preview_client::HttpPluginReader::new();
+        let (preview, source_ref) =
+            rakazo_adapters::plugin_preview::preview_plugin_install(&reader, &source)
+                .await
+                .map_err(|_| preview_bad_request())?;
+        for server in &preview.mcp_servers {
+            crate::plugin_preview_client::assert_remote_endpoint_public(&server.endpoint)
+                .await
+                .map_err(|_| preview_bad_request())?;
+        }
+        let format = match preview.format.as_str() {
+            "cursor" => rakazo_contracts::integrations::PluginPreviewFormat::Cursor,
+            "grok" => rakazo_contracts::integrations::PluginPreviewFormat::Grok,
+            _ => rakazo_contracts::integrations::PluginPreviewFormat::AgentPlugins,
+        };
+        let mut mcp_servers = Vec::with_capacity(preview.mcp_servers.len());
+        for server in &preview.mcp_servers {
+            let mut dto_server = rakazo_contracts::integrations::PluginPreviewMcpServer {
+                name: server.name.clone(),
+                transport: match server.transport {
+                    rakazo_adapters::plugin_preview::McpTransport::StreamableHttp => {
+                        rakazo_contracts::integrations::McpRemoteTransport::StreamableHttp
+                    }
+                    rakazo_adapters::plugin_preview::McpTransport::Sse => {
+                        rakazo_contracts::integrations::McpRemoteTransport::Sse
+                    }
+                },
+                endpoint: server.endpoint.clone(),
+                static_header_keys: server.headers.keys().cloned().collect(),
+                oauth_client_required: None,
+                oauth_authorization_server: None,
+            };
+            if dto_server.static_header_keys.is_empty() {
+                let inspected =
+                    crate::plugin_preview_client::inspect_oauth_requirements(&server.endpoint)
+                        .await;
+                if inspected.oauth_client_required {
+                    dto_server.oauth_client_required = Some(true);
+                }
+                if let Some(as_url) = inspected.authorization_server {
+                    dto_server.oauth_authorization_server = Some(as_url);
+                }
+            }
+            mcp_servers.push(dto_server);
+        }
+        let subdir_suffix = source_ref
+            .subdir
+            .as_ref()
+            .map(|s| format!("#{s}"))
+            .unwrap_or_default();
+        let dto = rakazo_contracts::integrations::PluginPreview {
+            format,
+            name: preview.name.clone(),
+            version: preview.version.clone(),
+            description: preview.description.clone(),
+            author: preview.author.clone(),
+            homepage: preview.homepage.clone(),
+            repository: preview.repository.clone(),
+            license: preview.license.clone(),
+            keywords: preview.keywords.clone(),
+            resolved_sha: preview.resolved_sha.clone(),
+            pinned_source: Some(format!(
+                "{}@{}{}",
+                source_ref.git_url, preview.resolved_sha, subdir_suffix
+            )),
+            installed_source: Some(format!("{}{}", source_ref.git_url, subdir_suffix)),
+            digest: preview.digest.clone(),
+            skills: preview
+                .skills
+                .iter()
+                .map(|s| rakazo_contracts::integrations::PluginPreviewSkill {
+                    name: s.name.clone(),
+                    description: s.description.clone(),
+                    files: if s.files.is_empty() {
+                        None
+                    } else {
+                        Some(s.files.keys().cloned().collect())
+                    },
+                })
+                .collect(),
+            mcp_servers,
+            skipped: preview
+                .skipped
+                .iter()
+                .map(|s| rakazo_contracts::integrations::PluginPreviewSkipped {
+                    kind: match s.kind {
+                        rakazo_adapters::plugin_preview::SkippedKind::McpStdio => {
+                            rakazo_contracts::integrations::PluginPreviewSkippedKind::McpStdio
+                        }
+                        rakazo_adapters::plugin_preview::SkippedKind::McpInvalid => {
+                            rakazo_contracts::integrations::PluginPreviewSkippedKind::McpInvalid
+                        }
+                        rakazo_adapters::plugin_preview::SkippedKind::SkillInvalid => {
+                            rakazo_contracts::integrations::PluginPreviewSkippedKind::SkillInvalid
+                        }
+                        rakazo_adapters::plugin_preview::SkippedKind::EditorOnly => {
+                            rakazo_contracts::integrations::PluginPreviewSkippedKind::EditorOnly
+                        }
+                        rakazo_adapters::plugin_preview::SkippedKind::UnsupportedTransport => {
+                            rakazo_contracts::integrations::PluginPreviewSkippedKind::UnsupportedTransport
+                        }
+                        rakazo_adapters::plugin_preview::SkippedKind::UnsupportedField => {
+                            rakazo_contracts::integrations::PluginPreviewSkippedKind::UnsupportedField
+                        }
+                    },
+                    name: s.name.clone(),
+                    reason: s.reason.clone(),
+                })
+                .collect(),
+            builtin_names: Some(preview.builtin_names.clone()),
+        };
+        respond(dto)
+    }
+    .await;
+    match preview_result {
+        Ok(response) => response,
+        Err(error) => error_response(error),
+    }
 }
 
 fn canonical_provider_origin(raw: &str) -> Option<String> {

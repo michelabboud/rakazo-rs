@@ -17,6 +17,7 @@ pub mod memory_providers;
 pub mod messaging_rest;
 pub mod messaging_twa;
 pub mod pi_runtime;
+pub mod plugin_preview;
 pub mod pi_sse;
 pub mod registry;
 pub mod scripted_runtime;
