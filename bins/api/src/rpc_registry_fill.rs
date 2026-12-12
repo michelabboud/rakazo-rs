@@ -55,8 +55,8 @@
 //!   `capabilities.pluginPreview` and
 //!   `meetings.ask` (answer generation) answer 503: TS fetches remote
 //!   registries/repos or a model answerer, and the Rust port wires no
-//!   such client yet. `releaseFreshness` keeps the TS admin gate and
-//!   answers 503 for admins (no release source in the port).
+//!   such client yet. `releaseFreshness` runs the TS admin gate, then
+//!   the shared cached GitHub lookup (`crate::release_freshness`).
 
 // Input structs are validated by deserialization plus manual checks;
 // several fields are checked for presence/type only and never read
@@ -152,6 +152,7 @@ pub struct FillState {
     pub bts: Arc<InMemoryStore>,
     pub fill: Arc<FillStore>,
     pub updater: crate::updater_client::UpdaterClient,
+    pub release_freshness: Arc<crate::release_freshness::ReleaseFreshnessService>,
 }
 
 impl FillState {
@@ -166,6 +167,9 @@ impl FillState {
             bts: Arc::new(InMemoryStore::new()),
             fill: Arc::new(FillStore::new()),
             updater: crate::updater_client::UpdaterClient::default(),
+            release_freshness: Arc::new(
+                crate::release_freshness::ReleaseFreshnessService::default(),
+            ),
         }
     }
 
@@ -173,6 +177,16 @@ impl FillState {
     /// `fresh`; tests point this at a stub sidecar).
     pub fn with_updater_client(mut self, updater: crate::updater_client::UpdaterClient) -> Self {
         self.updater = updater;
+        self
+    }
+
+    /// Attach a release-freshness service (tests point it at a stub
+    /// GitHub API with a fake clock).
+    pub fn with_release_freshness(
+        mut self,
+        service: Arc<crate::release_freshness::ReleaseFreshnessService>,
+    ) -> Self {
+        self.release_freshness = service;
         self
     }
 }
@@ -1016,23 +1030,23 @@ fn validate_bot_secret_input(input: &BotSecretPutInput, procedure: &str) -> Resu
 // -- account ----------------------------------------------------------------
 
 /// TS `releaseFreshness`: admins only (`requireAdmin`), then the
-/// GitHub-backed freshness read. The port has no release source, so
-/// admins get an honest 503 instead of a fabricated `null`.
+/// shared cached GitHub freshness lookup.
 async fn release_freshness(
     State(state): State<FillState>,
     actor: ActorArg,
     _body: Bytes,
 ) -> Response {
-    run_rpc(|| {
-        let ctx = require_actor(&actor)?;
-        if !state.bts.is_admin(&ctx.actor) {
-            return Err(RpcError::forbidden("Admins only"));
-        }
-        Err(service_unavailable(
-            "releaseFreshness is not available in the Rust port yet",
-        ))
-    })
-    .await
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    if !state.bts.is_admin(&ctx.actor) {
+        return error_response(RpcError::forbidden("Admins only"));
+    }
+    match respond(state.release_freshness.freshness().await) {
+        Ok(response) => response,
+        Err(error) => error_response(error),
+    }
 }
 
 async fn security_events(

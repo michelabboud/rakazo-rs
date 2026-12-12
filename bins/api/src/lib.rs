@@ -10,6 +10,7 @@ pub mod env;
 pub mod health;
 pub mod monitoring;
 pub mod public_api;
+pub mod release_freshness;
 pub mod rpc;
 pub mod rpc_account;
 pub mod rpc_artifacts2;

@@ -1144,6 +1144,9 @@ fn updater_harness(client: rakazo_api::updater_client::UpdaterClient) -> Harness
         bts: Arc::clone(&bts),
         fill: Arc::clone(&fill),
         updater: client,
+        release_freshness: Arc::new(
+            rakazo_api::release_freshness::ReleaseFreshnessService::disabled(),
+        ),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1194,6 +1197,87 @@ async fn updater_admin_flow_against_stub_sidecar() {
         seen.iter().any(|r| r.contains("https://github.com/elie222/rakazo") && r.contains("\"channel\":\"main\"")),
         "fixed official main request posted: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn release_freshness_admin_behind_notice_over_http() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Canned GitHub stub: newest stable published 2026-01-15; the
+    // running commit was authored 2026-01-01 (14 whole days behind).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = if request.contains("/releases/latest") {
+                    "{\"tag_name\":\"v1.2.3\",\"published_at\":\"2026-01-15T00:00:00Z\"}"
+                } else {
+                    "{\"committer\":{\"date\":\"2026-01-01T00:00:00Z\"}}"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.ok();
+                socket.flush().await.ok();
+            });
+        }
+    });
+
+    let service = rakazo_api::release_freshness::ReleaseFreshnessService::new(
+        format!("http://127.0.0.1:{port}"),
+        Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+        Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        }),
+    );
+    let bts = Arc::new(InMemoryStore::new());
+    bts.seed_admin_emails(&["user_1@example.com"]);
+    let fill = Arc::new(FillStore::new());
+    let me = actor("user_1", "space_1");
+    let other = actor("user_2", "space_1");
+    let mut tokens = HashMap::new();
+    for (token, who, session) in [("tok1", &me, "session_1"), ("tok2", &other, "session_2")] {
+        tokens.insert(
+            token.to_owned(),
+            ActorContext {
+                actor: who.clone(),
+                session_id: Some(session.into()),
+                space_paused: Some(false),
+                user_labs: vec![],
+                browser_session_cookie: None,
+                native_session_id: None,
+            },
+        );
+    }
+    let state = rakazo_api::rpc_registry_fill::FillState {
+        bts: Arc::clone(&bts),
+        fill: Arc::clone(&fill),
+        updater: rakazo_api::updater_client::UpdaterClient::from_getters(&|_| None, None),
+        release_freshness: Arc::new(service),
+    };
+    let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
+        state,
+        SignedInGuard::new(ActorResolver::static_map(tokens)),
+    );
+
+    let (status, body) = call(&app, "/rpc/releaseFreshness", Some("tok2"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call(&app, "/rpc/releaseFreshness", Some("tok1"), json!({ "json": {} })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["latestRelease"], "v1.2.3");
+    assert_eq!(body["json"]["daysBehind"], 14);
 }
 
 #[tokio::test]
