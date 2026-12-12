@@ -1826,6 +1826,30 @@ impl PgStore {
             .bind(&thread_id)
             .fetch_one(&mut *tx)
             .await?;
+        // M1: recheck the nonce under the thread lock — the pre-lock
+        // probe above races a concurrent retry with the same nonce,
+        // which would otherwise double-insert (review M1).
+        if let Some(nonce) = &input.client_nonce {
+            let replay = sqlx::query(SEND_NONCE_SQL)
+                .bind(&thread_id)
+                .bind(nonce)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = replay {
+                let seq = i64::from(row.try_get::<i32, _>("seq").map_err(db_err)?);
+                let run_id: Option<String> = row.try_get("run_id").map_err(db_err)?;
+                let run_id = run_id.unwrap_or_default();
+                return Ok((
+                    ThreadSendOutput {
+                        task_id: run_id.clone(),
+                        run_id,
+                        seq,
+                        run_ids: None,
+                    },
+                    None,
+                ));
+            }
+        }
         let next_row = sqlx::query(NEXT_SEQ_SQL)
             .bind(&thread_id)
             .fetch_one(&mut *tx)

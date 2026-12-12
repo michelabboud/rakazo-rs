@@ -1,5 +1,15 @@
 # Changelog
 
+## checkpoint/0.2.13 — H6 durable task reads, M1 nonce recheck, hexe fix plan
+
+- H6 (high, read path): `own_task` resolves tasks from `rakazo_runs` when the in-memory map misses (fresh state / other replica / after restart), gated by bot ownership (`bots.userId`) or space membership, then mirrors via the PG poller. Durable callback job delivery remains outstanding (initial cell records callback fields in memory only).
+- M1 (medium): PG `threads.send` rechecks the client nonce under the thread row lock, so concurrent retries with the same nonce replay the winner instead of double-inserting.
+- `docs/fix-plan-0.2.11.md` (hexe gpt-6.3-astra): all 22 review findings in 20 independently testable batches with verified references, designs, dependencies, and named regression tests. Both criticals stand; no finding refuted. Extra catch: a Rust test incorrectly excludes TS zero-based first-message sequence — recorded for its batch.
+- PG cutover tests serialized (shared `RAKAZO_STORE` env): 3 gated proofs now run sequentially in-binary (cutover flow, C2 durable run/job, H6 fresh-state lookup) — all pass on real PG18.
+- Tests: 1291 passed, 0 failed, 0 ignored; clippy clean.
+
+# Changelog
+
 ## checkpoint/0.2.12 — review criticals C1+C2 and H3 fixed
 
 - C1 (critical): durable ids are OS-random (`getrandom`) via a shared `unique_id` foundation helper in `store_pg`, used by the PG store, rpc_bots2, and public API task creation. Per-process counter+PID ids are gone for durable rows, and public task creation is insert-only (no ON CONFLICT reset of an existing run). Regression test: two fresh API states mint disjoint task id sets.

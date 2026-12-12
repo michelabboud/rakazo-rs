@@ -1076,8 +1076,93 @@ impl PublicApiState {
                 Err(PublicFailure::forbidden("This space is paused"))
             }
             Some(cell) => Ok(cell),
-            None => Err(PublicFailure::not_found("No task with that id")),
+            None => {
+                // Review H6: in Postgres mode the durable row is the
+                // source of truth — a task created by another API
+                // process (or before a restart) must still resolve.
+                // Synthesize a cell from the row (ownership via the
+                // bot's space membership) and start mirroring it.
+                if let Some(pool) = self
+                    .core
+                    .shared
+                    .as_ref()
+                    .and_then(|shared| shared.pg_pool.clone())
+                    && let Some(cell) = self.task_cell_from_pg(&pool, caller, task_id).await
+                {
+                    let paused = cell.space_paused;
+                    self.core
+                        .tasks
+                        .lock()
+                        .await
+                        .insert(task_id.to_string(), Arc::clone(&cell));
+                    if !paused {
+                        spawn_pg_poller(pool, Arc::clone(&cell));
+                    }
+                    return if paused {
+                        Err(PublicFailure::forbidden("This space is paused"))
+                    } else {
+                        Ok(cell)
+                    };
+                }
+                Err(PublicFailure::not_found("No task with that id"))
+            }
         }
+    }
+
+    /// Build a task cell from a `rakazo_runs` row when the caller
+    /// owns the bot (`bots.userId`, the PG twins' ownership column —
+    /// sign-up's default space has no `space_members` row) or is a
+    /// member of the bot's space (review H6). Returns None on any
+    /// miss (unknown run, not owner/member, unreadable row) so the
+    /// caller answers the same typed 404 as an unknown task.
+    async fn task_cell_from_pg(
+        &self,
+        pool: &sqlx::PgPool,
+        caller: &KeyCaller,
+        task_id: &str,
+    ) -> Option<Arc<TaskCell>> {
+        use sqlx::Row;
+        let row = sqlx::query(
+            "SELECT r.bot_id AS bot_id, r.status AS status, r.events AS events, \
+                    b.\"spaceId\" AS space_id, COALESCE(s.\"pausedAt\" IS NOT NULL, false) AS paused \
+             FROM public.rakazo_runs r \
+             JOIN \"bots\" b ON b.\"id\" = r.bot_id \
+             LEFT JOIN \"spaces\" s ON s.\"id\" = b.\"spaceId\" \
+             WHERE r.run_id = $1 \
+               AND (b.\"userId\" = $2 \
+                    OR EXISTS (SELECT 1 FROM \"space_members\" sm \
+                               WHERE sm.\"spaceId\" = b.\"spaceId\" AND sm.\"userId\" = $2))",
+        )
+        .bind(task_id)
+        .bind(&caller.user_id)
+        .fetch_optional(pool)
+        .await
+        .ok()??;
+        let bot_id: String = row.try_get("bot_id").ok()?;
+        let space_id: String = row.try_get("space_id").ok()?;
+        let paused: bool = row.try_get("paused").ok()?;
+        let status_text: String = row.try_get("status").ok()?;
+        let events: serde_json::Value = row.try_get("events").ok()?;
+        let (status, output, question, error) = pg_run_projection(&status_text, &events);
+        let now = now_iso();
+        Some(Arc::new(TaskCell::new(
+            caller.user_id.clone(),
+            bot_id.clone(),
+            space_id,
+            paused,
+            None,
+            PublicTask {
+                id: task_id.to_string(),
+                object: "task".to_owned(),
+                bot_id,
+                status,
+                output,
+                question,
+                error,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        )))
     }
 
     async fn assert_can_follow(&self, caller: &KeyCaller) -> Result<(), PublicFailure> {

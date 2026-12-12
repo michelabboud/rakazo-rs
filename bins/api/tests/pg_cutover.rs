@@ -16,6 +16,10 @@ use futures_util::StreamExt;
 use rakazo_api::app::{AppState, live_router, selected_pg_stores};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
+/// Serializes the tests in this binary: they share the process-wide
+/// `RAKAZO_STORE` env selection, so they must not run concurrently.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn nonce() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -26,6 +30,7 @@ fn nonce() -> String {
 
 #[tokio::test]
 async fn pg_cutover_http_flow_over_postgres() {
+    let _guard = SERIAL.lock().await;
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("skipping: TEST_DATABASE_URL unset");
         return;
@@ -235,6 +240,7 @@ async fn pg_cutover_http_flow_over_postgres() {
 /// carried a minted run id with no row and no job behind it.
 #[tokio::test]
 async fn pg_threads_send_creates_durable_run_and_job() {
+    let _guard = SERIAL.lock().await;
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("skipping: TEST_DATABASE_URL unset");
         return;
@@ -380,6 +386,157 @@ async fn pg_threads_send_creates_durable_run_and_job() {
             .execute(&pool)
             .await;
     }
+    cleanup(&pool, &space_id, &user_id).await;
+    // SAFETY: same single-test-binary access as the set above.
+    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    pool.close().await;
+}
+
+/// Review H6 regression (gated): a task created in one API process
+/// must resolve from a fresh PublicApiState (empty in-memory task map)
+/// backed by the same Postgres pool — the durable `rakazo_runs` row
+/// is the source of truth, ownership via space membership.
+#[tokio::test]
+async fn pg_task_lookup_from_fresh_state() {
+    let _guard = SERIAL.lock().await;
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping: TEST_DATABASE_URL unset");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skipping: TEST_DATABASE_URL empty");
+        return;
+    }
+    // SAFETY: single-threaded access within this test binary.
+    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    rakazo_db::migrate::migrate_all(&pool)
+        .await
+        .expect("apply exported base schema via rakazo-db migrate path");
+
+    let state = AppState::new(Some(url.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, live_router(state)).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let run = nonce();
+    let email = format!("pgh6-{run}@example.com");
+
+    let signup = client
+        .post(format!("{base}/api/auth/sign-up/email"))
+        .json(&serde_json::json!({
+            "email": email, "password": "correct horse battery", "name": "Pg H6"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signup.status(), 200, "sign-up must succeed over PG");
+    let signup_body = signup.json::<serde_json::Value>().await.unwrap();
+    let token = signup_body["token"].as_str().unwrap().to_owned();
+    let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
+    let cookie = format!("better-auth.session_token={token}");
+
+    let created = client
+        .post(format!("{base}/rpc/bots/create"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"name": "PgH6Bot"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "bots.create must accept the session");
+    let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let space_id = bot["spaceId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("space_{user_id}"));
+
+    let sent = client
+        .post(format!("{base}/rpc/threads/send"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id.clone(), "text": "lookup me across processes", "clientNonce": format!("h6-{run}")}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 200, "threads.send");
+    let sent_body = sent.json::<serde_json::Value>().await.unwrap();
+    let run_id = sent_body["json"]["runId"]
+        .as_str()
+        .expect("run id")
+        .to_owned();
+
+    // Fresh public API state: empty task map, same pool + live stores.
+    let fresh = rakazo_api::public_api::PublicApiState::live(
+        std::sync::Arc::new(rakazo_api::store::InMemoryStore::new()),
+        rakazo_api::auth_routes::AuthStore::new_in_memory(),
+        Some(std::sync::Arc::new(rakazo_api::store_pg::PgStore::new(
+            pool.clone(),
+        ))),
+        Some(pool.clone()),
+    );
+    fresh
+        .add_user(rakazo_api::public_api::SeedUser {
+            user_id: user_id.clone(),
+            email: email.clone(),
+            deactivated: false,
+        })
+        .await;
+    let created_key = rakazo_auth::create_api_key(
+        &format!("key_h6_{run}"),
+        &user_id,
+        "h6 proof",
+        &[7u8; rakazo_auth::API_KEY_ENTROPY_BYTES],
+        1_700_000_000_000,
+        None,
+    )
+    .expect("create api key");
+    fresh.add_api_key(created_key.record).await;
+    let router = rakazo_api::public_api::public_api_router(fresh);
+
+    use tower::ServiceExt;
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/tasks/{run_id}"))
+                .header("authorization", format!("Bearer {}", created_key.plaintext))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        200,
+        "fresh-state task lookup resolves from PG row: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["id"], run_id);
+    assert_eq!(body["bot_id"], bot_id);
+    assert_eq!(body["status"], "working");
+
+    // Cleanup run/job rows, then shared user cleanup.
+    let _ = sqlx::query("DELETE FROM public.rakazo_jobs WHERE key = $1")
+        .bind(format!("run:{run_id}"))
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM public.rakazo_runs WHERE run_id = $1")
+        .bind(&run_id)
+        .execute(&pool)
+        .await;
     cleanup(&pool, &space_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
     unsafe { std::env::remove_var("RAKAZO_STORE") };
