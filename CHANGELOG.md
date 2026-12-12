@@ -5,16 +5,19 @@ checkpoint tags (`checkpoint/<VERSION>`); the `VERSION` file at the
 repository root carries the current version. Test counts are the
 counts recorded in each wave commit message.
 
-## Unreleased — Wave 8: hardening and cutover
+## 0.2.0 — 2026-12-12 — Wave 8: hardening and cutover
 
-Docs and operator surface for the final wave: [RUNBOOK.md](RUNBOOK.md)
-(build/run per binary with ports and env, TS→Rust cutover on the same
-`.env`, backup/restore, rollback to TS, known cuts), this changelog,
-and the Wave 8 status addendum in
-[docs/02-workflows.md](docs/02-workflows.md). The Wave 8 gate (full
-suite, topology drill, backup drill) is pending at the time of
-writing; the README status table reads "Done — pending gate" until
-the integrator closes it.
+Tag: `checkpoint/0.2.0` · 850 tests, 3 ignored. Final planned wave:
+SQLx migration runner with deferred-migration holds, Postgres-backed
+stores (env-gated `RAKAZO_STORE=postgres`), HMAC-signed session cookies
+and passkey ceremonies (real verification behind `passkey-real`, enabled
+in the API binary), mailer wiring for OTP/reset, Axiom/Sentry builders
+and monitoring routes, worker telemetry constants, backup/restore
+scripts, topology and perf-budget tests, [RUNBOOK.md](RUNBOOK.md), and
+the Wave 8 status addendum in [docs/02-workflows.md](docs/02-workflows.md).
+Gate verified live: disposable Postgres 18 ran the gated migrate,
+queue, topology, and Postgres-store tests, plus a 182-table
+dump/restore round-trip.
 
 ## 0.1.4 — 2026-12-12 — Wave 7: API completion
 
