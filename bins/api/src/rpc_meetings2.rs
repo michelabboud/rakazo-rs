@@ -1167,6 +1167,16 @@ impl Meetings2Store {
         Ok(row)
     }
 
+    /// Bot owning a ready meeting (TS service `transcript()` returns
+    /// `botId` internally; the RPC output schema strips it, so the ask
+    /// handler reads it through here instead).
+    pub fn ready_meeting_bot_id(&self, id: &str) -> Option<String> {
+        let inner = self.lock();
+        Self::ready_transcript_row(&inner, id)
+            .ok()
+            .map(|row| row.bot_id.clone())
+    }
+
     fn meetings_transcript(&self, input: &Value) -> Result<Value, RpcError> {
         let parsed: MeetingSessionInput = parse(input, "meetings.transcript")?;
         check_len(&parsed.id, "id", 128)?;

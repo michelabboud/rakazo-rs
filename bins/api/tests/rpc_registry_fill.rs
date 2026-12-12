@@ -1147,6 +1147,7 @@ fn updater_harness(client: rakazo_api::updater_client::UpdaterClient) -> Harness
             rakazo_api::skill_directory::SkillDirectoryService::default(),
         ),
         auth: None,
+        meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1270,6 +1271,7 @@ async fn release_freshness_admin_behind_notice_over_http() {
             rakazo_api::skill_directory::SkillDirectoryService::default(),
         ),
         auth: None,
+        meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1326,6 +1328,7 @@ async fn skill_directory_search_over_stub_http() {
             )),
         ),
         auth: None,
+        meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
     };
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1434,6 +1437,7 @@ async fn credential_pairing_requires_confirmation_and_persists_key() {
             rakazo_api::skill_directory::SkillDirectoryService::default(),
         ),
         auth: Some(Arc::clone(&auth)),
+        meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
     };
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1548,4 +1552,77 @@ async fn credential_pairing_requires_confirmation_and_persists_key() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn meetings_ask_answers_over_shared_store() {
+    let bts = Arc::new(InMemoryStore::new());
+    let fill = Arc::new(
+        FillStore::new().with_meetings_store(Arc::new(
+            rakazo_api::rpc_meetings2::Meetings2Store::new_seeded(),
+        )),
+    );
+    let state = rakazo_api::rpc_registry_fill::FillState {
+        bts: Arc::clone(&bts),
+        fill: Arc::clone(&fill),
+        updater: rakazo_api::updater_client::UpdaterClient::from_getters(&|_| None, None),
+        release_freshness: Arc::new(
+            rakazo_api::release_freshness::ReleaseFreshnessService::disabled(),
+        ),
+        skill_directory: Arc::new(
+            rakazo_api::skill_directory::SkillDirectoryService::default(),
+        ),
+        auth: None,
+        meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
+    };
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tok1".to_owned(),
+        ActorContext {
+            actor: actor("user_1", "space_1"),
+            session_id: Some("session_1".into()),
+            space_paused: Some(false),
+            user_labs: vec![],
+            browser_session_cookie: None,
+            native_session_id: None,
+        },
+    );
+    let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
+        state,
+        SignedInGuard::new(ActorResolver::static_map(tokens)),
+    );
+
+    // Ready seeded meeting with a transcript -> canned offline answer.
+    let (status, body) = call(
+        &app,
+        "/rpc/meetings/ask",
+        Some("tok1"),
+        json!({ "json": { "id": "meeting_fixture_ready", "question": "when is the launch draft due?" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["json"]["answer"].as_str().is_some_and(|a| a.contains("Friday")),
+        "{body}"
+    );
+
+    // Unknown meeting -> TS 404 surface.
+    let (status, body) = call(
+        &app,
+        "/rpc/meetings/ask",
+        Some("tok1"),
+        json!({ "json": { "id": "meeting_missing", "question": "q?" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Empty question -> 400 before any lookup.
+    let (status, body) = call(
+        &app,
+        "/rpc/meetings/ask",
+        Some("tok1"),
+        json!({ "json": { "id": "meeting_fixture_ready", "question": "  " } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

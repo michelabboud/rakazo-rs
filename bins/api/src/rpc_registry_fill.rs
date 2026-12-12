@@ -53,10 +53,12 @@
 //!   app-router handlers throw FORBIDDEN for app accounts
 //!   (`routes/account.ts` deployment/security stubs).
 //! - `integrationSetup.save` answers 403 (TS handler throws FORBIDDEN).
-//! - `marketplace.catalog`, `capabilities.pluginPreview` and
-//!   `meetings.ask` (answer generation) answer 503: TS fetches remote
-//!   registries/repos or a model answerer, and the Rust port wires no
-//!   such client yet. `releaseFreshness` runs the TS admin gate, then
+//! - `marketplace.catalog` and `capabilities.pluginPreview` answer
+//!   503: TS fetches remote
+//!   registries/repos, and the Rust port wires no such client yet.
+//!   `meetings.ask` runs the TS answerer (`crate::meeting_answers`)
+//!   over the shared meetings store. `releaseFreshness` runs the TS
+//!   admin gate, then
 //!   the shared cached GitHub lookup (`crate::release_freshness`).
 
 // Input structs are validated by deserialization plus manual checks;
@@ -173,6 +175,7 @@ pub struct FillState {
     /// (credential pairing). `None` refuses confirmation-gated
     /// procedures closed.
     pub auth: Option<Arc<crate::auth_routes::AuthStore>>,
+    pub meeting_answers: Arc<crate::meeting_answers::MeetingAnswers>,
 }
 
 impl FillState {
@@ -192,6 +195,7 @@ impl FillState {
             ),
             skill_directory: Arc::new(crate::skill_directory::SkillDirectoryService::default()),
             auth: None,
+            meeting_answers: Arc::new(crate::meeting_answers::MeetingAnswers::default()),
         }
     }
 
@@ -199,6 +203,15 @@ impl FillState {
     /// `fresh`; tests point this at a stub sidecar).
     pub fn with_updater_client(mut self, updater: crate::updater_client::UpdaterClient) -> Self {
         self.updater = updater;
+        self
+    }
+
+    /// Attach the meeting-answers service (tests inject canned/Pi).
+    pub fn with_meeting_answers(
+        mut self,
+        service: Arc<crate::meeting_answers::MeetingAnswers>,
+    ) -> Self {
+        self.meeting_answers = service;
         self
     }
 
@@ -816,6 +829,13 @@ impl FillStore {
     /// The meetings store behind `meetings.ask`'s transcript read
     /// (TS `requireMeetings().transcript(...)`); answer generation
     /// itself stays 503 (no meetingAnswers dep in the port).
+    /// Share the served meetings store instance (the ask handler reads
+    /// transcripts the meetings router wrote).
+    pub fn with_meetings_store(mut self, store: Arc<Meetings2Store>) -> Self {
+        self.meetings = store;
+        self
+    }
+
     pub fn meetings_store(&self) -> Arc<Meetings2Store> {
         self.meetings.clone()
     }
@@ -2736,29 +2756,65 @@ async fn devices_grant(State(state): State<FillState>, actor: ActorArg, body: By
 // -- meetings / external conversations / skills / threads -----------------------
 
 async fn meetings_ask(State(state): State<FillState>, actor: ActorArg, body: Bytes) -> Response {
-    run_rpc(|| {
-        require_actor(&actor)?;
-        let input: MeetingAskInput = parse(&body, "meetings.ask")?;
-        let question = input.question.trim();
-        if input.id.is_empty() || question.is_empty() || char_len(question) > 4000 {
-            return Err(bad_input("meetings.ask", "question"));
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    let input: MeetingAskInput = match parse(&body, "meetings.ask") {
+        Ok(input) => input,
+        Err(error) => return error_response(error),
+    };
+    let question = input.question.trim();
+    if input.id.is_empty() || question.is_empty() || char_len(question) > 4000 {
+        return error_response(bad_input("meetings.ask", "question"));
+    }
+    // TS loads the transcript first (404 when unavailable), then calls
+    // the injected answerer with its turns + the meeting's bot.
+    let meetings = state.fill.meetings_store();
+    let transcript = match meetings
+        .dispatch("meetings", "transcript", &json!({ "id": input.id }))
+    {
+        Ok(transcript) => transcript,
+        Err(err) if err.status == 404 => {
+            return error_response(not_found("Meetings are unavailable."));
         }
-        // TS loads the transcript first (404 when the meeting/service
-        // is unavailable), then needs a meetingAnswers dep the port
-        // does not wire yet — answer generation stays an honest 503.
-        let meetings = state.fill.meetings_store();
-        meetings
-            .dispatch("meetings", "transcript", &json!({ "id": input.id }))
-            .map_err(|err| {
-                if err.status == 404 {
-                    not_found("Meetings are unavailable.")
-                } else {
-                    err
-                }
-            })?;
-        Err(service_unavailable("Meeting answers are unavailable."))
-    })
-    .await
+        Err(error) => return error_response(error),
+    };
+    let turns: Vec<Value> = transcript
+        .get("turns")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let bot_id = meetings
+        .ready_meeting_bot_id(&input.id)
+        .unwrap_or_default();
+    // Model resolution (bounded): the bot record's provider/model,
+    // else the deployment default. TS's executor also resolves
+    // connected-account credentials and user defaults; env keys are
+    // read by the Pi runtime itself.
+    let (provider, model_id) = match state.bts.get_bot(&ctx.actor, &bot_id) {
+        Ok(bot) => (
+            bot.model_provider.filter(|v| !v.trim().is_empty()),
+            bot.model_id.filter(|v| !v.trim().is_empty()),
+        ),
+        Err(_) => (None, None),
+    };
+    let model = rakazo_adapters::AgentRunModel {
+        provider: provider.unwrap_or_else(|| "openrouter".to_string()),
+        id: model_id.unwrap_or_else(|| "openrouter/auto".to_string()),
+        ..Default::default()
+    };
+    match state
+        .meeting_answers
+        .answer(&bot_id, model, &turns, question)
+        .await
+    {
+        Ok(answer) => match respond(json!({ "answer": answer })) {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
+        Err(error) => error_response(error),
+    }
 }
 
 async fn external_conversations_asks(

@@ -446,16 +446,25 @@ fn build_router(
         }
         (crate::rpc_bots2::Bots2Store::Memory(_), None) => crate::rpc_bots2::router(store.clone()),
     };
+    // One meetings store shared with the fill router so `meetings.ask`
+    // reads transcripts the meetings router wrote.
+    let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
     let fill_router = match &guard {
         Some(guard) => crate::rpc_registry_fill::router_with_guard_and_store_and_auth(
             store.clone(),
-            std::sync::Arc::new(crate::rpc_registry_fill::FillStore::new()),
+            std::sync::Arc::new(
+                crate::rpc_registry_fill::FillStore::new()
+                    .with_meetings_store(std::sync::Arc::clone(&meetings_store)),
+            ),
             guard.clone(),
             std::sync::Arc::new(auth_store.clone()),
         ),
         None => crate::rpc_registry_fill::router_with_store(
             store.clone(),
-            std::sync::Arc::new(crate::rpc_registry_fill::FillStore::new()),
+            std::sync::Arc::new(
+                crate::rpc_registry_fill::FillStore::new()
+                    .with_meetings_store(std::sync::Arc::clone(&meetings_store)),
+            ),
         ),
     };
     let bts_router = match &bts_store {
@@ -507,7 +516,7 @@ fn build_router(
         .merge(crate::rpc_pages2::router())
         .merge(crate::rpc_misc2::router())
         .merge(crate::rpc_skills2::router())
-        .merge(crate::rpc_meetings2::router())
+        .merge(crate::rpc_meetings2::router_with_store(meetings_store))
         .merge(crate::rpc_mail2::router())
         .merge(crate::rpc_routines2::router())
         .merge(crate::rpc_vault2::router())
