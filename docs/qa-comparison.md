@@ -12,10 +12,12 @@ State: `tested-live` = tested against the real implementation offline ·
 `tested-seam` = tested only through a fake/emulator/in-memory seam ·
 `untested` = no Rust test path for the headline behaviour.
 
-Counts: tested-live 7 · tested-seam 41 · untested 7 (= 55).
+Counts: tested-live 7 · tested-seam 44 · untested 4 (= 55).
 Untested-13 wave moved A12, B6, C3, E1, E6, F6 to tested-seam (seam
-tests listed per row); E2, E5, E8, F1, F3, F4, F5 stay untested —
-no Rust twin exists and the workflow stays TS-side (see rows).
+tests listed per row). Ops-rows wave moved E2, E8, F1 to tested-seam
+(pure planning/runner seams, tests listed per row) and recorded
+formal cuts for E5, F3, F4, F5 (external services/certs/accounts;
+those rows stay untested and TS-side — see rows).
 
 ## A — User workflows
 
@@ -82,23 +84,23 @@ no Rust twin exists and the workflow stays TS-side (see rows).
 | # | Rust module:line | Status | State | Evidence (TS ↔ Rust) |
 |---|---|---|---|---|
 | E1 | bins/api/main.rs:1 (env ports only) | missing | tested-seam | TS pnpm dev port-block ↔ no Rust dev-boot script or port-block chooser; manual cargo run, supervisor port env (config.rs:122). Seam tests boot the real router on the env-resolved address: dev_boot_seam.rs:booted_api_answers_health_and_ready_on_env_port, dev_boot_seam.rs:dev_boot_defaults_match_ts_port_block_heads (free-block search + tailnet HTTPS + web port remain TS-side) |
-| E2 | — (no Rust equivalent) | missing | untested | TS scripts/dev-branch-databases.ts ↔ absent; db migrate.rs:1 is schema migration, not branch DBs. Blocked: branch-DB naming/creation/prune has no Rust code path to drive; stays in TS dev.mjs |
+| E2 | crates/db/src/branch_db.rs:1 `branch_database_name`, `plan_prune` | seam-stub | tested-seam | TS scripts/dev-branch-databases.ts + dev.mjs ↔ Rust pure planning: branch DB naming (sha256[0:8] of branch, or JSON pair when the shared name needs escaping), owner-comment parse that refuses mismatches, prune dry-run plan, branch-only migration diff. Seam tests: branch_db.rs:name_matches_ts_vectors, branch_db.rs:name_truncates_to_63_chars_keeping_hash_suffix, branch_db.rs:comment_matches_ts_json_stringify, branch_db.rs:owner_round_trips_and_refuses_mismatches, branch_db.rs:prune_plan_drops_only_unneeded_owned_databases, branch_db.rs:branch_only_migrations_is_sorted_set_difference. Execution (CREATE/DROP DATABASE, TEMPLATE copy, reflink data copy, advisory lock) remains in TS dev.mjs |
 | E3 | cargo test (workspace) | live | tested-live | TS Vitest partitions ↔ offline cargo suite; this wave re-ran rakazo-api (see fix note) |
 | E4 | crates/db/tests/*_postgres.rs | seam-stub | tested-seam | TS Testcontainers+Playwright ↔ gated PG tests skip-pass when TEST_DATABASE_URL unset; no web e2e |
-| E5 | — | missing | untested | TS 20 eval suites ↔ no Rust equivalents (02:114); offline = not-run preserved by absence. Blocked: `--live` LLM-judge suites ($5 cap) stay TS-side; a Rust seam test would fake-pass what TS refuses to fake |
+| E5 | — | missing | untested | TS 20 eval suites (packages/testkit/src/evals) ↔ no Rust equivalents (02:114); offline = not-run preserved by absence. FORMAL CUT (2026-12-11): `--live` LLM-judge suites need a funded provider API key for subject and judge models (`--api-key-env`, judge connection settings hashed into reports, `--spend-cap-usd` default `"5"` enforced by `SpendBudget` in measurement.ts), and the suites drive the TS Pi runtime services. A Rust seam test would fake-pass what TS refuses to fake. Revisit when the Rust runtime serves the eval harness behind a funded key |
 | E6 | fake_sandbox.rs:1 | seam-stub | tested-seam | TS computer replay ↔ fake sandbox replay seam test: backend.rs:fake_backend_replays_recorded_session_deterministically (navigate/snapshot/act/CSV/actions replay identically on two fresh FakeBackends). Live Docker + OpenRouter `--record` replay remains operator-gated |
 | E7 | bins/api/tests/perf_budgets.rs:1 | seam-stub | tested-seam | TS 200ms chat budget ↔ 2 handlers timed in-process at 10× bound (perf_budgets.rs header) |
-| E8 | — | missing | untested | TS pnpm checks ratchets ↔ no Rust ratchet runner; cargo fmt/clippy only. Blocked: no Rust ratchet/baseline machinery exists to drive |
+| E8 | bins/devops/src/lib.rs:1; bins/devops/src/main.rs:1 | seam-stub | tested-seam | TS scripts/checks/ratchets.mjs + pnpm checks ↔ Rust `rakazo-devops` ratchet runner: baseline freeze/tighten/check engine ported from ratchets.mjs, `max-file-lines` + `no-hedge-comments` rules over .rs files (baselines frozen in bins/devops/ratchets/), `cargo fmt --check` hunk-count baseline producer. Seam tests: lib.rs:glob_semantics_match_ts, lib.rs:violations_tighten_and_slack_follow_baseline_rules, lib.rs:report_and_baseline_format_match_ts_shape, lib.rs:fmt_output_parses_to_per_file_hunks, lib.rs:scan_applies_includes_excludes_and_skips_missing_files. Live proof this wave: `ratchet check` and `fmt check` pass on this tree; a probe TODO comment made check exit 1 naming file:line, then tighten restored green. Clippy/test outcomes remain the plain cargo gates (E3/E4) |
 
 ## F — Release and ops
 
 | # | Rust module:line | Status | State | Evidence (TS ↔ Rust) |
 |---|---|---|---|---|
-| F1 | — (no Dockerfile/.github in Rust root) | missing | untested | TS v* tag image pipeline ↔ absent Rust-side; publishing stays TS-side (02:115). Blocked: no Rust image build/scan/attest/publish code path exists to drive (updater releases.rs is deploy-side, F2) |
+| F1 | bins/updater/src/build_plan.rs:1 `build_plan` | seam-stub | tested-seam | TS publish-server-image.yml + actions/publish-image ↔ Rust tag→image build-plan derivation extending updater releases: app/updater/computer matrix (Dockerfile + context), native amd64/arm64 legs, app-only GIT_SHA arg / zstd OCI / credential scan, semver + `vMAJOR.MINOR` + `sha-<40>` + `edge`/`latest` tags, legacy mirror only for canonical-repo main and `v*` tags. Seam tests: build_plan.rs:stable_tag_plan_matches_publish_workflow, build_plan.rs:prerelease_tag_gets_no_minor_or_latest_tag, build_plan.rs:main_push_gets_edge_and_sha_tags, build_plan.rs:fork_and_other_refs_never_mirror, build_plan.rs:pull_request_plan_validates_only, build_plan.rs:malformed_sha_is_refused. Docker build/Trivy scan/attest/publish execution stays in the TS-side GitHub workflow (updater releases.rs remains deploy-side, F2) |
 | F2 | updater/main.rs:1; engine.rs header | seam-stub | tested-seam | TS deploy+updater:7092 ↔ Rust sidecar real (config.rs:27); scheduled applies refuse until runtime-state verification (main.rs header) |
-| F3 | — | missing | untested | TS desktop release ↔ stays TS-side (02:115); no Rust twin. Blocked: signing/notarization/release feeds are TS/ops-side with no Rust code path |
-| F4 | — | missing | untested | TS mobile release ↔ stays TS-side (02:115); no Rust twin. Blocked: EAS/App Store/Play pipeline is TS/ops-side with no Rust code path |
-| F5 | — | missing | untested | TS PR previews ↔ absent Rust-side (02:115). Blocked: two-stage Fly preview pipeline is TS/ops-side with no Rust code path |
+| F3 | — | missing | untested | TS release-desktop.yml + scripts/release/desktop-release.mjs ↔ no Rust twin. FORMAL CUT (2026-12-11): macOS universal build needs a Developer ID certificate (`DESKTOP_MAC_CSC_LINK`/`DESKTOP_MAC_CSC_KEY_PASSWORD`) plus App Store Connect API-key notarization (`APPLE_API_KEY_ID`/`APPLE_API_ISSUER`/`APPLE_API_KEY_P8`); Windows Authenticode signing trusts GitHub OIDC only from the `desktop-release` environment (Azure Trusted Signing); Linux needs AppImage/snap and a winget PR. The Electron shell (apps/desktop) has no Rust twin (02 §G). Stays TS-side; no fake signing seam |
+| F4 | — | missing | untested | TS release-mobile.yml ↔ no Rust twin. FORMAL CUT (2026-12-11): EAS production builds need `EXPO_TOKEN`; App Store upload/review needs `ASC_APP_ID`/`ASC_KEY_ID`/`ASC_ISSUER_ID`/`ASC_PRIVATE_KEY`; Android needs Google Play credentials (release-android-apk.yml, release-google-play.yml). The Expo/React Native app (apps/mobile) stays TS-side. Revisit only with a Rust mobile shell and store accounts |
+| F5 | — | missing | untested | TS preview-build.yml + preview-deploy.yml + preview-cleanup.yml (infra/preview) ↔ no Rust twin. FORMAL CUT (2026-12-11): the two-stage `workflow_run` trust boundary (build PR code with a read-only token, deploy the image with secrets from the default branch) needs `FLY_PREVIEW_TOKEN` plus Fly org/region/app-prefix variables and flyctl machine deploys with eviction at 90. Rust has no GitHub Actions or Fly deploy path. Stays TS-side |
 | F6 | RUNBOOK.md procedure | seam-stub | tested-seam | TS nightly+PITR drills ↔ scripts/backup.sh + scripts/restore.sh. Seam tests: backup_drill_seam.rs:backup_refuses_malformed_stamp, backup_drill_seam.rs:restore_refuses_unverified_snapshot, backup_drill_seam.rs:backup_restore_drill_round_trips_database_and_data (gated RAKAZO_BACKUP_DRILL_URL; ran live vs disposable PG18 2026-12-11 — DB row and data tree restored, post-backup file gone). Nightly timer, age offsite copies, and PITR remain operator-only |
 | F7 | updater/compose.rs; envfile.rs | seam-stub | tested-seam | TS self-host Compose ↔ updater compose/env handling tested; k8s-sandbox/credential-proxy variants not ported (02:113) |
 

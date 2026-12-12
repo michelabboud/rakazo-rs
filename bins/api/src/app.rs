@@ -58,12 +58,14 @@ impl AppState {
 /// (default, unchanged behavior) or `postgres`, which resolves the
 /// [`crate::store_pg::PgStore`] / [`crate::auth_store_pg::PgAuthStore`]
 /// twins over the state's pool via [`selected_pg_stores`]. When
-/// selected, [`live_router`] serves auth sessions, bots/threads and
-/// subscribe resolution from Postgres (`rpc_bts::BtsStore::Postgres`,
-/// the PG-delegating `AuthStore`); procedures without a PG twin yet
-/// (bots2 archive/import class, bots update/remove/reorder,
-/// spaces.*) answer typed 501 or keep the memory store as documented
-/// at those seams — never a silent split-brain for create/list/send.
+/// selected, [`live_router`] serves auth sessions (incl. OTP/reset/
+/// passkey persistence), bots/threads, the bots2 archive/import/
+/// template class, and subscribe resolution from Postgres
+/// (`rpc_bts::BtsStore::Postgres`, `rpc_bots2::Bots2Store::Postgres`,
+/// the PG-delegating `AuthStore`); bots update/remove/reorder and
+/// spaces.* have full PG twins. The one remaining typed 501 on PG is
+/// the `bots.setComputer` real mode-switch (documented cut at that
+/// seam) — never a silent split-brain for create/list/send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreKind {
     Memory,
@@ -122,13 +124,15 @@ pub fn router_with_bts(
     build_router(
         state,
         store.clone(),
-        rpc_bts::BtsStore::Memory(store),
+        rpc_bts::BtsStore::Memory(store.clone()),
+        crate::rpc_bots2::Bots2Store::Memory(store),
         guard,
         crate::auth_routes::AuthStore::new_in_memory(),
         None,
         threads_stream::ThreadsStreamState::new(std::sync::Arc::new(
             threads_stream::InMemoryEventSource::new(),
         )),
+        public_api::PublicApiState::empty(),
     )
 }
 
@@ -144,9 +148,8 @@ pub fn live_router(state: AppState) -> Router {
     let store = std::sync::Arc::new(crate::store::InMemoryStore::new());
     let event_source = std::sync::Arc::new(threads_stream::InMemoryEventSource::new());
     // `RAKAZO_STORE=postgres` + a pool selects the PG twins for auth,
-    // the session guard, bots/threads and subscribe resolution. The
-    // bots2 procedures (archive/import/...) have no PG twin yet and
-    // keep the memory store beside the PG backend (see `BtsStore`).
+    // the session guard, bots/threads, the bots2 procedures and
+    // subscribe resolution (see `BtsStore`/`Bots2Store`).
     let pg = selected_pg_stores(&state);
     if store_kind_from_env() == StoreKind::Postgres && pg.is_none() {
         tracing::warn!(
@@ -199,14 +202,36 @@ pub fn live_router(state: AppState) -> Router {
         Some((pg_store, _)) => rpc_bts::BtsStore::Postgres(pg_store.clone()),
         None => rpc_bts::BtsStore::Memory(store.clone()),
     };
+    // `/api/v1` over the same stores: bots/threads from `store` (or PG),
+    // users from `auth_store`, and — with a PG pool — worker-dispatched
+    // turns. Previously this mounted `PublicApiState::empty()`, so
+    // every CLI/API key was refused by the served binary.
+    let public_state = {
+        let (pg_store, pg_pool) = match &pg {
+            Some((pg_store, _)) => (Some(pg_store.clone()), state.pool.clone()),
+            None => (None, None),
+        };
+        let public =
+            public_api::PublicApiState::live(store.clone(), auth_store.clone(), pg_store, pg_pool);
+        seed_public_api_from_env(&public, &store, pg.is_some());
+        public
+    };
+    let bots2_store = match &pg {
+        Some((pg_store, _)) => crate::rpc_bots2::Bots2Store::Postgres(std::sync::Arc::new(
+            crate::rpc_bots2::PgBots2Store::new(pg_store.clone()),
+        )),
+        None => crate::rpc_bots2::Bots2Store::Memory(store.clone()),
+    };
     build_router(
         state,
         store,
         bts_store,
+        bots2_store,
         Some(guard),
         auth_store,
         Some(event_source),
         threads_state,
+        public_state,
     )
 }
 
@@ -215,6 +240,95 @@ pub fn live_router(state: AppState) -> Router {
 /// space from `x-rakazo-space-id` or the user's deterministic default
 /// space, refused when the named space exists and the user is not a
 /// member (TS `actorFromMembership`: a membership miss is "no actor").
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// Seed real state for the `/api/v1` lifecycle (CLI login -> task):
+/// `RAKAZO_SEED_API_KEY` (plaintext `rkz_...`, hashed at seed) for
+/// `RAKAZO_SEED_USER_ID` (default `user_1`) /
+/// `RAKAZO_SEED_USER_EMAIL` (default `owner@example.com`). In memory
+/// mode also seeds space `space_<user>` ("Home") with a "Chief" bot
+/// into the shared store, so `GET /models` and task
+/// creation work on a bare binary. In postgres mode the user/key seed
+/// is the same; create the bot through the signed-in RPCs after
+/// sign-up (`bots.create` in the default space) — it then appears in
+/// `/models` through the PG store. No seed env, no seeded state (the
+/// previous empty-store behavior for key auth).
+fn seed_public_api_from_env(
+    public: &public_api::PublicApiState,
+    store: &std::sync::Arc<crate::store::InMemoryStore>,
+    pg_mode: bool,
+) {
+    let Some(key) = env_nonempty("RAKAZO_SEED_API_KEY") else {
+        return;
+    };
+    let user_id = env_nonempty("RAKAZO_SEED_USER_ID").unwrap_or_else(|| "user_1".to_owned());
+    let email =
+        env_nonempty("RAKAZO_SEED_USER_EMAIL").unwrap_or_else(|| "owner@example.com".to_owned());
+    public.blocking_add_user(public_api::SeedUser {
+        user_id: user_id.clone(),
+        email: email.clone(),
+        deactivated: false,
+    });
+    public.seed_api_key_plaintext_sync("key_seed_1", &user_id, "seed", &key);
+    if pg_mode {
+        // PG bots read through PgStore (default space, above); the
+        // seeded core bot keeps `/models` + task creation working for
+        // the seeded key before any signed-in `bots.create`, and wins
+        // the merge by id once the PG bot exists under the same id.
+        public.blocking_add_bot(public_api::SeedBot {
+            id: "bot_chief".to_owned(),
+            name: "Chief".to_owned(),
+            space_id: format!("space_{user_id}"),
+            space_name: "Home".to_owned(),
+            space_paused: false,
+            owner_user_id: user_id.clone(),
+        });
+        tracing::info!(
+            user_id = %user_id,
+            "seeded public API key from RAKAZO_SEED_API_KEY (postgres mode: create its bot via signed-in bots.create after sign-up)"
+        );
+        return;
+    }
+    let space_id = format!("space_{user_id}");
+    store.seed_space(&space_id, "Home", &[user_id.as_str()], true);
+    let actor = (|| {
+        Some(rakazo_contracts::ids::Actor {
+            user_id: rakazo_contracts::ids::Id::new(user_id.clone()).ok()?,
+            space_id: rakazo_contracts::ids::Id::new(space_id.clone()).ok()?,
+            email: email.clone(),
+            is_deployment_owner: false,
+        })
+    })();
+    match actor {
+        // No reserved id: `bot_chief` is not a reserved bot id, so the
+        // store mints one; the CLI resolves the bot by its name.
+        Some(actor) => match store.create_bot(
+            &actor,
+            &rakazo_contracts::bots::CreateBotInput {
+                name: "Chief".to_owned(),
+                ..Default::default()
+            },
+        ) {
+            Ok(bot) => tracing::info!(
+                user_id = %user_id,
+                bot_id = %bot.id,
+                "seeded public API key and bot Chief from RAKAZO_SEED_API_KEY"
+            ),
+            Err(error) => tracing::warn!(
+                ?error,
+                "seeded public API key but bot create failed; /api/v1 will list no bots for the seeded user"
+            ),
+        },
+        None => tracing::warn!(
+            "seeded public API key but actor ids invalid; /api/v1 will list no bots for the seeded user"
+        ),
+    }
+}
+
 pub fn session_actor_resolver(
     auth: crate::auth_routes::AuthStore,
     store: std::sync::Arc<crate::store::InMemoryStore>,
@@ -298,20 +412,32 @@ pub fn session_actor_resolver_with_pg(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_router(
     state: AppState,
-    // Memory store for the bots2 procedures (no PG twin yet); the
-    // bots/threads/spaces procedures run over `bts_store` instead.
+    // Memory store for the registry-fill procedures; the bots2 and
+    // bots/threads/spaces procedures run over `bots2_store` /
+    // `bts_store` instead.
     store: std::sync::Arc<crate::store::InMemoryStore>,
     bts_store: rpc_bts::BtsStore,
+    bots2_store: crate::rpc_bots2::Bots2Store,
     guard: Option<crate::auth_guard::SignedInGuard>,
     auth_store: crate::auth_routes::AuthStore,
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
     threads_state: threads_stream::ThreadsStreamState,
+    public_state: public_api::PublicApiState,
 ) -> Router {
-    let bots2_router = match &guard {
-        Some(guard) => crate::rpc_bots2::router_with_guard(store.clone(), guard.clone()),
-        None => crate::rpc_bots2::router(store.clone()),
+    let bots2_router = match (&bots2_store, &guard) {
+        (crate::rpc_bots2::Bots2Store::Postgres(pg_bots2), Some(guard)) => {
+            crate::rpc_bots2::router_with_guard_pg(pg_bots2.clone(), guard.clone())
+        }
+        (crate::rpc_bots2::Bots2Store::Postgres(pg_bots2), None) => {
+            crate::rpc_bots2::router_pg(pg_bots2.clone())
+        }
+        (crate::rpc_bots2::Bots2Store::Memory(_), Some(guard)) => {
+            crate::rpc_bots2::router_with_guard(store.clone(), guard.clone())
+        }
+        (crate::rpc_bots2::Bots2Store::Memory(_), None) => crate::rpc_bots2::router(store.clone()),
     };
     let fill_router = match &guard {
         Some(guard) => crate::rpc_registry_fill::router_with_guard_and_store(
@@ -350,9 +476,7 @@ fn build_router(
         .route("/rpc/{domain}/{procedure}", post(rpc::handle_rpc))
         .with_state(state);
     main.merge(threads_stream::threads_subscribe_router(threads_state))
-        .merge(public_api::public_api_router(
-            public_api::PublicApiState::empty(),
-        ))
+        .merge(public_api::public_api_router(public_state))
         .merge(Router::new().nest("/api/auth", crate::auth_routes::auth_router(auth_store)))
         .merge(crate::rpc_account::router())
         .merge(crate::rpc_rrsm::router())

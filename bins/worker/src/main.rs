@@ -22,8 +22,9 @@
 //!   reconciler/leadership loop or realtime `runs:ready` handoff yet
 //!   (index.ts `createRunReconciler`, `RunWorkerHost`): unregistered
 //!   jobs are acked with a warning instead of failing the queue.
-//! - Run store is in-memory (see run_store.rs); Postgres rows land with
-//!   the API/worker integration wave.
+//! - Run store: Postgres (`rakazo_runs`, see run_store.rs) when
+//!   `DATABASE_URL` is set, in-memory otherwise — the same selection
+//!   rule and loud fallback as the queue above.
 //!
 //! Several helpers (`enqueue_run`, `worker_health_is_fresh`, registry
 //! introspection) are exercised by unit tests and consumed by that later
@@ -81,15 +82,46 @@ async fn build_queue(config: &WorkerConfig) -> Arc<WorkerQueue> {
             // from_get only selects Pg with a URL present.
             let url = config.database_url.as_deref().unwrap_or_default();
             match queue::connect_pg(url, config.pool_max).await {
-                Ok(pg) => {
-                    info!("job queue: Postgres lease queue (WAKEUP_DRIVER graphile/default)");
-                    Arc::new(WorkerQueue::pg(pg))
-                }
+                Ok(pg) => match pg.migrate().await {
+                    Ok(()) => {
+                        info!("job queue: Postgres lease queue (WAKEUP_DRIVER graphile/default)");
+                        Arc::new(WorkerQueue::pg(pg))
+                    }
+                    Err(error) => {
+                        warn!(%error, "job queue schema install failed; falling back to the in-memory job queue (jobs will not survive a restart)");
+                        Arc::new(WorkerQueue::memory())
+                    }
+                },
                 Err(error) => {
                     warn!(%error, "DATABASE_URL unreachable; falling back to the in-memory job queue (jobs will not survive a restart)");
                     Arc::new(WorkerQueue::memory())
                 }
             }
+        }
+    }
+}
+
+/// Run-store selection (scope: Postgres when `DATABASE_URL` is set,
+/// memory otherwise — mirroring the queue rule above, including the
+/// loud fallback when the database cannot be reached).
+async fn build_run_store(config: &WorkerConfig) -> Arc<run_store::RunStore> {
+    let Some(url) = config.database_url.as_deref() else {
+        return Arc::new(run_store::RunStore::new());
+    };
+    match queue::connect_pool(url, config.pool_max).await {
+        Ok(pool) => match run_store::ensure_run_schema(&pool).await {
+            Ok(()) => {
+                info!("run store: Postgres (rakazo_runs)");
+                Arc::new(run_store::RunStore::pg(pool))
+            }
+            Err(error) => {
+                warn!(%error, "run store schema install failed; falling back to the in-memory run store (runs will not survive a restart)");
+                Arc::new(run_store::RunStore::new())
+            }
+        },
+        Err(error) => {
+            warn!(%error, "DATABASE_URL unreachable for the run store; falling back to the in-memory run store (runs will not survive a restart)");
+            Arc::new(run_store::RunStore::new())
         }
     }
 }
@@ -119,7 +151,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let runtime_kind = selection.runtime.kind_id();
 
     let job_queue = build_queue(&config).await;
-    let store = Arc::new(run_store::RunStore::new());
+    let store = build_run_store(&config).await;
     let routine_store = Arc::new(RoutineStore::new());
     let mut registry = default_registry(Arc::clone(&store), selection.runtime);
     register_background_handlers(
@@ -190,6 +222,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     info!(
         queue = if job_queue.is_memory() { "memory" } else { "postgres" },
+        run_store = store.kind_id(),
         agent_runtime = runtime_kind,
         run_drain_enabled = config.run_drain_enabled,
         worker_id = %config.worker_id,

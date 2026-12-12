@@ -5,12 +5,14 @@
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/in-memory-job-queue.ts
 //! TS source: ~/projects/rakazo/packages/db/src/database/row-security.ts
 //! TS source: ~/projects/rakazo/packages/db/src/database/deferred-migrations.ts
+//! TS source: ~/projects/rakazo/scripts/dev-branch-databases.ts (branch_db)
 //! TS source: ~/projects/rakazo/packages/db/prisma/schema.prisma
 //!
 //! Data layer: three sqlx pools (app / migration owner / realtime) and the
 //! Postgres lease job queue with its in-memory twin. Postgres is the only
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
+pub mod branch_db;
 pub mod deferred;
 pub mod error;
 pub mod memory_queue;
@@ -21,6 +23,11 @@ pub mod queue_pg;
 pub mod row_security;
 pub mod schema_export;
 
+pub use branch_db::{
+    BRANCH_DATABASE_COMMENT, CatalogDatabase, PrunePlan, branch_data_dir, branch_data_root,
+    branch_database_comment, branch_database_name, branch_database_owner, branch_only_migrations,
+    comment_owner_suffix, plan_prune,
+};
 pub use deferred::{
     CREATE_DEFERRED_MIGRATIONS_TABLE_SQL, DEFERRED_MIGRATION_MARKER, FORGET_DEFERRED_SQL,
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,

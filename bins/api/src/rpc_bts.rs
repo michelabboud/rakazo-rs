@@ -55,8 +55,7 @@ use crate::{
 
 /// Store backend for the bots/threads/spaces procedures: the in-memory
 /// store (default) or its Postgres twin (`RAKAZO_STORE=postgres`
-/// selection in `app.rs`). Procedures without a PG twin (bots
-/// update/remove/reorder, spaces.*) answer typed 501 on the PG backend.
+/// selection in `app.rs`). Every procedure here has a PG twin.
 #[derive(Clone)]
 pub enum BtsStore {
     Memory(Arc<InMemoryStore>),
@@ -259,16 +258,6 @@ fn pg_error(err: PgStoreError) -> RpcError {
     }
 }
 
-/// Procedures with no Postgres twin yet (`bots.update`/remove/reorder,
-/// `spaces.*`): typed 501 instead of serving the empty memory store.
-fn pg_not_implemented(procedure: &str) -> RpcError {
-    RpcError {
-        code: "NOT_IMPLEMENTED",
-        message: format!("{procedure} is not available on the Postgres store yet"),
-        status: 501,
-    }
-}
-
 /// Unwrap the oRPC `{"json": ...}` request envelope (bare JSON and empty
 /// bodies accepted, mirroring `rpc::handle_rpc`).
 fn envelope_input(body: &Bytes) -> Result<Value, RpcError> {
@@ -448,7 +437,10 @@ async fn bots_update(
         let input: UpdateBotInput = parse(&body, "bots.update")?;
         let bot = match &state.store {
             BtsStore::Memory(store) => store.update_bot(&ctx.actor, &input).map_err(store_error)?,
-            BtsStore::Postgres(_) => return Err(pg_not_implemented("bots.update")),
+            BtsStore::Postgres(store) => store
+                .update_bot(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
         };
         respond(bot)
     })
@@ -465,7 +457,10 @@ async fn bots_remove(
         let input: RemoveBotInput = parse(&body, "bots.remove")?;
         let output: RemoveBotOutput = match &state.store {
             BtsStore::Memory(store) => store.remove_bot(&ctx.actor, &input).map_err(store_error)?,
-            BtsStore::Postgres(_) => return Err(pg_not_implemented("bots.remove")),
+            BtsStore::Postgres(store) => store
+                .remove_bot(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
         };
         respond(output)
     })
@@ -484,7 +479,10 @@ async fn bots_reorder(
             BtsStore::Memory(store) => store
                 .reorder_bots(&ctx.actor, &input)
                 .map_err(store_error)?,
-            BtsStore::Postgres(_) => return Err(pg_not_implemented("bots.reorder")),
+            BtsStore::Postgres(store) => store
+                .reorder_bots(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
         }
         respond(OkOutput { ok: true })
     })
@@ -636,7 +634,7 @@ async fn spaces_list(
         let ctx = require_actor(&actor)?;
         let output: SpaceNavigation = match &state.store {
             BtsStore::Memory(store) => store.list_spaces(&ctx.actor),
-            BtsStore::Postgres(_) => return Err(pg_not_implemented("spaces.list")),
+            BtsStore::Postgres(store) => store.list_spaces(&ctx.actor).await.map_err(pg_error)?,
         };
         respond(output)
     })
@@ -653,7 +651,10 @@ async fn spaces_get(
         let input: SpaceIdInput = parse(&body, "spaces.get")?;
         let space: Space = match &state.store {
             BtsStore::Memory(store) => store.get_space(&ctx.actor, &input).map_err(store_error)?,
-            BtsStore::Postgres(_) => return Err(pg_not_implemented("spaces.get")),
+            BtsStore::Postgres(store) => store
+                .get_space(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
         };
         respond(space)
     })
@@ -672,7 +673,10 @@ async fn spaces_create(
             BtsStore::Memory(store) => store
                 .create_space(&ctx.actor, &input)
                 .map_err(store_error)?,
-            BtsStore::Postgres(_) => return Err(pg_not_implemented("spaces.create")),
+            BtsStore::Postgres(store) => store
+                .create_space(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
         };
         respond(space)
     })

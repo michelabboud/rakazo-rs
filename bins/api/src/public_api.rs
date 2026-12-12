@@ -15,10 +15,15 @@
 //! `needs_input`, `Done` completes it, a terminal runtime error fails it.
 //! Task callbacks are recorded and their secret returned once; delivery
 //! itself is the worker's `taskCallbackJob` (TS), not ported here.
-//! TODO(integrator): the Postgres-backed bot/member/task reads behind
-//! `Core` (TS `createBotAccess` deps) and `taskCallbackSecret`'s HMAC
-//! derivation in `@rakazo/adapters` (no Rust twin yet; the in-memory
-//! secret derives from the same inputs via the auth crate's hash).
+//! Live wiring (`app.rs::live_router`): bots/users resolve through
+//! the same in-memory (or Postgres) stores the session RPCs use, task
+//! messages append to bot threads, and with a PG pool turns dispatch
+//! as worker `run.continue` jobs over `rakazo_runs` (see
+//! [`PublicApiState::live`]). Standalone `empty()`/seeded states keep
+//! the scripted in-memory behavior for tests. Still deferred:
+//! `taskCallbackSecret`'s HMAC derivation in `@rakazo/adapters`
+//! (no Rust twin yet; the in-memory secret derives from the same
+//! inputs via the auth crate's hash) and callback delivery itself.
 
 use std::{
     collections::HashMap,
@@ -53,6 +58,24 @@ use tokio::sync::{Mutex, broadcast};
 
 /// TS `MAX_PUBLIC_API_BODY_BYTES`: 1 MiB, applied to chat/task writes.
 pub const MAX_PUBLIC_API_BODY_BYTES: usize = 1024 * 1024;
+/// `rakazo_runs` DDL, identical to `CREATE_RUNS_TABLE_SQL` in
+/// bins/worker run_store.rs (both binaries agree on the table; the
+/// worker owns its lifecycle, this side only ensures + writes rows).
+pub const CREATE_RUNS_TABLE_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
+  run_id text PRIMARY KEY, \
+  bot_id text NOT NULL, \
+  thread_id text NOT NULL, \
+  prompt text NOT NULL, \
+  model_provider text, \
+  model_id text, \
+  script jsonb, \
+  status text NOT NULL, \
+  status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
+  fence bigint NOT NULL DEFAULT 0, \
+  events jsonb NOT NULL DEFAULT '[]'::jsonb, \
+  updated_at timestamptz NOT NULL DEFAULT now()\
+)";
 /// TS `NON_STREAMING_WAIT_MS`: a non-streaming chat waits 15 minutes.
 pub const NON_STREAMING_WAIT_MS: u64 = 15 * 60_000;
 /// TS `MAX_OPEN_FOLLOWS_PER_KEY`: live task streams one key may hold.
@@ -593,6 +616,63 @@ impl SeedBot {
     }
 }
 
+/// A contracts actor for `caller` in one space (TS `memberActor`).
+fn actor_for(caller: &KeyCaller, space_id: &str) -> Option<rakazo_contracts::ids::Actor> {
+    Some(rakazo_contracts::ids::Actor {
+        user_id: rakazo_contracts::ids::Id::new(caller.user_id.clone()).ok()?,
+        space_id: rakazo_contracts::ids::Id::new(space_id.to_owned()).ok()?,
+        email: caller.email.clone(),
+        is_deployment_owner: false,
+    })
+}
+
+/// Bots of the caller's spaces in the shared store: every member space
+/// (memory `list_spaces`, whose `spaces` carry their bots) or the PG
+/// default space (`PgStore::list_bots` is per-space; the session guard
+/// derives the same default space for the user). PG rows carry no
+/// space name on `Bot`, so the space id stands in as its name there.
+async fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Vec<SeedBot> {
+    if let Some(pg_store) = &shared.pg_store {
+        let space_id = format!("space_{}", caller.user_id);
+        let Some(actor) = actor_for(caller, &space_id) else {
+            return Vec::new();
+        };
+        return pg_store
+            .list_bots(&actor)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|bot| SeedBot {
+                id: bot.id.clone(),
+                name: bot.name.clone(),
+                space_id: bot.space_id.clone(),
+                space_name: bot.space_id.clone(),
+                space_paused: false,
+                owner_user_id: caller.user_id.clone(),
+            })
+            .collect();
+    }
+    let space_id = format!("space_{}", caller.user_id);
+    let Some(actor) = actor_for(caller, &space_id) else {
+        return Vec::new();
+    };
+    let navigation = shared.store.list_spaces(&actor);
+    let mut bots = Vec::new();
+    for space in &navigation.spaces {
+        for bot in &space.bots {
+            bots.push(SeedBot {
+                id: bot.id.as_str().to_owned(),
+                name: bot.name.clone(),
+                space_id: space.id.as_str().to_owned(),
+                space_name: space.name.clone(),
+                space_paused: false,
+                owner_user_id: caller.user_id.clone(),
+            });
+        }
+    }
+    bots
+}
+
 struct TaskInner {
     task: PublicTask,
     earlier_output: String,
@@ -654,6 +734,22 @@ impl TaskCell {
     }
 }
 
+/// The live stores `live_router` builds (app.rs): the bots/threads
+/// store behind `bots.*`/`threads.*`, the shared auth store behind
+/// sessions, and optionally their Postgres twins. When present,
+/// `/api/v1` reads bots from the same store a signed-in session
+/// writes (TS `createBotAccess` routes every action through the app's
+/// own procedures as the key's person), resolves users through the
+/// auth store, appends task messages to bot threads, and — with a PG
+/// pool — dispatches turns as `run.continue` jobs a worker drains
+/// from `rakazo_runs` instead of running them inline.
+struct SharedStores {
+    store: Arc<crate::store::InMemoryStore>,
+    auth: Option<crate::auth_routes::AuthStore>,
+    pg_store: Option<Arc<crate::store_pg::PgStore>>,
+    pg_pool: Option<sqlx::PgPool>,
+}
+
 struct Core {
     keys: Mutex<Vec<StoredApiKey>>,
     limiter: Mutex<SlidingWindowRateLimiter>,
@@ -667,6 +763,7 @@ struct Core {
     wait_timeout_ms: AtomicU64,
     ping_interval: Duration,
     callback_root_key: String,
+    shared: Option<SharedStores>,
 }
 
 /// Scripted in-memory bot access: no database, no network. Seed it with
@@ -681,6 +778,26 @@ impl PublicApiState {
     /// An empty store: every key is refused until seeded. Turns run on a
     /// scripted runtime.
     pub fn empty() -> Self {
+        Self::from_shared(None)
+    }
+
+    /// The live wiring `live_router` mounts: bots/users resolve through
+    /// the same stores the session RPCs use (see [`SharedStores`]).
+    pub fn live(
+        store: Arc<crate::store::InMemoryStore>,
+        auth: crate::auth_routes::AuthStore,
+        pg_store: Option<Arc<crate::store_pg::PgStore>>,
+        pg_pool: Option<sqlx::PgPool>,
+    ) -> Self {
+        Self::from_shared(Some(SharedStores {
+            store,
+            auth: Some(auth),
+            pg_store,
+            pg_pool,
+        }))
+    }
+
+    fn from_shared(shared: Option<SharedStores>) -> Self {
         Self {
             core: Arc::new(Core {
                 keys: Mutex::new(Vec::new()),
@@ -695,6 +812,7 @@ impl PublicApiState {
                 wait_timeout_ms: AtomicU64::new(NON_STREAMING_WAIT_MS),
                 ping_interval: FOLLOW_PING_INTERVAL,
                 callback_root_key: "in-memory-callback-root".to_owned(),
+                shared,
             }),
         }
     }
@@ -739,7 +857,7 @@ impl PublicApiState {
         (state, plaintext)
     }
 
-    fn blocking_add_user(&self, user: SeedUser) {
+    pub(crate) fn blocking_add_user(&self, user: SeedUser) {
         // Seed constructors run outside a runtime; `try_lock` keeps them
         // usable from synchronous test setup without blocking_on.
         if let Ok(mut users) = self.core.users.try_lock() {
@@ -747,13 +865,43 @@ impl PublicApiState {
         }
     }
 
-    fn blocking_add_api_key(&self, record: StoredApiKey) {
+    pub(crate) fn blocking_add_api_key(&self, record: StoredApiKey) {
         if let Ok(mut keys) = self.core.keys.try_lock() {
             keys.push(record);
         }
     }
 
-    fn blocking_add_bot(&self, bot: SeedBot) {
+    /// Seed one API key from its plaintext (the env-seeded lifecycle
+    /// key in `app.rs`): only the SHA-256 hash is kept, as for every
+    /// key (TS better-auth `ApiKey` row).
+    pub(crate) fn seed_api_key_plaintext_sync(
+        &self,
+        key_id: &str,
+        user_id: &str,
+        name: &str,
+        plaintext: &str,
+    ) {
+        let start: String = plaintext.chars().take(8).collect();
+        self.blocking_add_api_key(StoredApiKey {
+            id: key_id.to_owned(),
+            name: name.to_owned(),
+            start: Some(start),
+            reference_id: user_id.to_owned(),
+            prefix: Some("rkz_".to_owned()),
+            key: hash_api_key(plaintext),
+            enabled: Some(true),
+            rate_limit_enabled: Some(true),
+            rate_limit_time_window: None,
+            rate_limit_max: None,
+            request_count: Some(0),
+            expires_at_ms: None,
+            created_at_ms: now_ms(),
+            updated_at_ms: now_ms(),
+            last_request_ms: None,
+        });
+    }
+
+    pub(crate) fn blocking_add_bot(&self, bot: SeedBot) {
         if let Ok(mut bots) = self.core.bots.try_lock() {
             bots.push(bot);
         }
@@ -820,27 +968,61 @@ impl PublicApiState {
             }
         };
         // The directory turned the account off: its keys stop with its sessions.
-        let user = self.core.users.lock().await.get(&user_id).cloned();
-        match user {
-            Some(user) if !user.deactivated => Ok(KeyCaller {
-                user_id,
-                email: user.email,
-                key_id,
-            }),
-            _ => Err(PublicFailure::unauthorized("Invalid API key")),
+        let core_user = self.core.users.lock().await.get(&user_id).cloned();
+        match core_user {
+            Some(user) if !user.deactivated => {
+                return Ok(KeyCaller {
+                    user_id,
+                    email: user.email,
+                    key_id,
+                });
+            }
+            // A seeded deactivated account stays refused even when the
+            // shared auth store also knows the user (same precedence as
+            // the directory check in TS `authenticate`).
+            Some(_) => return Err(PublicFailure::unauthorized("Invalid API key")),
+            None => {}
         }
+        // Live wiring: a user provisioned by sign-up (memory or PG auth
+        // store) authenticates by the same key check; the memory/PG
+        // user rows carry no deactivated flag, so existence is the gate.
+        if let Some(auth) = self.core.shared.as_ref().and_then(|s| s.auth.clone())
+            && let Ok(Some(record)) = auth.get_user_by_id(&user_id).await
+        {
+            return Ok(KeyCaller {
+                user_id,
+                email: record.email,
+                key_id,
+            });
+        }
+        Err(PublicFailure::unauthorized("Invalid API key"))
     }
 
-    /// The caller's bots in spaces that are not paused (`listBots`).
+    /// The caller's bots in spaces that are not paused (`listBots`):
+    /// seeded core bots plus, on the live wiring, every bot in the
+    /// caller's spaces in the shared bots store (`bots.list` as the
+    /// caller, TS `spaceActors` + per-space `bots.list`). Shared-store
+    /// spaces carry no paused flag in memory, and the PG twin reads
+    /// the caller's default space (the space the session guard derives
+    /// for the user), so neither filters on paused.
     async fn list_bots(&self, caller: &KeyCaller) -> Vec<SeedBot> {
-        self.core
+        let mut bots: Vec<SeedBot> = self
+            .core
             .bots
             .lock()
             .await
             .iter()
             .filter(|bot| bot.owner_user_id == caller.user_id && !bot.space_paused)
             .cloned()
-            .collect()
+            .collect();
+        if let Some(shared) = self.core.shared.as_ref() {
+            for bot in shared_bots(shared, caller).await {
+                if !bots.iter().any(|existing| existing.id == bot.id) {
+                    bots.push(bot);
+                }
+            }
+        }
+        bots
     }
 
     /// A bot by id, or by a name only one of the caller's bots has.
@@ -945,13 +1127,13 @@ impl PublicApiState {
     }
 
     /// Starts (or, while working, continues) a scripted turn for `text`.
-    fn spawn_run(&self, cell: Arc<TaskCell>, text: String) {
+    fn spawn_run(&self, cell: Arc<TaskCell>, text: String, thread_id: Option<String>) {
         let runtime = Arc::clone(&self.core.runtime);
         tokio::spawn(async move {
             let snapshot = cell.snapshot().await;
             let request = AgentRunRequest {
                 bot_id: snapshot.bot_id.clone(),
-                thread_id: format!("thread_{}", snapshot.bot_id),
+                thread_id: thread_id.unwrap_or_else(|| format!("thread_{}", snapshot.bot_id)),
                 run_id: snapshot.id.clone(),
                 prompt: text,
                 ..AgentRunRequest::default()
@@ -1009,6 +1191,136 @@ impl PublicApiState {
         });
     }
 
+    /// Start one turn for a fresh task cell (TS `send`: the message
+    /// lands in the bot's thread, then the turn runs). With a PG pool
+    /// the turn is a `run.continue` job in `rakazo_runs` a worker
+    /// drains (its runtime/model, not this process's scripted one);
+    /// a dispatch failure falls back to the inline scripted turn with
+    /// a warning. In memory mode the message is appended to the shared
+    /// thread store best-effort and the turn runs inline scripted.
+    async fn start_turn(&self, cell: Arc<TaskCell>, bot: &SeedBot, text: String) {
+        if let Some(pool) = self
+            .core
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.pg_pool.clone())
+        {
+            match self.start_pg_run(pool, Arc::clone(&cell), bot, &text).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "public task: Postgres run dispatch failed; running the turn inline");
+                }
+            }
+        }
+        let thread_id = self.append_thread_message(&cell, bot, &text).await;
+        self.spawn_run(cell, text, thread_id);
+    }
+
+    /// Append the task message to the bot's thread in the shared
+    /// in-memory store (TS `threads.send` as the caller), returning
+    /// the thread id for the run request. Best-effort: a bot that only
+    /// exists as a seeded core bot has no thread row, and the turn
+    /// still runs (the memory twin's previous behavior).
+    async fn append_thread_message(
+        &self,
+        cell: &TaskCell,
+        bot: &SeedBot,
+        text: &str,
+    ) -> Option<String> {
+        let shared = self.core.shared.as_ref()?;
+        if shared.pg_store.is_some() {
+            return None;
+        }
+        let caller = KeyCaller {
+            user_id: bot.owner_user_id.clone(),
+            email: self
+                .core
+                .users
+                .lock()
+                .await
+                .get(&bot.owner_user_id)
+                .map(|user| user.email.clone())
+                .unwrap_or_else(|| bot.owner_user_id.clone()),
+            key_id: String::new(),
+        };
+        let actor = actor_for(&caller, &bot.space_id)?;
+        let task_id = cell.snapshot().await.id;
+        let input: rakazo_contracts::threads::ThreadSendInput =
+            serde_json::from_value(serde_json::json!({
+                "botId": bot.id,
+                "text": text,
+                "clientNonce": format!("api:{task_id}"),
+            }))
+            .ok()?;
+        if let Err(error) = shared.store.send_message(&actor, &input) {
+            tracing::debug!(?error, bot_id = %bot.id, "public task: thread append skipped");
+            return None;
+        }
+        shared
+            .store
+            .resolve_subscribe_thread(Some(&bot.id), None, None)
+            .map(|(thread_id, _, _)| thread_id)
+    }
+
+    /// Record the run in `rakazo_runs` and enqueue `run.continue` for
+    /// a worker (PG lease queue, `rakazo-db`); a poller then mirrors
+    /// the row into the task cell until it settles. The DDL mirrors
+    /// `CREATE_RUNS_TABLE_SQL` in bins/worker run_store.rs (kept
+    /// identical: both binaries must agree on the table).
+    async fn start_pg_run(
+        &self,
+        pool: sqlx::PgPool,
+        cell: Arc<TaskCell>,
+        bot: &SeedBot,
+        text: &str,
+    ) -> Result<(), String> {
+        sqlx::raw_sql(CREATE_RUNS_TABLE_SQL)
+            .execute(&pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        let task_id = cell.snapshot().await.id;
+        let thread_id = match self.core.shared.as_ref().and_then(|s| s.pg_store.clone()) {
+            Some(pg_store) => pg_store
+                .resolve_subscribe_thread(Some(&bot.id), None, None)
+                .await
+                .ok()
+                .flatten()
+                .map(|(thread_id, _, _)| thread_id)
+                .unwrap_or_else(|| format!("thread_{}", bot.id)),
+            None => format!("thread_{}", bot.id),
+        };
+        sqlx::query(
+            "INSERT INTO public.rakazo_runs \
+             (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events) \
+             VALUES ($1,$2,$3,$4,$5,$6,'queued','[\"queued\"]'::jsonb,0,'[]'::jsonb) \
+             ON CONFLICT (run_id) DO UPDATE SET prompt=EXCLUDED.prompt, \
+               model_provider=EXCLUDED.model_provider, model_id=EXCLUDED.model_id, status='queued', \
+               status_history='[\"queued\"]'::jsonb, fence=0, events='[]'::jsonb, updated_at=now()",
+        )
+        .bind(&task_id)
+        .bind(&bot.id)
+        .bind(&thread_id)
+        .bind(text)
+        .bind(deployment_model().0)
+        .bind(deployment_model().1)
+        .execute(&pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        rakazo_db::PgJobQueue::new(pool.clone())
+            .enqueue(&rakazo_db::Job {
+                name: "run.continue".to_string(),
+                payload: serde_json::json!({"runId": task_id}),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: Some(format!("run:{task_id}")),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        spawn_pg_poller(pool, cell);
+        Ok(())
+    }
+
     async fn new_task_cell(
         &self,
         caller: &KeyCaller,
@@ -1053,7 +1365,7 @@ impl PublicApiState {
     ) -> Result<StartedTask, PublicFailure> {
         let bot = self.resolve_bot(caller, bot_reference).await?;
         let cell = self.new_task_cell(caller, &bot, callback_url.clone()).await;
-        self.spawn_run(Arc::clone(&cell), text);
+        self.start_turn(Arc::clone(&cell), &bot, text).await;
         let task = cell.snapshot().await;
         let callback_secret = callback_url
             .as_ref()
@@ -1086,7 +1398,7 @@ impl PublicApiState {
             };
             let callback_url = cell.callback_url.clone();
             let fresh = self.new_task_cell(caller, &bot, callback_url).await;
-            self.spawn_run(Arc::clone(&fresh), text);
+            self.start_turn(Arc::clone(&fresh), &bot, text).await;
             let task = fresh.snapshot().await;
             return Ok(StartedTask {
                 cell: fresh,
@@ -1102,7 +1414,10 @@ impl PublicApiState {
             inner.task.updated_at = now_iso();
         }
         let _ = cell.tx.send(());
-        self.spawn_run(Arc::clone(&cell), text);
+        // A follow-up joining a live task keeps this process's inline
+        // turn (the join/steering semantics in memory mode); the PG
+        // fresh-task path above is the worker-dispatched one.
+        self.spawn_run(Arc::clone(&cell), text, None);
         let task = cell.snapshot().await;
         Ok(StartedTask {
             cell,
@@ -1133,6 +1448,142 @@ impl PublicApiState {
             }
         }
     }
+}
+
+/// The deployment model stamped on PG-dispatched runs
+/// (`MODEL_PROVIDER`/`MODEL_ID`, the same env pair the worker boot
+/// probe resolves; defaults mirror it: openrouter / openrouter/auto).
+/// A worker run with no pinned model cannot resolve a provider, so
+/// the API stamps the deployment default at dispatch (TS resolves the
+/// bot's model connection at send time).
+fn deployment_model() -> (String, String) {
+    let provider = std::env::var("MODEL_PROVIDER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "openrouter".to_owned());
+    let id = std::env::var("MODEL_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "openrouter/auto".to_owned());
+    (provider, id)
+}
+
+/// Mirror one `rakazo_runs` row into a task cell every 50 ms until
+/// the run settles (the PG twin of the inline runtime's `mutate`
+/// calls: follow/wait wake on the same cell broadcasts). Repeated
+/// read failures fail the task after ~30 s instead of hanging it.
+fn spawn_pg_poller(pool: sqlx::PgPool, cell: Arc<TaskCell>) {
+    tokio::spawn(async move {
+        let task_id = cell.snapshot().await.id;
+        let mut failures = 0u32;
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match poll_pg_run(&pool, &task_id, &cell).await {
+                Ok(true) => return,
+                Ok(false) => failures = 0,
+                Err(error) => {
+                    failures += 1;
+                    if failures > 600 {
+                        tracing::warn!(%error, task_id = %task_id, "public task: run row unreadable; failing task");
+                        cell.mutate(|task| {
+                            task.error = Some(format!("run state unavailable: {error}"));
+                            task.status = TaskStatus::Failed;
+                        })
+                        .await;
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn poll_pg_run(pool: &sqlx::PgPool, task_id: &str, cell: &TaskCell) -> Result<bool, String> {
+    use sqlx::Row;
+    let row = sqlx::query("SELECT status, events FROM public.rakazo_runs WHERE run_id = $1")
+        .bind(task_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "run row missing".to_string())?;
+    let status_text: String = row.get("status");
+    let events: serde_json::Value = row.get("events");
+    let (status, output, question, error) = pg_run_projection(&status_text, &events);
+    let settled = task_settled(status);
+    cell.mutate(|task| {
+        task.status = status;
+        task.output = output;
+        task.question = question;
+        task.error = error;
+    })
+    .await;
+    Ok(settled)
+}
+
+/// Project a `rakazo_runs` (status, events) pair onto the public task
+/// fields: worker run statuses map to the five-way task enum, text
+/// deltas concatenate as output (blank-line separated only at turn
+/// boundaries), an ask/takeover event's text is the question, the
+/// last error event is the failure.
+fn pg_run_projection(
+    status_text: &str,
+    events: &serde_json::Value,
+) -> (TaskStatus, String, Option<String>, Option<String>) {
+    let mut output = String::new();
+    let mut question = None;
+    let mut error = None;
+    // Text events are streaming deltas within one reply (Pi) or one
+    // per turn (scripted): concatenate directly, separating only at
+    // recorded turn boundaries.
+    let mut turn_boundary = false;
+    if let Some(items) = events.as_array() {
+        for item in items {
+            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let payload = item
+                .get("payload")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "turn" => turn_boundary = true,
+                "text" => {
+                    if !text.is_empty() {
+                        if turn_boundary && !output.is_empty() && !output.ends_with('\n') {
+                            output.push_str("\n\n");
+                        }
+                        turn_boundary = false;
+                        output.push_str(text);
+                    }
+                }
+                "ask" | "takeover" => {
+                    if !text.is_empty() {
+                        question = Some(text.to_owned());
+                    }
+                }
+                "error" => {
+                    error = Some(
+                        payload
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("The bot stopped")
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let status = match status_text {
+        "waiting_input" | "waiting_takeover" => TaskStatus::NeedsInput,
+        "completed" => TaskStatus::Completed,
+        "failed" => TaskStatus::Failed,
+        "cancelled" => TaskStatus::Cancelled,
+        _ => TaskStatus::Working,
+    };
+    if status != TaskStatus::NeedsInput {
+        question = None;
+    }
+    (status, output, question, error)
 }
 
 pub(crate) struct StartedTask {
@@ -2097,6 +2548,37 @@ mod tests {
             content: None,
         }];
         assert_eq!(latest_user_text(&assistant_tail).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn pg_run_projection_joins_deltas_and_turns() {
+        let events = json!([
+            {"kind": "text", "payload": {"text": "hello "}},
+            {"kind": "text", "payload": {"text": "from fake"}},
+            {"kind": "turn", "payload": {"type": "turn"}},
+            {"kind": "text", "payload": {"text": "second turn"}},
+        ]);
+        let (status, output, question, error) = pg_run_projection("running", &events);
+        assert_eq!(status, TaskStatus::Working);
+        assert_eq!(output, "hello from fake\n\nsecond turn");
+        assert_eq!(question, None);
+        assert_eq!(error, None);
+
+        let events = json!([
+            {"kind": "text", "payload": {"text": "which one?"}},
+            {"kind": "ask", "payload": {"text": "pick one"}},
+        ]);
+        let (status, output, question, _) = pg_run_projection("waiting_input", &events);
+        assert_eq!(status, TaskStatus::NeedsInput);
+        assert_eq!(output, "which one?");
+        assert_eq!(question.as_deref(), Some("pick one"));
+
+        let events = json!([
+            {"kind": "error", "payload": {"message": "boom 500"}},
+        ]);
+        let (status, _, _, error) = pg_run_projection("failed", &events);
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(error.as_deref(), Some("boom 500"));
     }
 
     #[test]

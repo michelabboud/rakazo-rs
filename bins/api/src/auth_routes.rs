@@ -46,13 +46,17 @@
 //! Postgres backend (wave-8+): with `auth_store_pg::PgAuthStore`
 //! installed via [`AuthStore::with_pg_backend`] (`RAKAZO_STORE=postgres`
 //! in `app.rs`), the email/password + session hot paths above delegate
-//! to the Better Auth user/session/account tables; OTP, password-reset
-//! tokens and passkey state have no PG twin yet and stay in-memory.
-//! TODO(wave-8+): PG twins for those seams; signup allowlist/policy
-//! hook (`admission` in index.ts); session-create bootstrap hook
-//! (first space auto-create, `apps/api/src/auth/session-hooks.ts`);
-//! rate limits (`authRateLimitOptions`); encrypted-at-rest mobile
-//! codes (TS `symmetricEncrypt` — here memory-only for the 5-minute TTL).
+//! to the Better Auth user/session/account tables, OTP codes and
+//! password-reset tokens persist on the `verification` table, and
+//! passkey credentials + ceremony challenges persist on the
+//! `passkey`/`verification` tables. Passkey mobile codes stay
+//! in-memory (TS `symmetricEncrypt` at rest, mobile-passkey.ts; no
+//! sealing key is wired here). Memory mode is unchanged when no PG
+//! backend is installed.
+//! TODO(wave-8+): signup allowlist/policy hook (`admission` in
+//! index.ts); session-create bootstrap hook (first space auto-create,
+//! `apps/api/src/auth/session-hooks.ts`); rate limits
+//! (`authRateLimitOptions`); encrypted-at-rest mobile codes.
 //!
 //! Wire shapes are serde structs (Better Auth field names); `rakazo-*`
 //! contracts carry no auth DTOs, so the camelCase names below are the
@@ -421,11 +425,11 @@ pub struct AuthStore {
     /// legacy/dev presentation mode.
     secret: Arc<Mutex<Option<String>>>,
     passkey: Arc<Mutex<PasskeyService>>,
-    /// Postgres backend: when set, the email/password + session hot
-    /// paths (sign-up/sign-in, session resolve/create/delete, user by
-    /// id) delegate to this twin. OTP, password-reset tokens and
-    /// passkey state stay in-memory (no PG twin yet — see the
-    /// `auth_store_pg` module doc).
+    /// Postgres backend: when set, sign-up/sign-in, session
+    /// resolve/create/delete, user by id, OTP issue/verify, password
+    /// reset, and passkey credential/challenge storage delegate to
+    /// this twin (see the `auth_store_pg` module doc). Passkey mobile
+    /// codes stay in the in-memory `PasskeyService` either way.
     pg: Option<Arc<crate::auth_store_pg::PgAuthStore>>,
 }
 
@@ -608,7 +612,10 @@ impl AuthStore {
     /// Issue a fresh 6-digit sign-in code (replaces any outstanding one).
     /// Returns the raw code for email delivery; the store keeps only its
     /// hash (`storeOTP: "hashed"`). The handler delivers it via the mailer.
-    pub fn issue_otp(&self, email: &str, now_unix: i64) -> AuthResult<String> {
+    pub async fn issue_otp(&self, email: &str, now_unix: i64) -> AuthResult<String> {
+        if let Some(pg) = &self.pg {
+            return pg.issue_otp(email, now_unix).await;
+        }
         let email = normalize_email(email)?;
         let code = generate_otp().map_err(|e| AuthError::internal(e.to_string()))?;
         let row = StoredOtp::new(&format!("{OTP_IDENTIFIER_PREFIX}{email}"), &code, now_unix);
@@ -619,13 +626,16 @@ impl AuthStore {
     /// Verify a sign-in code: single-use, 3 wrong guesses kill it
     /// (`allowedAttempts: 3`). Creates the account when the email is new
     /// (the web client passes `name` for exactly that case).
-    pub fn verify_otp(
+    pub async fn verify_otp(
         &self,
         email: &str,
         code: &str,
         name: Option<&str>,
         now_unix: i64,
     ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+        if let Some(pg) = &self.pg {
+            return pg.verify_otp(email, code, name, now_unix).await;
+        }
         let email = normalize_email(email)?;
         let mut inner = self.lock();
         let Some(mut row) = inner.otps.get(&email).cloned() else {
@@ -678,7 +688,14 @@ impl AuthStore {
 
     /// Start a password reset. Returns the raw token (for the email) when
     /// the account exists; the HTTP answer stays generic either way.
-    pub fn request_password_reset(&self, email: &str, now_unix: i64) -> AuthResult<Option<String>> {
+    pub async fn request_password_reset(
+        &self,
+        email: &str,
+        now_unix: i64,
+    ) -> AuthResult<Option<String>> {
+        if let Some(pg) = &self.pg {
+            return pg.request_password_reset(email, now_unix).await;
+        }
         let email = normalize_email(email)?;
         let mut inner = self.lock();
         let Some(user) = inner.users_by_email.get(&email).cloned() else {
@@ -697,7 +714,15 @@ impl AuthStore {
 
     /// Complete a reset: new Argon2id hash, token consumed, and every
     /// session of the user revoked (TS `revokeSessionsOnPasswordReset`).
-    pub fn reset_password(&self, token: &str, new_password: &str, now_unix: i64) -> AuthResult<()> {
+    pub async fn reset_password(
+        &self,
+        token: &str,
+        new_password: &str,
+        now_unix: i64,
+    ) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.reset_password(token, new_password, now_unix).await;
+        }
         validate_password(new_password)?;
         let password_hash =
             hash_password(new_password).map_err(|e| AuthError::internal(e.to_string()))?;
@@ -776,6 +801,108 @@ impl AuthStore {
             .sessions_by_hash
             .remove(&hash_session_token(&raw));
         Ok(())
+    }
+
+    // -- passkey credential/challenge delegation ---------------------------
+    // With a PG backend installed these delegate to the `passkey` /
+    // `verification` tables; otherwise they keep serving the in-memory
+    // `PasskeyService` store (mobile codes always stay there).
+
+    pub async fn passkey_list_for_user(&self, user_id: &str) -> AuthResult<Vec<CredentialRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.list_passkeys_for_user(user_id).await;
+        }
+        Ok(self.passkey_service().store().list_for_user(user_id))
+    }
+
+    pub async fn passkey_by_credential_id(
+        &self,
+        credential_id: &str,
+    ) -> AuthResult<Option<CredentialRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.get_passkey_by_credential_id(credential_id).await;
+        }
+        Ok(self
+            .passkey_service()
+            .store()
+            .get_by_credential_id(credential_id))
+    }
+
+    pub async fn passkey_by_id(&self, id: &str) -> AuthResult<Option<CredentialRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.get_passkey_by_id(id).await;
+        }
+        Ok(self.passkey_service().store().get_by_id(id))
+    }
+
+    pub async fn insert_passkey_credential(&self, record: CredentialRecord) -> AuthResult<bool> {
+        if let Some(pg) = &self.pg {
+            return pg.insert_passkey(&record).await;
+        }
+        Ok(self.passkey_service().store().insert_credential(record))
+    }
+
+    pub async fn update_passkey_counter(
+        &self,
+        credential_id: &str,
+        new_counter: u64,
+        now_unix: i64,
+    ) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.update_passkey_counter(credential_id, new_counter).await;
+        }
+        self.passkey_service()
+            .store()
+            .update_counter(credential_id, new_counter, now_unix);
+        Ok(())
+    }
+
+    pub async fn rename_passkey(
+        &self,
+        id: &str,
+        name: &str,
+        now_unix: i64,
+    ) -> AuthResult<Option<CredentialRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.rename_passkey(id, name).await;
+        }
+        Ok(self.passkey_service().store().rename(id, name, now_unix))
+    }
+
+    pub async fn delete_passkey(&self, id: &str) -> AuthResult<bool> {
+        if let Some(pg) = &self.pg {
+            return pg.delete_passkey(id).await;
+        }
+        Ok(self.passkey_service().store().delete(id))
+    }
+
+    pub async fn put_passkey_challenge(
+        &self,
+        token: String,
+        challenge: StoredChallenge,
+        now_unix: i64,
+    ) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            return pg.put_challenge(&token, challenge, now_unix).await;
+        }
+        self.passkey_service()
+            .store()
+            .put_challenge(token, challenge);
+        Ok(())
+    }
+
+    pub async fn consume_passkey_challenge(
+        &self,
+        token: &str,
+        now_unix: i64,
+    ) -> AuthResult<Option<StoredChallenge>> {
+        if let Some(pg) = &self.pg {
+            return pg.consume_challenge(token, now_unix).await;
+        }
+        Ok(self
+            .passkey_service()
+            .store()
+            .consume_challenge(token, now_unix))
     }
 }
 
@@ -1097,7 +1224,7 @@ async fn send_verification_otp(
     }
     // TS sends the raw code through `env.email` without awaiting
     // delivery (`sendVerificationOTP`); failures only reach the log.
-    let code = state.store.issue_otp(&body.email, now_unix())?;
+    let code = state.store.issue_otp(&body.email, now_unix()).await?;
     let email = body.email.trim().to_lowercase();
     deliver_email(&state.mailer, sign_in_code_email(&email, &code)).await;
     Ok(Json(SuccessResponse { success: true }).into_response())
@@ -1107,10 +1234,10 @@ async fn sign_in_email_otp(
     State(state): State<AuthState>,
     Json(body): Json<SignInEmailOtpRequest>,
 ) -> Result<Response, AuthError> {
-    let (user, token, _session) =
-        state
-            .store
-            .verify_otp(&body.email, &body.otp, body.name.as_deref(), now_unix())?;
+    let (user, token, _session) = state
+        .store
+        .verify_otp(&body.email, &body.otp, body.name.as_deref(), now_unix())
+        .await?;
     Ok(signed_in_response(&state.store, user, token))
 }
 
@@ -1122,7 +1249,8 @@ async fn request_password_reset(
     // ever leaves by email through the mailer.
     if let Some(token) = state
         .store
-        .request_password_reset(&body.email, now_unix())?
+        .request_password_reset(&body.email, now_unix())
+        .await?
     {
         let email = body.email.trim().to_lowercase();
         let url = password_reset_url(body.redirect_to.as_deref(), &token);
@@ -1142,7 +1270,8 @@ async fn reset_password(
 ) -> Result<Response, AuthError> {
     state
         .store
-        .reset_password(&body.token, &body.new_password, now_unix())?;
+        .reset_password(&body.token, &body.new_password, now_unix())
+        .await?;
     Ok(Json(StatusResponse {
         status: true,
         message: "Password updated successfully".to_owned(),
@@ -1249,39 +1378,41 @@ fn challenge_token_from_headers(headers: &HeaderMap, store: &AuthStore) -> Optio
 }
 
 /// Mint + store a ceremony challenge; returns the `Set-Cookie` value.
-fn issue_challenge(
+async fn issue_challenge(
     store: &AuthStore,
     ceremony: Ceremony,
     expected_challenge: &str,
     user_id: &str,
 ) -> AuthResult<String> {
-    let service = store.passkey_service();
     let token = random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?;
-    service.store().put_challenge(
-        token.clone(),
-        StoredChallenge {
-            ceremony,
-            expected_challenge: expected_challenge.to_owned(),
-            user_id: user_id.to_owned(),
-            expires_at_unix: now_unix() + CHALLENGE_EXPIRES_IN_SECONDS,
-        },
-    );
+    let now = now_unix();
+    store
+        .put_passkey_challenge(
+            token.clone(),
+            StoredChallenge {
+                ceremony,
+                expected_challenge: expected_challenge.to_owned(),
+                user_id: user_id.to_owned(),
+                expires_at_unix: now + CHALLENGE_EXPIRES_IN_SECONDS,
+            },
+            now,
+        )
+        .await?;
     Ok(challenge_cookie_value(store, &token))
 }
 
 /// Consume the challenge cookie's row, enforcing the ceremony binding
 /// (TS: a registration challenge never finishes an authentication).
-fn consume_challenge(
+async fn consume_challenge(
     store: &AuthStore,
     headers: &HeaderMap,
     ceremony: Ceremony,
 ) -> AuthResult<StoredChallenge> {
     let token =
         challenge_token_from_headers(headers, store).ok_or_else(AuthError::challenge_not_found)?;
-    let service = store.passkey_service();
-    let stored = service
-        .store()
-        .consume_challenge(&token, now_unix())
+    let stored = store
+        .consume_passkey_challenge(&token, now_unix())
+        .await?
         .ok_or_else(AuthError::challenge_not_found)?;
     if stored.ceremony != ceremony {
         return Err(AuthError::challenge_not_found());
@@ -1393,9 +1524,10 @@ async fn generate_registration_options(
             400,
         ));
     }
-    let exclude_ids: Vec<String> = service
-        .store()
-        .list_for_user(&user.id)
+    let exclude_ids: Vec<String> = state
+        .store
+        .passkey_list_for_user(&user.id)
+        .await?
         .into_iter()
         .map(|row| row.credential_id)
         .collect();
@@ -1414,7 +1546,8 @@ async fn generate_registration_options(
             query.authenticator_attachment.as_deref(),
         )
         .map_err(passkey_generate_error)?;
-    let cookie = issue_challenge(&state.store, Ceremony::Registration, &challenge, &user.id)?;
+    let cookie =
+        issue_challenge(&state.store, Ceremony::Registration, &challenge, &user.id).await?;
     Ok(with_set_cookie(Json(options).into_response(), &cookie))
 }
 
@@ -1430,7 +1563,7 @@ async fn generate_authentication_options(
     }
     let user = optional_session_user(&state.store, &headers).await;
     let credentials = match &user {
-        Some(user) => service.store().list_for_user(&user.id),
+        Some(user) => state.store.passkey_list_for_user(&user.id).await?,
         None => Vec::new(),
     };
     let (options, challenge) = service
@@ -1441,7 +1574,8 @@ async fn generate_authentication_options(
         Ceremony::Authentication,
         &challenge,
         user.as_ref().map(|u| u.id.as_str()).unwrap_or(""),
-    )?;
+    )
+    .await?;
     Ok(with_set_cookie(Json(options).into_response(), &cookie))
 }
 
@@ -1457,7 +1591,7 @@ async fn verify_registration(
         return Err(AuthError::passkey_not_configured());
     }
     let user = require_session_user(&state.store, &headers).await?;
-    let stored = consume_challenge(&state.store, &headers, Ceremony::Registration)?;
+    let stored = consume_challenge(&state.store, &headers, Ceremony::Registration).await?;
     if stored.user_id != user.id {
         return Err(AuthError::not_allowed_to_register_passkey());
     }
@@ -1497,7 +1631,11 @@ async fn verify_registration(
         updated_at_unix: now,
         native: verified.native,
     };
-    if !service.store().insert_credential(record.clone()) {
+    if !state
+        .store
+        .insert_passkey_credential(record.clone())
+        .await?
+    {
         return Err(AuthError::previously_registered());
     }
     if body.create_session == Some(true) {
@@ -1536,23 +1674,25 @@ async fn verify_authentication(
     if service.config().is_none() {
         return Err(AuthError::passkey_not_configured());
     }
-    let stored = consume_challenge(&state.store, &headers, Ceremony::Authentication)?;
+    let stored = consume_challenge(&state.store, &headers, Ceremony::Authentication).await?;
     let credential_id = body
         .response
         .get("id")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(AuthError::passkey_not_found)?;
-    let record = service
-        .store()
-        .get_by_credential_id(credential_id)
+    let record = state
+        .store
+        .passkey_by_credential_id(credential_id)
+        .await?
         .ok_or_else(AuthError::passkey_not_found)?;
     let verified = service
         .finish_authentication(&stored.expected_challenge, &body.response, &record)
         .map_err(authentication_finish_error)?;
     let now = now_unix();
-    service
-        .store()
-        .update_counter(&record.credential_id, verified.new_counter, now);
+    state
+        .store
+        .update_passkey_counter(&record.credential_id, verified.new_counter, now)
+        .await?;
     let user = state
         .store
         .get_user_by_id(&record.user_id)
@@ -1593,26 +1733,25 @@ async fn list_passkeys(
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
     let user = require_session_user(&state.store, &headers).await?;
-    let service = state.store.passkey_service();
-    let rows: Vec<serde_json::Value> = service
-        .store()
-        .list_for_user(&user.id)
+    let rows: Vec<serde_json::Value> = state
+        .store
+        .passkey_list_for_user(&user.id)
+        .await?
         .iter()
         .map(credential_dto_json)
         .collect();
     Ok(Json(rows).into_response())
 }
 
-fn owned_passkey(
+async fn owned_passkey(
     store: &AuthStore,
     user: &UserRecord,
     id: &str,
     wrong_owner: AuthError,
 ) -> AuthResult<CredentialRecord> {
-    let service = store.passkey_service();
-    let record = service
-        .store()
-        .get_by_id(id)
+    let record = store
+        .passkey_by_id(id)
+        .await?
         .ok_or_else(AuthError::passkey_not_found)?;
     if record.user_id != user.id {
         return Err(wrong_owner);
@@ -1632,9 +1771,9 @@ async fn delete_passkey(
         &user,
         &body.id,
         AuthError::passkey_not_found(),
-    )?;
-    let service = state.store.passkey_service();
-    service.store().delete(&record.id);
+    )
+    .await?;
+    state.store.delete_passkey(&record.id).await?;
     Ok(Json(serde_json::json!({ "status": true })).into_response())
 }
 
@@ -1654,11 +1793,12 @@ async fn update_passkey(
         &user,
         &body.id,
         AuthError::not_allowed_to_register_passkey(),
-    )?;
-    let service = state.store.passkey_service();
-    let updated = service
-        .store()
-        .rename(&record.id, name, now_unix())
+    )
+    .await?;
+    let updated = state
+        .store
+        .rename_passkey(&record.id, name, now_unix())
+        .await?
         .ok_or_else(AuthError::failed_to_update_passkey)?;
     Ok(Json(serde_json::json!({ "passkey": credential_dto_json(&updated) })).into_response())
 }
@@ -2225,6 +2365,7 @@ mod tests {
         assert_eq!(request.status(), StatusCode::OK);
         let reset_token = store
             .request_password_reset("ada@example.test", now_unix())
+            .await
             .unwrap()
             .expect("reset token issued");
 
@@ -2270,23 +2411,26 @@ mod tests {
         assert!(
             store
                 .reset_password(&reset_token, "another pw 33", NOW + 130)
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn otp_attempt_cap_kills_the_code() {
+    #[tokio::test]
+    async fn otp_attempt_cap_kills_the_code() {
         let store = AuthStore::new_in_memory();
-        let code = store.issue_otp("ada@example.test", NOW).unwrap();
+        let code = store.issue_otp("ada@example.test", NOW).await.unwrap();
         let wrong = if code == "000000" { "111111" } else { "000000" };
         for _ in 0..2 {
             let err = store
                 .verify_otp("ada@example.test", wrong, None, NOW)
+                .await
                 .unwrap_err();
             assert_eq!(err.code, "OTP_INVALID");
         }
         let err = store
             .verify_otp("ada@example.test", wrong, None, NOW)
+            .await
             .unwrap_err();
         assert_eq!(
             err.code, "OTP_TOO_MANY_ATTEMPTS",
@@ -2294,6 +2438,7 @@ mod tests {
         );
         let err = store
             .verify_otp("ada@example.test", &code, None, NOW)
+            .await
             .unwrap_err();
         assert_eq!(
             err.code, "OTP_INVALID",
@@ -2305,7 +2450,10 @@ mod tests {
     async fn otp_signin_creates_account_and_is_single_use() {
         let store = AuthStore::new_in_memory();
         let router = app(store.clone());
-        let code = store.issue_otp("new@example.test", now_unix()).unwrap();
+        let code = store
+            .issue_otp("new@example.test", now_unix())
+            .await
+            .unwrap();
 
         let verify = post_json(
             &router,

@@ -28,7 +28,7 @@ use rakazo_contracts::ids::RunStatus;
 use rakazo_worker::dispatch::{DispatchConfig, default_registry, enqueue_run, run_dispatch_loop};
 use rakazo_worker::health::{HealthStatus, WORKER_HEALTH_FILE, now_ms};
 use rakazo_worker::queue::WorkerQueue;
-use rakazo_worker::run_store::{RunRecord, RunStore};
+use rakazo_worker::run_store::{PgRunStore, RunRecord, RunStore, ensure_run_schema};
 use rakazo_worker::runtime::WorkerRuntime;
 
 /// One fake model server: accepts connections on a thread until the
@@ -127,13 +127,15 @@ fn start_fake_model(mode: FakeMode) -> FakeModel {
     }
 }
 
-/// Drive the real dispatch loop until `done` holds or the deadline
-/// passes, then stop it (mirrors the unit-test helper in dispatch.rs).
+/// Drive the real dispatch loop until `run_id` reaches `target` or
+/// the deadline passes, then stop it (mirrors the unit-test helper in
+/// dispatch.rs).
 async fn drive_until(
     queue: Arc<WorkerQueue>,
     registry: rakazo_worker::dispatch::HandlerRegistry,
     store: Arc<RunStore>,
-    done: impl Fn(&RunStore) -> bool,
+    run_id: &str,
+    target: RunStatus,
 ) {
     let stopping = AbortSignal::new();
     let stopper = stopping.clone();
@@ -154,10 +156,14 @@ async fn drive_until(
         .await;
     });
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !done(&store) && Instant::now() < deadline {
+    let mut reached;
+    loop {
+        reached = matches!(store.status(run_id).await, Ok(Some(s)) if s == target);
+        if reached || Instant::now() >= deadline {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let reached = done(&store);
     stopping.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     assert!(
@@ -185,14 +191,18 @@ async fn pi_run_lifecycle_against_fake_model_server() {
         .with_model("local", "fake-model-1");
     enqueue_run(&queue, &store, record).await.unwrap();
 
-    drive_until(Arc::clone(&queue), registry, Arc::clone(&store), |s| {
-        s.status("run-pi-1") == Some(RunStatus::Completed)
-    })
+    drive_until(
+        Arc::clone(&queue),
+        registry,
+        Arc::clone(&store),
+        "run-pi-1",
+        RunStatus::Completed,
+    )
     .await;
 
     // Lifecycle: queued -> leased -> running -> completed (core table).
     assert_eq!(
-        store.status_history("run-pi-1").unwrap(),
+        store.status_history("run-pi-1").await.unwrap().unwrap(),
         vec![
             RunStatus::Queued,
             RunStatus::Leased,
@@ -202,7 +212,7 @@ async fn pi_run_lifecycle_against_fake_model_server() {
     );
     // Events: reasoning surfaced only as thinking lifecycle, content
     // deltas as text, one usage event, then done carrying full text.
-    let events = store.events("run-pi-1").unwrap();
+    let events = store.events("run-pi-1").await.unwrap().unwrap();
     let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(
         kinds,
@@ -256,13 +266,17 @@ async fn pi_http_failure_marks_run_failed() {
         .with_model("local", "fake-model-1");
     enqueue_run(&queue, &store, record).await.unwrap();
 
-    drive_until(Arc::clone(&queue), registry, Arc::clone(&store), |s| {
-        s.status("run-pi-2") == Some(RunStatus::Failed)
-    })
+    drive_until(
+        Arc::clone(&queue),
+        registry,
+        Arc::clone(&store),
+        "run-pi-2",
+        RunStatus::Failed,
+    )
     .await;
 
     assert_eq!(
-        store.status_history("run-pi-2").unwrap(),
+        store.status_history("run-pi-2").await.unwrap().unwrap(),
         vec![
             RunStatus::Queued,
             RunStatus::Leased,
@@ -270,7 +284,7 @@ async fn pi_http_failure_marks_run_failed() {
             RunStatus::Failed
         ]
     );
-    let events = store.events("run-pi-2").unwrap();
+    let events = store.events("run-pi-2").await.unwrap().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, "error");
     let message = events[0].payload["message"].as_str().unwrap_or_default();
@@ -345,4 +359,92 @@ fn worker_binary_boots_memory_scripted_and_shuts_down() {
     let _ = pid;
     assert!(!status.success(), "killed worker does not report success");
     let _ = std::fs::remove_file(&log_path);
+}
+
+/// Gated Postgres run-store lifecycle (`TEST_DATABASE_URL`): the real
+/// dispatch loop over the PG lease queue + `rakazo_runs` store, so a
+/// run enqueued in one store instance completes and its history/events
+/// read back from a fresh store instance over the same pool (the
+/// restart-survival property the in-memory twin cannot give). Rows use
+/// pid+time-unique ids and are left in the disposable test database.
+#[tokio::test]
+async fn pg_run_store_lifecycle_persists_across_store_instances() {
+    let Some(url) = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        eprintln!("skipping PG run-store test: TEST_DATABASE_URL unset");
+        return;
+    };
+    let pg_queue = rakazo_worker::queue::connect_pg(&url, 4)
+        .await
+        .expect("connect PG queue");
+    pg_queue.migrate().await.expect("install jobs schema");
+    ensure_run_schema(pg_queue.pool())
+        .await
+        .expect("install runs schema");
+
+    let run_id = format!(
+        "run-pg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let pool = pg_queue.pool().clone();
+    let queue = Arc::new(WorkerQueue::pg(pg_queue));
+    let store = Arc::new(RunStore::Pg(PgRunStore::new(pool)));
+    let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
+    let record = RunRecord::new(&run_id, "bot-1", "thread-1", "say hello").with_script(vec![
+        rakazo_adapters::ScriptedTurn {
+            assistant: Some("hello back".to_string()),
+            complete: true,
+            ..Default::default()
+        },
+    ]);
+    enqueue_run(&queue, &store, record).await.unwrap();
+
+    drive_until(
+        Arc::clone(&queue),
+        registry,
+        Arc::clone(&store),
+        &run_id,
+        RunStatus::Completed,
+    )
+    .await;
+
+    // A fresh store instance over a fresh pool reads the same history:
+    // the run survived the instance that drove it.
+    let pg2 = rakazo_worker::queue::connect_pg(&url, 2)
+        .await
+        .expect("reconnect PG queue");
+    let reread = PgRunStore::new(pg2.pool().clone());
+    let record = reread
+        .get(&run_id)
+        .await
+        .expect("reread run")
+        .expect("run persisted");
+    assert_eq!(record.status, RunStatus::Completed);
+    assert_eq!(
+        record.status_history,
+        vec![
+            RunStatus::Queued,
+            RunStatus::Leased,
+            RunStatus::Running,
+            RunStatus::Completed
+        ]
+    );
+    assert_eq!(record.fence, 3);
+    let texts: Vec<&str> = record
+        .events
+        .iter()
+        .filter(|e| e.kind == "text")
+        .map(|e| e.payload["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(texts, vec!["hello back"]);
+    assert!(
+        queue.claim("pg-test-worker").await.unwrap().is_none(),
+        "PG job acked after completion"
+    );
 }

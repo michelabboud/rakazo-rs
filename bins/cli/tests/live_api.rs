@@ -245,3 +245,332 @@ fn cli_login_bots_task_wait_get_against_fake_api() {
 
     let _ = std::fs::remove_dir_all(&config_home);
 }
+
+// ---------------------------------------------------------------------------
+// Real-binary lifecycle (gated): the actual rakazo-api + rakazo-worker
+// + rakazo-cli binaries over real HTTP/TCP. Gated on
+// RAKAZO_LIVE_BINARIES=1 (plus built sibling binaries in target/debug)
+// because spawning three processes and picking free ports is too
+// slow/flaky for the default suite; set the env flag after
+// `cargo build -p rakazo-api -p rakazo-worker -p rakazo-cli`.
+// The memory variant drives the seeded API key (RAKAZO_SEED_API_KEY)
+// through login -> task create --wait -> get with the API's inline
+// scripted turn, with the worker binary booted beside it (memory
+// queue, pointed at the same fake model). The PG variant
+// (TEST_DATABASE_URL) dispatches the turn to the worker, whose Pi
+// runtime answers from the local fake model server.
+
+const SEED_KEY: &str = "rkz_lifecycle_seed_key";
+
+struct KillOnDrop(Option<std::process::Child>);
+
+impl KillOnDrop {
+    fn kill(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn sibling_binary(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("test exe");
+    // target/debug/deps/live_api-<hash> -> target/debug/<name>
+    exe.parent()
+        .and_then(|deps| deps.parent())
+        .map(|debug| debug.join(name))
+        .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind free port")
+        .local_addr()
+        .expect("free port addr")
+        .port()
+}
+
+fn wait_for_log(path: &std::path::Path, needle: &str, child: &mut KillOnDrop) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let output = std::fs::read_to_string(path).unwrap_or_default();
+        if output.contains(needle) {
+            return output;
+        }
+        if let Some(inner) = child.0.as_mut()
+            && inner.try_wait().expect("poll child").is_some()
+        {
+            panic!("child exited before {needle:?}:\n{output}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {needle:?}:\n{output}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn wait_for_port(port: u16) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "api port {port} never opened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn start_fake_model() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake model");
+    let addr = listener.local_addr().expect("fake model addr");
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            let _ = read_request(&mut stream);
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"from fake\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn spawn_logged(
+    binary: &std::path::Path,
+    envs: &[(&str, &str)],
+    removals: &[&str],
+    tag: &str,
+) -> (KillOnDrop, std::path::PathBuf) {
+    let log_path = std::env::temp_dir().join(format!(
+        "rakazo-{tag}-lifecycle-{}-{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&log_path);
+    let log = std::fs::File::create(&log_path).expect("lifecycle log file");
+    let mut cmd = Command::new(binary);
+    cmd.env("PATH", "/usr/bin:/bin").envs(envs.iter().copied());
+    for name in removals {
+        cmd.env_remove(name);
+    }
+    let child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", binary.display()));
+    (KillOnDrop(Some(child)), log_path)
+}
+
+fn temp_home(tag: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "rakazo-cli-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("temp home");
+    home
+}
+
+fn live_binaries_enabled() -> bool {
+    std::env::var("RAKAZO_LIVE_BINARIES").ok().as_deref() == Some("1")
+}
+
+fn assert_sibling_binaries() -> (std::path::PathBuf, std::path::PathBuf) {
+    let api = sibling_binary("rakazo-api");
+    let worker = sibling_binary("rakazo-worker");
+    assert!(
+        api.exists() && worker.exists(),
+        "sibling binaries missing (api={} worker={}); build first: \
+         cargo build -p rakazo-api -p rakazo-worker -p rakazo-cli",
+        api.display(),
+        worker.display()
+    );
+    (api, worker)
+}
+
+#[test]
+fn real_binaries_memory_api_worker_cli_lifecycle() {
+    if !live_binaries_enabled() {
+        eprintln!("skipping real-binary lifecycle: RAKAZO_LIVE_BINARIES != 1");
+        return;
+    }
+    let (api_bin, worker_bin) = assert_sibling_binaries();
+    let fake_model = start_fake_model();
+    let port = free_port();
+    let port_s = port.to_string();
+    let (mut api, api_log) = spawn_logged(
+        &api_bin,
+        &[
+            ("API_HOST", "127.0.0.1"),
+            ("API_PORT", &port_s),
+            ("RAKAZO_SEED_API_KEY", SEED_KEY),
+        ],
+        &["DATABASE_URL", "RAKAZO_STORE"],
+        "api-memory",
+    );
+    let (mut worker, worker_log) = spawn_logged(
+        &worker_bin,
+        &[
+            ("WAKEUP_DRIVER", "memory"),
+            ("AGENT_RUNTIME", "scripted"),
+            ("RAKAZO_LOCAL_MODELS_URL", &fake_model),
+        ],
+        &["DATABASE_URL"],
+        "worker-memory",
+    );
+    let worker_out = wait_for_log(&worker_log, "worker ready", &mut worker);
+    assert!(worker_out.contains("scripted"), "worker log:\n{worker_out}");
+    wait_for_port(port);
+    let base_url = format!("http://127.0.0.1:{port}");
+    let home = temp_home("memory-binaries");
+
+    let login = run_cli(&["login", "--url", &base_url, "--key", SEED_KEY], &home);
+    let login_out = stdout(&login);
+    assert!(
+        login.status.success(),
+        "login:\n{login_out}\n{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+    assert!(login_out.contains("1 bot available"), "login: {login_out}");
+
+    let created = run_cli(
+        &["task", "create", "--wait", "Chief", "say", "hello"],
+        &home,
+    );
+    let created_out = stdout(&created);
+    assert!(
+        created.status.success(),
+        "task create --wait:\n{created_out}\n{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(
+        created_out.contains("completed"),
+        "task settled: {created_out}"
+    );
+    assert!(
+        created_out.contains("done"),
+        "scripted reply printed: {created_out}"
+    );
+
+    worker.kill();
+    api.kill();
+    let _ = std::fs::remove_file(&api_log);
+    let _ = std::fs::remove_file(&worker_log);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
+    if !live_binaries_enabled() {
+        eprintln!("skipping PG real-binary lifecycle: RAKAZO_LIVE_BINARIES != 1");
+        return;
+    }
+    let Some(db_url) = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        eprintln!("skipping PG real-binary lifecycle: TEST_DATABASE_URL unset");
+        return;
+    };
+    let (api_bin, worker_bin) = assert_sibling_binaries();
+    let fake_model = start_fake_model();
+    let port = free_port();
+    let port_s = port.to_string();
+    let (mut api, api_log) = spawn_logged(
+        &api_bin,
+        &[
+            ("API_HOST", "127.0.0.1"),
+            ("API_PORT", &port_s),
+            ("RAKAZO_SEED_API_KEY", SEED_KEY),
+            ("DATABASE_URL", &db_url),
+            ("RAKAZO_STORE", "postgres"),
+            ("MODEL_PROVIDER", "local"),
+            ("MODEL_ID", "fake-model-1"),
+        ],
+        &[],
+        "api-pg",
+    );
+    let (mut worker, worker_log) = spawn_logged(
+        &worker_bin,
+        &[
+            ("DATABASE_URL", &db_url),
+            ("MODEL_PROVIDER", "local"),
+            ("MODEL_ID", "fake-model-1"),
+            ("RAKAZO_LOCAL_MODELS_URL", &fake_model),
+        ],
+        &["WAKEUP_DRIVER", "AGENT_RUNTIME"],
+        "worker-pg",
+    );
+    let worker_out = wait_for_log(&worker_log, "worker ready", &mut worker);
+    assert!(
+        worker_out.contains("postgres"),
+        "PG worker stores selected:\n{worker_out}"
+    );
+    assert!(
+        worker_out.contains("pi"),
+        "Pi runtime selected via local model:\n{worker_out}"
+    );
+    wait_for_port(port);
+    let base_url = format!("http://127.0.0.1:{port}");
+    let home = temp_home("pg-binaries");
+
+    let login = run_cli(&["login", "--url", &base_url, "--key", SEED_KEY], &home);
+    let login_out = stdout(&login);
+    assert!(
+        login.status.success(),
+        "login:\n{login_out}\n{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+
+    let created = run_cli(
+        &["task", "create", "--wait", "Chief", "say", "hello"],
+        &home,
+    );
+    let created_out = stdout(&created);
+    assert!(
+        created.status.success(),
+        "task create --wait:\n{created_out}\n{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(
+        created_out.contains("completed"),
+        "task settled: {created_out}"
+    );
+    assert!(
+        created_out.contains("hello from fake"),
+        "fake-model reply through the worker: {created_out}"
+    );
+
+    worker.kill();
+    api.kill();
+    let _ = std::fs::remove_file(&api_log);
+    let _ = std::fs::remove_file(&worker_log);
+    let _ = std::fs::remove_dir_all(&home);
+}

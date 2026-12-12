@@ -111,8 +111,26 @@ live-database proof still needs the gated drills named in RUNBOOK.
 | B — Agent execution | Run-state table exact, approvals, routine schedules (Wave 2); Pi runtime + context/compaction + fallback (Wave 6); scripted runtime twin (Wave 2); worker dispatch, drain, background ticks (Waves 5/7) | No reconciler/leadership loop or realtime `runs:ready` handoff; worker run/routine stores in-memory; steering/group routing beyond core state machines not yet wired end to end |
 | C — Realtime/messaging | Thread subscription state machine (Wave 2); SSE `threads.subscribe` route (Wave 5); messaging provider registries REST/TWA (Wave 6); channel webhook/egress adapters (Wave 6) | Envelope findings F1–F3 unfixed at snapshot (error `json` wrap, subscribe request/frame envelopes) — mobile drops frames until fixed; Postgres LISTEN fanout handoff to worker pending; `markRead` cap enforced in core, RPC surface partial |
 | D — Platform/data | Schema export 182 tables, three pools, PG lease queue + memory twin, RLS context (Wave 3); sessions/OTP/passkey slices, SCIM, `rkz_` keys, MCP OAuth, `rkz1:` crypto parity (Wave 4); memory store in-memory + Postgres (Waves 2/6); billing/voice/meeting **adapters** (Wave 6) | In-memory stores in api/auth/worker are the Wave 8 Postgres swaps; billing/Stripe and secrets-store HTTP surfaces are adapter-level only; self-host variants (k8s sandbox, credential proxy) not ported |
-| E — Developer | Offline `cargo test` suite (759 at 0.1.4); gated `TEST_DATABASE_URL` Postgres tests skip-pass when unset; scripted runtime + fake sandbox emulator mode | TS Vitest partitions, Playwright web e2e, evals (20 suites), perf gates (§E5–E8) have no Rust equivalents yet; branch-database tooling not ported |
-| F — Release/ops | Updater sidecar plan/apply/rollback on 7092 (Wave 5); supervisor on 7091 (Waves 5/7); RUNBOOK cutover/backup/rollback procedure (Wave 8) | Server/computer/updater image publishing, desktop/mobile release pipelines, PR previews stay TS-side; scheduled updater applies refuse until runtime-state verification lands; backup **drill** still to run at gate |
+| E — Developer | Offline `cargo test` suite (759 at 0.1.4); gated `TEST_DATABASE_URL` Postgres tests skip-pass when unset; scripted runtime + fake sandbox emulator mode | TS Vitest partitions, Playwright web e2e, and evals (§E5, formal cut below) have no Rust equivalents; branch-database naming/prune planning ported as pure dry-run functions (`crates/db/src/branch_db.rs`, execution stays in TS dev.mjs, §E2); Rust ratchet runner ported (`bins/devops`, §E8); perf gates remain seam-only (§E7) |
+| F — Release/ops | Updater sidecar plan/apply/rollback on 7092 (Wave 5); supervisor on 7091 (Waves 5/7); RUNBOOK cutover/backup/rollback procedure (Wave 8) | Server image publishing stays in the TS GitHub workflow (Rust derives the tag→image build plan only, `bins/updater/src/build_plan.rs`, §F1); desktop (§F3), mobile (§F4), and PR-preview (§F5) pipelines are formal cuts needing certs/store/Fly accounts (note below); scheduled updater applies refuse until runtime-state verification lands; backup drill proven live 2026-12-11 (§F6 seam) |
+
+Ops-rows resolution (2026-12-11; per-row evidence in
+[qa-comparison.md](qa-comparison.md)): E2, E8, and F1 now have tested
+Rust seams without external services — branch-database naming and
+prune planning as pure functions in `crates/db` (CREATE/DROP, TEMPLATE
+and reflink copies stay in TS `dev.mjs`), a `rakazo-devops` ratchet
+runner porting the TS baseline engine (`max-file-lines`,
+`no-hedge-comments`, cargo-fmt hunks), and tag→image build-plan
+derivation in the updater (Docker build/scan/attest/publish stays in
+the TS GitHub workflow). E5, F3, F4, and F5 are formal cuts, recorded
+2026-12-11: E5 needs a funded provider key (subject + LLM judge,
+`--spend-cap-usd` default 5) and the TS Pi runtime; F3 needs a macOS
+Developer ID certificate and notarization API key, Azure Trusted
+Signing via GitHub OIDC, and snap/winget accounts for the Electron
+shell; F4 needs `EXPO_TOKEN` (EAS) and App Store Connect / Play
+credentials for the Expo app; F5 needs a Fly preview token and org for
+the two-stage `workflow_run` preview deploy. No stub release/eval code
+stands in for any of them.
 
 Carried-forward findings from `wave7-contract-gaps.md` (owner: API
 integrator unless noted): F1 error envelope not `json`-wrapped, F2

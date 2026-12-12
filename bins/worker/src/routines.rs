@@ -319,7 +319,7 @@ pub async fn wake_claimed(
     claimed: &ClaimedRoutine,
 ) -> Result<String, String> {
     let run_id = routine_run_id(&claimed.routine_id, claimed.scheduled_for_ms);
-    if run_store.get(&run_id).is_some() {
+    if run_store.get(&run_id).await.map_err(err_string)?.is_some() {
         // Coalesced duplicate wake for this slot: re-wake the same run
         // (TS `wakeRun(..., { keepExisting: true })`), never a second run.
         queue
@@ -537,8 +537,14 @@ mod tests {
         let fired = tick_routines(&queue, &run_store, &routine_store, "worker-a", T0).await;
         assert_eq!(fired, vec![routine_run_id("r-1", T0)]);
         let run_id = &fired[0];
-        assert_eq!(run_store.status(run_id), Some(RunStatus::Queued));
-        assert_eq!(run_store.get(run_id).unwrap().prompt, "morning brief");
+        assert_eq!(
+            run_store.status(run_id).await.unwrap(),
+            Some(RunStatus::Queued)
+        );
+        assert_eq!(
+            run_store.get(run_id).await.unwrap().unwrap().prompt,
+            "morning brief"
+        );
         assert_eq!(
             routine_store.get("r-1").unwrap().active_run_id.as_deref(),
             Some(run_id.as_str())
@@ -549,7 +555,7 @@ mod tests {
         // A second tick at the same instant fires nothing new.
         let fired2 = tick_routines(&queue, &run_store, &routine_store, "worker-a", T0).await;
         assert!(fired2.is_empty());
-        assert_eq!(run_store.len(), 1);
+        assert_eq!(run_store.len().await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -586,7 +592,10 @@ mod tests {
         // scheduledFor (T0) != nextRunAt (T0+1h): stale wake, acked no-op.
         let outcome = handler(ctx, claimed_job).await.unwrap();
         assert_eq!(outcome, HandlerOutcome::Ack);
-        assert!(run_store.is_empty(), "stale wakeup fired no run");
+        assert!(
+            run_store.is_empty().await.unwrap(),
+            "stale wakeup fired no run"
+        );
     }
 
     #[test]

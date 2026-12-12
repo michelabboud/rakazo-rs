@@ -301,7 +301,7 @@ pub fn approval_expire_handler(
             if record.answered || record.run_id != payload.run_id {
                 return Ok(HandlerOutcome::Ack);
             }
-            if runs.status(&payload.run_id) != Some(RunStatus::WaitingInput) {
+            if runs.status(&payload.run_id).await.ok().flatten() != Some(RunStatus::WaitingInput) {
                 return Ok(HandlerOutcome::Ack);
             }
             if !approvals.mark_answered(&payload.effect_id) {
@@ -544,10 +544,14 @@ mod tests {
         let approvals = Arc::new(ApprovalStore::new());
         let runs = Arc::new(RunStore::new());
         let queue = Arc::new(WorkerQueue::memory());
-        runs.create(RunRecord::new("run-1", "bot-1", "thread-1", "hi"));
-        runs.transition("run-1", RunStatus::Leased).unwrap();
-        runs.transition("run-1", RunStatus::Running).unwrap();
-        runs.transition("run-1", RunStatus::WaitingInput).unwrap();
+        runs.create(RunRecord::new("run-1", "bot-1", "thread-1", "hi"))
+            .await
+            .unwrap();
+        runs.transition("run-1", RunStatus::Leased).await.unwrap();
+        runs.transition("run-1", RunStatus::Running).await.unwrap();
+        runs.transition("run-1", RunStatus::WaitingInput)
+            .await
+            .unwrap();
         let created = now_ms();
         approvals.put(ApprovalRecord {
             run_id: "run-1".to_string(),
@@ -594,7 +598,9 @@ mod tests {
         let approvals = Arc::new(ApprovalStore::new());
         let runs = Arc::new(RunStore::new());
         let queue = Arc::new(WorkerQueue::memory());
-        runs.create(RunRecord::new("run-1", "bot-1", "thread-1", "hi")); // queued
+        runs.create(RunRecord::new("run-1", "bot-1", "thread-1", "hi"))
+            .await
+            .unwrap(); // queued
         approvals.put(ApprovalRecord {
             run_id: "run-1".to_string(),
             effect_id: "eff-1".to_string(),

@@ -1,13 +1,20 @@
 //! TS source: ~/projects/rakazo/packages/core/src/runs/run-state.ts (transition table, `nextFence`)
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/background-job-handlers.ts (`run.continue` handler)
 //!
-//! In-memory run store standing in for the durable `runs` rows the TS
-//! executor loads and transitions. Each transition is validated against
-//! the exact core table (`assert_transition`), the fence advances per
-//! move (`next_fence`), and every runtime event the `run.continue`
-//! handler consumes is recorded with its wire kind and JSON payload.
-//! A Postgres-backed store over the exported schema replaces this in a
-//! later wave; the handler only ever touches records through here.
+//! Run store behind the dispatch handler: the in-memory twin
+//! ([`MemoryRunStore`]) for `WAKEUP_DRIVER=memory` / no-database boots,
+//! and the Postgres twin ([`PgRunStore`], table `rakazo_runs`) the
+//! binary selects when `DATABASE_URL` is set — mirroring the queue
+//! selection in `queue.rs` (Postgres when configured, memory with a
+//! warning otherwise). [`RunStore`] is the async facade both share:
+//! each transition is validated against the exact core table
+//! (`assert_transition`), the fence advances per move (`next_fence`),
+//! and every runtime event the `run.continue` handler consumes is
+//! recorded with its wire kind and JSON payload. The Postgres twin
+//! keeps the whole record (status history + events) in `jsonb`
+//! columns, so read-modify-write stays one row per run; the lease
+//! queue (5-minute claim) is what fences concurrent workers, as in
+//! the TS executor.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -16,9 +23,30 @@ use rakazo_adapters::{AgentRuntimeEvent, ScriptedTurn};
 use rakazo_contracts::ids::RunStatus;
 use rakazo_core::runs::{IllegalRunTransition, assert_transition, next_fence};
 use serde_json::Value;
+use sqlx::PgPool;
+use sqlx::Row;
+
+/// Table DDL for the Postgres run store. Installed idempotently at
+/// boot on the Postgres path (the durable `runs` rows the TS executor
+/// loads, in this port's `rakazo_`-prefixed twin shape).
+pub const CREATE_RUNS_TABLE_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
+  run_id text PRIMARY KEY, \
+  bot_id text NOT NULL, \
+  thread_id text NOT NULL, \
+  prompt text NOT NULL, \
+  model_provider text, \
+  model_id text, \
+  script jsonb, \
+  status text NOT NULL, \
+  status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
+  fence bigint NOT NULL DEFAULT 0, \
+  events jsonb NOT NULL DEFAULT '[]'::jsonb, \
+  updated_at timestamptz NOT NULL DEFAULT now()\
+)";
 
 /// One recorded runtime event (TS executor persists ProductEvents; here
-/// the in-memory twin keeps the wire payload verbatim).
+/// the twin keeps the wire payload verbatim).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedRunEvent {
     pub seq: u64,
@@ -85,9 +113,15 @@ pub enum StoreError {
     UnknownRun(String),
     #[error(transparent)]
     Illegal(#[from] IllegalRunTransition),
+    #[error("run store database error: {0}")]
+    Db(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+fn db_err(error: impl std::fmt::Display) -> StoreError {
+    StoreError::Db(error.to_string())
+}
 
 /// Wire kind of a runtime event, matching the TS `type` tag.
 pub fn event_kind(event: &AgentRuntimeEvent) -> &'static str {
@@ -108,17 +142,47 @@ pub fn event_kind(event: &AgentRuntimeEvent) -> &'static str {
     }
 }
 
+/// `RunStatus` as its snake_case wire string (the `status` column).
+pub fn status_str(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Queued => "queued",
+        RunStatus::Leased => "leased",
+        RunStatus::Running => "running",
+        RunStatus::WaitingInput => "waiting_input",
+        RunStatus::WaitingTakeover => "waiting_takeover",
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Cancelled => "cancelled",
+    }
+}
+
+pub fn status_parse(text: &str) -> StoreResult<RunStatus> {
+    Ok(match text {
+        "queued" => RunStatus::Queued,
+        "leased" => RunStatus::Leased,
+        "running" => RunStatus::Running,
+        "waiting_input" => RunStatus::WaitingInput,
+        "waiting_takeover" => RunStatus::WaitingTakeover,
+        "completed" => RunStatus::Completed,
+        "failed" => RunStatus::Failed,
+        "cancelled" => RunStatus::Cancelled,
+        other => return Err(db_err(format!("unknown run status {other:?}"))),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-memory twin.
+
 #[derive(Debug, Default)]
-pub struct RunStore {
+pub struct MemoryRunStore {
     runs: Mutex<HashMap<String, RunRecord>>,
 }
 
-impl RunStore {
+impl MemoryRunStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Insert (or replace) a run record, as seeded by `enqueue_run`.
     pub fn create(&self, record: RunRecord) {
         let run_id = record.run_id.clone();
         self.runs
@@ -167,8 +231,6 @@ impl RunStore {
         self.len() == 0
     }
 
-    /// Move a run, enforcing the exact core transition table and
-    /// advancing the lease fence (TS `nextFence`).
     pub fn transition(&self, run_id: &str, to: RunStatus) -> StoreResult<()> {
         let mut runs = self.runs.lock().expect("run store lock poisoned");
         let record = runs
@@ -181,13 +243,11 @@ impl RunStore {
         Ok(())
     }
 
-    /// Append one runtime event with its serialized wire payload.
     pub fn record_event(&self, run_id: &str, event: &AgentRuntimeEvent) -> StoreResult<()> {
         let payload = serde_json::to_value(event).unwrap_or(Value::Null);
         self.record_raw(run_id, event_kind(event), payload)
     }
 
-    /// Append a handler-level error record (kind `error`) beside events.
     pub fn record_error(&self, run_id: &str, message: &str) -> StoreResult<()> {
         self.record_raw(
             run_id,
@@ -211,23 +271,367 @@ impl RunStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Postgres twin (`rakazo_runs`).
+
+/// Install the run-store schema. Idempotent; called at boot on the
+/// Postgres path and by gated tests.
+pub async fn ensure_run_schema(pool: &PgPool) -> StoreResult<()> {
+    sqlx::raw_sql(CREATE_RUNS_TABLE_SQL)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct PgRunStore {
+    pool: PgPool,
+}
+
+impl PgRunStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn ensure_schema(&self) -> StoreResult<()> {
+        ensure_run_schema(&self.pool).await
+    }
+
+    /// Insert (or replace) a run record, as seeded by `enqueue_run`.
+    pub async fn create(&self, record: RunRecord) -> StoreResult<()> {
+        let script = record
+            .script
+            .as_ref()
+            .map(|s| serde_json::to_value(s).unwrap_or(Value::Null));
+        let history = serde_json::json!(
+            record
+                .status_history
+                .iter()
+                .map(|s| status_str(*s))
+                .collect::<Vec<_>>()
+        );
+        let events = serde_json::to_value(&record.events).unwrap_or(Value::Null);
+        sqlx::query(
+            "INSERT INTO public.rakazo_runs \
+             (run_id, bot_id, thread_id, prompt, model_provider, model_id, script, status, status_history, fence, events) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+             ON CONFLICT (run_id) DO UPDATE SET \
+               bot_id=EXCLUDED.bot_id, thread_id=EXCLUDED.thread_id, prompt=EXCLUDED.prompt, \
+               model_provider=EXCLUDED.model_provider, model_id=EXCLUDED.model_id, script=EXCLUDED.script, \
+               status=EXCLUDED.status, status_history=EXCLUDED.status_history, fence=EXCLUDED.fence, \
+               events=EXCLUDED.events, updated_at=now()",
+        )
+        .bind(&record.run_id)
+        .bind(&record.bot_id)
+        .bind(&record.thread_id)
+        .bind(&record.prompt)
+        .bind(&record.model_provider)
+        .bind(&record.model_id)
+        .bind(script)
+        .bind(status_str(record.status))
+        .bind(&history)
+        .bind(record.fence)
+        .bind(events)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn get(&self, run_id: &str) -> StoreResult<Option<RunRecord>> {
+        let row = sqlx::query(
+            "SELECT run_id, bot_id, thread_id, prompt, model_provider, model_id, script, \
+                    status, status_history, fence, events \
+             FROM public.rakazo_runs WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        match row {
+            Some(row) => Ok(Some(decode_record(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn status(&self, run_id: &str) -> StoreResult<Option<RunStatus>> {
+        let row = sqlx::query("SELECT status FROM public.rakazo_runs WHERE run_id = $1")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        match row {
+            Some(row) => Ok(Some(status_parse(&row.get::<String, _>("status"))?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn len(&self) -> StoreResult<usize> {
+        let row = sqlx::query("SELECT count(*) AS n FROM public.rakazo_runs")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(row.get::<i64, _>("n").max(0) as usize)
+    }
+
+    pub async fn transition(&self, run_id: &str, to: RunStatus) -> StoreResult<()> {
+        let mut record = self
+            .get(run_id)
+            .await?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        assert_transition(record.status, to)?;
+        record.status = to;
+        record.status_history.push(to);
+        record.fence = next_fence(record.fence);
+        let history = serde_json::json!(
+            record
+                .status_history
+                .iter()
+                .map(|s| status_str(*s))
+                .collect::<Vec<_>>()
+        );
+        sqlx::query(
+            "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, updated_at=now() \
+             WHERE run_id=$1",
+        )
+        .bind(run_id)
+        .bind(status_str(to))
+        .bind(&history)
+        .bind(record.fence)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn record_event(&self, run_id: &str, event: &AgentRuntimeEvent) -> StoreResult<()> {
+        let payload = serde_json::to_value(event).unwrap_or(Value::Null);
+        self.record_raw(run_id, event_kind(event), payload).await
+    }
+
+    pub async fn record_error(&self, run_id: &str, message: &str) -> StoreResult<()> {
+        self.record_raw(
+            run_id,
+            "error",
+            serde_json::json!({"type": "error", "message": message}),
+        )
+        .await
+    }
+
+    async fn record_raw(&self, run_id: &str, kind: &str, payload: Value) -> StoreResult<()> {
+        let mut record = self
+            .get(run_id)
+            .await?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        let seq = record.events.len() as u64;
+        record.events.push(RecordedRunEvent {
+            seq,
+            kind: kind.to_string(),
+            payload,
+        });
+        let events = serde_json::to_value(&record.events).unwrap_or(Value::Null);
+        sqlx::query("UPDATE public.rakazo_runs SET events=$2, updated_at=now() WHERE run_id=$1")
+            .bind(run_id)
+            .bind(events)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+fn decode_record(row: &sqlx::postgres::PgRow) -> StoreResult<RunRecord> {
+    let script_value: Option<Value> = row.get("script");
+    let script = match script_value {
+        Some(Value::Null) | None => None,
+        Some(value) => Some(serde_json::from_value(value).map_err(db_err)?),
+    };
+    let history_value: Value = row.get("status_history");
+    let history_values: Vec<String> = serde_json::from_value(history_value).unwrap_or_default();
+    let mut status_history = Vec::with_capacity(history_values.len());
+    for text in &history_values {
+        status_history.push(status_parse(text)?);
+    }
+    let events_value: Value = row.get("events");
+    let events: Vec<RecordedEventRow> = serde_json::from_value(events_value).map_err(db_err)?;
+    Ok(RunRecord {
+        run_id: row.get("run_id"),
+        bot_id: row.get("bot_id"),
+        thread_id: row.get("thread_id"),
+        prompt: row.get("prompt"),
+        model_provider: row.get("model_provider"),
+        model_id: row.get("model_id"),
+        script,
+        status: status_parse(&row.get::<String, _>("status"))?,
+        status_history,
+        fence: row.get("fence"),
+        events: events
+            .into_iter()
+            .map(|e| RecordedRunEvent {
+                seq: e.seq,
+                kind: e.kind,
+                payload: e.payload,
+            })
+            .collect(),
+    })
+}
+
+/// Serde shape of one `events` jsonb element (see `RecordedRunEvent`).
+#[derive(serde::Deserialize)]
+struct RecordedEventRow {
+    seq: u64,
+    kind: String,
+    payload: Value,
+}
+
+impl serde::Serialize for RecordedRunEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("seq", &self.seq)?;
+        map.serialize_entry("kind", &self.kind)?;
+        map.serialize_entry("payload", &self.payload)?;
+        map.end()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async facade shared by dispatch/routines/cleanup.
+
+/// The run store the handler talks to: in-memory by default, Postgres
+/// (`rakazo_runs`) when the binary is configured with a database URL.
+/// Shared behind one `Arc` (never cloned), as before.
+#[derive(Debug)]
+pub enum RunStore {
+    Memory(MemoryRunStore),
+    Pg(PgRunStore),
+}
+
+impl Default for RunStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RunStore {
+    pub fn new() -> Self {
+        Self::Memory(MemoryRunStore::new())
+    }
+
+    pub fn pg(pool: PgPool) -> Self {
+        Self::Pg(PgRunStore::new(pool))
+    }
+
+    pub fn is_pg(&self) -> bool {
+        matches!(self, Self::Pg(_))
+    }
+
+    pub fn kind_id(&self) -> &'static str {
+        match self {
+            Self::Memory(_) => "memory",
+            Self::Pg(_) => "postgres",
+        }
+    }
+
+    pub async fn create(&self, record: RunRecord) -> StoreResult<()> {
+        match self {
+            Self::Memory(store) => {
+                store.create(record);
+                Ok(())
+            }
+            Self::Pg(store) => store.create(record).await,
+        }
+    }
+
+    pub async fn get(&self, run_id: &str) -> StoreResult<Option<RunRecord>> {
+        match self {
+            Self::Memory(store) => Ok(store.get(run_id)),
+            Self::Pg(store) => store.get(run_id).await,
+        }
+    }
+
+    pub async fn status(&self, run_id: &str) -> StoreResult<Option<RunStatus>> {
+        match self {
+            Self::Memory(store) => Ok(store.status(run_id)),
+            Self::Pg(store) => store.status(run_id).await,
+        }
+    }
+
+    pub async fn status_history(&self, run_id: &str) -> StoreResult<Option<Vec<RunStatus>>> {
+        match self {
+            Self::Memory(store) => Ok(store.status_history(run_id)),
+            Self::Pg(store) => Ok(store.get(run_id).await?.map(|r| r.status_history)),
+        }
+    }
+
+    pub async fn events(&self, run_id: &str) -> StoreResult<Option<Vec<RecordedRunEvent>>> {
+        match self {
+            Self::Memory(store) => Ok(store.events(run_id)),
+            Self::Pg(store) => Ok(store.get(run_id).await?.map(|r| r.events)),
+        }
+    }
+
+    pub async fn len(&self) -> StoreResult<usize> {
+        match self {
+            Self::Memory(store) => Ok(store.len()),
+            Self::Pg(store) => store.len().await,
+        }
+    }
+
+    pub async fn is_empty(&self) -> StoreResult<bool> {
+        Ok(self.len().await? == 0)
+    }
+
+    pub async fn transition(&self, run_id: &str, to: RunStatus) -> StoreResult<()> {
+        match self {
+            Self::Memory(store) => store.transition(run_id, to),
+            Self::Pg(store) => store.transition(run_id, to).await,
+        }
+    }
+
+    pub async fn record_event(&self, run_id: &str, event: &AgentRuntimeEvent) -> StoreResult<()> {
+        match self {
+            Self::Memory(store) => store.record_event(run_id, event),
+            Self::Pg(store) => store.record_event(run_id, event).await,
+        }
+    }
+
+    pub async fn record_error(&self, run_id: &str, message: &str) -> StoreResult<()> {
+        match self {
+            Self::Memory(store) => store.record_error(run_id, message),
+            Self::Pg(store) => store.record_error(run_id, message).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn seed(store: &RunStore) {
-        store.create(RunRecord::new("run-1", "bot-1", "thread-1", "hello"));
+    async fn seed(store: &RunStore) {
+        store
+            .create(RunRecord::new("run-1", "bot-1", "thread-1", "hello"))
+            .await
+            .unwrap();
     }
 
-    #[test]
-    fn lifecycle_transitions_and_fence_advance() {
+    #[tokio::test]
+    async fn lifecycle_transitions_and_fence_advance() {
         let store = RunStore::new();
-        seed(&store);
-        store.transition("run-1", RunStatus::Leased).unwrap();
-        store.transition("run-1", RunStatus::Running).unwrap();
-        store.transition("run-1", RunStatus::Completed).unwrap();
+        seed(&store).await;
+        store.transition("run-1", RunStatus::Leased).await.unwrap();
+        store.transition("run-1", RunStatus::Running).await.unwrap();
+        store
+            .transition("run-1", RunStatus::Completed)
+            .await
+            .unwrap();
         assert_eq!(
-            store.status_history("run-1").unwrap(),
+            store.status_history("run-1").await.unwrap().unwrap(),
             vec![
                 RunStatus::Queued,
                 RunStatus::Leased,
@@ -235,29 +639,37 @@ mod tests {
                 RunStatus::Completed
             ]
         );
-        assert_eq!(store.get("run-1").unwrap().fence, 3);
+        assert_eq!(store.get("run-1").await.unwrap().unwrap().fence, 3);
     }
 
-    #[test]
-    fn illegal_transition_keeps_ts_message() {
+    #[tokio::test]
+    async fn illegal_transition_keeps_ts_message() {
         let store = RunStore::new();
-        seed(&store);
-        let err = store.transition("run-1", RunStatus::Running).unwrap_err();
+        seed(&store).await;
+        let err = store
+            .transition("run-1", RunStatus::Running)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "Illegal run transition queued -> running");
-        assert_eq!(store.status("run-1"), Some(RunStatus::Queued));
+        assert_eq!(
+            store.status("run-1").await.unwrap(),
+            Some(RunStatus::Queued)
+        );
     }
 
-    #[test]
-    fn events_record_kind_and_wire_payload() {
+    #[tokio::test]
+    async fn events_record_kind_and_wire_payload() {
         let store = RunStore::new();
-        seed(&store);
+        seed(&store).await;
         store
             .record_event("run-1", &AgentRuntimeEvent::text("hi"))
+            .await
             .unwrap();
         store
             .record_event("run-1", &AgentRuntimeEvent::done(Some("hi".to_string())))
+            .await
             .unwrap();
-        let events = store.events("run-1").unwrap();
+        let events = store.events("run-1").await.unwrap().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, "text");
         assert_eq!(events[0].seq, 0);
@@ -266,13 +678,30 @@ mod tests {
         assert_eq!(events[1].payload["type"], "done");
     }
 
-    #[test]
-    fn unknown_run_errors() {
+    #[tokio::test]
+    async fn unknown_run_errors() {
         let store = RunStore::new();
         assert!(matches!(
-            store.transition("gone", RunStatus::Leased),
+            store.transition("gone", RunStatus::Leased).await,
             Err(StoreError::UnknownRun(_))
         ));
-        assert_eq!(store.status("gone"), None);
+        assert_eq!(store.status("gone").await.unwrap(), None);
+    }
+
+    #[test]
+    fn status_str_roundtrips() {
+        for status in [
+            RunStatus::Queued,
+            RunStatus::Leased,
+            RunStatus::Running,
+            RunStatus::WaitingInput,
+            RunStatus::WaitingTakeover,
+            RunStatus::Completed,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+        ] {
+            assert_eq!(status_parse(status_str(status)).unwrap(), status);
+        }
+        assert!(CREATE_RUNS_TABLE_SQL.contains("rakazo_runs"));
     }
 }

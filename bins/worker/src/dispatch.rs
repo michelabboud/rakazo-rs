@@ -154,7 +154,7 @@ pub async fn enqueue_run(
     record: RunRecord,
 ) -> Result<(), QueueError> {
     let run_id = record.run_id.clone();
-    store.create(record);
+    store.create(record).await.map_err(QueueError::from_store)?;
     queue
         .enqueue(&Job {
             name: RUN_CONTINUE_TASK.to_string(),
@@ -193,7 +193,7 @@ async fn handle_run_continue(
         tracing::warn!(task = %job.name, "run.continue job without runId; dropping");
         return Ok(HandlerOutcome::Ack);
     }
-    let Some(record) = store.get(&run_id) else {
+    let Some(record) = store.get(&run_id).await.map_err(err_string)? else {
         tracing::warn!(%run_id, "run.continue for unknown run; dropping job");
         return Ok(HandlerOutcome::Ack);
     };
@@ -201,18 +201,21 @@ async fn handle_run_continue(
     // Claim the run: queued -> leased -> running (exact core table). A
     // reclaimed lease may find the run already leased or running; a
     // paused/terminal run has nothing to do for this delivery.
-    match store.status(&run_id) {
+    match store.status(&run_id).await.map_err(err_string)? {
         Some(RunStatus::Queued) => {
             store
                 .transition(&run_id, RunStatus::Leased)
+                .await
                 .map_err(err_string)?;
             store
                 .transition(&run_id, RunStatus::Running)
+                .await
                 .map_err(err_string)?;
         }
         Some(RunStatus::Leased) => {
             store
                 .transition(&run_id, RunStatus::Running)
+                .await
                 .map_err(err_string)?;
         }
         Some(RunStatus::Running) => {}
@@ -245,17 +248,22 @@ async fn handle_run_continue(
     while let Some(item) = stream.next().await {
         match item {
             Ok(event) => {
-                store.record_event(&run_id, &event).map_err(err_string)?;
+                store
+                    .record_event(&run_id, &event)
+                    .await
+                    .map_err(err_string)?;
                 match &event {
                     AgentRuntimeEvent::Ask { .. } => {
                         store
                             .transition(&run_id, RunStatus::WaitingInput)
+                            .await
                             .map_err(err_string)?;
                         break;
                     }
                     AgentRuntimeEvent::Takeover { .. } => {
                         store
                             .transition(&run_id, RunStatus::WaitingTakeover)
+                            .await
                             .map_err(err_string)?;
                         break;
                     }
@@ -265,11 +273,13 @@ async fn handle_run_continue(
                             // a step boundary; requeue for another worker.
                             store
                                 .transition(&run_id, RunStatus::Queued)
+                                .await
                                 .map_err(err_string)?;
                             outcome = HandlerOutcome::Retry { delay_secs: 0 };
                         } else {
                             store
                                 .transition(&run_id, RunStatus::Completed)
+                                .await
                                 .map_err(err_string)?;
                         }
                         break;
@@ -279,8 +289,8 @@ async fn handle_run_continue(
             }
             Err(error) => {
                 let message = error.to_string();
-                let _ = store.record_error(&run_id, &message);
-                if let Err(e) = store.transition(&run_id, RunStatus::Failed) {
+                let _ = store.record_error(&run_id, &message).await;
+                if let Err(e) = store.transition(&run_id, RunStatus::Failed).await {
                     tracing::warn!(%run_id, error = %e, "could not mark run failed");
                 }
                 break;
@@ -291,9 +301,9 @@ async fn handle_run_continue(
     // The scripted runtime always ends with done/ask/takeover; anything
     // still running here had its stream cut, so settle it completed
     // rather than stranding it in `running` until lease expiry.
-    if store.status(&run_id) == Some(RunStatus::Running) {
+    if matches!(store.status(&run_id).await, Ok(Some(RunStatus::Running))) {
         tracing::warn!(%run_id, "runtime stream ended without a terminal event; completing run");
-        let _ = store.transition(&run_id, RunStatus::Completed);
+        let _ = store.transition(&run_id, RunStatus::Completed).await;
     }
     Ok(outcome)
 }
@@ -409,14 +419,19 @@ mod tests {
     }
 
     /// Run the dispatch loop until `done` holds (or the deadline), then
-    /// stop it and return the run's status history.
-    async fn drive_until(
+    /// stop it and return the run's status history. `done` builds the
+    /// poll future each round (the run store is async now).
+    async fn drive_until<F, Fut>(
         queue: Arc<WorkerQueue>,
         registry: HandlerRegistry,
         store: Arc<RunStore>,
         run_id: &str,
-        done: impl Fn(&RunStore) -> bool,
-    ) -> Vec<RunStatus> {
+        mut done: F,
+    ) -> Vec<RunStatus>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
         let stopping = AbortSignal::new();
         let stopper = stopping.clone();
         let health = HealthStatus::new(now_ms());
@@ -432,14 +447,29 @@ mod tests {
             .await;
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !done(&store) && tokio::time::Instant::now() < deadline {
+        while !done().await && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let reached = done(&store);
+        let reached = done().await;
         stopping.abort();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         assert!(reached, "condition reached before deadline");
-        store.status_history(run_id).unwrap_or_default()
+        store
+            .status_history(run_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Poll future: the run reached `target`.
+    fn at_status(
+        store: &Arc<RunStore>,
+        run_id: &'static str,
+        target: RunStatus,
+    ) -> impl Future<Output = bool> {
+        let store = Arc::clone(store);
+        async move { matches!(store.status(run_id).await, Ok(Some(s)) if s == target) }
     }
 
     #[tokio::test]
@@ -463,7 +493,7 @@ mod tests {
             registry,
             Arc::clone(&store),
             "run-1",
-            |s| s.status("run-1") == Some(RunStatus::Completed),
+            || at_status(&store, "run-1", RunStatus::Completed),
         )
         .await;
 
@@ -476,7 +506,7 @@ mod tests {
                 RunStatus::Completed
             ]
         );
-        let events = store.events("run-1").unwrap();
+        let events = store.events("run-1").await.unwrap().unwrap();
         let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(
             kinds,
@@ -508,7 +538,7 @@ mod tests {
             registry,
             Arc::clone(&store),
             "run-2",
-            |s| s.status("run-2") == Some(RunStatus::Failed),
+            || at_status(&store, "run-2", RunStatus::Failed),
         )
         .await;
 
@@ -521,7 +551,7 @@ mod tests {
                 RunStatus::Failed
             ]
         );
-        let events = store.events("run-2").unwrap();
+        let events = store.events("run-2").await.unwrap().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "error");
         assert_eq!(
@@ -555,7 +585,7 @@ mod tests {
             registry,
             Arc::clone(&store),
             "run-3",
-            |s| s.status("run-3") == Some(RunStatus::WaitingInput),
+            || at_status(&store, "run-3", RunStatus::WaitingInput),
         )
         .await;
 
@@ -568,7 +598,7 @@ mod tests {
                 RunStatus::WaitingInput
             ]
         );
-        let events = store.events("run-3").unwrap();
+        let events = store.events("run-3").await.unwrap().unwrap();
         assert_eq!(events.last().unwrap().kind, "ask");
         assert_eq!(queue.memory_len(), Some(0));
     }
@@ -607,10 +637,16 @@ mod tests {
             registry,
             Arc::clone(&store),
             "gone",
-            |_| queue.memory_len() == Some(0),
+            || {
+                let queue = Arc::clone(&queue);
+                async move { queue.memory_len() == Some(0) }
+            },
         )
         .await;
-        assert!(store.is_empty(), "no phantom runs created for dropped jobs");
+        assert!(
+            store.is_empty().await.unwrap(),
+            "no phantom runs created for dropped jobs"
+        );
     }
 
     #[tokio::test]
@@ -647,7 +683,11 @@ mod tests {
             registry,
             Arc::clone(&store),
             "run-x",
-            |_| calls.load(Ordering::SeqCst) == 1 && queue.memory_len() == Some(0),
+            || {
+                let queue = Arc::clone(&queue);
+                let calls = Arc::clone(&calls);
+                async move { calls.load(Ordering::SeqCst) == 1 && queue.memory_len() == Some(0) }
+            },
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);

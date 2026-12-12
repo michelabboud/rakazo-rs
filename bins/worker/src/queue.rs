@@ -22,14 +22,22 @@ pub enum QueueError {
     Db(#[from] DbError),
     #[error("invalid DATABASE_URL: {0}")]
     InvalidUrl(String),
+    #[error("run store error: {0}")]
+    Store(String),
+}
+
+impl QueueError {
+    pub fn from_store(error: crate::run_store::StoreError) -> Self {
+        Self::Store(error.to_string())
+    }
 }
 
 pub type QueueResult<T> = Result<T, QueueError>;
 
-/// Connect the Postgres lease queue (`application_name: rakazo-worker`,
-/// pool from `DB_POOL_MAX` with the TS worker default of 8). Installs no
-/// schema: `rakazo_jobs` arrives via migration, as Graphile tables did.
-pub async fn connect_pg(url: &str, pool_max: u32) -> QueueResult<PgJobQueue> {
+/// Connect a worker pool (`application_name: rakazo-worker`, pool from
+/// `DB_POOL_MAX` with the TS worker default of 8). Shared by the job
+/// queue and the Postgres run store so both ride one pool shape.
+pub async fn connect_pool(url: &str, pool_max: u32) -> QueueResult<sqlx::PgPool> {
     let opts = sqlx::postgres::PgConnectOptions::from_str(url)
         .map_err(|e| QueueError::InvalidUrl(e.to_string()))?
         .application_name("rakazo-worker");
@@ -41,7 +49,14 @@ pub async fn connect_pg(url: &str, pool_max: u32) -> QueueResult<PgJobQueue> {
         .connect_with(opts)
         .await
         .map_err(DbError::Sqlx)?;
-    Ok(PgJobQueue::new(pool))
+    Ok(pool)
+}
+
+/// Connect the Postgres lease queue. Schema (`rakazo_jobs`) is
+/// installed idempotently by the caller via [`PgJobQueue::migrate`]
+/// on the boot path, as Graphile tables arrived via migration.
+pub async fn connect_pg(url: &str, pool_max: u32) -> QueueResult<PgJobQueue> {
+    Ok(PgJobQueue::new(connect_pool(url, pool_max).await?))
 }
 
 pub enum WorkerQueue {

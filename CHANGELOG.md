@@ -1,5 +1,16 @@
 # Changelog
 
+## checkpoint/0.2.5 — PG twins, binary lifecycle, ops rows
+
+- Postgres twins for bots.update/remove/reorder and spaces.list/get/create (all six former typed-501 sites wired to PgStore; gated HTTP proof on real PG18, one group-dissolve scoping bug found and fixed by the test). Zero 501 sites remain in rpc_bts.rs.
+- rpc_bots2 is Postgres-backed in PG mode (archive/import/templates/email/webhooks class); OTP codes, password-reset tokens, and passkey credentials persist in PG. Gated proof test added.
+- Binary lifecycle seeded: PublicApiState wired to live stores (RAKAZO_SEED_* env), worker gained a Postgres run store; real api+worker+CLI binaries complete a task lifecycle against a local fake model server (PG variant) with memory-mode gated test beside it.
+- Ops rows resolved: E2 dev-branch DB naming/prune logic and E8 ratchet runner implemented in Rust (new bins/devops crate, tested); F1 tag-to-image build-plan derivation added to the updater. E5 (paid LLM-judge evals), F3 (desktop signing/notarization), F4 (EAS mobile release), F5 (Fly PR previews) recorded as formal cuts requiring external services/certs/accounts — no fake tests.
+- Remaining typed 501s by documented cut: bots.setComputer real mode-switch on PG; social sign-in/SCIM auth routes (need provider config). Non-sign-in OTP types return 501 exactly like TS, which blocks them itself.
+- New workspace member bins/devops (14 crates/bins total). Tests: 1212 passed, 0 failed, 0 ignored; clippy clean.
+
+# Changelog
+
 ## checkpoint/0.2.4 — gap closure
 
 - `threads/subscribe` SSE frames now carry `data: {"json":<event>}` exactly like TS oRPC; the strict frame test is un-ignored and passing (0 ignored tests workspace-wide). Retained `id:`/heartbeat-comment lines are ignored by TS clients.

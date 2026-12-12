@@ -25,3 +25,4 @@ rakazo-adapters = { path = "../../crates/adapters" }
 rakazo-memory = { path = "../../crates/memory" }
 rakazo-logging = { path = "../../crates/logging" }
 reqwest = { workspace = true }
+base64 = "0.22"

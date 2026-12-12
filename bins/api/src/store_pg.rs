@@ -8,9 +8,9 @@
 //! supplied pool. Method names and inputs mirror the in-memory store.
 //! `rpc_bts` handlers branch on `BtsStore::Postgres` over this twin when
 //! `RAKAZO_STORE=postgres` selects it (`app.rs` `selected_pg_stores`); the
-//! in-memory store stays the default. Procedures with no twin here
-//! (bots.update/remove/reorder, spaces.*) answer typed 501 on the PG
-//! backend instead of silently serving memory state.
+//! in-memory store stays the default. Every `rpc_bts` procedure has a
+//! twin here (bots list/get/create/update/remove/reorder, spaces
+//! list/get/create, threads messages/send/markRead/markUnread).
 //!
 //! Deliberate differences from the in-memory twin, forced by the schema:
 //! - No auto-provisioned actor space: `spaces` rows need an
@@ -28,6 +28,32 @@
 //!   read back as `Some(..)`.
 //! - Message author names resolve from `"user"."email"` (the in-memory
 //!   store stamps the actor's email as the author name on send).
+//! - Spaces have no auto-provisioned actor row and no `member` count
+//!   cache: `spaces.list` reads `space_members` + `spaces` and answers
+//!   `NotFound` when the actor is not a member of their current space
+//!   (TS `homeOrganizationId` / `IsolationError`); `spaces.create`
+//!   resolves the organization from that membership (guest members
+//!   fall back to their owned organization, mirroring TS) and answers
+//!   `NotFound` when the user belongs nowhere yet. Group/external rows
+//!   derive like bots do (preview from the latest message, unread from
+//!   the actor's `thread_reads`); external conversations stay empty,
+//!   as in memory. The memory store's always-true `canRename` /
+//!   `canDelete` simplification carries over.
+//! - `bots.remove` hard-deletes like TS `destroyBot` (bot row goes,
+//!   plus a `bot_deletions` tombstone): the bot's thread, its messages
+//!   and read rows, and every group the deletion leaves with fewer
+//!   than two active bots (TS `groupsDissolvedByRemovingBot`). The
+//!   TS teardown around it (artifacts, computers, runs, memory
+//!   providers) has no twin here, mirroring the in-memory removal.
+//! - `bots.update` mirrors the in-memory field set exactly: the
+//!   optimistic-lock conflicts (`expectedInstructions`,
+//!   `expectedDisabledBuiltinTools`, `expectedColor`) and the
+//!   instruction-history append on change. TS-only guards with no
+//!   memory counterpart (`expectedAvatarSet` / `expectedSettings`
+//!   compare-and-swap, model-policy locks, run-idle mode switches)
+//!   are not reimplemented; `followDefaultAvatarSet` resolves through
+//!   the owner's `"user"."botAvatarSet"` because `avatarSet` is
+//!   `NOT NULL` here instead of the memory store's `null`.
 //!
 //! JSONB columns are read/written as text (`::text` casts, `$n::jsonb`
 //! binds) and parsed with serde in Rust, so this module needs no sqlx
@@ -37,10 +63,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use rakazo_contracts::{
-    bots::{Bot, ComputerMode, CreateBotInput, validate_reserved_bot_id},
+    bots::{
+        Bot, ComputerMode, CreateBotInput, InstructionVersion, ReorderBotsInput, UpdateBotInput,
+        validate_distinct_ids, validate_reserved_bot_id, validate_update_model_pair,
+    },
     bots_avatar::{resolve_bot_avatar_set, validate_bot_avatar_value},
     bots_memory::MemoryScopeSchema,
-    ids::{Actor, ConversationMode, ReplyMode, ThinkingLevel},
+    bots_rpc::{RemoveBotInput, RemoveBotOutput},
+    ids::{Actor, ConversationMode, Id, ReplyMode, ThinkingLevel},
+    spaces::{
+        CreateSpaceInput, Group, GroupMember, Space, SpaceBot, SpaceGroup, SpaceIdInput,
+        SpaceNavigation, SpaceNavigationCurrent,
+    },
     threads::{
         MessageAuthor, ThreadMessage, ThreadMessagePage, ThreadSendInput, ThreadSendOutput,
         send_has_content, thread_target_problem,
@@ -216,6 +250,165 @@ pub const INSERT_BOT_SQL: &str = r#"INSERT INTO "bots"
   VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13,
    $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
    $28, $29, $30, $31, $32, $33, $34)"#;
+
+/// Row-lock one bot inside its space (update/remove transactions).
+pub const LOCK_BOT_SQL: &str =
+    r#"SELECT "id" FROM "bots" WHERE "id" = $1 AND "spaceId" = $2 FOR UPDATE"#;
+
+/// `bots.update` full-row write (every mutable column; the caller folds
+/// the input onto the locked current row in Rust, mirroring the
+/// in-memory record mutation). $6 carries `instructionHistory` as
+/// JSONB text; $27 is `updatedAt`.
+pub const UPDATE_BOT_SQL: &str = r#"UPDATE "bots" SET
+  "name" = $3, "description" = $4, "instructions" = $5,
+  "instructionHistory" = $6::jsonb, "color" = $7, "avatarSet" = $8,
+  "notifyOnFinish" = $9, "pinned" = $10, "sectionId" = $11,
+  "voiceId" = $12, "autoSpeak" = $13, "modelProvider" = $14,
+  "modelId" = $15, "modelCredentialId" = $16, "thinkingLevel" = $17,
+  "teamChatAmbientEnabled" = $18, "teamChatRules" = $19,
+  "crossSpaceCommunication" = $20, "dailyCheckIns" = $21,
+  "fleetManagement" = $22, "replyMode" = $23, "conversationMode" = $24,
+  "disabledBuiltinTools" = $25, "memoryScope" = $26, "updatedAt" = $27
+  WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL"#;
+
+/// Section existence inside the actor's space (`bots.update` sectionId
+/// rule, mirroring the in-memory `sections` map probe).
+pub const BOT_SECTION_EXISTS_SQL: &str =
+    r#"SELECT EXISTS(SELECT 1 FROM "bot_sections" WHERE "id" = $1 AND "spaceId" = $2)"#;
+
+/// Owner's default avatar set (`followDefaultAvatarSet` resolution).
+pub const USER_AVATAR_SET_SQL: &str =
+    r#"SELECT "botAvatarSet" AS avatar_set FROM "user" WHERE "id" = $1"#;
+
+/// `bots.reorder` current active order (pinned/position/createdAt/id,
+/// the `bots.list` order).
+pub const ACTIVE_BOT_ORDER_SQL: &str = r#"SELECT "id" FROM "bots"
+  WHERE "spaceId" = $1 AND "archivedAt" IS NULL
+  ORDER BY "pinned" DESC, "position" ASC, "createdAt" ASC, "id" ASC"#;
+
+/// `bots.reorder` single position write.
+pub const UPDATE_BOT_POSITION_SQL: &str =
+    r#"UPDATE "bots" SET "position" = $2 WHERE "id" = $1 AND "spaceId" = $3"#;
+
+/// `bots.remove` load (archived included, inside the actor's space).
+pub const BOT_FOR_REMOVAL_SQL: &str = r#"SELECT "id" AS id, "name" AS name
+  FROM "bots" WHERE "id" = $1 AND "spaceId" = $2 FOR UPDATE"#;
+
+/// Every member of each group containing the bot, with the member's
+/// archived flag (the removal dissolve rule counts active members
+/// left behind, so the bot filter must scope the groups, not the
+/// member rows).
+pub const GROUP_MEMBERS_FOR_BOT_SQL: &str = r#"SELECT g."id" AS group_id, m."botId" AS bot_id, b."archivedAt" AS member_archived_at
+  FROM "chat_groups" g
+  JOIN "chat_group_members" m ON m."groupId" = g."id"
+  LEFT JOIN "bots" b ON b."id" = m."botId"
+  WHERE g."id" IN (SELECT "groupId" FROM "chat_group_members" WHERE "botId" = $1)
+    AND g."spaceId" = $2
+  ORDER BY g."id" ASC, m."botId" ASC"#;
+
+/// Hard-delete cascade for `bots.remove` (the base schema carries no
+/// FK cascades, so every row goes explicitly).
+pub const DELETE_GROUP_MEMBERSHIPS_SQL: &str =
+    r#"DELETE FROM "chat_group_members" WHERE "botId" = $1"#;
+pub const DELETE_THREAD_MESSAGES_SQL: &str = r#"DELETE FROM "messages" WHERE "threadId" = $1"#;
+pub const DELETE_THREAD_READS_SQL: &str = r#"DELETE FROM "thread_reads" WHERE "threadId" = $1"#;
+pub const DELETE_THREAD_SQL: &str = r#"DELETE FROM "threads" WHERE "id" = $1"#;
+pub const DELETE_GROUP_SQL: &str = r#"DELETE FROM "chat_groups" WHERE "id" = $1"#;
+pub const DELETE_BOT_SQL: &str = r#"DELETE FROM "bots" WHERE "id" = $1 AND "spaceId" = $2"#;
+pub const DELETE_GROUP_MEMBER_ROWS_SQL: &str =
+    r#"DELETE FROM "chat_group_members" WHERE "groupId" = $1"#;
+
+/// Direct thread of a bot / group thread (removal cleanup targets).
+pub const BOT_THREAD_ID_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "botId" = $1"#;
+pub const GROUP_THREAD_ID_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "groupId" = $1"#;
+
+/// TS `destroyBot` tombstone (`bot_deletions` row, `id` is the bot id).
+pub const INSERT_BOT_DELETION_SQL: &str = r#"INSERT INTO "bot_deletions"
+  ("id", "spaceId", "name", "deletedByUserId", "memoriesPreserved", "deletedAt")
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT ("id") DO NOTHING"#;
+
+/// `spaces.list` memberships joined to their spaces (TS order:
+/// membership `createdAt` asc).
+pub const SPACE_MEMBERSHIPS_SQL: &str = r#"SELECT sm."spaceId" AS space_id,
+  sm."role" AS role, s."name" AS name, s."isDefault" AS is_default
+  FROM "space_members" sm
+  JOIN "spaces" s ON s."id" = sm."spaceId"
+  WHERE sm."userId" = $1
+  ORDER BY sm."createdAt" ASC, sm."spaceId" ASC"#;
+
+/// One membership + space row (`spaces.get` tenant wall).
+pub const SPACE_FOR_MEMBER_SQL: &str = r#"SELECT sm."spaceId" AS space_id,
+  sm."role" AS role, s."name" AS name, s."isDefault" AS is_default
+  FROM "space_members" sm
+  JOIN "spaces" s ON s."id" = sm."spaceId"
+  WHERE sm."spaceId" = $1 AND sm."userId" = $2"#;
+
+/// Home-organization probe (`spaces.create`): the membership row for
+/// one space, with the organization role (`member` table) alongside.
+pub const HOME_MEMBERSHIP_SQL: &str = r#"SELECT sm."organizationId" AS organization_id,
+  m."role" AS member_role
+  FROM "space_members" sm
+  LEFT JOIN "member" m ON m."organizationId" = sm."organizationId" AND m."userId" = sm."userId"
+  WHERE sm."spaceId" = $1 AND sm."userId" = $2"#;
+
+/// Oldest membership of the user (own-organization fallback).
+pub const OLDEST_MEMBERSHIP_SQL: &str = r#"SELECT sm."organizationId" AS organization_id,
+  m."role" AS member_role
+  FROM "space_members" sm
+  LEFT JOIN "member" m ON m."organizationId" = sm."organizationId" AND m."userId" = sm."userId"
+  WHERE sm."userId" = $1
+  ORDER BY sm."createdAt" ASC, sm."spaceId" ASC LIMIT 1"#;
+
+/// Oldest organization the user owns (guest fallback, TS
+/// `ownedOrganizationId`).
+pub const OWNED_ORGANIZATION_SQL: &str = r#"SELECT "organizationId" AS organization_id FROM "member"
+  WHERE "userId" = $1 AND "role" = 'owner'
+  ORDER BY "createdAt" ASC, "organizationId" ASC LIMIT 1"#;
+
+/// `spaces.create` rows: the space, then the creator's owner
+/// membership (TS `createSpace`).
+pub const INSERT_SPACE_SQL: &str = r#"INSERT INTO "spaces"
+  ("id", "organizationId", "name", "isDefault", "createdByUserId", "createdAt")
+  VALUES ($1, $2, $3, $4, $5, $6)"#;
+pub const INSERT_SPACE_MEMBER_SQL: &str = r#"INSERT INTO "space_members"
+  ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
+  VALUES ($1, $2, $3, $4, $5, $6)"#;
+
+/// Member count of one space (`Space.shared` is count > 1).
+pub const SPACE_MEMBER_COUNT_SQL: &str =
+    r#"SELECT COUNT(*) AS member_count FROM "space_members" WHERE "spaceId" = $1"#;
+
+/// Group rows of one space with thread, preview blocks and the
+/// actor's read state (the `BOT_SELECT` derivations for groups).
+pub const SPACE_GROUPS_SQL: &str = r#"SELECT g."id" AS id, g."name" AS name,
+  g."pinned" AS pinned, g."sectionId" AS section_id,
+  g."createdAt" AS created_at, g."updatedAt" AS updated_at,
+  t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text,
+  COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
+  FROM "chat_groups" g
+  LEFT JOIN "threads" t ON t."groupId" = g."id"
+  LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
+  LEFT JOIN LATERAL (
+    SELECT m."blocks" FROM "messages" m WHERE m."threadId" = t."id"
+    ORDER BY m."seq" DESC LIMIT 1
+  ) lm ON TRUE
+  WHERE g."spaceId" = $1 AND g."archivedAt" IS NULL
+  ORDER BY g."id" ASC"#;
+
+/// Members of one group with their bot's display fields.
+pub const GROUP_MEMBERS_SQL: &str = r#"SELECT m."botId" AS bot_id,
+  b."name" AS name, b."color" AS color, b."avatarSet" AS avatar_set
+  FROM "chat_group_members" m
+  JOIN "bots" b ON b."id" = m."botId"
+  WHERE m."groupId" = $1
+  ORDER BY m."createdAt" ASC, m."botId" ASC"#;
+
+/// Bot sections of one space (position order).
+pub const SPACE_SECTIONS_SQL: &str = r#"SELECT "id" AS id, "name" AS name,
+  "position" AS position, "createdAt" AS created_at, "updatedAt" AS updated_at
+  FROM "bot_sections" WHERE "spaceId" = $1
+  ORDER BY "position" ASC, "createdAt" ASC, "id" ASC"#;
 
 /// Bot target -> thread id. $3 includeArchived mirrors the in-memory
 /// resolver's archived filtering.
@@ -639,6 +832,405 @@ impl PgStore {
             })?;
         tx.commit().await?;
         self.get_bot(actor, &bot_id).await
+    }
+
+    /// `bots.update`: mirrors `InMemoryStore::update_bot` exactly —
+    /// model-pair validation and length/color checks first, section
+    /// must exist in the space, bot must be active in the space, then
+    /// the three optimistic-lock conflicts in memory order
+    /// (instructions, disabled tools, color), then the field fold with
+    /// an instruction-history append when instructions change. The
+    /// row is locked for the read+write so the conflicts cannot race.
+    pub async fn update_bot(&self, actor: &Actor, input: &UpdateBotInput) -> PgStoreResult<Bot> {
+        validate_update_model_pair(input).map_err(|_| {
+            PgStoreError::BadRequest("model provider and id must be set together".into())
+        })?;
+        if let Some(name) = &input.name {
+            check_len("name", name, 1, 80)?;
+        }
+        if let Some(v) = &input.description {
+            check_len("description", v, 0, 4000)?;
+        }
+        if let Some(v) = &input.instructions {
+            check_len("instructions", v, 0, 20000)?;
+        }
+        if let Some(color) = &input.color {
+            validate_bot_avatar_value(color)
+                .map_err(|_| PgStoreError::BadRequest("color is not a bot color".into()))?;
+        }
+        let space_id = actor.space_id.as_str();
+        if let Some(Some(section_id)) = &input.section_id {
+            let row = sqlx::query(BOT_SECTION_EXISTS_SQL)
+                .bind(section_id)
+                .bind(space_id)
+                .fetch_one(&self.pool)
+                .await?;
+            if !row.try_get::<bool, _>(0).map_err(db_err)? {
+                return not_found();
+            }
+        }
+        let mut tx = self.pool.begin().await?;
+        let locked = sqlx::query(LOCK_BOT_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if locked.is_none() {
+            return not_found();
+        }
+        let current_row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
+            .bind(space_id)
+            .bind(actor.user_id.as_str())
+            .bind(false)
+            .bind(&input.bot_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let current = current_row
+            .as_ref()
+            .map(Self::row_to_bot)
+            .unwrap_or_else(not_found)?;
+        if let Some(expected) = &input.expected_instructions
+            && *expected != current.instructions
+        {
+            return Err(PgStoreError::Conflict(
+                "Instructions changed. Refresh and try again.".into(),
+            ));
+        }
+        if let Some(expected_tools) = &input.expected_disabled_builtin_tools {
+            let current_tools: std::collections::HashSet<&str> = current
+                .disabled_builtin_tools
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if expected_tools.len() != current_tools.len()
+                || expected_tools
+                    .iter()
+                    .any(|t| !current_tools.contains(t.as_str()))
+            {
+                return Err(PgStoreError::Conflict(
+                    "Tool settings changed. Try again.".into(),
+                ));
+            }
+        }
+        if let Some(expected_color) = &input.expected_color
+            && *expected_color != current.color
+        {
+            return Err(PgStoreError::Conflict(
+                "Bot color changed. Refresh and try again.".into(),
+            ));
+        }
+        // Field fold in the in-memory store's order.
+        let mut next = current.clone();
+        if let Some(name) = &input.name {
+            next.name = name.clone();
+        }
+        if let Some(v) = &input.description {
+            next.description = v.clone();
+        }
+        let mut history = current.instruction_history.clone();
+        if let Some(v) = &input.instructions
+            && *v != current.instructions
+        {
+            history
+                .get_or_insert_with(Vec::new)
+                .push(InstructionVersion {
+                    id: format!("instr_{}", current.id),
+                    instructions: current.instructions.clone(),
+                    reason: String::new(),
+                    created_at: current.updated_at.clone(),
+                });
+            next.instructions = v.clone();
+        }
+        let history_text = serde_json::to_string(&history.unwrap_or_default())
+            .map_err(|e| PgStoreError::Db(format!("instructionHistory: {e}")))?;
+        if let Some(v) = input.notify_on_finish {
+            next.notify_on_finish = v;
+        }
+        if let Some(color) = &input.color {
+            next.color = color.clone();
+        }
+        let avatar_text: String = if input.follow_default_avatar_set == Some(true) {
+            let owner_default = match &current.owner_id {
+                Some(owner_id) => {
+                    let row = sqlx::query(USER_AVATAR_SET_SQL)
+                        .bind(owner_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    row.and_then(|r| r.try_get::<Option<String>, _>("avatar_set").ok().flatten())
+                }
+                None => None,
+            };
+            enum_to_text(&resolve_bot_avatar_set(owner_default.as_deref()))
+                .unwrap_or_else(|| "organic".into())
+        } else if let Some(set) = &input.avatar_set {
+            enum_to_text(set).unwrap_or_else(|| "organic".into())
+        } else {
+            current
+                .avatar_set
+                .and_then(|s| enum_to_text(&s))
+                .unwrap_or_else(|| "organic".into())
+        };
+        if let Some(v) = input.pinned {
+            next.pinned = v;
+        }
+        if let Some(v) = &input.section_id {
+            next.section_id = v.clone();
+        }
+        if let Some(v) = &input.voice_id {
+            next.voice_id = v.clone();
+        }
+        if let Some(v) = input.auto_speak {
+            next.auto_speak = v;
+        }
+        if let Some(v) = &input.model_provider {
+            next.model_provider = v.clone();
+        }
+        if let Some(v) = &input.model_id {
+            next.model_id = v.clone();
+        }
+        if let Some(v) = &input.model_credential_id {
+            next.model_credential_id = Some(v.clone());
+        }
+        if let Some(v) = &input.thinking_level {
+            next.thinking_level = *v;
+        }
+        if let Some(v) = input.team_chat_ambient_enabled {
+            next.team_chat_ambient_enabled = v;
+        }
+        if let Some(v) = &input.team_chat_rules {
+            next.team_chat_rules = v.clone();
+        }
+        if let Some(v) = input.cross_space_communication {
+            next.cross_space_communication = Some(v);
+        }
+        if let Some(v) = input.daily_check_ins {
+            next.daily_check_ins = Some(v);
+        }
+        if let Some(v) = input.fleet_management {
+            next.fleet_management = v;
+        }
+        if let Some(v) = input.reply_mode {
+            next.reply_mode = v;
+        }
+        if let Some(v) = input.conversation_mode {
+            next.conversation_mode = v;
+        }
+        if let Some(v) = &input.disabled_builtin_tools {
+            next.disabled_builtin_tools = v.clone();
+        }
+        if let Some(v) = &input.memory_scope {
+            next.memory_scope = *v;
+        }
+        let now = Utc::now();
+        let thinking_text = next.thinking_level.and_then(|level| enum_to_text(&level));
+        let memory_text = next.memory_scope.and_then(|scope| enum_to_text(&scope));
+        let written = sqlx::query(UPDATE_BOT_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .bind(&next.name)
+            .bind(&next.description)
+            .bind(&next.instructions)
+            .bind(&history_text)
+            .bind(&next.color)
+            .bind(&avatar_text)
+            .bind(next.notify_on_finish)
+            .bind(next.pinned)
+            .bind(&next.section_id)
+            .bind(&next.voice_id)
+            .bind(next.auto_speak)
+            .bind(&next.model_provider)
+            .bind(&next.model_id)
+            .bind(next.model_credential_id.clone().flatten())
+            .bind(&thinking_text)
+            .bind(next.team_chat_ambient_enabled)
+            .bind(&next.team_chat_rules)
+            .bind(next.cross_space_communication.unwrap_or(true))
+            .bind(next.daily_check_ins.unwrap_or(true))
+            .bind(next.fleet_management)
+            .bind(enum_to_text(&next.reply_mode).unwrap_or_else(|| "chat".into()))
+            .bind(enum_to_text(&next.conversation_mode).unwrap_or_else(|| "shared".into()))
+            .bind(&next.disabled_builtin_tools)
+            .bind(&memory_text)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        if written.rows_affected() == 0 {
+            return not_found();
+        }
+        tx.commit().await?;
+        self.get_bot(actor, &input.bot_id).await
+    }
+
+    /// `bots.reorder` (bot-repository.ts): `expectedBotIds` must equal
+    /// the current active order (409 otherwise); `botIds` must be
+    /// exactly the active set (404 otherwise). Positions are rewritten
+    /// in one transaction.
+    pub async fn reorder_bots(&self, actor: &Actor, input: &ReorderBotsInput) -> PgStoreResult<()> {
+        if input.bot_ids.is_empty() {
+            return Err(PgStoreError::BadRequest("botIds must not be empty".into()));
+        }
+        validate_distinct_ids(&input.bot_ids)
+            .map_err(|_| PgStoreError::BadRequest("botIds must be distinct".into()))?;
+        let space_id = actor.space_id.as_str();
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(ACTIVE_BOT_ORDER_SQL)
+            .bind(space_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut current: Vec<String> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            current.push(row.try_get::<String, _>(0).map_err(db_err)?);
+        }
+        if let Some(expected) = &input.expected_bot_ids
+            && *expected != current
+        {
+            return Err(PgStoreError::Conflict(
+                "The bot order changed. Refresh and try again.".into(),
+            ));
+        }
+        let existing: std::collections::HashSet<&str> =
+            current.iter().map(String::as_str).collect();
+        if existing.len() != input.bot_ids.len()
+            || input
+                .bot_ids
+                .iter()
+                .any(|id| !existing.contains(id.as_str()))
+        {
+            return not_found();
+        }
+        for (position, bot_id) in input.bot_ids.iter().enumerate() {
+            sqlx::query(UPDATE_BOT_POSITION_SQL)
+                .bind(bot_id)
+                .bind(position as i32)
+                .bind(space_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// `bots.remove`: hard delete like TS `destroyBot` (and the
+    /// in-memory removal): the bot row goes with a `bot_deletions`
+    /// tombstone, its thread/messages/read rows go, and every group
+    /// left with fewer than two active bots is dissolved (its thread
+    /// and member rows go too). Missing bot in the space is
+    /// `NotFound` (archived bots are removable, as in memory).
+    pub async fn remove_bot(
+        &self,
+        actor: &Actor,
+        input: &RemoveBotInput,
+    ) -> PgStoreResult<RemoveBotOutput> {
+        let space_id = actor.space_id.as_str();
+        let mut tx = self.pool.begin().await?;
+        let bot_row = sqlx::query(BOT_FOR_REMOVAL_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let bot_name_opt: Option<String> = match bot_row {
+            Some(row) => Some(row.try_get::<String, _>("name").map_err(db_err)?),
+            None => None,
+        };
+        let Some(bot_name) = bot_name_opt else {
+            return not_found();
+        };
+        let member_rows = sqlx::query(GROUP_MEMBERS_FOR_BOT_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut group_order: Vec<String> = Vec::new();
+        let mut active_after: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for row in &member_rows {
+            let group_id: String = row.try_get("group_id").map_err(db_err)?;
+            let member_bot_id: String = row.try_get("bot_id").map_err(db_err)?;
+            let member_archived_at: Option<DateTime<Utc>> =
+                row.try_get("member_archived_at").map_err(db_err)?;
+            let entry = active_after.entry(group_id.clone()).or_insert_with(|| {
+                group_order.push(group_id.clone());
+                0
+            });
+            if member_bot_id != input.bot_id && member_archived_at.is_none() {
+                *entry += 1;
+            }
+        }
+        let removed_group_ids: Vec<String> = group_order
+            .into_iter()
+            .filter(|group_id| active_after.get(group_id).copied().unwrap_or(0) < 2)
+            .collect();
+        sqlx::query(DELETE_GROUP_MEMBERSHIPS_SQL)
+            .bind(&input.bot_id)
+            .execute(&mut *tx)
+            .await?;
+        for group_id in &removed_group_ids {
+            let thread_row = sqlx::query(GROUP_THREAD_ID_SQL)
+                .bind(group_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(thread_row) = thread_row {
+                let thread_id: String = thread_row.try_get(0).map_err(db_err)?;
+                Self::delete_thread_rows(&mut tx, &thread_id).await?;
+            }
+            sqlx::query(DELETE_GROUP_MEMBER_ROWS_SQL)
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(DELETE_GROUP_SQL)
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let thread_row = sqlx::query(BOT_THREAD_ID_SQL)
+            .bind(&input.bot_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(thread_row) = thread_row {
+            let thread_id: String = thread_row.try_get(0).map_err(db_err)?;
+            Self::delete_thread_rows(&mut tx, &thread_id).await?;
+        }
+        sqlx::query(INSERT_BOT_DELETION_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .bind(&bot_name)
+            .bind(actor.user_id.as_str())
+            .bind(!input.delete_memories)
+            .bind(Utc::now())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(DELETE_BOT_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(RemoveBotOutput {
+            ok: true,
+            removed_group_ids: Some(removed_group_ids),
+            already_removed: None,
+        })
+    }
+
+    /// Delete one thread's messages, read rows and thread row inside
+    /// an open transaction (removal cascade; no FKs in the base schema).
+    async fn delete_thread_rows(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        thread_id: &str,
+    ) -> PgStoreResult<()> {
+        sqlx::query(DELETE_THREAD_MESSAGES_SQL)
+            .bind(thread_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(DELETE_THREAD_READS_SQL)
+            .bind(thread_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(DELETE_THREAD_SQL)
+            .bind(thread_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
     }
 
     /// Resolve a thread target inside the actor's space (bot via
@@ -1086,6 +1678,341 @@ impl PgStore {
         }
     }
 
+    /// `spaces.list` (TS `spaceNavigationDto` over the membership
+    /// rows): every space the actor belongs to, the actor's current
+    /// space as `current`. Not a member of the current space reads
+    /// `NotFound` (TS `IsolationError`); there is no auto-provisioned
+    /// actor row on PG.
+    pub async fn list_spaces(&self, actor: &Actor) -> PgStoreResult<SpaceNavigation> {
+        let rows = sqlx::query(SPACE_MEMBERSHIPS_SQL)
+            .bind(actor.user_id.as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut spaces: Vec<Space> = Vec::with_capacity(rows.len());
+        let mut current_draft: Option<SpaceParts> = None;
+        let mut current_name = String::new();
+        for row in &rows {
+            let space_id: String = row.try_get("space_id").map_err(db_err)?;
+            let name: String = row.try_get("name").map_err(db_err)?;
+            let is_default: bool = row.try_get("is_default").map_err(db_err)?;
+            let parts = self.space_parts(actor, &space_id).await?;
+            if space_id == actor.space_id.as_str() {
+                current_name = name.clone();
+                current_draft = Some(parts.clone_parts());
+            }
+            spaces.push(Self::space_from_parts(&space_id, name, is_default, parts));
+        }
+        let Some(current) = current_draft else {
+            return not_found();
+        };
+        let current_bots: Vec<serde_json::Value> = current
+            .bots
+            .iter()
+            .map(|bot| serde_json::to_value(bot).expect("SpaceBot serializes"))
+            .collect();
+        let first_bot_due = current_bots.is_empty();
+        Ok(SpaceNavigation {
+            current: SpaceNavigationCurrent {
+                id: pg_id(actor.space_id.as_str()),
+                name: current_name,
+                bots: current_bots,
+                groups: current.groups.iter().map(GroupDraft::to_group).collect(),
+                external_conversations: Vec::new(),
+                bot_sections: current.sections,
+            },
+            spaces,
+            first_bot_due,
+        })
+    }
+
+    /// `spaces.get` store lookup (no TS procedure by this name; same
+    /// `Space` schema `spaces.create` returns). Membership required.
+    pub async fn get_space(&self, actor: &Actor, input: &SpaceIdInput) -> PgStoreResult<Space> {
+        let row = sqlx::query(SPACE_FOR_MEMBER_SQL)
+            .bind(input.space_id.as_str())
+            .bind(actor.user_id.as_str())
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return not_found();
+        };
+        let space_id: String = row.try_get("space_id").map_err(db_err)?;
+        let name: String = row.try_get("name").map_err(db_err)?;
+        let is_default: bool = row.try_get("is_default").map_err(db_err)?;
+        let parts = self.space_parts(actor, &space_id).await?;
+        Ok(Self::space_from_parts(&space_id, name, is_default, parts))
+    }
+
+    /// `spaces.create` (TS `createSpaceForMember`): trimmed name
+    /// 1..=60 chars; the new space lands in the actor's home
+    /// organization with the creator as owner member. The TS member
+    /// limit and deletion-in-progress guards have no in-memory
+    /// counterpart and are not reimplemented here.
+    pub async fn create_space(
+        &self,
+        actor: &Actor,
+        input: &CreateSpaceInput,
+    ) -> PgStoreResult<Space> {
+        let name = input.name.trim();
+        let len = name.chars().count();
+        if len == 0 || len > 60 {
+            return Err(PgStoreError::BadRequest(
+                "Space name must be 1 to 60 characters".into(),
+            ));
+        }
+        let organization_id = self.home_organization_id(actor).await?;
+        let space_id = new_id("space");
+        let member_id = new_id("space_member");
+        let now = Utc::now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(INSERT_SPACE_SQL)
+            .bind(&space_id)
+            .bind(&organization_id)
+            .bind(name)
+            .bind(false)
+            .bind(actor.user_id.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(INSERT_SPACE_MEMBER_SQL)
+            .bind(&member_id)
+            .bind(&space_id)
+            .bind(&organization_id)
+            .bind(actor.user_id.as_str())
+            .bind("owner")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let parts = self.space_parts(actor, &space_id).await?;
+        Ok(Self::space_from_parts(
+            &space_id,
+            name.to_owned(),
+            false,
+            parts,
+        ))
+    }
+
+    /// Home organization for `spaces.create` (TS `homeOrganizationId`):
+    /// the current space's organization, or the oldest owned one for
+    /// guest members. Falls back to the user's oldest membership when
+    /// the current space has no row yet (Rust bootstrap has no
+    /// auto-provisioned space); belongs nowhere reads `NotFound`.
+    async fn home_organization_id(&self, actor: &Actor) -> PgStoreResult<String> {
+        let probe = |sql: &'static str, binds: Vec<String>| {
+            let pool = self.pool.clone();
+            async move {
+                let mut query = sqlx::query(sql);
+                for bind in &binds {
+                    query = query.bind(bind.clone());
+                }
+                query.fetch_optional(&pool).await
+            }
+        };
+        let current = probe(
+            HOME_MEMBERSHIP_SQL,
+            vec![
+                actor.space_id.as_str().to_owned(),
+                actor.user_id.as_str().to_owned(),
+            ],
+        )
+        .await?;
+        let row = match current {
+            Some(row) => Some(row),
+            None => {
+                probe(
+                    OLDEST_MEMBERSHIP_SQL,
+                    vec![actor.user_id.as_str().to_owned()],
+                )
+                .await?
+            }
+        };
+        let Some(row) = row else {
+            return not_found();
+        };
+        let organization_id: String = row.try_get("organization_id").map_err(db_err)?;
+        let member_role: Option<String> = row.try_get("member_role").map_err(db_err)?;
+        if member_role.as_deref() == Some("guest") {
+            let owned = probe(
+                OWNED_ORGANIZATION_SQL,
+                vec![actor.user_id.as_str().to_owned()],
+            )
+            .await?;
+            return match owned {
+                Some(row) => row.try_get::<String, _>("organization_id").map_err(db_err),
+                None => not_found(),
+            };
+        }
+        Ok(organization_id)
+    }
+
+    /// One space's bots (SpaceBot DTOs), groups, sections and member
+    /// count — the shared assembly behind list/get/create.
+    async fn space_parts(&self, actor: &Actor, space_id: &str) -> PgStoreResult<SpaceParts> {
+        let bot_rows = sqlx::query(sqlx::AssertSqlSafe(list_bots_sql()))
+            .bind(space_id)
+            .bind(actor.user_id.as_str())
+            .bind(false)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut bots: Vec<SpaceBot> = Vec::with_capacity(bot_rows.len());
+        for row in &bot_rows {
+            bots.push(Self::space_bot_dto(&Self::row_to_bot(row)?));
+        }
+        let groups = self.space_groups(actor, space_id).await?;
+        let section_rows = sqlx::query(SPACE_SECTIONS_SQL)
+            .bind(space_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut sections: Vec<rakazo_contracts::spaces::BotSection> =
+            Vec::with_capacity(section_rows.len());
+        for row in &section_rows {
+            let created: Option<DateTime<Utc>> = row.try_get("created_at").map_err(db_err)?;
+            let updated: Option<DateTime<Utc>> = row.try_get("updated_at").map_err(db_err)?;
+            sections.push(rakazo_contracts::spaces::BotSection {
+                id: pg_id(&row.try_get::<String, _>("id").map_err(db_err)?),
+                name: row.try_get("name").map_err(db_err)?,
+                position: i64::from(row.try_get::<i32, _>("position").map_err(db_err)?),
+                created_at: created.map(iso_of).unwrap_or_default(),
+                updated_at: updated.map(iso_of).unwrap_or_default(),
+            });
+        }
+        let count_row = sqlx::query(SPACE_MEMBER_COUNT_SQL)
+            .bind(space_id)
+            .fetch_one(&self.pool)
+            .await?;
+        let member_count: i64 = count_row.try_get("member_count").map_err(db_err)?;
+        Ok(SpaceParts {
+            bots,
+            groups,
+            sections,
+            member_count,
+        })
+    }
+
+    /// Group drafts of one space (non-archived, id order like the
+    /// in-memory map iteration), preview/unread derived like bots.
+    async fn space_groups(&self, actor: &Actor, space_id: &str) -> PgStoreResult<Vec<GroupDraft>> {
+        let rows = sqlx::query(SPACE_GROUPS_SQL)
+            .bind(space_id)
+            .bind(actor.user_id.as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut drafts: Vec<GroupDraft> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let group_id: String = row.try_get("id").map_err(db_err)?;
+            let latest_blocks: Option<String> =
+                row.try_get("latest_blocks_text").map_err(db_err)?;
+            let preview = latest_blocks
+                .as_deref()
+                .and_then(|t| serde_json::from_str::<Vec<MessageBlock>>(t).ok())
+                .and_then(|blocks| {
+                    blocks.into_iter().find_map(|b| match b {
+                        MessageBlock::Text { text, .. } => Some(text),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+            let snoozed: Option<DateTime<Utc>> =
+                row.try_get("read_snoozed_until").map_err(db_err)?;
+            let member_rows = sqlx::query(GROUP_MEMBERS_SQL)
+                .bind(&group_id)
+                .fetch_all(&self.pool)
+                .await?;
+            let mut members: Vec<GroupMember> = Vec::with_capacity(member_rows.len());
+            for member in &member_rows {
+                let avatar_text: String = member.try_get("avatar_set").map_err(db_err)?;
+                members.push(GroupMember {
+                    bot_id: pg_id(&member.try_get::<String, _>("bot_id").map_err(db_err)?),
+                    name: member.try_get("name").map_err(db_err)?,
+                    color: member.try_get("color").map_err(db_err)?,
+                    avatar_set: Some(
+                        enum_to_text(&resolve_bot_avatar_set(Some(&avatar_text)))
+                            .unwrap_or_else(|| "organic".into()),
+                    ),
+                    status: Some("idle".into()),
+                });
+            }
+            let created: Option<DateTime<Utc>> = row.try_get("created_at").map_err(db_err)?;
+            let updated: Option<DateTime<Utc>> = row.try_get("updated_at").map_err(db_err)?;
+            drafts.push(GroupDraft {
+                id: group_id,
+                space_id: space_id.to_owned(),
+                name: row.try_get("name").map_err(db_err)?,
+                pinned: row.try_get::<bool, _>("pinned").map_err(db_err)?,
+                section_id: row
+                    .try_get::<Option<String>, _>("section_id")
+                    .map_err(db_err)?,
+                thread_id: row
+                    .try_get::<Option<String>, _>("thread_id")
+                    .map_err(db_err)?
+                    .unwrap_or_default(),
+                preview,
+                unread: row.try_get::<bool, _>("read_unread").map_err(db_err)?,
+                snoozed_until: snoozed.map(|ts| Some(iso_of(ts))),
+                updated_at: updated.map(iso_of).unwrap_or_default(),
+                created_at: created.map(iso_of).unwrap_or_default(),
+                members,
+            });
+        }
+        Ok(drafts)
+    }
+
+    /// `Space` DTO from assembled parts (mirrors the in-memory
+    /// `space_dto` flags: rename/delete always allowed, guests never,
+    /// shared = more than one member).
+    fn space_from_parts(
+        space_id: &str,
+        name: String,
+        is_default: bool,
+        parts: SpaceParts,
+    ) -> Space {
+        let has_content = !parts.bots.is_empty() || !parts.groups.is_empty();
+        Space {
+            id: pg_id(space_id),
+            name,
+            is_default,
+            has_content,
+            can_rename: Some(true),
+            can_delete: Some(true),
+            shared: Some(parts.member_count > 1),
+            has_guests: Some(false),
+            bot_count: Some(parts.bots.len() as i64),
+            bots: parts.bots,
+            groups: parts
+                .groups
+                .iter()
+                .map(GroupDraft::to_space_group)
+                .collect(),
+            external_conversations: Vec::new(),
+            bot_sections: parts.sections,
+        }
+    }
+
+    /// `SpaceBot` pick of a full bot row (mirrors `store::space_bot_dto`).
+    fn space_bot_dto(bot: &Bot) -> SpaceBot {
+        SpaceBot {
+            id: pg_id(&bot.id),
+            space_id: pg_id(&bot.space_id),
+            name: bot.name.clone(),
+            title: bot.title.clone(),
+            color: bot.color.clone(),
+            avatar_set: bot.avatar_set.and_then(|s| enum_to_text(&s)),
+            notify_on_finish: bot.notify_on_finish,
+            pinned: bot.pinned,
+            section_id: bot.section_id.as_deref().map(pg_id),
+            unread: bot.unread,
+            snoozed_until: bot.snoozed_until.clone(),
+            parent_bot_id: bot.parent_bot_id.as_deref().map(pg_id),
+            preview: bot.preview.clone(),
+            status: bot.status.clone(),
+            thread_status: bot.thread_status.clone(),
+            run_error_id: bot.run_error_id.as_deref().map(pg_id),
+            updated_at: bot.updated_at.clone(),
+            conversation_mode: bot.conversation_mode,
+        }
+    }
+
     /// Space membership for the live session resolver (PG twin of
     /// `InMemoryStore::space_membership`): `None` when the space row
     /// does not exist yet, `Some(member?)` otherwise.
@@ -1124,6 +2051,79 @@ pub const OLDER_MESSAGE_EXISTS_SQL: &str =
 
 fn clamp_i32(v: i64) -> i32 {
     i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+/// Wire id for space DTOs (mirrors `store::id_of`).
+fn pg_id(value: &str) -> Id {
+    Id::new(value.to_owned()).unwrap_or_else(|_| Id::new("unknown").expect("non-empty"))
+}
+
+/// Assembled pieces of one `Space` DTO before flag folding.
+#[derive(Clone)]
+struct SpaceParts {
+    bots: Vec<SpaceBot>,
+    groups: Vec<GroupDraft>,
+    sections: Vec<rakazo_contracts::spaces::BotSection>,
+    member_count: i64,
+}
+
+impl SpaceParts {
+    fn clone_parts(&self) -> Self {
+        self.clone()
+    }
+}
+
+/// One group row folded into both DTO flavors (`SpaceGroup` inside
+/// `Space`, full `Group` inside navigation `current`).
+#[derive(Clone)]
+struct GroupDraft {
+    id: String,
+    space_id: String,
+    name: String,
+    pinned: bool,
+    section_id: Option<String>,
+    thread_id: String,
+    preview: String,
+    unread: bool,
+    snoozed_until: Option<Option<String>>,
+    updated_at: String,
+    created_at: String,
+    members: Vec<GroupMember>,
+}
+
+impl GroupDraft {
+    fn to_space_group(&self) -> SpaceGroup {
+        SpaceGroup {
+            id: pg_id(&self.id),
+            space_id: pg_id(&self.space_id),
+            name: self.name.clone(),
+            pinned: self.pinned,
+            section_id: self.section_id.as_deref().map(pg_id),
+            members: self.members.clone(),
+            preview: self.preview.clone(),
+            unread: self.unread,
+            snoozed_until: self.snoozed_until.clone(),
+            updated_at: self.updated_at.clone(),
+        }
+    }
+
+    fn to_group(&self) -> Group {
+        Group {
+            id: pg_id(&self.id),
+            space_id: pg_id(&self.space_id),
+            name: self.name.clone(),
+            pinned: self.pinned,
+            section_id: self.section_id.as_deref().map(pg_id),
+            archived_at: None,
+            members: self.members.clone(),
+            thread_id: pg_id(&self.thread_id),
+            preview: self.preview.clone(),
+            unread: self.unread,
+            snoozed_until: self.snoozed_until.clone(),
+            updated_at: self.updated_at.clone(),
+            created_at: self.created_at.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1200,6 +2200,142 @@ mod tests {
             "{READ_STATE_SQL}"
         );
         assert!(LATEST_SEQ_SQL.contains("MAX(\"seq\")"), "{LATEST_SEQ_SQL}");
+    }
+
+    #[test]
+    fn update_sql_covers_mutable_columns_inside_space() {
+        assert!(
+            UPDATE_BOT_SQL.contains("\"instructionHistory\" = $6::jsonb"),
+            "{UPDATE_BOT_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_SQL.contains("\"disabledBuiltinTools\" = $25"),
+            "{UPDATE_BOT_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_SQL.contains("\"memoryScope\" = $26"),
+            "{UPDATE_BOT_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_SQL.contains("\"updatedAt\" = $27"),
+            "{UPDATE_BOT_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_SQL.contains("\"spaceId\" = $2"),
+            "{UPDATE_BOT_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_SQL.contains("\"archivedAt\" IS NULL"),
+            "{UPDATE_BOT_SQL}"
+        );
+        assert!(LOCK_BOT_SQL.contains("FOR UPDATE"), "{LOCK_BOT_SQL}");
+        assert!(
+            BOT_SECTION_EXISTS_SQL.contains("\"bot_sections\""),
+            "{BOT_SECTION_EXISTS_SQL}"
+        );
+    }
+
+    #[test]
+    fn reorder_sql_pins_active_order_and_position_write() {
+        assert!(
+            ACTIVE_BOT_ORDER_SQL.contains(
+                "ORDER BY \"pinned\" DESC, \"position\" ASC, \"createdAt\" ASC, \"id\" ASC"
+            ),
+            "{ACTIVE_BOT_ORDER_SQL}"
+        );
+        assert!(
+            ACTIVE_BOT_ORDER_SQL.contains("\"archivedAt\" IS NULL"),
+            "{ACTIVE_BOT_ORDER_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_POSITION_SQL.contains("\"position\" = $2"),
+            "{UPDATE_BOT_POSITION_SQL}"
+        );
+        assert!(
+            UPDATE_BOT_POSITION_SQL.contains("\"spaceId\" = $3"),
+            "{UPDATE_BOT_POSITION_SQL}"
+        );
+    }
+
+    #[test]
+    fn remove_sql_hard_deletes_with_tombstone() {
+        assert!(
+            BOT_FOR_REMOVAL_SQL.contains("FOR UPDATE"),
+            "{BOT_FOR_REMOVAL_SQL}"
+        );
+        assert!(
+            GROUP_MEMBERS_FOR_BOT_SQL.contains("\"chat_group_members\""),
+            "{GROUP_MEMBERS_FOR_BOT_SQL}"
+        );
+        assert!(
+            INSERT_BOT_DELETION_SQL.contains("\"bot_deletions\""),
+            "{INSERT_BOT_DELETION_SQL}"
+        );
+        assert!(
+            INSERT_BOT_DELETION_SQL.contains("ON CONFLICT"),
+            "{INSERT_BOT_DELETION_SQL}"
+        );
+        assert!(
+            DELETE_BOT_SQL.contains("\"spaceId\" = $2"),
+            "{DELETE_BOT_SQL}"
+        );
+        assert!(
+            DELETE_THREAD_MESSAGES_SQL.contains("\"messages\""),
+            "{DELETE_THREAD_MESSAGES_SQL}"
+        );
+    }
+
+    #[test]
+    fn spaces_sql_keeps_membership_walls_and_ts_order() {
+        assert!(
+            SPACE_MEMBERSHIPS_SQL.contains("\"space_members\""),
+            "{SPACE_MEMBERSHIPS_SQL}"
+        );
+        assert!(
+            SPACE_MEMBERSHIPS_SQL.contains("ORDER BY sm.\"createdAt\" ASC"),
+            "{SPACE_MEMBERSHIPS_SQL}"
+        );
+        assert!(
+            SPACE_FOR_MEMBER_SQL.contains("sm.\"spaceId\" = $1"),
+            "{SPACE_FOR_MEMBER_SQL}"
+        );
+        assert!(
+            SPACE_FOR_MEMBER_SQL.contains("sm.\"userId\" = $2"),
+            "{SPACE_FOR_MEMBER_SQL}"
+        );
+        assert!(
+            HOME_MEMBERSHIP_SQL.contains("LEFT JOIN \"member\""),
+            "{HOME_MEMBERSHIP_SQL}"
+        );
+        assert!(
+            OWNED_ORGANIZATION_SQL.contains("'owner'"),
+            "{OWNED_ORGANIZATION_SQL}"
+        );
+        assert!(
+            INSERT_SPACE_SQL.contains("\"createdByUserId\""),
+            "{INSERT_SPACE_SQL}"
+        );
+        assert!(
+            INSERT_SPACE_MEMBER_SQL.contains("'owner'") || INSERT_SPACE_MEMBER_SQL.contains("$5"),
+            "{INSERT_SPACE_MEMBER_SQL}"
+        );
+        assert!(
+            SPACE_MEMBER_COUNT_SQL.contains("COUNT(*)"),
+            "{SPACE_MEMBER_COUNT_SQL}"
+        );
+        assert!(
+            SPACE_GROUPS_SQL.contains("g.\"archivedAt\" IS NULL"),
+            "{SPACE_GROUPS_SQL}"
+        );
+        assert!(SPACE_GROUPS_SQL.contains("LATERAL"), "{SPACE_GROUPS_SQL}");
+        assert!(
+            GROUP_MEMBERS_SQL.contains("\"chat_group_members\""),
+            "{GROUP_MEMBERS_SQL}"
+        );
+        assert!(
+            SPACE_SECTIONS_SQL.contains("\"position\""),
+            "{SPACE_SECTIONS_SQL}"
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //! applies refuse until that verification lands; manual apply/rollback
 //! treat the computer image as current (see engine.rs module header).
 
+#[allow(dead_code)]
+mod build_plan;
 mod compose;
 mod config;
 mod engine;
