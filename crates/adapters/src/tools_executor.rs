@@ -626,6 +626,10 @@ pub struct ToolCall {
     pub execution_id: String,
     pub name: String,
     pub args: Value,
+    /// Run the call belongs to (effect-key scope; TS `approvalEffectKey`
+    /// keys receipts by run — model call ids change on replay and must
+    /// not be part of the key).
+    pub run_id: String,
     /// Model response that made the call; calls from one response share it.
     pub response: Option<u64>,
     pub via_connector: bool,
@@ -638,6 +642,7 @@ impl ToolCall {
             execution_id: execution_id.into(),
             name: name.into(),
             args,
+            run_id: String::new(),
             response: None,
             via_connector: false,
             read_only: None,
@@ -650,12 +655,78 @@ impl ToolCall {
     }
 }
 
-/// Whether the approval gate lets a call run. A block carries the reason
-/// shown to the model; the handler never runs.
+/// TS `approvalEffectKey` (core `approval-effect-key.ts`): receipts are
+/// keyed by run, tool, and a digest of the stable-JSON arguments — never
+/// by model call id, which changes when a paused turn replays.
+pub fn approval_effect_key(run_id: &str, tool_name: &str, args: &Value) -> String {
+    let digest = Sha256::digest(stable_json_value(args).as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{run_id}:{tool_name}:{hex}")
+}
+
+/// Durable record of effects already performed for a run (TS approved-effect
+/// replay dedupe): a second execution of the same effect returns the
+/// recorded result instead of running the handler again. The worker wires
+/// the Postgres-backed twin (`tool_effect_receipts`, survives reclaim);
+/// the in-memory twin below serves memory deployments and tests.
+pub trait EffectReceipts: Send + Sync {
+    fn get<'a>(&'a self, effect_key: &'a str) -> crate::types::BoxFuture<'a, Option<Value>>;
+    fn record<'a>(
+        &'a self,
+        effect_key: &'a str,
+        result: &'a Value,
+    ) -> crate::types::BoxFuture<'a, ()>;
+}
+
+/// Process-local receipts (memory runs and tests).
+#[derive(Default)]
+pub struct MemoryEffectReceipts {
+    results: std::sync::Mutex<HashMap<String, Value>>,
+}
+
+impl MemoryEffectReceipts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl EffectReceipts for MemoryEffectReceipts {
+    fn get<'a>(&'a self, effect_key: &'a str) -> crate::types::BoxFuture<'a, Option<Value>> {
+        let key = effect_key.to_owned();
+        Box::pin(async move {
+            self.results
+                .lock()
+                .expect("receipts lock poisoned")
+                .get(&key)
+                .cloned()
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        effect_key: &'a str,
+        result: &'a Value,
+    ) -> crate::types::BoxFuture<'a, ()> {
+        let key = effect_key.to_owned();
+        let value = result.clone();
+        Box::pin(async move {
+            self.results
+                .lock()
+                .expect("receipts lock poisoned")
+                .insert(key, value);
+        })
+    }
+}
+
+/// Whether the approval gate lets a call run. `Block` carries the reason
+/// shown to the model; `RequireApproval` pauses the turn for a human
+/// decision (TS `approvalPausedToolResult`) — the handler never runs
+/// either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Allow,
     Block(String),
+    RequireApproval,
 }
 
 /// The pre-execution approval gate (run-turn-tools `onToolCalled` runs the
@@ -677,10 +748,7 @@ impl ApprovalGate for CoreApprovalGate {
             call.via_connector,
             call.read_only,
         ) {
-            ApprovalDecision::Block(format!(
-                "{} requires approval before it can run",
-                humanize_tool_name(&call.name)
-            ))
+            ApprovalDecision::RequireApproval
         } else {
             ApprovalDecision::Allow
         }
@@ -699,7 +767,8 @@ impl ApprovalGate for AllowAllGate {
 }
 
 /// Per-call outcome. `LoopStuck`/`OverLimit` calls were refused unrun;
-/// `SkippedAfterStop` fills the rest of a batch after a stop.
+/// `ApprovalRequired` paused the turn unrun; `SkippedAfterStop` fills
+/// the rest of a batch after a stop.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolOutcome {
     Executed(Value),
@@ -708,13 +777,71 @@ pub enum ToolOutcome {
     UnknownTool(String),
     LoopStuck(String),
     OverLimit(String),
+    ApprovalRequired {
+        tool: String,
+        execution_id: String,
+        effect_key: String,
+    },
     SkippedAfterStop,
 }
 
 impl ToolOutcome {
     pub fn is_stop(&self) -> bool {
-        matches!(self, Self::LoopStuck(_) | Self::OverLimit(_))
+        matches!(
+            self,
+            Self::LoopStuck(_) | Self::OverLimit(_) | Self::ApprovalRequired { .. }
+        )
     }
+}
+
+/// TS `approvalPausedToolResult`: the terminating pause result a gated
+/// call returns to the runtime. `details` carries the resume coordinates
+/// (tool, execution id, effect key) alongside TS's `approval: "paused"`.
+pub fn approval_paused_result(tool: &str, execution_id: &str, effect_key: &str) -> Value {
+    serde_json::json!({
+        "kind": "agent_tool_result",
+        "content": [{ "type": "text", "text": "Waiting for approval." }],
+        "details": {
+            "approval": "paused",
+            "tool": tool,
+            "executionId": execution_id,
+            "effectKey": effect_key,
+        },
+        "terminate": true,
+    })
+}
+
+/// Reads the pause coordinates back out of an [`approval_paused_result`]
+/// (pi loop detection, TS `isToolPauseResult`). `None` for ordinary values.
+pub fn approval_pause_from_result(value: &Value) -> Option<(String, String, String)> {
+    let record = value.as_object()?;
+    if record.get("kind")?.as_str()? != "agent_tool_result" {
+        return None;
+    }
+    if record.get("terminate").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let details = record.get("details")?.as_object()?;
+    if details.get("approval")?.as_str()? != "paused" {
+        return None;
+    }
+    Some((
+        details
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        details
+            .get("executionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        details
+            .get("effectKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    ))
 }
 
 /// Loop-guard state carried across calls of one run (TS `ctx.state`):
@@ -774,25 +901,42 @@ impl ToolsExecutor {
 
     /// The `AgentRunRequest.execute_tool` hook for one run: each model
     /// call runs through this executor (loop guard, then approval gate,
-    /// then handler) with run-scoped loop state. Approval-blocked and
-    /// refused calls return their TS stop/error text as a recoverable
-    /// tool error; the human-approval suspension flow is a later slice.
+    /// then handler) with run-scoped loop state. Approval-required calls
+    /// return the TS terminating pause result (the runtime ends the turn
+    /// and dispatch suspends the run); other refused calls return their
+    /// TS stop/error text as a recoverable tool error.
     pub fn callback(
         self: &std::sync::Arc<Self>,
         gate: std::sync::Arc<dyn ApprovalGate>,
     ) -> crate::agent_runtime::ExecuteToolCallback {
+        self.callback_for_run("", gate, None)
+    }
+
+    /// Run-scoped callback: effect keys and receipts are scoped to
+    /// `run_id`, so a reclaim or replay of the same run dedupes effects
+    /// already recorded instead of running them twice.
+    pub fn callback_for_run(
+        self: &std::sync::Arc<Self>,
+        run_id: &str,
+        gate: std::sync::Arc<dyn ApprovalGate>,
+        receipts: Option<std::sync::Arc<dyn EffectReceipts>>,
+    ) -> crate::agent_runtime::ExecuteToolCallback {
         let state = std::sync::Arc::new(tokio::sync::Mutex::new(ToolLoopState::default()));
         let executor = std::sync::Arc::clone(self);
+        let run_id = run_id.to_owned();
         std::sync::Arc::new(move |name, args, execution_id, _meta, _observer| {
             let executor = std::sync::Arc::clone(&executor);
             let gate = std::sync::Arc::clone(&gate);
             let state = std::sync::Arc::clone(&state);
+            let receipts = receipts.clone();
+            let run_id = run_id.clone();
             Box::pin(async move {
                 let definition = executor.registry.lookup(&name);
                 let call = ToolCall {
                     execution_id,
                     name: name.clone(),
                     args,
+                    run_id,
                     response: None,
                     via_connector: definition
                         .as_ref()
@@ -801,8 +945,16 @@ impl ToolsExecutor {
                     read_only: definition.and_then(|d| d.read_only),
                 };
                 let mut guard = state.lock().await;
-                match executor.execute_one(&mut guard, &call, gate.as_ref()).await {
+                match executor
+                    .execute_one(&mut guard, &call, gate.as_ref(), receipts.as_deref())
+                    .await
+                {
                     ToolOutcome::Executed(value) => Ok(value),
+                    ToolOutcome::ApprovalRequired {
+                        tool,
+                        execution_id,
+                        effect_key,
+                    } => Ok(approval_paused_result(&tool, &execution_id, &effect_key)),
                     ToolOutcome::HandlerError(message)
                     | ToolOutcome::ApprovalBlocked(message)
                     | ToolOutcome::LoopStuck(message)
@@ -825,6 +977,7 @@ impl ToolsExecutor {
         state: &mut ToolLoopState,
         call: &ToolCall,
         gate: &dyn ApprovalGate,
+        receipts: Option<&dyn EffectReceipts>,
     ) -> ToolOutcome {
         let previous_result = state
             .streak
@@ -865,11 +1018,21 @@ impl ToolsExecutor {
             gated.via_connector = def.via_connector;
             gated.read_only = def.read_only.or(call.read_only);
         }
-        if let ApprovalDecision::Block(reason) = gate.decide(&gated) {
-            let envelope = serde_json::json!({ "error": reason });
-            let fingerprint = tool_result_fingerprint(Some(&envelope), None);
-            state.results.insert(call.execution_id.clone(), fingerprint);
-            return ToolOutcome::ApprovalBlocked(reason);
+        match gate.decide(&gated) {
+            ApprovalDecision::Block(reason) => {
+                let envelope = serde_json::json!({ "error": reason });
+                let fingerprint = tool_result_fingerprint(Some(&envelope), None);
+                state.results.insert(call.execution_id.clone(), fingerprint);
+                return ToolOutcome::ApprovalBlocked(reason);
+            }
+            ApprovalDecision::RequireApproval => {
+                return ToolOutcome::ApprovalRequired {
+                    tool: call.name.clone(),
+                    execution_id: call.execution_id.clone(),
+                    effect_key: approval_effect_key(&call.run_id, &call.name, &call.args),
+                };
+            }
+            ApprovalDecision::Allow => {}
         }
         let Some(handler) = self.registry.handler(&call.name) else {
             let envelope = serde_json::json!({ "error": format!("unknown tool {}", call.name) });
@@ -877,13 +1040,33 @@ impl ToolsExecutor {
             state.results.insert(call.execution_id.clone(), fingerprint);
             return ToolOutcome::UnknownTool(call.name.clone());
         };
+        // Effect dedupe: an identical call whose effect already completed
+        // (recorded receipt, possibly by a reclaimed attempt) replays the
+        // recorded result instead of running the handler a second time.
+        let effect_key = approval_effect_key(&call.run_id, &call.name, &call.args);
+        if let Some(receipts) = receipts
+            && let Some(previous) = receipts.get(&effect_key).await
+        {
+            let fingerprint = tool_result_fingerprint(Some(&previous), None);
+            state.results.insert(call.execution_id.clone(), fingerprint);
+            return ToolOutcome::Executed(previous);
+        }
         match handler(call.args.clone()).await {
             Ok(result) => {
+                if let Some(receipts) = receipts {
+                    receipts.record(&effect_key, &result).await;
+                }
                 let fingerprint = tool_result_fingerprint(Some(&result), None);
                 state.results.insert(call.execution_id.clone(), fingerprint);
                 ToolOutcome::Executed(result)
             }
             Err(message) => {
+                // The handler may have partially effected before failing;
+                // receipt the error envelope so a replay never re-runs it.
+                if let Some(receipts) = receipts {
+                    let envelope = serde_json::json!({ "error": message });
+                    receipts.record(&effect_key, &envelope).await;
+                }
                 let fingerprint = tool_result_fingerprint(None, Some(&message));
                 state.results.insert(call.execution_id.clone(), fingerprint);
                 ToolOutcome::HandlerError(message)
@@ -899,7 +1082,8 @@ impl ToolsExecutor {
         gate: &dyn ApprovalGate,
     ) -> Vec<ToolOutcome> {
         let mut state = ToolLoopState::default();
-        self.execute_batch_with_state(calls, &mut state, gate).await
+        self.execute_batch_with_state(calls, &mut state, gate, None)
+            .await
     }
 
     pub async fn execute_batch_with_state(
@@ -907,6 +1091,7 @@ impl ToolsExecutor {
         calls: Vec<ToolCall>,
         state: &mut ToolLoopState,
         gate: &dyn ApprovalGate,
+        receipts: Option<&dyn EffectReceipts>,
     ) -> Vec<ToolOutcome> {
         let mut outcomes = Vec::with_capacity(calls.len());
         let mut stopped = false;
@@ -915,7 +1100,7 @@ impl ToolsExecutor {
                 outcomes.push(ToolOutcome::SkippedAfterStop);
                 continue;
             }
-            let outcome = self.execute_one(state, call, gate).await;
+            let outcome = self.execute_one(state, call, gate, receipts).await;
             stopped = outcome.is_stop();
             outcomes.push(outcome);
         }
@@ -1392,10 +1577,10 @@ mod tests {
         };
         let mut state = ToolLoopState::default();
         let outcome = executor
-            .execute_one(&mut state, &call, &CoreApprovalGate)
+            .execute_one(&mut state, &call, &CoreApprovalGate, None)
             .await;
         assert!(
-            matches!(outcome, ToolOutcome::ApprovalBlocked(_)),
+            matches!(outcome, ToolOutcome::ApprovalRequired { .. }),
             "{outcome:?}"
         );
         assert_eq!(runs.load(Ordering::SeqCst), 0);
@@ -1414,6 +1599,7 @@ mod tests {
                 &mut state,
                 &ToolCall::builtin("e1", "read_file", json!({ "path": "a.txt" })),
                 &CoreApprovalGate,
+                None,
             )
             .await;
         assert!(matches!(known, ToolOutcome::Executed(_)), "{known:?}");
@@ -1422,6 +1608,7 @@ mod tests {
                 &mut state,
                 &ToolCall::builtin("e2", "no_such_tool", json!({})),
                 &AllowAllGate,
+                None,
             )
             .await;
         assert_eq!(
@@ -1492,5 +1679,72 @@ mod tests {
             _ => "",
         }));
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn effect_receipt_replays_without_rerunning_handler() {
+        let executor = ToolsExecutor::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        executor.registry.register(
+            ToolDefinition::builtin("send_email"),
+            handler_fn(move |args: Value| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({ "sent": args["to"] }))
+                }
+            }),
+        );
+        let receipts = MemoryEffectReceipts::new();
+        let mut call = ToolCall::builtin("exec-1", "send_email", json!({ "to": "a@b.c" }));
+        call.run_id = "run-1".to_owned();
+        let mut state = ToolLoopState::default();
+        let first = executor
+            .execute_one(&mut state, &call, &AllowAllGate, Some(&receipts))
+            .await;
+        assert!(matches!(first, ToolOutcome::Executed(_)), "{first:?}");
+        // Replay (reclaim/retry with a fresh model call id): recorded
+        // effect returns, handler does not run again.
+        let mut replay = ToolCall::builtin("exec-2", "send_email", json!({ "to": "a@b.c" }));
+        replay.run_id = "run-1".to_owned();
+        let second = executor
+            .execute_one(&mut state, &replay, &AllowAllGate, Some(&receipts))
+            .await;
+        assert_eq!(second, ToolOutcome::Executed(json!({ "sent": "a@b.c" })));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "effect ran exactly once");
+        // Different args or run: a different effect, runs again.
+        let mut other = ToolCall::builtin("exec-3", "send_email", json!({ "to": "x@y.z" }));
+        other.run_id = "run-1".to_owned();
+        let _ = executor
+            .execute_one(&mut state, &other, &AllowAllGate, Some(&receipts))
+            .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn approval_pause_result_round_trips_ts_shape() {
+        let value = approval_paused_result("gmail_send_email", "exec-9", "run-1:gmail_send_email:abc");
+        assert_eq!(value["kind"], "agent_tool_result");
+        assert_eq!(value["details"]["approval"], "paused");
+        assert_eq!(value["terminate"], true);
+        assert_eq!(
+            approval_pause_from_result(&value),
+            Some((
+                "gmail_send_email".to_owned(),
+                "exec-9".to_owned(),
+                "run-1:gmail_send_email:abc".to_owned(),
+            ))
+        );
+        assert_eq!(approval_pause_from_result(&json!({ "ok": true })), None);
+    }
+
+    #[test]
+    fn effect_key_is_stable_across_arg_key_order() {
+        let a = approval_effect_key("run-1", "send", &json!({ "a": 1, "b": [1, 2] }));
+        let b = approval_effect_key("run-1", "send", &json!({ "b": [1, 2], "a": 1 }));
+        assert_eq!(a, b);
+        assert!(a.starts_with("run-1:send:"));
+        assert_ne!(a, approval_effect_key("run-2", "send", &json!({ "a": 1, "b": [1, 2] })));
     }
 }

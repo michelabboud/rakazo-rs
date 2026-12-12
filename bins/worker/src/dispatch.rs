@@ -41,7 +41,10 @@ use rakazo_adapters::{
     AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
 };
 use rakazo_contracts::ids::RunStatus;
-use rakazo_db::{ClaimedJob, Job};
+use rakazo_adapters::tools_executor::{
+    EffectReceipts, MemoryEffectReceipts,
+};
+use rakazo_db::{ClaimedJob, EffectReceiptRepository, Job};
 
 use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use crate::config::{QueueKind, WorkerConfig};
@@ -267,15 +270,88 @@ pub fn run_continue_handler_with_tools(
     exporter: Arc<dyn SpanExporter>,
     tools: Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
 ) -> JobHandler {
+    // Memory-store receipts live for the process; PG receipts are durable
+    // per run (see `receipts_for_run`).
+    let memory_receipts = Arc::new(MemoryEffectReceipts::new());
     Arc::new(move |ctx: JobContext, job: ClaimedJob| {
         let store = Arc::clone(&store);
         let runtime = runtime.clone();
         let exporter = Arc::clone(&exporter);
         let tools = Arc::clone(&tools);
+        let memory_receipts = Arc::clone(&memory_receipts);
         Box::pin(async move {
-            handle_run_continue(&store, &runtime, &exporter, &ctx, &job, &tools).await
+            handle_run_continue(
+                &store,
+                &runtime,
+                &exporter,
+                &ctx,
+                &job,
+                &tools,
+                &memory_receipts,
+            )
+            .await
         })
     })
+}
+
+/// Postgres-backed effect receipts for one run (H5-rest step 2): the
+/// durable dedupe that survives reclaim — a reclaimed attempt replays
+/// recorded effects instead of re-running them.
+struct PgEffectReceipts {
+    repo: EffectReceiptRepository,
+    run_id: String,
+}
+
+impl EffectReceipts for PgEffectReceipts {
+    fn get<'a>(
+        &'a self,
+        effect_key: &'a str,
+    ) -> rakazo_adapters::types::BoxFuture<'a, Option<serde_json::Value>> {
+        Box::pin(async move {
+            match self.repo.get(&self.run_id, effect_key).await {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!(%error, run_id = %self.run_id, "effect receipt read failed; treating as unrecorded");
+                    None
+                }
+            }
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        effect_key: &'a str,
+        result: &'a serde_json::Value,
+    ) -> rakazo_adapters::types::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(error) = self.repo.record(&self.run_id, effect_key, result).await {
+                tracing::warn!(%error, run_id = %self.run_id, "effect receipt write failed");
+            }
+        })
+    }
+}
+
+/// Receipts for one run: durable PG rows on the Postgres store kind,
+/// the shared in-memory set on the memory kind.
+async fn receipts_for_run(
+    store: &RunStore,
+    run_id: &str,
+    memory_receipts: &Arc<MemoryEffectReceipts>,
+) -> Arc<dyn EffectReceipts> {
+    match store {
+        RunStore::Pg(pg) => {
+            let repo = EffectReceiptRepository::new(pg.pool().clone());
+            // Idempotent install; a failure surfaces on first read/write.
+            if let Err(error) = repo.ensure_schema().await {
+                tracing::warn!(%error, "effect receipt schema ensure failed");
+            }
+            Arc::new(PgEffectReceipts {
+                repo,
+                run_id: run_id.to_owned(),
+            })
+        }
+        RunStore::Memory(_) => memory_receipts.clone(),
+    }
 }
 
 /// `pi.ai.request` span for one provider usage event (TS pi-usage.ts
@@ -363,6 +439,7 @@ async fn handle_run_continue(
     ctx: &JobContext,
     job: &ClaimedJob,
     tools: &Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
+    memory_receipts: &Arc<MemoryEffectReceipts>,
 ) -> Result<HandlerOutcome, String> {
     let run_id = job
         .payload
@@ -499,11 +576,12 @@ async fn handle_run_continue(
     // through the executor; completions persist as fenced progress
     // events (name + outcome + duration only — never raw results).
     request.tools = tools.catalog();
-    request.execute_tool = Some(
-        tools.callback(Arc::new(
-            rakazo_adapters::tools_executor::CoreApprovalGate,
-        )),
-    );
+    let receipts = receipts_for_run(store.as_ref(), &run_id, memory_receipts).await;
+    request.execute_tool = Some(tools.callback_for_run(
+        &run_id,
+        Arc::new(rakazo_adapters::tools_executor::CoreApprovalGate),
+        Some(receipts),
+    ));
     {
         let completion_store = Arc::clone(store);
         let completion_run = run_id.clone();
@@ -513,7 +591,9 @@ async fn handle_run_continue(
             let run_id = completion_run.clone();
             let signal = completion_signal.clone();
             Box::pin(async move {
-                let outcome = if completion.error.is_some() {
+                let outcome = if completion.paused {
+                    "paused"
+                } else if completion.error.is_some() {
                     "failed"
                 } else {
                     "completed"
@@ -588,6 +668,37 @@ async fn handle_run_continue(
                     AgentRuntimeEvent::Ask { .. } => {
                         match store
                             .transition_fenced(&run_id, RunStatus::WaitingInput, fence)
+                            .await
+                            .map_err(err_string)?
+                        {
+                            true => {
+                                fence += 1;
+                                fence_shared.store(fence, Ordering::SeqCst);
+                            }
+                            false => lease_lost.store(true, Ordering::SeqCst),
+                        }
+                        break;
+                    }
+                    AgentRuntimeEvent::ApprovalPause {
+                        execution_id,
+                        tool,
+                        args,
+                        effect_key,
+                    } => {
+                        // TS approval pause: fenced `waiting_input` with the
+                        // turn checkpoint naming the pending call. The
+                        // approved replay (decision ingestion) resumes from
+                        // this checkpoint; effect receipts dedupe the call.
+                        let checkpoint = serde_json::json!({
+                            "approvalPause": {
+                                "executionId": execution_id,
+                                "tool": tool,
+                                "args": args,
+                                "effectKey": effect_key,
+                            },
+                        });
+                        match store
+                            .pause_for_approval_fenced(&run_id, fence, checkpoint)
                             .await
                             .map_err(err_string)?
                         {
@@ -1353,6 +1464,131 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("tool echo completed")),
             "fenced completion persisted: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_gated_tool_pauses_run_with_checkpoint() {
+        use rakazo_adapters::tools_executor::{ToolDefinition, ToolsExecutor, handler_fn};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn sse(body: &str) -> String {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        let tool_body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"place_call\",\"arguments\":\"{\\\"number\\\":\\\"555\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\ndata: [DONE]\n\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                socket.write_all(sse(tool_body).as_bytes()).await.ok();
+                socket.flush().await.ok();
+            }
+        });
+
+        let invocations = Arc::new(AtomicU64::new(0));
+        let tools = Arc::new(ToolsExecutor::new());
+        {
+            let invocations = Arc::clone(&invocations);
+            tools.registry.register(
+                ToolDefinition::builtin("place_call"),
+                handler_fn(move |_args: serde_json::Value| {
+                    let invocations = Arc::clone(&invocations);
+                    async move {
+                        invocations.fetch_add(1, Ordering::SeqCst);
+                        Ok(serde_json::json!({ "called": true }))
+                    }
+                }),
+            );
+        }
+
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "RAKAZO_LOCAL_MODELS_URL".to_string(),
+            format!("http://127.0.0.1:{port}"),
+        );
+        env.insert(
+            "RAKAZO_LOCAL_MODELS_API_KEY".to_string(),
+            "test-key".to_string(),
+        );
+        let runtime = WorkerRuntime::Pi(rakazo_adapters::pi_runtime::PiAgentRuntime::with_env(env));
+
+        let queue = Arc::new(WorkerQueue::memory());
+        let store = Arc::new(RunStore::new());
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            RUN_CONTINUE_TASK,
+            run_continue_handler_with_tools(
+                Arc::clone(&store),
+                runtime,
+                Arc::new(crate::telemetry::NoopSpanExporter),
+                tools,
+            ),
+        );
+
+        let mut record = RunRecord::new("run-pi-pause", "bot-1", "thread-1", "call the number");
+        record.model_provider = Some("local".to_string());
+        record.model_id = Some("test-model".to_string());
+        enqueue_run(&queue, &store, record).await.unwrap();
+
+        drive_until(
+            Arc::clone(&queue),
+            registry,
+            Arc::clone(&store),
+            "run-pi-pause",
+            || at_status(&store, "run-pi-pause", RunStatus::WaitingInput),
+        )
+        .await;
+
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "approval-gated handler never ran"
+        );
+        let record = store.get("run-pi-pause").await.unwrap().unwrap();
+        assert_eq!(record.status, RunStatus::WaitingInput);
+        let checkpoint = record.checkpoint.expect("pause checkpoint persisted");
+        assert_eq!(checkpoint["approvalPause"]["tool"], "place_call");
+        let effect_key = checkpoint["approvalPause"]["effectKey"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            effect_key.starts_with("run-pi-pause:place_call:"),
+            "effect key scoped to run+tool: {effect_key}"
+        );
+        let events = store.events("run-pi-pause").await.unwrap().unwrap();
+        let texts: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::to_string(&e.payload).unwrap())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("tool place_call paused")),
+            "paused completion persisted: {events:?}"
         );
     }
 

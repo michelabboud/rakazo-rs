@@ -727,6 +727,17 @@ pub enum AgentRuntimeEvent {
     Checkpoint {
         blob: String,
     },
+    /// A tool call returned the terminating approval-pause result: the
+    /// turn ends here (no `Done`), and dispatch suspends the run
+    /// (`waiting_input`) with a checkpoint naming the pending call.
+    /// `args` rides along for the checkpoint; the effect key scopes the
+    /// eventual approved replay to this one effect.
+    ApprovalPause {
+        execution_id: String,
+        tool: String,
+        args: serde_json::Value,
+        effect_key: String,
+    },
     /// The turn reached a step boundary after `yieldSignal` aborted. Every step
     /// so far is in `checkpoint`; a run resumed with it as `turnCheckpoint`
     /// continues with the next model call. The consumer calls `answer(true)`

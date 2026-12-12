@@ -14,6 +14,7 @@
 
 pub mod branch_db;
 pub mod deferred;
+pub mod effect_receipts;
 pub mod error;
 pub mod memory_queue;
 pub mod migrate;
@@ -33,6 +34,7 @@ pub use deferred::{
     CREATE_DEFERRED_MIGRATIONS_TABLE_SQL, DEFERRED_MIGRATION_MARKER, FORGET_DEFERRED_SQL,
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
 };
+pub use effect_receipts::{CREATE_EFFECT_RECEIPTS_TABLE_SQL, EffectReceiptRepository};
 pub use error::{DbError, Result};
 pub use memory_queue::MemoryJobQueue;
 pub use migrate::{

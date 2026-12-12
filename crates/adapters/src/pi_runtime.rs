@@ -951,6 +951,7 @@ async fn run_pi(
     // model (TS pi-runtime catch discipline); hook failures sanitize.
     let mut assistant_calls: Vec<Value> = Vec::new();
     let mut tool_messages: Vec<Value> = Vec::new();
+    let mut pause_info: Option<(String, String, String, Value)> = None;
     for (seq, index) in tool_order.iter().enumerate() {
         let call = tools.get(index).expect("tool slot recorded above");
         let execution_id = format!("{}:{}:{}", request.run_id, call.name, seq);
@@ -981,10 +982,18 @@ async fn run_pi(
                     (message.clone(), None, Some(json!(message)))
                 }
                 (true, Ok(args)) => {
+                    let pause_args = args.clone();
                     match execute_tool(call.name.clone(), args, execution_id.clone(), None, None)
                         .await
                     {
                         Ok(value) => {
+                            // TS terminating pause result: the turn ends
+                            // here; dispatch suspends the run for approval.
+                            if let Some((tool, exec_id, effect_key)) =
+                                crate::tools_executor::approval_pause_from_result(&value)
+                            {
+                                pause_info = Some((tool, exec_id, effect_key, pause_args));
+                            }
                             let text = match &value {
                                 Value::String(text) => text.clone(),
                                 Value::Null => String::new(),
@@ -1007,9 +1016,19 @@ async fn run_pi(
                 duration_ms: started.elapsed().as_millis() as u64,
                 result: result_value,
                 error: error_value,
-                paused: false,
+                paused: pause_info.is_some(),
             })
             .await;
+        }
+        if let Some((tool, exec_id, effect_key, pause_args)) = pause_info.take() {
+            let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::ApprovalPause {
+                execution_id: exec_id,
+                tool,
+                args: pause_args,
+                effect_key,
+            }));
+            cleanup(&running, &request.run_id, &controller);
+            return;
         }
         tool_messages.push(json!({
             "role": "tool",
@@ -1446,6 +1465,61 @@ mod tests {
             }
             other => panic!("expected done, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn tool_loop_approval_pause_ends_turn_without_done() {
+        let responses = vec![sse_response(&tool_call_body(
+            "{\"path\":\"/x.txt\"}",
+        ))];
+        let (port, captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-pause", m);
+        req.tools = vec![file_read_tool()];
+        req.execute_tool = Some(Arc::new(move |name, _args, execution_id, _m, _o| {
+            Box::pin(async move {
+                Ok(crate::tools_executor::approval_paused_result(
+                    &name,
+                    &execution_id,
+                    "run-pause:file_read:deadbeef",
+                ))
+            })
+        }));
+        let completions: Arc<std::sync::Mutex<Vec<AgentToolCompletion>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let completed = Arc::clone(&completions);
+        req.on_tool_completed = Some(Arc::new(move |completion| {
+            let completed = Arc::clone(&completed);
+            Box::pin(async move {
+                completed.lock().unwrap().push(completion);
+            })
+        }));
+        let events = collect(&runtime, req).await;
+        let bodies = captured.await.unwrap();
+        assert_eq!(bodies.len(), 1, "no second provider request after pause");
+        let last = events.last().unwrap();
+        match last {
+            Ok(AgentRuntimeEvent::ApprovalPause {
+                execution_id,
+                tool,
+                effect_key,
+                ..
+            }) => {
+                assert_eq!(tool, "file_read");
+                assert_eq!(execution_id, "run-pause:file_read:0");
+                assert_eq!(effect_key, "run-pause:file_read:deadbeef");
+            }
+            other => panic!("expected approval pause, got {other:?}"),
+        }
+        assert!(
+            !events.iter().any(|e| matches!(e, Ok(AgentRuntimeEvent::Done { .. }))),
+            "pause never emits done"
+        );
+        let completions = completions.lock().unwrap();
+        assert_eq!(completions.len(), 1);
+        assert!(completions[0].paused, "completion marked paused");
     }
 
     #[tokio::test]

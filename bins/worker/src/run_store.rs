@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
   status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
   fence bigint NOT NULL DEFAULT 0, \
   events jsonb NOT NULL DEFAULT '[]'::jsonb, \
+  checkpoint jsonb, \
   updated_at timestamptz NOT NULL DEFAULT now()\
 )";
 
@@ -71,6 +72,9 @@ pub struct RunRecord {
     pub status_history: Vec<RunStatus>,
     pub fence: i64,
     pub events: Vec<RecordedRunEvent>,
+    /// Turn checkpoint (TS `runs.checkpoint`): written on approval pause
+    /// with the pending call + effect key; `None` until a pause persists one.
+    pub checkpoint: Option<Value>,
 }
 
 impl RunRecord {
@@ -92,6 +96,7 @@ impl RunRecord {
             status_history: vec![RunStatus::Queued],
             fence: 0,
             events: Vec::new(),
+            checkpoint: None,
         }
     }
 
@@ -136,6 +141,7 @@ pub fn event_kind(event: &AgentRuntimeEvent) -> &'static str {
         AgentRuntimeEvent::Takeover { .. } => "takeover",
         AgentRuntimeEvent::Usage { .. } => "usage",
         AgentRuntimeEvent::Checkpoint { .. } => "checkpoint",
+        AgentRuntimeEvent::ApprovalPause { .. } => "approval_pause",
         AgentRuntimeEvent::Yielded { .. } => "yielded",
         AgentRuntimeEvent::Subagent { .. } => "subagent",
         AgentRuntimeEvent::Done { .. } => "done",
@@ -293,6 +299,30 @@ impl MemoryRunStore {
         Ok(true)
     }
 
+    /// Approval pause (H5-rest step 2): fenced move to `waiting_input`
+    /// with the pending-call checkpoint written atomically, so a resumed
+    /// turn replays from durable state, never from process memory.
+    pub fn pause_for_approval_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        checkpoint: Value,
+    ) -> StoreResult<bool> {
+        let mut runs = self.runs.lock().expect("run store lock poisoned");
+        let record = runs
+            .get_mut(run_id)
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(false);
+        }
+        assert_transition(record.status, RunStatus::WaitingInput)?;
+        record.status = RunStatus::WaitingInput;
+        record.status_history.push(RunStatus::WaitingInput);
+        record.checkpoint = Some(checkpoint);
+        record.fence = next_fence(record.fence);
+        Ok(true)
+    }
+
     pub fn record_event_fenced(
         &self,
         run_id: &str,
@@ -371,6 +401,11 @@ pub async fn ensure_run_schema(pool: &PgPool) -> StoreResult<()> {
         .execute(pool)
         .await
         .map_err(db_err)?;
+    // Pre-checkpoint deployments: add the column in place (idempotent).
+    sqlx::query("ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS checkpoint jsonb")
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }
 
@@ -408,13 +443,13 @@ impl PgRunStore {
         let events = serde_json::to_value(&record.events).unwrap_or(Value::Null);
         sqlx::query(
             "INSERT INTO public.rakazo_runs \
-             (run_id, bot_id, thread_id, prompt, model_provider, model_id, script, status, status_history, fence, events) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+             (run_id, bot_id, thread_id, prompt, model_provider, model_id, script, status, status_history, fence, events, checkpoint) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
              ON CONFLICT (run_id) DO UPDATE SET \
                bot_id=EXCLUDED.bot_id, thread_id=EXCLUDED.thread_id, prompt=EXCLUDED.prompt, \
                model_provider=EXCLUDED.model_provider, model_id=EXCLUDED.model_id, script=EXCLUDED.script, \
                status=EXCLUDED.status, status_history=EXCLUDED.status_history, fence=EXCLUDED.fence, \
-               events=EXCLUDED.events, updated_at=now()",
+               events=EXCLUDED.events, checkpoint=EXCLUDED.checkpoint, updated_at=now()",
         )
         .bind(&record.run_id)
         .bind(&record.bot_id)
@@ -427,6 +462,7 @@ impl PgRunStore {
         .bind(&history)
         .bind(record.fence)
         .bind(events)
+        .bind(&record.checkpoint)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -436,7 +472,7 @@ impl PgRunStore {
     pub async fn get(&self, run_id: &str) -> StoreResult<Option<RunRecord>> {
         let row = sqlx::query(
             "SELECT run_id, bot_id, thread_id, prompt, model_provider, model_id, script, \
-                    status, status_history, fence, events \
+                    status, status_history, fence, events, checkpoint \
              FROM public.rakazo_runs WHERE run_id = $1",
         )
         .bind(run_id)
@@ -569,6 +605,48 @@ impl PgRunStore {
         .bind(status_str(to))
         .bind(&history)
         .bind(record.fence)
+        .bind(expected_fence)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Approval pause (H5-rest step 2): fenced move to `waiting_input`
+    /// with the pending-call checkpoint in the same UPDATE.
+    pub async fn pause_for_approval_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        checkpoint: Value,
+    ) -> StoreResult<bool> {
+        let mut record = self
+            .get(run_id)
+            .await?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
+        if record.fence != expected_fence {
+            return Ok(false);
+        }
+        assert_transition(record.status, RunStatus::WaitingInput)?;
+        record.status = RunStatus::WaitingInput;
+        record.status_history.push(RunStatus::WaitingInput);
+        record.fence = next_fence(record.fence);
+        let history = serde_json::json!(
+            record
+                .status_history
+                .iter()
+                .map(|s| status_str(*s))
+                .collect::<Vec<_>>()
+        );
+        let done = sqlx::query(
+            "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, checkpoint=$5, updated_at=now() \
+             WHERE run_id=$1 AND fence=$6",
+        )
+        .bind(run_id)
+        .bind(status_str(RunStatus::WaitingInput))
+        .bind(&history)
+        .bind(record.fence)
+        .bind(&checkpoint)
         .bind(expected_fence)
         .execute(&self.pool)
         .await
@@ -710,6 +788,7 @@ fn decode_record(row: &sqlx::postgres::PgRow) -> StoreResult<RunRecord> {
                 payload: e.payload,
             })
             .collect(),
+        checkpoint: row.try_get("checkpoint").ok().flatten(),
     })
 }
 
@@ -853,6 +932,25 @@ impl RunStore {
             Self::Pg(store) => {
                 store
                     .transition_fenced(run_id, to, expected_fence)
+                    .await
+            }
+        }
+    }
+
+    /// Approval pause (H5-rest step 2): see the store twins.
+    pub async fn pause_for_approval_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        checkpoint: Value,
+    ) -> StoreResult<bool> {
+        match self {
+            Self::Memory(store) => {
+                store.pause_for_approval_fenced(run_id, expected_fence, checkpoint)
+            }
+            Self::Pg(store) => {
+                store
+                    .pause_for_approval_fenced(run_id, expected_fence, checkpoint)
                     .await
             }
         }
