@@ -821,7 +821,7 @@ impl PgStore {
 
     /// Open one sealed JSON column text; plaintext passes through. Bad key
     /// or authentication fails the read (never substituted empty content).
-    async fn open_json_column(
+    pub(crate) async fn open_json_column(
         &self,
         space_id: &str,
         table: &str,
@@ -2404,6 +2404,7 @@ impl PgStore {
         };
         let run_id = new_id("run");
         let now = Utc::now();
+        let appended_event_seq: Option<i32>;
         let mut tx = self.pool.begin().await?;
         sqlx::query(LOCK_THREAD_SQL)
             .bind(&thread_id)
@@ -2547,7 +2548,96 @@ impl PgStore {
                 .await
                 .map_err(db_err)?;
         }
+        // H8: durable thread event in the same transaction (TS
+        // `appendEventInTransaction` on send). Seq allocates from the
+        // thread counter with the legacy max-seq guard, mirroring the
+        // message seq allocation above; the row is locked by
+        // LOCK_THREAD_SQL. Payload seals under the events spec when a
+        // key is configured (H1b helpers).
+        {
+            let seq_row = sqlx::query(
+                r#"SELECT GREATEST(t."nextEventSeq", COALESCE((SELECT MAX(seq) + 1 FROM events WHERE "threadId" = $1), 0)) AS next_seq,
+                          t."botId" AS thread_bot_id
+                   FROM threads t WHERE t.id = $1"#,
+            )
+            .bind(&thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let event_seq: i32 = seq_row.try_get("next_seq").map_err(db_err)?;
+            appended_event_seq = Some(event_seq);
+            sqlx::query(r#"UPDATE threads SET "nextEventSeq" = $2 WHERE id = $1"#)
+                .bind(&thread_id)
+                .bind(event_seq + 1)
+                .execute(&mut *tx)
+                .await?;
+            let event_id = new_id("evt");
+            let event_bot_id = input
+                .target
+                .bot_id
+                .clone()
+                .or_else(|| seq_row.try_get("thread_bot_id").ok().flatten())
+                .unwrap_or_else(|| thread_id.clone());
+            let payload_value = serde_json::json!({
+                "messageId": message_id,
+                "role": "user",
+                "blocks": serde_json::to_value(&blocks).unwrap_or(serde_json::Value::Null),
+                "author": {
+                    "id": actor.user_id.as_str(),
+                    "name": actor.email.clone(),
+                },
+            });
+            let payload_value = match &self.content_ring
+                .as_ref()
+                .and_then(|ring| ring.current_for_space(actor.space_id.as_str()))
+            {
+                Some(key) => rakazo_auth::content_rows::seal_event_payload(
+                    key,
+                    &rakazo_auth::content_crypto::ContentLocation {
+                        table: "events".to_string(),
+                        column: "payload".to_string(),
+                        row_id: event_id.clone(),
+                        owner: thread_id.clone(),
+                    },
+                    &payload_value,
+                ),
+                None => payload_value,
+            };
+            sqlx::query(
+                r#"INSERT INTO events (id, "spaceId", "threadId", "botId", seq, type, payload, "runId", "createdAt")
+                   VALUES ($1,$2,$3,$4,$5,'thread.message.created',$6,$7,$8)"#,
+            )
+            .bind(&event_id)
+            .bind(actor.space_id.as_str())
+            .bind(&thread_id)
+            .bind(&event_bot_id)
+            .bind(event_seq)
+            .bind(&payload_value)
+            .bind(if input.target.bot_id.is_some() {
+                Some(run_id.as_str())
+            } else {
+                None
+            })
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
+        // H8: wake subscribers after commit (TS `notifyRealtime`); a
+        // lost notification is recoverable from the persisted cursor.
+        if let Some(event_seq) = appended_event_seq {
+            let notify_payload = serde_json::json!({
+                "topic": format!("thread:{thread_id}"),
+                "payload": serde_json::json!({ "cursor": event_seq }).to_string(),
+            })
+            .to_string();
+            if let Err(error) = sqlx::query("SELECT pg_notify('rakazo_events', $1)")
+                .bind(&notify_payload)
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!(error = %error, thread_id, "thread realtime notification failed");
+            }
+        }
         let seq = i64::from(seq_i32);
         let message = ThreadMessage {
             id: message_id,

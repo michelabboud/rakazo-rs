@@ -38,7 +38,7 @@
 //!   store here); the routine's stored prompt runs as-is.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -104,6 +104,8 @@ pub enum StoreError {
     BadRequest(String),
     /// `expectedThreadId` mismatch (TS `CHAT_MOVED`, chat-moved.ts).
     ChatMoved,
+    /// Storage failure behind the PG-backed procedures (H8).
+    Storage(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -129,6 +131,11 @@ fn store_error(err: StoreError) -> RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),
             status: 409,
+        },
+        StoreError::Storage(message) => RpcError {
+            code: "INTERNAL_SERVER_ERROR",
+            message,
+            status: 500,
         },
     }
 }
@@ -342,6 +349,10 @@ pub struct SeedRun {
 /// swap replaces this store behind the handler seams later.
 pub struct Threads2Store {
     inner: Mutex<Inner>,
+    /// Postgres store for pins (H8): when attached, `threads.pins` and
+    /// `threads.setPin` run the TS thread-pins transaction against the
+    /// shared tables; other procedures stay on the fixture map.
+    pg: Option<Arc<crate::store_pg::PgStore>>,
 }
 
 impl Default for Threads2Store {
@@ -384,6 +395,7 @@ impl Threads2Store {
     pub fn new() -> Self {
         let store = Self {
             inner: Mutex::new(Inner::default()),
+            pg: None,
         };
         store.seed_bot(
             "space_fixture",
@@ -398,6 +410,16 @@ impl Threads2Store {
             "thread_fixture_helper",
         );
         store
+    }
+
+    /// Attach the Postgres store for the pins procedures (H8).
+    pub fn with_pg(mut self, pg: Arc<crate::store_pg::PgStore>) -> Self {
+        self.pg = Some(pg);
+        self
+    }
+
+    pub fn has_pg(&self) -> bool {
+        self.pg.is_some()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -590,6 +612,20 @@ fn author_of(actor: &Actor) -> MessageAuthor {
 }
 
 /// Whether a message is exactly one reaction emoji (TS `messageReaction`).
+/// One `messages` row as the PG pins procedures read it (blocks still
+/// in stored text form; opened per row through the store's located
+/// reader so sealed rows unwrap exactly like thread reads).
+#[derive(Clone)]
+#[allow(dead_code)] // seq rides along for TS ordering parity/debugging
+struct PgPinRow {
+    id: String,
+    seq: i32,
+    role: String,
+    blocks_text: String,
+    run_id: Option<String>,
+    pinned_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 fn is_reaction_message(message: &ThreadMessage) -> bool {
     message.blocks.len() == 1
         && matches!(&message.blocks[0], MessageBlock::Text { text, .. }
@@ -598,20 +634,30 @@ fn is_reaction_message(message: &ThreadMessage) -> bool {
 
 /// TS `canPinMessage` + `pinPreview` over the in-memory blocks.
 fn pin_preview(message: &ThreadMessage, _pin_order: i64) -> Option<PinnedMessage> {
-    if message.id.starts_with("progress:") || message.id.starts_with("subagent:") {
+    pin_preview_parts(&message.id, &message.role, &message.blocks)
+}
+
+fn pin_preview_parts(
+    id: &str,
+    role: &MessageRole,
+    blocks: &[MessageBlock],
+) -> Option<PinnedMessage> {
+    if id.starts_with("progress:") || id.starts_with("subagent:") {
         return None;
     }
-    if message.role == MessageRole::System || is_reaction_message(message) {
+    let is_reaction = blocks.first().is_some_and(|b| {
+        matches!(b, MessageBlock::Text { text, .. } if MESSAGE_REACTIONS.contains(&text.as_str()))
+    });
+    if *role == MessageRole::System || is_reaction {
         return None;
     }
-    if message
-        .blocks
+    if blocks
         .iter()
         .any(|b| matches!(b, MessageBlock::Delivery))
     {
         return None;
     }
-    let has_content = message.blocks.iter().any(|b| match b {
+    let has_content = blocks.iter().any(|b| match b {
         MessageBlock::Text { text, .. } => !text.trim().is_empty(),
         MessageBlock::Image { .. } | MessageBlock::File { .. } => true,
         _ => false,
@@ -619,8 +665,7 @@ fn pin_preview(message: &ThreadMessage, _pin_order: i64) -> Option<PinnedMessage
     if !has_content {
         return None;
     }
-    let caption: Vec<&str> = message
-        .blocks
+    let caption: Vec<&str> = blocks
         .iter()
         .filter_map(|b| match b {
             MessageBlock::Text { text, .. } => Some(text.as_str()),
@@ -628,12 +673,11 @@ fn pin_preview(message: &ThreadMessage, _pin_order: i64) -> Option<PinnedMessage
         })
         .collect();
     let text = truncate_reply_quote(caption.join(" ").trim());
-    let has_image = message
-        .blocks
+    let has_image = blocks
         .iter()
         .any(|b| matches!(b, MessageBlock::Image { .. }));
     Some(PinnedMessage {
-        message_id: message.id.clone(),
+        message_id: id.to_owned(),
         text,
         image: has_image.then_some(true),
     })
@@ -1088,6 +1132,318 @@ impl Threads2Store {
             thread.pins.insert(input.message_id.clone(), order);
             thread.bump_event();
         }
+        Ok(OkOutput { ok: true })
+    }
+
+    // -- Postgres pins (H8; TS thread-pins.ts) -----------------------------
+
+    // (PgPinRow is declared at module scope below the store impl.)
+
+    async fn pg_resolve_thread(
+        &self,
+        actor: &Actor,
+        target: &ThreadTarget,
+    ) -> StoreResult<(Arc<crate::store_pg::PgStore>, String, String)> {
+        let pg = self
+            .pg
+            .clone()
+            .ok_or_else(|| StoreError::Storage("pins require the Postgres store".into()))?;
+        let resolved = pg
+            .resolve_subscribe_thread(
+                target.bot_id.as_deref(),
+                target.group_id.as_deref(),
+                None,
+            )
+            .await
+            .map_err(|e| StoreError::Storage(e.to_string()))?
+            .ok_or(StoreError::NotFound)?;
+        let (thread_id, _bot_id, space_id) = resolved;
+        if space_id != actor.space_id.as_str() {
+            return Err(StoreError::NotFound);
+        }
+        Ok((pg, thread_id, space_id))
+    }
+
+    async fn pg_pin_blocks(
+        pg: &crate::store_pg::PgStore,
+        space_id: &str,
+        thread_id: &str,
+        row: &PgPinRow,
+    ) -> Option<Vec<MessageBlock>> {
+        let opened = pg
+            .open_json_column(
+                space_id,
+                "messages",
+                "blocks",
+                &row.id,
+                thread_id,
+                &row.blocks_text,
+            )
+            .await
+            .ok()?;
+        serde_json::from_str::<Vec<MessageBlock>>(&opened).ok()
+    }
+
+    /// TS `withoutPeerRunMessages`: background-ticket runs keep only
+    /// user-input cards; peer (`bot_message`) runs keep receipts, ask
+    /// cards, app blocks and peer-reply content kinds.
+    async fn pg_visible_pin_rows(
+        pg: &crate::store_pg::PgStore,
+        space_id: &str,
+        thread_id: &str,
+        rows: Vec<PgPinRow>,
+    ) -> StoreResult<Vec<PgPinRow>> {
+        use sqlx::Row;
+        let run_ids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.run_id.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut triggers: HashMap<String, String> = HashMap::new();
+        if !run_ids.is_empty() {
+            let found = sqlx::query("SELECT id, trigger FROM runs WHERE id = ANY($1)")
+                .bind(&run_ids)
+                .fetch_all(pg.pool())
+                .await
+                .map_err(|e| StoreError::Storage(e.to_string()))?;
+            for row in &found {
+                triggers.insert(
+                    row.try_get("id").unwrap_or_default(),
+                    row.try_get("trigger").unwrap_or_default(),
+                );
+            }
+        }
+        const BACKGROUND_INPUT_KINDS: [&str; 5] =
+            ["ask", "computer", "mcp_approval", "app_connect", "tool_question"];
+        const PEER_KEEP_KINDS: [&str; 10] = [
+            "bot_message_sent",
+            "bot_message_received",
+            "ask",
+            "app",
+            "text",
+            "file",
+            "image",
+            "chart",
+            "products",
+            "page",
+        ];
+        let mut visible = Vec::new();
+        for row in rows {
+            let Some(run_id) = &row.run_id else {
+                visible.push(row);
+                continue;
+            };
+            let Some(trigger) = triggers.get(run_id) else {
+                visible.push(row);
+                continue;
+            };
+            let background = rakazo_core::runs::is_background_run_trigger(Some(trigger));
+            if !background && trigger != "bot_message" {
+                visible.push(row);
+                continue;
+            }
+            let Some(blocks) = Self::pg_pin_blocks(pg, space_id, thread_id, &row).await else {
+                continue;
+            };
+            let kinds: Vec<String> = blocks
+                .iter()
+                .filter_map(|b| {
+                    serde_json::to_value(b)
+                        .ok()
+                        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+                })
+                .collect();
+            let keep = if background {
+                kinds.iter().any(|k| BACKGROUND_INPUT_KINDS.contains(&k.as_str()))
+            } else {
+                kinds.iter().any(|k| PEER_KEEP_KINDS.contains(&k.as_str()))
+            };
+            if keep {
+                visible.push(row);
+            }
+        }
+        Ok(visible)
+    }
+
+    async fn pg_load_pin_rows(
+        pg: &crate::store_pg::PgStore,
+        thread_id: &str,
+        pinned_only: bool,
+    ) -> StoreResult<Vec<PgPinRow>> {
+        use sqlx::Row;
+        let sql = if pinned_only {
+            r#"SELECT id, seq, role, blocks::text AS blocks_text, "runId", "pinnedAt"
+               FROM messages WHERE "threadId" = $1 AND "pinnedAt" IS NOT NULL
+               ORDER BY "pinnedAt" DESC, seq DESC LIMIT $2"#
+        } else {
+            r#"SELECT id, seq, role, blocks::text AS blocks_text, "runId", "pinnedAt"
+               FROM messages WHERE "threadId" = $1
+               ORDER BY "pinnedAt" DESC NULLS LAST, seq DESC LIMIT $2"#
+        };
+        let rows = sqlx::query(sql)
+            .bind(thread_id)
+            .bind(MAX_PINS as i32)
+            .fetch_all(pg.pool())
+            .await
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .map(|r| PgPinRow {
+                id: r.try_get("id").unwrap_or_default(),
+                seq: r.try_get("seq").unwrap_or_default(),
+                role: r.try_get("role").unwrap_or_default(),
+                blocks_text: r.try_get("blocks_text").unwrap_or_default(),
+                run_id: r.try_get("runId").ok().flatten(),
+                pinned_at: r.try_get("pinnedAt").ok().flatten(),
+            })
+            .collect())
+    }
+
+    fn pg_pin_preview(
+        blocks: &[MessageBlock],
+        row: &PgPinRow,
+    ) -> Option<PinnedMessage> {
+        let role: MessageRole =
+            serde_json::from_value::<MessageRole>(serde_json::json!(row.role)).ok()?;
+        pin_preview_parts(&row.id, &role, blocks)
+    }
+
+    /// `threads.pins` over Postgres (visible pins, newest first, ≤20).
+    pub async fn pg_thread_pins(
+        &self,
+        actor: &Actor,
+        target: &ThreadTarget,
+    ) -> StoreResult<Vec<PinnedMessage>> {
+        let (pg, thread_id, space_id) = self.pg_resolve_thread(actor, target).await?;
+        let rows = Self::pg_load_pin_rows(&pg, &thread_id, true).await?;
+        let visible = Self::pg_visible_pin_rows(&pg, &space_id, &thread_id, rows).await?;
+        let mut out = Vec::new();
+        for row in &visible {
+            if let Some(blocks) = Self::pg_pin_blocks(&pg, &space_id, &thread_id, row).await
+                && let Some(preview) = Self::pg_pin_preview(&blocks, row)
+            {
+                out.push(preview);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `threads.setPin` over Postgres (TS `setMessagePin` transaction:
+    /// thread row locked `FOR NO KEY UPDATE`, invisible slots cleared
+    /// at capacity, repeated pin/unpin idempotent). No chat event is
+    /// emitted for a pin (TS parity).
+    pub async fn pg_thread_set_pin(
+        &self,
+        actor: &Actor,
+        input: &SetPinInput,
+    ) -> StoreResult<OkOutput> {
+        use sqlx::Row;
+        let (pg, thread_id, space_id) = self.pg_resolve_thread(actor, &input.target).await?;
+        let storage =
+            |e: sqlx::Error| StoreError::Storage(e.to_string());
+        let mut tx = pg.pool().begin().await.map_err(storage)?;
+        let locked = sqlx::query("SELECT id FROM threads WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&thread_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+        if locked.is_none() {
+            tx.rollback().await.map_err(storage)?;
+            return Err(StoreError::NotFound);
+        }
+        if !input.pinned {
+            sqlx::query(
+                r#"UPDATE messages SET "pinnedAt" = NULL WHERE id = $1 AND "threadId" = $2"#,
+            )
+            .bind(&input.message_id)
+            .bind(&thread_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+            tx.commit().await.map_err(storage)?;
+            return Ok(OkOutput { ok: true });
+        }
+        let row = sqlx::query(
+            r#"SELECT id, seq, role, blocks::text AS blocks_text, "runId", "pinnedAt"
+               FROM messages WHERE id = $1 AND "threadId" = $2"#,
+        )
+        .bind(&input.message_id)
+        .bind(&thread_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let Some(row) = row else {
+            tx.rollback().await.map_err(storage)?;
+            return Err(StoreError::NotFound);
+        };
+        let pin_row = PgPinRow {
+            id: row.try_get("id").unwrap_or_default(),
+            seq: row.try_get("seq").unwrap_or_default(),
+            role: row.try_get("role").unwrap_or_default(),
+            blocks_text: row.try_get("blocks_text").unwrap_or_default(),
+            run_id: row.try_get("runId").ok().flatten(),
+            pinned_at: row.try_get("pinnedAt").ok().flatten(),
+        };
+        let Some(blocks) = Self::pg_pin_blocks(&pg, &space_id, &thread_id, &pin_row).await else {
+            tx.rollback().await.map_err(storage)?;
+            return Err(StoreError::NotFound);
+        };
+        if Self::pg_pin_preview(&blocks, &pin_row).is_none() {
+            tx.rollback().await.map_err(storage)?;
+            return Err(StoreError::NotFound);
+        }
+        let visible_self =
+            Self::pg_visible_pin_rows(&pg, &space_id, &thread_id, vec![pin_row.clone()])
+                .await?;
+        if visible_self.is_empty() {
+            tx.rollback().await.map_err(storage)?;
+            return Err(StoreError::NotFound);
+        }
+        if pin_row.pinned_at.is_some() {
+            tx.commit().await.map_err(storage)?;
+            return Ok(OkOutput { ok: true });
+        }
+        let pins = Self::pg_load_pin_rows(&pg, &thread_id, true).await?;
+        if pins.len() >= MAX_PINS {
+            let visible = Self::pg_visible_pin_rows(&pg, &space_id, &thread_id, pins.clone()).await?;
+            if visible.len() >= MAX_PINS {
+                tx.rollback().await.map_err(storage)?;
+                return Err(StoreError::Conflict(
+                    "Unpin a message before adding another.".into(),
+                ));
+            }
+            let visible_ids: std::collections::HashSet<&str> =
+                visible.iter().map(|r| r.id.as_str()).collect();
+            let invisible: Vec<&str> = pins
+                .iter()
+                .map(|r| r.id.as_str())
+                .filter(|id| !visible_ids.contains(id))
+                .collect();
+            if !invisible.is_empty() {
+                sqlx::query(
+                    r#"UPDATE messages SET "pinnedAt" = NULL WHERE "threadId" = $1 AND id = ANY($2)"#,
+                )
+                .bind(&thread_id)
+                .bind(&invisible)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            }
+        }
+        let done = sqlx::query(
+            r#"UPDATE messages SET "pinnedAt" = now() WHERE id = $1 AND "threadId" = $2"#,
+        )
+        .bind(&input.message_id)
+        .bind(&thread_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if done.rows_affected() == 0 {
+            tx.rollback().await.map_err(storage)?;
+            return Err(StoreError::NotFound);
+        }
+        tx.commit().await.map_err(storage)?;
         Ok(OkOutput { ok: true })
     }
 
@@ -2851,6 +3207,23 @@ async fn threads_pins(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
+    if state.store.has_pg() {
+        let ctx = match require_actor(&actor) {
+            Ok(ctx) => ctx,
+            Err(err) => return error_response(err),
+        };
+        let input: ThreadTarget = match parse(&body, "threads.pins") {
+            Ok(input) => input,
+            Err(err) => return error_response(err),
+        };
+        if let Err(err) = check_target(&input, "threads.pins") {
+            return error_response(err);
+        }
+        return match state.store.pg_thread_pins(&ctx.actor, &input).await {
+            Ok(output) => respond(output).unwrap_or_else(error_response),
+            Err(err) => error_response(store_error(err)),
+        };
+    }
     run_rpc(|| {
         let ctx = require_actor(&actor)?;
         let input: ThreadTarget = parse(&body, "threads.pins")?;
@@ -2868,6 +3241,23 @@ async fn threads_set_pin(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
+    if state.store.has_pg() {
+        let ctx = match require_actor(&actor) {
+            Ok(ctx) => ctx,
+            Err(err) => return error_response(err),
+        };
+        let input: SetPinInput = match parse(&body, "threads.setPin") {
+            Ok(input) => input,
+            Err(err) => return error_response(err),
+        };
+        if let Err(err) = check_target(&input.target, "threads.setPin") {
+            return error_response(err);
+        }
+        return match state.store.pg_thread_set_pin(&ctx.actor, &input).await {
+            Ok(output) => respond(output).unwrap_or_else(error_response),
+            Err(err) => error_response(store_error(err)),
+        };
+    }
     run_rpc(|| {
         let ctx = require_actor(&actor)?;
         let input: SetPinInput = parse(&body, "threads.setPin")?;

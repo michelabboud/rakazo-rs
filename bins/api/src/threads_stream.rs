@@ -215,6 +215,332 @@ pub fn events_after(mut events: Vec<ProductEvent>, cursor: i64) -> Vec<ProductEv
     events
 }
 
+/// Live wakeup feed behind [`EventSource::subscribe`]: the in-memory
+/// source forwards events directly; the Postgres source forwards only
+/// NOTIFY wakeups and the follow loop re-queries `events_after` (TS
+/// `followThreadEvents` re-read semantics — notifications never carry
+/// the deliverable payload, only the cursor hint).
+pub enum SubscribeFeed {
+    Broadcast(broadcast::Receiver<ProductEvent>),
+    Wake(broadcast::Receiver<()>),
+}
+
+type SourceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Event log behind `threads.subscribe` (H8 split): the in-memory source
+/// for memory stores/tests, [`PgEventSource`] for Postgres wiring.
+pub trait EventSource: Send + Sync {
+    /// Stored events with `seq > cursor`, ascending.
+    fn events_after<'a>(&'a self, thread_id: &'a str, cursor: i64) -> SourceFuture<'a, Vec<ProductEvent>>;
+
+    /// Replay snapshot plus a live feed. Registration happens before
+    /// the snapshot read, so no committed event is skipped between the
+    /// two (TS subscriber-before-query ordering).
+    fn subscribe<'a>(
+        &'a self,
+        thread_id: &'a str,
+        cursor: i64,
+    ) -> SourceFuture<'a, (Vec<ProductEvent>, SubscribeFeed)>;
+
+    /// Default target resolution for sources without a thread table:
+    /// direct thread/group ids resolve to themselves (bot ids need the
+    /// store-backed resolver live wiring installs).
+    fn resolve_target<'a>(
+        &'a self,
+        target: &'a SubscribeTarget,
+    ) -> SourceFuture<'a, Option<ResolvedThread>> {
+        Box::pin(async move {
+            let thread_id = target.thread_id.clone().or_else(|| target.group_id.clone())?;
+            let events = self.events_after(&thread_id, -1).await;
+            let (space_id, bot_id) = match events.first() {
+                Some(first) => (
+                    first.space_id.clone(),
+                    target
+                        .bot_id
+                        .clone()
+                        .unwrap_or_else(|| thread_id.clone()),
+                ),
+                None => (thread_id.clone(), thread_id.clone()),
+            };
+            Some(ResolvedThread {
+                thread_id,
+                bot_id,
+                space_id,
+            })
+        })
+    }
+}
+
+impl EventSource for InMemoryEventSource {
+    fn events_after<'a>(
+        &'a self,
+        thread_id: &'a str,
+        cursor: i64,
+    ) -> SourceFuture<'a, Vec<ProductEvent>> {
+        Box::pin(InMemoryEventSource::events_after(self, thread_id, cursor))
+    }
+
+    fn subscribe<'a>(
+        &'a self,
+        thread_id: &'a str,
+        cursor: i64,
+    ) -> SourceFuture<'a, (Vec<ProductEvent>, SubscribeFeed)> {
+        Box::pin(async move {
+            let (replay, receiver) = InMemoryEventSource::subscribe(self, thread_id, cursor).await;
+            (replay, SubscribeFeed::Broadcast(receiver))
+        })
+    }
+
+    fn resolve_target<'a>(
+        &'a self,
+        target: &'a SubscribeTarget,
+    ) -> SourceFuture<'a, Option<ResolvedThread>> {
+        Box::pin(async move {
+            let thread_id = if let Some(bot_id) = target.bot_id.clone() {
+                self.thread_for_bot(&bot_id).await?
+            } else if let Some(group_id) = target.group_id.clone() {
+                group_id
+            } else {
+                target.thread_id.clone()?
+            };
+            let events = self.events_after(&thread_id, -1).await;
+            let (space_id, bot_id) = match events.first() {
+                Some(first) => (
+                    first.space_id.clone(),
+                    target
+                        .bot_id
+                        .clone()
+                        .unwrap_or_else(|| thread_id.clone()),
+                ),
+                None => (thread_id.clone(), thread_id.clone()),
+            };
+            Some(ResolvedThread {
+                thread_id,
+                bot_id,
+                space_id,
+            })
+        })
+    }
+}
+
+/// Postgres `events` replay source (H8; TS `followThreadEvents` +
+/// `notifications/realtime.ts`): a dedicated LISTEN connection on
+/// `rakazo_events` demultiplexes `{topic:"thread:<id>",payload:"{cursor}"}`
+/// notifications into per-thread wakeups; payloads themselves are always
+/// re-read from the `events` table in batches of 200, so a lost or
+/// duplicated notification can neither lose nor duplicate a frame —
+/// the follow loop re-queries from its last delivered seq.
+pub struct PgEventSource {
+    pool: sqlx::PgPool,
+    realtime_pool: sqlx::PgPool,
+    ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    wakes: Arc<Mutex<HashMap<String, broadcast::Sender<()>>>>,
+    demux_started: std::sync::Once,
+    /// Spaces whose `space_keys` rows this ring has already loaded
+    /// (opened payloads need the wrapped space keys registered).
+    loaded_spaces: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+/// TS catch-up batch (`eventsAfter` limit in event-stream.ts).
+const PG_EVENT_BATCH: i64 = 200;
+/// Per-thread wakeup channel capacity; wakes coalesce (a backlog is
+/// found by re-query, not by counting pings).
+const PG_WAKE_CAPACITY: usize = 64;
+
+impl PgEventSource {
+    pub fn new(
+        pool: sqlx::PgPool,
+        realtime_pool: sqlx::PgPool,
+        ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    ) -> Self {
+        Self {
+            pool,
+            realtime_pool,
+            ring,
+            wakes: Arc::new(Mutex::new(HashMap::new())),
+            demux_started: std::sync::Once::new(),
+            loaded_spaces: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+
+    /// Register one space's wrapped keys into the ring (once per space
+    /// per process; key rotation mid-process is picked up on restart —
+    /// the same bound the API store's cache has).
+    async fn ensure_space_keys(&self, space_id: &str) {
+        let Some(ring) = &self.ring else {
+            return;
+        };
+        {
+            let loaded = self.loaded_spaces.lock().await;
+            if loaded.contains(space_id) {
+                return;
+            }
+        }
+        match rakazo_db::load_space_keys(&self.pool, ring, space_id).await {
+            Ok(_) => {
+                self.loaded_spaces.lock().await.insert(space_id.to_owned());
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, space_id, "space key load failed; payloads stay sealed");
+            }
+        }
+    }
+
+    fn ensure_demux(&self) {
+        let wakes = Arc::clone(&self.wakes);
+        let realtime_pool = self.realtime_pool.clone();
+        self.demux_started.call_once(move || {
+            tokio::spawn(async move {
+                loop {
+                    match Self::demux(&wakes, &realtime_pool).await {
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::warn!(error = %error, "realtime LISTEN loop ended; reconnecting");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            });
+        });
+    }
+
+    async fn demux(
+        wakes: &Arc<Mutex<HashMap<String, broadcast::Sender<()>>>>,
+        realtime_pool: &sqlx::PgPool,
+    ) -> Result<(), sqlx::Error> {
+        let mut listener = sqlx::postgres::PgListener::connect_with(realtime_pool).await?;
+        listener.listen("rakazo_events").await?;
+        while let Ok(notification) = listener.recv().await {
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(notification.payload())
+            else {
+                continue;
+            };
+            let Some(topic) = parsed.get("topic").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(thread_id) = topic.strip_prefix("thread:") else {
+                continue;
+            };
+            let senders = wakes.lock().await;
+            if let Some(sender) = senders.get(thread_id) {
+                let _ = sender.send(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn fetch_after(&self, thread_id: &str, cursor: i64) -> Vec<ProductEvent> {
+        use sqlx::Row;
+        let mut out: Vec<ProductEvent> = Vec::new();
+        let mut after = cursor;
+        loop {
+            let rows = match sqlx::query(
+                r#"SELECT id, "spaceId", "threadId", "botId", seq, type, payload, "runId", "createdAt"
+                   FROM events WHERE "threadId" = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3"#,
+            )
+            .bind(thread_id)
+            .bind(after as i32)
+            .bind(PG_EVENT_BATCH)
+            .fetch_all(&self.pool)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(error = %error, thread_id, "events replay query failed");
+                    return out;
+                }
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let exhausted = (rows.len() as i64) < PG_EVENT_BATCH;
+            for row in &rows {
+                after = i64::from(row.try_get::<i32, _>("seq").unwrap_or_default());
+                let type_name: String = row.try_get("type").unwrap_or_default();
+                let Some(type_) =
+                    serde_json::from_value::<ProductEventType>(serde_json::json!(type_name)).ok()
+                else {
+                    tracing::warn!(type_name, "skipping event with unknown type");
+                    continue;
+                };
+                let id: String = row.try_get("id").unwrap_or_default();
+                let space_id: String = row.try_get("spaceId").unwrap_or_default();
+                let payload: serde_json::Value = row.try_get("payload").unwrap_or_default();
+                self.ensure_space_keys(&space_id).await;
+                let payload = match &self.ring {
+                    Some(ring) => rakazo_auth::content_rows::open_json_located(
+                        ring,
+                        &rakazo_auth::content_crypto::ContentLocation {
+                            table: "events".to_string(),
+                            column: "payload".to_string(),
+                            row_id: id.clone(),
+                            owner: thread_id.to_string(),
+                        },
+                        &space_id,
+                        &payload,
+                    )
+                    .unwrap_or_else(|_| payload.clone()),
+                    None => payload.clone(),
+                };
+                let created_at: String = row
+                    .try_get::<chrono::DateTime<chrono::Utc>, _>("createdAt")
+                    .map(|dt| {
+                        dt.format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                out.push(ProductEvent {
+                    id,
+                    space_id,
+                    thread_id: thread_id.to_string(),
+                    bot_id: row.try_get("botId").unwrap_or_default(),
+                    seq: after,
+                    type_,
+                    run_id: row.try_get("runId").ok().flatten(),
+                    created_at,
+                    payload,
+                });
+            }
+            if exhausted {
+                break;
+            }
+        }
+        out
+    }
+}
+
+impl EventSource for PgEventSource {
+    fn events_after<'a>(
+        &'a self,
+        thread_id: &'a str,
+        cursor: i64,
+    ) -> SourceFuture<'a, Vec<ProductEvent>> {
+        Box::pin(self.fetch_after(thread_id, cursor))
+    }
+
+    fn subscribe<'a>(
+        &'a self,
+        thread_id: &'a str,
+        cursor: i64,
+    ) -> SourceFuture<'a, (Vec<ProductEvent>, SubscribeFeed)> {
+        Box::pin(async move {
+            self.ensure_demux();
+            // Register the wakeup receiver BEFORE the snapshot query:
+            // a commit racing the query arrives by NOTIFY wakeup and is
+            // picked up by the follow loop's re-query.
+            let receiver = {
+                let mut wakes = self.wakes.lock().await;
+                wakes
+                    .entry(thread_id.to_owned())
+                    .or_insert_with(|| broadcast::channel(PG_WAKE_CAPACITY).0)
+                    .subscribe()
+            };
+            let replay = self.fetch_after(thread_id, cursor).await;
+            (replay, SubscribeFeed::Wake(receiver))
+        })
+    }
+}
+
 /// A resolved subscription target: the thread to follow and the bot id
 /// stamped on heartbeat frames (TS threads.ts:291-292).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,7 +601,7 @@ pub type StillAuthorized =
 /// Handler state for [`threads_subscribe_router`].
 #[derive(Clone)]
 pub struct ThreadsStreamState {
-    pub source: Arc<InMemoryEventSource>,
+    pub source: Arc<dyn EventSource>,
     pub resolve_thread: ThreadResolver,
     pub heartbeat_interval: Duration,
     pub session_recheck_interval: Duration,
@@ -283,40 +609,14 @@ pub struct ThreadsStreamState {
 }
 
 impl ThreadsStreamState {
-    /// In-memory defaults: 20s heartbeat, 10s session recheck, target
-    /// resolution from the seeded events (bot -> its thread, group/thread
-    /// id -> itself). Space id on heartbeats comes from the first event
-    /// for the thread, else the group/thread id stands in.
-    pub fn new(source: Arc<InMemoryEventSource>) -> Self {
+    /// Defaults: 20s heartbeat, 10s session recheck, target resolution
+    /// through the source ([`EventSource::resolve_target`]). Live PG
+    /// wiring overrides `resolve_thread` with the store-backed resolver.
+    pub fn new(source: Arc<dyn EventSource>) -> Self {
         let resolver_source = Arc::clone(&source);
         let resolve_thread: ThreadResolver = Arc::new(move |target: SubscribeTarget| {
             let source = Arc::clone(&resolver_source);
-            Box::pin(async move {
-                let thread_id = if let Some(bot_id) = target.bot_id.clone() {
-                    source.thread_for_bot(&bot_id).await?
-                } else if let Some(group_id) = target.group_id.clone() {
-                    group_id
-                } else {
-                    target.thread_id.clone()?
-                };
-                let events = source.events_after(&thread_id, -1).await;
-                let (space_id, bot_id) = match events.first() {
-                    Some(first) => (
-                        first.space_id.clone(),
-                        if target.bot_id.is_some() {
-                            target.bot_id.clone().unwrap()
-                        } else {
-                            thread_id.clone()
-                        },
-                    ),
-                    None => (thread_id.clone(), thread_id.clone()),
-                };
-                Some(ResolvedThread {
-                    thread_id,
-                    bot_id,
-                    space_id,
-                })
-            })
+            Box::pin(async move { source.resolve_target(&target).await })
         });
         Self {
             source,
@@ -386,10 +686,10 @@ fn now_iso() -> String {
 }
 
 struct FollowState {
-    source: Arc<InMemoryEventSource>,
+    source: Arc<dyn EventSource>,
     resolved: ResolvedThread,
     pending: VecDeque<ProductEvent>,
-    receiver: broadcast::Receiver<ProductEvent>,
+    receiver: SubscribeFeed,
     /// Last seq queued for delivery; live frames at or below it are the
     /// replay/live overlap and are skipped.
     queued_seq: i64,
@@ -423,6 +723,28 @@ impl FollowState {
 fn render(event: &ProductEvent) -> Result<Event, std::convert::Infallible> {
     // A `ProductEvent` of strings, ints, and a JSON value always serializes.
     Ok(product_event_to_sse(event).expect("ProductEvent serializes to JSON"))
+}
+
+enum FeedWake {
+    Event(ProductEvent),
+    Wake,
+    Lagged,
+    Closed,
+}
+
+async fn recv_feed(feed: &mut SubscribeFeed) -> FeedWake {
+    match feed {
+        SubscribeFeed::Broadcast(receiver) => match receiver.recv().await {
+            Ok(event) => FeedWake::Event(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => FeedWake::Lagged,
+            Err(broadcast::error::RecvError::Closed) => FeedWake::Closed,
+        },
+        SubscribeFeed::Wake(receiver) => match receiver.recv().await {
+            Ok(()) => FeedWake::Wake,
+            Err(broadcast::error::RecvError::Lagged(_)) => FeedWake::Wake,
+            Err(broadcast::error::RecvError::Closed) => FeedWake::Closed,
+        },
+    }
 }
 
 /// The live follow stream: replay `seq > cursor`, then broadcast events,
@@ -459,25 +781,29 @@ pub async fn follow_stream(
                 return Some((render(&event), follow));
             }
             tokio::select! {
-                received = follow.receiver.recv() => {
+                received = recv_feed(&mut follow.receiver) => {
                     match received {
-                        Ok(event) => {
+                        FeedWake::Event(event) => {
                             if event.seq > follow.queued_seq {
                                 follow.queued_seq = event.seq;
                                 follow.pending.push_back(event);
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                        FeedWake::Wake | FeedWake::Lagged => {
+                            // PG wakeup (or broadcast lag): re-read the
+                            // durable log past the last delivered seq.
                             let missed = follow
                                 .source
                                 .events_after(&follow.resolved.thread_id, follow.queued_seq)
                                 .await;
                             for event in missed {
-                                follow.queued_seq = event.seq;
-                                follow.pending.push_back(event);
+                                if event.seq > follow.queued_seq {
+                                    follow.queued_seq = event.seq;
+                                    follow.pending.push_back(event);
+                                }
                             }
                         }
-                        Err(broadcast::error::RecvError::Closed) => return None,
+                        FeedWake::Closed => return None,
                     }
                 }
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
@@ -835,8 +1161,10 @@ mod tests {
     #[tokio::test]
     async fn revoked_session_ends_stream_at_recheck() {
         let source = Arc::new(InMemoryEventSource::new());
-        let state = ThreadsStreamState::new(Arc::clone(&source))
-            .with_heartbeat_interval(Duration::from_millis(30))
+        let state = ThreadsStreamState::new(
+            Arc::clone(&source) as Arc<dyn EventSource>,
+        )
+        .with_heartbeat_interval(Duration::from_millis(30))
             .with_session_recheck_interval(Duration::from_millis(10))
             .with_still_authorized(Arc::new(|| Box::pin(async { false })));
         let resolved = ResolvedThread {

@@ -179,7 +179,33 @@ pub fn live_router(state: AppState) -> Router {
     ));
     let resolver_store = store.clone();
     let pg_resolver = pg.clone();
-    let mut threads_state = threads_stream::ThreadsStreamState::new(event_source.clone());
+    // H8: the subscribe replay source follows the selected store — PG
+    // events + LISTEN wakeups in Postgres mode, the in-memory log else.
+    let event_source_dyn: std::sync::Arc<dyn crate::threads_stream::EventSource> =
+        match &pg {
+            Some(_) => {
+                let pool =
+                    state.pool.clone().expect("Postgres selection implies a pool");
+                let realtime_pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect_lazy(
+                        state
+                            .database_url
+                            .as_deref()
+                            .expect("Postgres selection implies a database url"),
+                    )
+                    .expect("realtime pool options parse");
+                let ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+                    .map(std::sync::Arc::new);
+                std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
+                    pool,
+                    realtime_pool,
+                    ring,
+                ))
+            }
+            None => event_source.clone(),
+        };
+    let mut threads_state = threads_stream::ThreadsStreamState::new(event_source_dyn);
     threads_state.resolve_thread = std::sync::Arc::new(move |target| {
         let store = resolver_store.clone();
         let pg = pg_resolver.clone();
@@ -555,6 +581,21 @@ fn build_router(
         }
         rpc_bts::BtsStore::Memory(_) => crate::rpc_rrsm::router(),
     };
+    // Threads2 pins (H8): Postgres-backed when the PG store is selected.
+    let threads2_router = match &bts_store {
+        rpc_bts::BtsStore::Postgres(pg_store) => {
+            let store = std::sync::Arc::new(
+                crate::rpc_threads2::Threads2Store::new().with_pg(pg_store.clone()),
+            );
+            match &guard {
+                Some(guard) => crate::rpc_threads2::router_with_guard(store, guard.clone()),
+                None => crate::rpc_threads2::router(store),
+            }
+        }
+        rpc_bts::BtsStore::Memory(_) => crate::rpc_threads2::router(std::sync::Arc::new(
+            crate::rpc_threads2::Threads2Store::new(),
+        )),
+    };
     let billing_store = std::sync::Arc::new(crate::rpc_billing2::Billing2Store::new_seeded());
     let account_store = std::sync::Arc::new(
         crate::rpc_account::AccountStore::new_seeded()
@@ -592,9 +633,7 @@ fn build_router(
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router())
-        .merge(crate::rpc_threads2::router(std::sync::Arc::new(
-            crate::rpc_threads2::Threads2Store::new(),
-        )))
+        .merge(threads2_router)
         .merge(crate::rpc_computer2::router())
         .merge(crate::rpc_orgs::router())
         .merge(crate::rpc_models2::router())
