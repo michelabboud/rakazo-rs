@@ -526,6 +526,15 @@ async fn threads_send(
     let result = async {
         let ctx = require_actor(&actor)?;
         let input: ThreadSendInput = parse(&body, "threads.send")?;
+        // H2: run the schema validator (TS superRefine) before admission.
+        rakazo_contracts::threads::validate_thread_send_input_schema(&input).map_err(|e| {
+            RpcError::bad_request(
+                e.message
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e.code.to_string()),
+            )
+        })?;
         let (output, message) = match &state.store {
             BtsStore::Memory(store) => store
                 .send_message_detailed(&ctx.actor, &input)

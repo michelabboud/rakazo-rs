@@ -238,6 +238,20 @@ struct ThreadRecord {
     nonces: BTreeMap<String, ThreadSendOutput>,
 }
 
+/// One uploaded artifact row in the memory store (the PG `artifacts`
+/// twin for sends; `seed_artifact` is the test/upload seam).
+#[derive(Clone, Debug)]
+pub struct MemoryArtifact {
+    pub id: String,
+    pub space_id: String,
+    pub bot_id: Option<String>,
+    pub group_id: Option<String>,
+    pub member_user_id: Option<String>,
+    pub name: String,
+    pub mime_type: String,
+    pub size: i64,
+}
+
 #[derive(Default)]
 struct Inner {
     spaces: BTreeMap<String, SpaceRecord>,
@@ -270,6 +284,7 @@ struct Inner {
     /// string. Superseded queued runs are cancelled on the next send
     /// to the same thread/bot (TS cancelSupersededQueuedRuns).
     runs: BTreeMap<String, MemoryRun>,
+    artifacts: BTreeMap<String, MemoryArtifact>,
     /// Search tokens per message id (H1): computed on append when a
     /// content keyring is configured, empty in plaintext mode like TS.
     search_tokens: BTreeMap<String, Vec<i32>>,
@@ -542,6 +557,12 @@ impl InMemoryStore {
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
         hits.into_iter().map(|(_, _, hit)| hit).collect()
+    }
+
+    /// Register one artifact row (upload seam for sends in memory mode;
+    /// the served artifact-create path lands with the object store).
+    pub fn seed_artifact(&self, artifact: MemoryArtifact) {
+        self.lock().artifacts.insert(artifact.id.clone(), artifact);
     }
 
     /// Search tokens stored for one message (empty in plaintext mode).
@@ -1264,6 +1285,29 @@ impl InMemoryStore {
         bot_id: Option<String>,
         author: Option<MessageAuthor>,
     ) -> ThreadMessage {
+        Self::append_message_blocks(
+            inner,
+            thread_id,
+            role,
+            vec![MessageBlock::Text {
+                text,
+                peer_inline: None,
+            }],
+            bot_id,
+            author,
+            None,
+        )
+    }
+
+    fn append_message_blocks(
+        inner: &mut Inner,
+        thread_id: &str,
+        role: MessageRole,
+        blocks: Vec<MessageBlock>,
+        bot_id: Option<String>,
+        author: Option<MessageAuthor>,
+        reply_quotes: Option<&Vec<rakazo_contracts::threads::ReplyQuote>>,
+    ) -> ThreadMessage {
         let seq = inner
             .threads
             .get(thread_id)
@@ -1275,15 +1319,12 @@ impl InMemoryStore {
             thread_id: thread_id.to_owned(),
             seq,
             role,
-            blocks: vec![MessageBlock::Text {
-                text,
-                peer_inline: None,
-            }],
+            blocks,
             bot_id,
             author,
             reply_to_message_id: None,
             reply_quote: None,
-            reply_quotes: None,
+            reply_quotes: reply_quotes.cloned(),
             reply_preview: None,
             run_id: None,
             call_id: None,
@@ -1291,35 +1332,37 @@ impl InMemoryStore {
         };
         // H1: derive search tokens under the space key when configured.
         if let Some(ring) = inner.content_ring.clone() {
-        let space_id = message
-            .bot_id
-            .as_deref()
-            .and_then(|bot| inner.bots.get(bot))
-            .map(|record| record.bot.space_id.clone())
-            .or_else(|| {
-                inner
-                    .groups
-                    .values()
-                    .find(|g| g.thread_id == thread_id)
-                    .map(|g| g.space_id.clone())
-            });
-        if let Some(space_id) = space_id {
-            let key = ring.current_for_space(&space_id).unwrap_or_else(|| {
-                let id = inner.next_id("key");
-                let (key, _, _) = ring.mint_space_key(&id, &space_id, 1);
-                key
-            });
-            if let Ok(blocks_value) = serde_json::to_value(&message.blocks) {
-                let tokens = rakazo_auth::content_rows::message_search_tokens(
-                    &key,
-                    &blocks_value,
-                    None,
-                );
-                inner
-                    .search_tokens
-                    .insert(message.id.clone(), tokens);
+            let space_id = message
+                .bot_id
+                .as_deref()
+                .and_then(|bot| inner.bots.get(bot))
+                .map(|record| record.bot.space_id.clone())
+                .or_else(|| {
+                    inner
+                        .groups
+                        .values()
+                        .find(|g| g.thread_id == thread_id)
+                        .map(|g| g.space_id.clone())
+                });
+            if let Some(space_id) = space_id {
+                let key = ring.current_for_space(&space_id).unwrap_or_else(|| {
+                    let id = inner.next_id("key");
+                    let (key, _, _) = ring.mint_space_key(&id, &space_id, 1);
+                    key
+                });
+                if let Ok(blocks_value) = serde_json::to_value(&message.blocks) {
+                    let quotes_value =
+                        reply_quotes.and_then(|q| serde_json::to_value(q).ok());
+                    let tokens = rakazo_auth::content_rows::message_search_tokens(
+                        &key,
+                        &blocks_value,
+                        quotes_value.as_ref(),
+                    );
+                    inner
+                        .search_tokens
+                        .insert(message.id.clone(), tokens);
+                }
             }
-        }
         }
         if let Some(thread) = inner.threads.get_mut(thread_id) {
         thread.messages.push(message.clone());
@@ -1485,6 +1528,161 @@ impl InMemoryStore {
     /// the live router can publish the TS `thread.message.created`
     /// event exactly: `routes/threads.ts` appends the event in the
     /// send transaction, payload `{messageId, role, blocks, author}`.
+    /// Resolve send attachments in request order (TS
+    /// `resolveSendAttachments` / `resolveGroupSendAttachments`):
+    /// space-scoped, bot/group-owned, member visibility enforced; any
+    /// unresolved id fails the whole send before anything is written.
+    fn resolve_send_artifacts(
+        inner: &Inner,
+        actor: &Actor,
+        input: &rakazo_contracts::threads::ThreadSendInput,
+    ) -> StoreResult<Vec<rakazo_contracts::threads::SendArtifactRef>> {
+        let max_count = std::env::var("MAX_ATTACHMENTS_PER_MESSAGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .map(|n| n.min(rakazo_contracts::threads_attachments::ATTACHMENT_COUNT_CEILING))
+            .unwrap_or(10);
+        let ids = rakazo_contracts::threads::normalize_attachment_ids(
+            input.artifact_ids.as_deref(),
+            max_count,
+        )
+        .map_err(StoreError::BadRequest)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let artifact = inner
+                .artifacts
+                .get(id)
+                .filter(|a| {
+                    if a.space_id != actor.space_id.as_str() {
+                        return false;
+                    }
+                    match (&input.target.bot_id, &input.target.group_id) {
+                        (Some(bot_id), _) => {
+                            if a.bot_id.as_deref() != Some(bot_id.as_str())
+                                || a.group_id.is_some()
+                            {
+                                return false;
+                            }
+                            let member = inner
+                                .bots
+                                .get(bot_id)
+                                .filter(|r| {
+                                    r.bot.conversation_mode
+                                        == rakazo_contracts::ids::ConversationMode::Private
+                                })
+                                .map(|_| actor.user_id.as_str());
+                            match member {
+                                Some(member) => {
+                                    a.member_user_id.is_none()
+                                        || a.member_user_id.as_deref() == Some(member)
+                                }
+                                None => a.member_user_id.is_none(),
+                            }
+                        }
+                        (_, Some(group_id)) => {
+                            if a.member_user_id.is_some() {
+                                return false;
+                            }
+                            a.group_id.as_deref() == Some(group_id.as_str())
+                                || (a.group_id.is_none()
+                                    && a.bot_id.as_ref().is_some_and(|bot| {
+                                        inner
+                                            .groups
+                                            .get(group_id)
+                                            .is_some_and(|g| g.member_bot_ids.contains(bot))
+                                    }))
+                        }
+                        _ => false,
+                    }
+                })
+                .ok_or(StoreError::NotFound)?;
+            out.push(rakazo_contracts::threads::SendArtifactRef {
+                id: artifact.id.clone(),
+                name: artifact.name.clone(),
+                mime_type: artifact.mime_type.clone(),
+                size: artifact.size,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Single-parent reply resolution (TS thread-target single-quote
+    /// path): missing parent clears the id and stores the server-owned
+    /// empty quote with null preview.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_single_reply(
+        inner: &Inner,
+        thread_id: &str,
+        input: &rakazo_contracts::threads::ThreadSendInput,
+        picked: Option<&Vec<rakazo_contracts::threads::ReplyQuote>>,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<Option<rakazo_contracts::threads::ReplyPreview>>,
+    ) {
+        use rakazo_contracts::threads::{
+            derive_message_quote, message_reply_preview, QuoteTextFormat,
+        };
+        let requested_id: Option<String> = match picked {
+            Some(quotes) => quotes
+                .first()
+                .map(|q| q.message_id.clone())
+                .or_else(|| {
+                    input
+                        .reply_quotes
+                        .as_ref()
+                        .and_then(|q| q.first())
+                        .map(|q| q.message_id.clone())
+                }),
+            None => input.reply_to_message_id.clone(),
+        };
+        let Some(parent_id) = requested_id else {
+            return (None, None, None);
+        };
+        let parent = inner
+            .threads
+            .get(thread_id)
+            .and_then(|t| t.messages.iter().find(|m| m.id == parent_id));
+        let Some(parent) = parent else {
+            return (None, Some(String::new()), Some(None));
+        };
+        let author = if parent.role == MessageRole::User {
+            parent.author.clone()
+        } else {
+            None
+        };
+        let preview = message_reply_preview(
+            &parent.blocks,
+            parent.role,
+            parent.bot_id.clone(),
+            author,
+        );
+        let reply_quote = if let Some(quotes) = picked {
+            quotes.first().map(|q| q.quote.clone())
+        } else if let Some(requested) = input
+            .reply_quote
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            let format = if parent.role == MessageRole::User {
+                QuoteTextFormat::PlainText
+            } else {
+                QuoteTextFormat::Markdown
+            };
+            derive_message_quote(&parent.blocks, requested, format)
+        } else if preview.attachment.is_none()
+            && !(input.from_page == Some(true) && preview.page == Some(true))
+            && !preview.text.is_empty()
+        {
+            Some(preview.text.clone())
+        } else {
+            None
+        };
+        (Some(parent_id), reply_quote, Some(Some(preview)))
+    }
+
     pub fn send_message_detailed(
         &self,
         actor: &Actor,
@@ -1521,27 +1719,75 @@ impl InMemoryStore {
         {
             return Ok((replay.clone(), None));
         }
-        let text = input.text.clone().unwrap_or_default();
+        // H2: resolve attachments and quoted passages before writing.
+        let artifacts = Self::resolve_send_artifacts(&inner, actor, input)?;
+        let has_attachments = !artifacts.is_empty();
+        let (resolved_text, picked_quotes) = match &input.reply_quotes {
+            Some(requested) => {
+                let rows: Vec<(String, MessageRole, Vec<MessageBlock>)> = inner
+                    .threads
+                    .get(&thread_id)
+                    .map(|t| {
+                        t.messages
+                            .iter()
+                            .map(|m| (m.id.clone(), m.role, m.blocks.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let picked = rakazo_contracts::threads::pick_reply_quotes(
+                    &rows,
+                    requested,
+                    input.text.as_deref(),
+                    has_attachments,
+                )
+                .map_err(StoreError::BadRequest)?;
+                (picked.text, Some(picked.quotes))
+            }
+            None => (input.text.clone().unwrap_or_default(), None),
+        };
+        let (reply_to, reply_quote, reply_preview) =
+            Self::resolve_single_reply(&inner, &thread_id, input, picked_quotes.as_ref());
+        let attachment_blocks = rakazo_contracts::threads::apply_image_handling(
+            &artifacts.iter().map(rakazo_contracts::threads::attachment_block).collect::<Vec<_>>(),
+            &artifacts,
+            input.image_handling,
+        );
+        let blocks = rakazo_contracts::threads::build_user_message_blocks(
+            Some(&resolved_text),
+            attachment_blocks,
+        );
+        let prompt = rakazo_contracts::threads::build_send_prompt(
+            Some(&resolved_text),
+            &artifacts,
+        );
         let author = MessageAuthor {
             id: actor.user_id.as_str().to_owned(),
             name: actor.email.clone(),
         };
-        let mut message = Self::append_message(
+        let mut message = Self::append_message_blocks(
             &mut inner,
             &thread_id,
             MessageRole::User,
-            text.clone(),
+            blocks,
             input.target.bot_id.clone(),
             Some(author),
+            picked_quotes.as_ref(),
         );
-        message.reply_to_message_id = input.reply_to_message_id.clone();
-        message.reply_quote = input.reply_quote.clone();
+        message.reply_to_message_id = reply_to;
+        message.reply_quote = reply_quote;
+        message.reply_quotes = picked_quotes
+            .clone()
+            .filter(|quotes| !quotes.is_empty());
+        message.reply_preview = reply_preview;
         if let Some(thread) = inner.threads.get_mut(&thread_id)
             && let Some(stored) = thread.messages.last_mut()
         {
             stored.reply_to_message_id = message.reply_to_message_id.clone();
             stored.reply_quote = message.reply_quote.clone();
+            stored.reply_quotes = message.reply_quotes.clone();
+            stored.reply_preview = message.reply_preview.clone();
         }
+        let text = resolved_text;
         let run_id = inner.next_id("run");
         if let Some(bot_id) = &input.target.bot_id {
             for existing in inner
@@ -1557,7 +1803,7 @@ impl InMemoryStore {
                     run_id: run_id.clone(),
                     bot_id: bot_id.clone(),
                     thread_id: thread_id.clone(),
-                    prompt: text.clone(),
+                    prompt: prompt.clone(),
                     status: "queued".to_string(),
                 },
             );
@@ -1583,6 +1829,8 @@ impl InMemoryStore {
         {
             if !text.is_empty() {
                 record.bot.preview = text;
+            } else if let Some(first) = artifacts.first() {
+                record.bot.preview = first.name.clone();
             }
             record.bot.unread = false;
             record.bot.updated_at = now_iso();

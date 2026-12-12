@@ -643,10 +643,10 @@ pub const ALLOC_SEQ_SQL: &str =
 /// drops `replyQuotes` — see `send_message_detailed`).
 pub const INSERT_MESSAGE_SQL: &str = r#"INSERT INTO "messages"
   ("id", "threadId", "seq", "role", "blocks", "botId", "authorUserId",
-   "replyToMessageId", "replyQuote", "runId", "clientNonce",
+   "replyToMessageId", "replyQuote", "replyQuotes", "runId", "clientNonce",
    "searchTokens", "createdAt")
-  VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11,
-   $12, $13)"#;
+  VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11, $12,
+   $13, $14)"#;
 
 /// Send moves the author's existing read row to the new seq (TS
 /// `markThreadReadForAuthor`; no row is created).
@@ -2038,6 +2038,106 @@ impl PgStore {
     /// created; the returned ids are reserved, as in memory).
     /// Attachments/mentions/reply-quotes inputs are dropped the same
     /// way the in-memory detailed send drops them (text block only).
+    /// Resolve send attachments in request order (TS
+    /// `resolveSendAttachments` / `resolveGroupSendAttachments`).
+    async fn resolve_send_artifacts_pg(
+        &self,
+        actor: &Actor,
+        input: &ThreadSendInput,
+    ) -> PgStoreResult<Vec<rakazo_contracts::threads::SendArtifactRef>> {
+        let max_count = std::env::var("MAX_ATTACHMENTS_PER_MESSAGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .map(|n| n.min(rakazo_contracts::threads_attachments::ATTACHMENT_COUNT_CEILING))
+            .unwrap_or(10);
+        let ids = rakazo_contracts::threads::normalize_attachment_ids(
+            input.artifact_ids.as_deref(),
+            max_count,
+        )
+        .map_err(PgStoreError::BadRequest)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows = if let Some(bot_id) = &input.target.bot_id {
+            let mode_row = sqlx::query(
+                r#"SELECT "conversationMode" AS mode FROM "bots"
+                   WHERE "id" = $1 AND "spaceId" = $2"#,
+            )
+            .bind(bot_id.as_str())
+            .bind(actor.space_id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            let member: Option<String> = match mode_row {
+                Some(row) if row.try_get::<String, _>("mode").map_err(db_err).as_deref() == Ok("private") => {
+                    Some(actor.user_id.as_str().to_string())
+                }
+                _ => None,
+            };
+            sqlx::query(
+                r#"SELECT "id", "name", "mimeType", "size" FROM "artifacts"
+                   WHERE "id" = ANY($1) AND "botId" = $2 AND "groupId" IS NULL
+                     AND "spaceId" = $3
+                     AND (($4::text IS NOT NULL AND ("memberUserId" IS NULL OR "memberUserId" = $4))
+                          OR ($4::text IS NULL AND "memberUserId" IS NULL))"#,
+            )
+            .bind(&ids)
+            .bind(bot_id.as_str())
+            .bind(actor.space_id.as_str())
+            .bind(member.as_deref())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?
+        } else if let Some(group_id) = &input.target.group_id {
+            let member_rows = sqlx::query(
+                r#"SELECT "botId" AS bot_id FROM "chat_group_members" WHERE "groupId" = $1"#,
+            )
+            .bind(group_id.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+            let member_bots: Vec<String> = member_rows
+                .iter()
+                .map(|r| r.try_get::<String, _>("bot_id").map_err(db_err))
+                .collect::<PgStoreResult<_>>()?;
+            sqlx::query(
+                r#"SELECT "id", "name", "mimeType", "size" FROM "artifacts"
+                   WHERE "id" = ANY($1) AND "spaceId" = $2 AND "memberUserId" IS NULL
+                     AND ("groupId" = $3 OR ("groupId" IS NULL AND "botId" = ANY($4)))"#,
+            )
+            .bind(&ids)
+            .bind(actor.space_id.as_str())
+            .bind(group_id.as_str())
+            .bind(&member_bots)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            return Err(PgStoreError::NotFound);
+        };
+        if rows.len() != ids.len() {
+            return Err(PgStoreError::NotFound);
+        }
+        let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            let id: String = row.try_get("id").map_err(db_err)?;
+            by_id.insert(id, index);
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let row = &rows[by_id[id]];
+            out.push(rakazo_contracts::threads::SendArtifactRef {
+                id: row.try_get::<String, _>("id").map_err(db_err)?,
+                name: row.try_get::<String, _>("name").map_err(db_err)?,
+                mime_type: row.try_get::<String, _>("mimeType").map_err(db_err)?,
+                size: i64::from(row.try_get::<i32, _>("size").map_err(db_err)?),
+            });
+        }
+        rows.clear();
+        Ok(out)
+    }
+
     pub async fn send_message_detailed(
         &self,
         actor: &Actor,
@@ -2088,11 +2188,149 @@ impl PgStore {
                 ));
             }
         }
-        let text = input.text.clone().unwrap_or_default();
-        let blocks = vec![MessageBlock::Text {
-            text: text.clone(),
-            peer_inline: None,
-        }];
+        // H2: resolve attachments and quoted passages before writing.
+        let artifacts = self.resolve_send_artifacts_pg(actor, input).await?;
+        let has_attachments = !artifacts.is_empty();
+        // Load candidate parents (picked quotes + single parent) opened.
+        let mut parent_ids: Vec<String> = Vec::new();
+        if let Some(requested) = &input.reply_quotes {
+            parent_ids.extend(requested.iter().map(|q| q.message_id.clone()));
+        }
+        if let Some(single) = &input.reply_to_message_id {
+            parent_ids.push(single.clone());
+        }
+        parent_ids.dedup();
+        type ParentRow = (String, MessageRole, Vec<MessageBlock>, Option<String>, Option<String>);
+        let mut parent_rows: Vec<ParentRow> = Vec::new();
+        if !parent_ids.is_empty() {
+            let rows = sqlx::query(
+                r#"SELECT m."id" AS id, m."role" AS role, m."blocks"::text AS blocks_text,
+                          m."botId" AS bot_id, m."authorUserId" AS author_id,
+                          COALESCE(u."email", m."authorUserId") AS author_name
+                   FROM "messages" m
+                   LEFT JOIN "user" u ON u."id" = m."authorUserId"
+                   WHERE m."threadId" = $1 AND m."id" = ANY($2)"#,
+            )
+            .bind(&thread_id)
+            .bind(&parent_ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+            for row in &rows {
+                let parent_id: String = row.try_get("id").map_err(db_err)?;
+                let blocks_text: String = row.try_get("blocks_text").map_err(db_err)?;
+                let opened = self
+                    .open_json_column(
+                        actor.space_id.as_str(),
+                        "messages",
+                        "blocks",
+                        &parent_id,
+                        &thread_id,
+                        &blocks_text,
+                    )
+                    .await?;
+                let blocks: Vec<MessageBlock> = serde_json::from_str(&opened).unwrap_or_default();
+                let role_text: String = row.try_get("role").map_err(db_err)?;
+                let role: MessageRole = text_to_enum(&role_text).unwrap_or(MessageRole::User);
+                parent_rows.push((
+                    parent_id,
+                    role,
+                    blocks,
+                    row.try_get("bot_id").map_err(db_err)?,
+                    Some(format!(
+                        "{}:{}",
+                        row.try_get::<String, _>("author_id").map_err(db_err)?,
+                        row.try_get::<Option<String>, _>("author_name").map_err(db_err)?.unwrap_or_default()
+                    )),
+                ));
+            }
+        }
+        let (resolved_text, picked_quotes) = match &input.reply_quotes {
+            Some(requested) => {
+                let rows: Vec<(String, MessageRole, Vec<MessageBlock>)> = parent_rows
+                    .iter()
+                    .map(|(id, role, blocks, _, _)| (id.clone(), *role, blocks.clone()))
+                    .collect();
+                let picked = rakazo_contracts::threads::pick_reply_quotes(
+                    &rows,
+                    requested,
+                    input.text.as_deref(),
+                    has_attachments,
+                )
+                .map_err(PgStoreError::BadRequest)?;
+                (picked.text, Some(picked.quotes))
+            }
+            None => (input.text.clone().unwrap_or_default(), None),
+        };
+        // Single-parent reply derivation (TS rules; see memory twin).
+        let requested_parent: Option<String> = match &picked_quotes {
+            Some(quotes) => quotes
+                .first()
+                .map(|q| q.message_id.clone())
+                .or_else(|| {
+                    input
+                        .reply_quotes
+                        .as_ref()
+                        .and_then(|q| q.first())
+                        .map(|q| q.message_id.clone())
+                }),
+            None => input.reply_to_message_id.clone(),
+        };
+        let (reply_to, reply_quote): (Option<String>, Option<String>) = match &requested_parent {
+            None => (None, None),
+            Some(parent_id) => {
+                match parent_rows.iter().find(|(id, _, _, _, _)| id == parent_id) {
+                    None => (None, Some(String::new())),
+                    Some((_, role, blocks, _, _)) => {
+                        let preview = rakazo_contracts::threads::message_reply_preview(
+                            blocks,
+                            *role,
+                            None,
+                            None,
+                        );
+                        let quote = if let Some(quotes) = &picked_quotes {
+                            quotes.first().map(|q| q.quote.clone())
+                        } else if let Some(requested) = input
+                            .reply_quote
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|q| !q.is_empty())
+                        {
+                            rakazo_contracts::threads::derive_message_quote(
+                                blocks,
+                                requested,
+                                if *role == MessageRole::User {
+                                    rakazo_contracts::threads::QuoteTextFormat::PlainText
+                                } else {
+                                    rakazo_contracts::threads::QuoteTextFormat::Markdown
+                                },
+                            )
+                        } else if preview.attachment.is_none()
+                            && !(input.from_page == Some(true) && preview.page == Some(true))
+                            && !preview.text.is_empty()
+                        {
+                            Some(preview.text.clone())
+                        } else {
+                            None
+                        };
+                        (Some(parent_id.clone()), quote)
+                    }
+                }
+            }
+        };
+        let attachment_blocks = rakazo_contracts::threads::apply_image_handling(
+            &artifacts
+                .iter()
+                .map(rakazo_contracts::threads::attachment_block)
+                .collect::<Vec<_>>(),
+            &artifacts,
+            input.image_handling,
+        );
+        let blocks = rakazo_contracts::threads::build_user_message_blocks(
+            Some(&resolved_text),
+            attachment_blocks,
+        );
+        let prompt = rakazo_contracts::threads::build_send_prompt(Some(&resolved_text), &artifacts);
         let message_id = new_id("msg");
         // Content codec: seal blocks + derive search tokens under the
         // space key when encryption is configured; plaintext mode leaves
@@ -2114,10 +2352,14 @@ impl PgStore {
                         &location,
                         &blocks_value,
                     );
+                    let quotes_value = picked_quotes
+                        .as_ref()
+                        .filter(|q| !q.is_empty())
+                        .and_then(|q| serde_json::to_value(q).ok());
                     let tokens = rakazo_auth::content_rows::message_search_tokens(
                         &key,
                         &blocks_value,
-                        None,
+                        quotes_value.as_ref(),
                     );
                     (
                         serde_json::to_string(&sealed)
@@ -2131,6 +2373,35 @@ impl PgStore {
                     Vec::new(),
                 ),
             };
+        let reply_quotes_text: Option<String> = match &picked_quotes {
+            Some(quotes) if !quotes.is_empty() => {
+                let quotes_value = serde_json::to_value(quotes)
+                    .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?;
+                match self.ensure_current_key(actor.space_id.as_str()).await? {
+                    Some(key) => {
+                        let location = rakazo_auth::content_crypto::ContentLocation {
+                            table: "messages".to_string(),
+                            column: "replyQuotes".to_string(),
+                            row_id: message_id.clone(),
+                            owner: thread_id.clone(),
+                        };
+                        let sealed = rakazo_auth::content_rows::seal_reply_quotes(
+                            &key,
+                            &location,
+                            &quotes_value,
+                        );
+                        Some(
+                            serde_json::to_string(&sealed)
+                                .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?,
+                        )
+                    }
+                    None => Some(serde_json::to_string(&quotes_value).map_err(|e| {
+                        PgStoreError::Db(format!("replyQuotes: {e}"))
+                    })?),
+                }
+            }
+            _ => None,
+        };
         let run_id = new_id("run");
         let now = Utc::now();
         let mut tx = self.pool.begin().await?;
@@ -2184,8 +2455,9 @@ impl PgStore {
             .bind(&blocks_text)
             .bind(input.target.bot_id.as_deref())
             .bind(actor.user_id.as_str())
-            .bind(input.reply_to_message_id.as_deref())
-            .bind(input.reply_quote.as_deref())
+            .bind(reply_to.as_deref())
+            .bind(reply_quote.as_deref())
+            .bind(&reply_quotes_text)
             .bind(&run_id)
             .bind(input.client_nonce.as_deref())
             .bind(&search_tokens)
@@ -2230,7 +2502,7 @@ impl PgStore {
             .bind(&run_id)
             .bind(bot_id)
             .bind(&thread_id)
-            .bind(&text)
+            .bind(&prompt)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
