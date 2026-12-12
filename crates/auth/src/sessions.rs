@@ -1,10 +1,15 @@
 //! TS source: ~/projects/rakazo/packages/auth/src/index.ts
-//! (Better Auth sessions: the client holds the raw bearer token, the
-//! `session` table stores only a hash of it — see the signed-token handling
-//! at index.ts:1161-1183 and `sessionForAuthHook` in account-security.ts.)
+//! (Better Auth sessions: the client holds the raw bearer token and the
+//! `session` table stores it RAW — account-security.ts:134 "Session rows
+//! hold the raw token, so a raw bearer could be replayed from a database
+//! copy"; BA 1.7.30 `createSession` stores `generateId(32)` as-is and
+//! `findSession` looks up `WHERE token = <presented>`.)
 //!
-//! Shape kept: 32 random bytes, base64url-no-pad on the wire (43 chars),
-//! SHA-256 hex (64 chars) at rest, constant-time comparison on verify.
+//! Shape kept for generated tokens: 32 random bytes, base64url-no-pad on
+//! the wire (43 chars). [`hash_session_token`] (SHA-256 hex) remains the
+//! in-memory store's key form and the legacy form of pre-cutover Rust
+//! Postgres rows; the Postgres twin stores and looks up the raw token so
+//! TS-written and Rust-written rows read identically on both servers.
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -29,6 +34,16 @@ pub fn generate_session_token() -> Result<String, SessionError> {
 /// as presented by the client. Deterministic, so a lookup by hash works.
 pub fn hash_session_token(token: &str) -> String {
     sha256_hex(token.as_bytes())
+}
+
+/// The `verification.identifier` form of a password-reset token as Better
+/// Auth writes it: the logical identifier `reset-password:{token}` run
+/// through the `storeIdentifier: "hashed"` override (index.ts:350), i.e.
+/// base64url-no-pad of its SHA-256 — the whole string hashed, prefix
+/// included, unlike the legacy Rust form `reset-password:{hex}`.
+pub fn reset_password_identifier(token: &str) -> String {
+    let digest = Sha256::digest(format!("reset-password:{token}").as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
 /// Constant-time check of a presented token against its stored hash.
@@ -88,6 +103,15 @@ mod tests {
         assert!(!verify_session_token("abc", &hash_session_token("other")));
         assert!(!verify_session_token("abc", "short"));
         assert!(!verify_session_token("abc", ""));
+    }
+
+    #[test]
+    fn reset_identifier_matches_better_auth_fixture() {
+        // Node: createHash("sha256").update("reset-password:TsResetToken0123456789").digest("base64url")
+        assert_eq!(
+            reset_password_identifier("TsResetToken0123456789"),
+            "UJxaeasbI5u-GYZNdSNI8lXACj3-9DmAQxFNm4C0yjo"
+        );
     }
 
     #[test]

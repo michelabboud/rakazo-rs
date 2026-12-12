@@ -106,10 +106,31 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The only form of a key that may be stored: SHA-256 (hex) of the full
-/// presented plaintext, prefix included.
+/// The only form of a key that may be stored: SHA-256 of the full
+/// presented plaintext, prefix included. The TS plugin's default hasher
+/// (`@better-auth/api-key`, registered with defaults in
+/// `packages/auth/src/api-keys.ts`) stores base64url-no-pad, so a TS-written
+/// `api_keys.key` row verifies here byte-for-byte.
 pub fn hash_api_key(plaintext: &str) -> String {
+    encode_key_digest(&sha2::Sha256::digest(plaintext.as_bytes()))
+}
+
+fn encode_key_digest(digest: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// The pre-cutover Rust form (lowercase hex). Rows minted by the old Rust
+/// hasher keep verifying so a database cutover needs no key reset.
+#[cfg(test)]
+fn hash_api_key_legacy_hex(plaintext: &str) -> String {
     hex_lower(&sha2::Sha256::digest(plaintext.as_bytes()))
+}
+
+/// True when `stored` is either encoding of SHA-256(`presented`): the TS
+/// canonical base64url-no-pad form, or the legacy Rust hex form.
+fn stored_key_matches(presented: &str, stored: &str) -> bool {
+    let digest = sha2::Sha256::digest(presented.as_bytes());
+    hashes_equal(&encode_key_digest(&digest), stored) || hashes_equal(&hex_lower(&digest), stored)
 }
 
 /// Constant-time equality for same-length hashes (length leak is harmless:
@@ -130,7 +151,8 @@ pub fn hashes_equal(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct GeneratedApiKey {
     pub plaintext: String,
-    pub hash_hex: String,
+    /// Stored form of the key: base64url-no-pad SHA-256 (TS plugin form).
+    pub hash: String,
     pub start: String,
 }
 
@@ -140,7 +162,7 @@ pub fn generate_api_key_from_entropy(entropy: &[u8; API_KEY_ENTROPY_BYTES]) -> G
     let plaintext = format!("{API_KEY_PREFIX}{body}");
     GeneratedApiKey {
         start: plaintext.chars().take(API_KEY_START_LEN).collect(),
-        hash_hex: hash_api_key(&plaintext),
+        hash: hash_api_key(&plaintext),
         plaintext,
     }
 }
@@ -165,7 +187,8 @@ pub struct StoredApiKey {
     /// Owning user id (Prisma `referenceId`).
     pub reference_id: String,
     pub prefix: Option<String>,
-    /// SHA-256 hex of the full plaintext key; the plaintext is never stored.
+    /// Base64url-no-pad SHA-256 of the full plaintext key (TS plugin
+    /// form; legacy hex rows still verify); plaintext is never stored.
     pub key: String,
     #[serde(default = "default_true_opt")]
     pub enabled: Option<bool>,
@@ -232,7 +255,7 @@ pub fn create_api_key(
         start: Some(generated.start.clone()),
         reference_id: user_id.to_string(),
         prefix: Some(API_KEY_PREFIX.to_string()),
-        key: generated.hash_hex.clone(),
+        key: generated.hash.clone(),
         enabled: Some(true),
         rate_limit_enabled: Some(true),
         rate_limit_time_window: Some(API_KEY_RATE_LIMIT.time_window_ms),
@@ -347,7 +370,7 @@ pub fn verify_against_stored(
     if !record.is_enabled() || record.is_expired_at(now_ms) {
         return VerifiedApiKey::Invalid;
     }
-    if !hashes_equal(&hash_api_key(presented), &record.key) {
+    if !stored_key_matches(presented, &record.key) {
         return VerifiedApiKey::Invalid;
     }
     if record.rate_limit_enabled != Some(false) {
@@ -372,10 +395,9 @@ pub fn verify_api_key_record(
     limiter: &mut SlidingWindowRateLimiter,
     now_ms: i64,
 ) -> VerifiedApiKey {
-    let presented_hash = hash_api_key(presented);
     match records
         .iter()
-        .find(|r| hashes_equal(&presented_hash, &r.key))
+        .find(|r| stored_key_matches(presented, &r.key))
     {
         Some(record) => verify_against_stored(presented, record, limiter, now_ms),
         None => VerifiedApiKey::Invalid,
@@ -471,11 +493,11 @@ mod tests {
         assert_eq!(a.plaintext, b.plaintext);
         assert_ne!(a.plaintext, c.plaintext);
         assert_eq!(a.start, "rkz_".to_string() + &a.plaintext[4..6]);
-        assert_eq!(a.hash_hex, hash_api_key(&a.plaintext));
-        assert_eq!(a.hash_hex.len(), 64);
+        assert_eq!(a.hash, hash_api_key(&a.plaintext));
+        assert_eq!(a.hash.len(), 43, "base64url-no-pad SHA-256 (TS form)");
         let os = generate_api_key().unwrap();
         assert!(os.plaintext.starts_with("rkz_"));
-        assert_eq!(os.hash_hex, hash_api_key(&os.plaintext));
+        assert_eq!(os.hash, hash_api_key(&os.plaintext));
     }
 
     #[test]
@@ -661,6 +683,40 @@ mod tests {
         assert_eq!(rows[2].rate_limit_max, Some(60));
         assert_eq!(rows[3].rate_limit_max, Some(180));
         assert_eq!(sync_api_key_rate_limit(&mut rows, 180), 0);
+    }
+
+    #[test]
+    fn ts_format_row_verifies_and_legacy_hex_row_still_verifies() {
+        // A TS-written row: the plugin stores base64url-no-pad SHA-256 of
+        // the full plaintext. Build that form straight from the digest
+        // (not via hash_api_key) so the encoding is checked independently.
+        let c = created("ts-row", 1_000, None);
+        let digest = sha2::Sha256::digest(c.plaintext.as_bytes());
+        let ts_stored = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        assert_eq!(ts_stored.len(), 43);
+        let mut ts_record = c.record.clone();
+        ts_record.key = ts_stored;
+        let mut limiter = SlidingWindowRateLimiter::new();
+        assert_eq!(
+            verify_api_key_record(&c.plaintext, &[ts_record], &mut limiter, 2_000),
+            VerifiedApiKey::Ok {
+                user_id: "u1".into(),
+                key_id: "k1".into()
+            }
+        );
+        // A pre-cutover Rust row (hex) keeps verifying after the cutover.
+        let mut legacy = c.record.clone();
+        legacy.key = hash_api_key_legacy_hex(&c.plaintext);
+        assert_eq!(legacy.key.len(), 64);
+        assert!(matches!(
+            verify_api_key_record(&c.plaintext, &[legacy], &mut limiter, 3_000),
+            VerifiedApiKey::Ok { .. }
+        ));
+        // A wrong plaintext matches neither encoding.
+        assert_eq!(
+            verify_api_key_record("rkz_wrong", &[c.record], &mut limiter, 4_000),
+            VerifiedApiKey::Invalid
+        );
     }
 
     #[test]

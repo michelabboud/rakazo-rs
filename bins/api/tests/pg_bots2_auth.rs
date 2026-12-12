@@ -471,8 +471,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         .issue_otp(&otp_email, now)
         .await
         .expect("issue OTP on PG");
-    let identifier =
-        rakazo_auth::StoredOtp::new(&format!("sign-in:{otp_email}"), &code, now).identifier_hash;
+    let identifier = rakazo_auth::sign_in_otp_identifier(&otp_email);
     let otp_row: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query(
         r#"SELECT "value" AS v, "expiresAt" AS e FROM "verification" WHERE "identifier" = $1"#,
     )
@@ -482,9 +481,10 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
     .unwrap()
     .map(|r| (r.try_get("v").unwrap(), r.try_get("e").unwrap()));
     let (otp_value, _) = otp_row.expect("verification OTP row in PG");
-    assert!(
-        otp_value.contains("attemptsRemaining"),
-        "attempts persisted: {otp_value}"
+    assert_eq!(
+        otp_value,
+        rakazo_auth::encode_stored_otp(&rakazo_auth::hash_otp(&code), 0),
+        "TS-form OTP value persisted: {otp_value}"
     );
     assert!(
         !otp_value.contains(&code),
@@ -500,9 +500,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         .await
         .unwrap();
     assert_eq!(send.status(), 200, "send-verification-otp over PG");
-    let http_identifier =
-        rakazo_auth::StoredOtp::new(&format!("sign-in:{http_otp_email}"), "000000", now)
-            .identifier_hash;
+    let http_identifier = rakazo_auth::sign_in_otp_identifier(&http_otp_email);
     let http_row_count: i64 =
         sqlx::query(r#"SELECT COUNT(*) AS c FROM "verification" WHERE "identifier" = $1"#)
             .bind(&http_identifier)
@@ -531,9 +529,10 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
             .unwrap()
             .try_get("v")
             .unwrap();
-    assert!(
-        after_wrong.contains("\"attemptsRemaining\":1"),
-        "decrement persisted: {after_wrong}"
+    assert_eq!(
+        after_wrong,
+        rakazo_auth::encode_stored_otp(&rakazo_auth::hash_otp(&code), 2),
+        "two wrong guesses persisted as used=2: {after_wrong}"
     );
 
     let verify = client
@@ -563,10 +562,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         .await
         .expect("request reset on PG")
         .expect("reset token issued");
-    let reset_identifier = format!(
-        "reset-password:{}",
-        rakazo_auth::hash_session_token(&reset_token)
-    );
+    let reset_identifier = rakazo_auth::reset_password_identifier(&reset_token);
     let reset_owner: String =
         sqlx::query(r#"SELECT "value" AS v FROM "verification" WHERE "identifier" = $1"#)
             .bind(&reset_identifier)
@@ -750,9 +746,7 @@ async fn cleanup(
             .await;
     }
     for identifier_email in [otp_email, http_otp_email] {
-        let identifier =
-            rakazo_auth::StoredOtp::new(&format!("sign-in:{identifier_email}"), "000000", 0)
-                .identifier_hash;
+        let identifier = rakazo_auth::sign_in_otp_identifier(identifier_email);
         let _ = sqlx::query(r#"DELETE FROM "verification" WHERE "identifier" = $1"#)
             .bind(&identifier)
             .execute(pool)

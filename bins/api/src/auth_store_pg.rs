@@ -11,29 +11,47 @@
 //! - Passwords are Argon2id PHC strings (`rakazo-auth`), stored on the
 //!   credential `account` row (`providerId = 'credential'`,
 //!   `accountId = user.id`), the Better Auth email+password shape.
-//! - Only the SHA-256 hash of a session token is stored (in
-//!   `session."token"`), like the in-memory `token_hash`; presented
-//!   tokens are hashed before lookup. Expired sessions delete on read.
 //! - Unknown email and wrong password answer identically.
 //!
-//! Email OTP, password-reset tokens, passkey challenges and passkey
-//! credentials also persist here (wave-8+ bots2/auth slice): OTP rows and
-//! reset tokens land on the Better Auth `verification` table (identifier
-//! holds the hashed lookup key, `value` a small JSON payload — the table
-//! has no attempts/JSONB column), credentials on the `passkey` table.
-//! Passkey mobile codes stay in-memory only (TS encrypts the signed
-//! token at rest via `symmetricEncrypt`, mobile-passkey.ts; no sealing
-//! key is wired in this binary). Not covered: signed session cookies
-//! (the `AuthStore` layer signs presentations over the raw tokens this
-//! twin issues), bootstrap hooks.
+//! Storage formats match what Better Auth 1.7.30 writes, so rows cross
+//! between the TS and Rust servers in a shared database (cutover):
+//! - `session."token"` holds the RAW session token (BA `createSession`
+//!   stores `generateId(32)` as-is; account-security.ts:134 "Session rows
+//!   hold the raw token"). This twin writes the raw token and reads it
+//!   back, falling back to the pre-cutover Rust form (SHA-256 hex) so
+//!   rows written by older Rust builds still resolve. Expired sessions
+//!   delete on read; reads past the BA `updateAge` (1 day) slide the
+//!   expiry forward like TS `getSession`.
+//! - Sign-in OTP rows: identifier `sign-in-otp-{email}` (plain — no
+//!   `storeIdentifier` override covers it), value
+//!   `{base64url(sha256(code))}:{attemptsUsed}`, row id derived the
+//!   `createOrFindVerification` way. The legacy Rust forms (hex-hashed
+//!   identifier, JSON value) still read.
+//! - Password-reset rows: identifier is base64url-no-pad SHA-256 of
+//!   `reset-password:{token}` (the `"reset-password:"` hashed override),
+//!   value the user id. The legacy `reset-password:{hex}` form reads.
+//! - Identity proof/code/attempt rows use the plain identifiers and
+//!   values of the TS custom plugins (identity-confirmation.ts), which
+//!   the generic verification methods pass through the same
+//!   `storeIdentifier` transform BA's internalAdapter applies; reserve
+//!   uses BA's deterministic reservation id so the first-writer-wins
+//!   gate is shared with TS.
+//!
+//! Passkey challenges and credentials also persist here (credentials on
+//! the `passkey` table). Passkey mobile codes stay in-memory only (TS
+//! encrypts the signed token at rest via `symmetricEncrypt`,
+//! mobile-passkey.ts; no sealing key is wired in this binary). Not
+//! covered: signed session cookies (the `AuthStore` layer signs
+//! presentations over the raw tokens this twin issues), bootstrap hooks.
 
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use rakazo_auth::{
-    Ceremony, CredentialRecord, DataKey, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH, StoredChallenge,
-    StoredOtp, generate_otp, generate_session_token, hash_password, hash_session_token,
-    oauth_token_key_from_env, oauth_token_needs_sealing, otp_is_expired, seal_oauth_tokens,
-    verify_password,
+    Ceremony, CredentialRecord, DataKey, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
+    OTP_ALLOWED_ATTEMPTS, StoredChallenge, StoredOtp, decode_stored_otp, encode_stored_otp,
+    generate_otp, generate_session_token, hash_identifier_b64url, hash_password,
+    hash_session_token, oauth_token_key_from_env, oauth_token_needs_sealing, otp_is_expired,
+    reset_password_identifier, seal_oauth_tokens, sign_in_otp_identifier, verify_password,
 };
 use sqlx::{PgPool, Row};
 use std::sync::{Arc, Mutex};
@@ -123,10 +141,20 @@ pub const INSERT_ACCOUNT_SQL: &str = r#"INSERT INTO "account"
   ("id", "accountId", "providerId", "userId", "password", "createdAt", "updatedAt")
   VALUES ($1, $2, 'credential', $3, $4, $5, $6)"#;
 
-/// Insert a session; `token` carries the token hash (see module doc).
+/// Insert a session; `token` carries the RAW token, the TS/Better Auth
+/// at-rest form (see module doc).
 pub const INSERT_SESSION_SQL: &str = r#"INSERT INTO "session"
   ("id", "expiresAt", "token", "createdAt", "updatedAt", "userId")
   VALUES ($1, $2, $3, $4, $5, $6)"#;
+
+/// Sliding refresh (TS `updateSession` on get-session): extend expiry and
+/// stamp `updatedAt`, guarded on the `updatedAt` that was read so a
+/// concurrent slide or delete wins. The guard truncates to seconds
+/// because the record shape carries whole seconds while TS rows keep
+/// millisecond `updatedAt` values.
+pub const UPDATE_SESSION_REFRESH_SQL: &str = r#"UPDATE "session"
+  SET "expiresAt" = $2, "updatedAt" = $3
+  WHERE "id" = $1 AND date_trunc('second', "updatedAt") = date_trunc('second', $4)"#;
 
 /// Session lookup by token hash, joined to the owning user (+ password).
 pub const SESSION_BY_TOKEN_SQL: &str = r#"SELECT s."id" AS session_id,
@@ -142,14 +170,15 @@ pub const SESSION_BY_TOKEN_SQL: &str = r#"SELECT s."id" AS session_id,
   LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
   WHERE s."token" = $1"#;
 
-/// Delete one session by token hash (sign-out).
-pub const DELETE_SESSION_SQL: &str = r#"DELETE FROM "session" WHERE "token" = $1"#;
+/// Delete one session by token ($1 raw TS form, $2 legacy Rust hash form;
+/// only one can match a given row).
+pub const DELETE_SESSION_SQL: &str = r#"DELETE FROM "session" WHERE "token" = $1 OR "token" = $2"#;
 
 /// Delete every session of a user (password-reset revocation shape).
 pub const DELETE_USER_SESSIONS_SQL: &str = r#"DELETE FROM "session" WHERE "userId" = $1"#;
 
-/// Latest `verification` row for one lookup identifier (OTP / reset /
-/// passkey-challenge rows; identifier carries the hashed lookup key).
+/// Latest `verification` row for one STORED identifier (OTP / reset /
+/// passkey-challenge rows; see `stored_identifier` for the transform).
 pub const VERIFICATION_BY_IDENTIFIER_SQL: &str = r#"SELECT "id" AS id,
   "value" AS value, "expiresAt" AS expires_at
   FROM "verification" WHERE "identifier" = $1
@@ -159,6 +188,23 @@ pub const VERIFICATION_BY_IDENTIFIER_SQL: &str = r#"SELECT "id" AS id,
 pub const INSERT_VERIFICATION_SQL: &str = r#"INSERT INTO "verification"
   ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt")
   VALUES ($1, $2, $3, $4, $5, $6)"#;
+
+/// One `verification` row by primary key (reserve-conflict re-read).
+pub const VERIFICATION_BY_ID_SQL: &str = r#"SELECT "id" AS id,
+  "value" AS value, "expiresAt" AS expires_at
+  FROM "verification" WHERE "id" = $1"#;
+
+/// Delete one `verification` row by primary key (expired reserve holder).
+pub const DELETE_VERIFICATION_BY_ID_SQL: &str = r#"DELETE FROM "verification" WHERE "id" = $1"#;
+
+/// Insert a `verification` row under its deterministic id, replacing the
+/// value on conflict (TS `createOrFindVerification` + the OTP issue path's
+/// update fallback, converged into one statement).
+pub const INSERT_VERIFICATION_UPSERT_SQL: &str = r#"INSERT INTO "verification"
+  ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt")
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT ("id") DO UPDATE SET "value" = EXCLUDED."value",
+  "expiresAt" = EXCLUDED."expiresAt", "updatedAt" = EXCLUDED."updatedAt""#;
 
 /// Delete verification rows by lookup identifier (issue-replace, consume).
 pub const DELETE_VERIFICATION_BY_IDENTIFIER_SQL: &str =
@@ -247,9 +293,9 @@ pub const OAUTH_TOKEN_SWEEP_UPDATE_SQL: &str = r#"UPDATE "account"
   AND "idToken" IS NOT DISTINCT FROM $4"#;
 
 /// Atomic consume of every row for one identifier (proof/code rows are
-/// singletons by construction; the latest-expiry row wins on read-back).
-pub const CONSUME_VERIFICATION_SQL: &str =
-    r#"DELETE FROM "verification" WHERE "identifier" = $1 RETURNING "value", "expiresAt""#;
+/// singletons by construction; the caller picks the latest `createdAt`
+/// row, like TS `consumeVerificationValue`).
+pub const CONSUME_VERIFICATION_SQL: &str = r#"DELETE FROM "verification" WHERE "identifier" = $1 RETURNING "value", "expiresAt", "createdAt""#;
 
 pub const UPDATE_USER_FIELDS_SQL: &str = r#"UPDATE "user"
   SET "email" = $1, "emailVerified" = $2, "name" = $3, "image" = $4,
@@ -366,19 +412,79 @@ pub const RENAME_PASSKEY_SQL: &str = r#"UPDATE "passkey" SET "name" = $2 WHERE "
 /// Delete one credential by row id.
 pub const DELETE_PASSKEY_SQL: &str = r#"DELETE FROM "passkey" WHERE "id" = $1"#;
 
-/// OTP lookup prefix inside `verification.identifier` (mirrors
-/// `auth_routes::OTP_IDENTIFIER_PREFIX` + `StoredOtp::new` hashing:
-/// the identifier column holds SHA-256("sign-in:{email}"), TS
-/// `storeIdentifier: "hashed"` — no raw address at rest).
-pub const OTP_IDENTIFIER_PREFIX: &str = "sign-in:";
+/// TS sign-in OTP identifier prefix (`sign-in-otp-{email}`, stored plain).
+pub const OTP_IDENTIFIER_PREFIX: &str = "sign-in-otp-";
 
-/// Password-reset lookup prefix inside `verification.identifier`
-/// (identifier holds SHA-256 of the presented token, prefixed so reset
-/// rows never collide with OTP/challenge rows).
+/// Legacy Rust OTP identifier prefix (pre-cutover rows only: the stored
+/// identifier was SHA-256 hex of `sign-in:{email}`, see
+/// [`legacy_otp_identifier`]).
+pub const LEGACY_OTP_IDENTIFIER_PREFIX: &str = "sign-in:";
+
+/// Password-reset logical identifier prefix; the stored form hashes the
+/// whole `reset-password:{token}` string (see [`stored_identifier`]).
 pub const RESET_IDENTIFIER_PREFIX: &str = "reset-password:";
 
-/// Passkey-challenge lookup prefix inside `verification.identifier`.
+/// Passkey-challenge lookup prefix inside `verification.identifier`
+/// (Rust-only rows; TS never reads them).
 pub const CHALLENGE_IDENTIFIER_PREFIX: &str = "passkey-challenge:";
+
+/// Better Auth `session.updateAge` default (create-context.mjs:148):
+/// a session older than this slides its expiry on read.
+pub const SESSION_UPDATE_AGE_SECONDS: i64 = 24 * 60 * 60;
+
+/// Hashed `storeIdentifier` override prefixes (index.ts:349-357). Logical
+/// identifiers starting with one are stored as base64url-no-pad SHA-256
+/// of the whole string; everything else (including every
+/// identity-confirmation identifier) is stored plain.
+const HASHED_IDENTIFIER_PREFIXES: &[&str] = &[
+    "reset-password:",
+    "delete-account-",
+    "account-export-",
+    "bots-export-",
+    "exact-sign-in-",
+    "mobile-passkey-",
+    "phone-pairing-",
+];
+
+/// The at-rest form of a logical verification identifier, applying the
+/// `storeIdentifier` transform exactly as BA's internalAdapter does on
+/// every verification operation.
+fn stored_identifier(identifier: &str) -> String {
+    if HASHED_IDENTIFIER_PREFIXES
+        .iter()
+        .any(|prefix| identifier.starts_with(prefix))
+    {
+        hash_identifier_b64url(identifier)
+    } else {
+        identifier.to_string()
+    }
+}
+
+/// Pre-cutover Rust OTP identifier: SHA-256 hex of `sign-in:{email}`.
+fn legacy_otp_identifier(email: &str) -> String {
+    hash_session_token(&format!("{LEGACY_OTP_IDENTIFIER_PREFIX}{email}"))
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Deterministic verification row id for `createOrFindVerification`
+/// (db/verification.mjs): base64url of the first 24 bytes of
+/// SHA-256(`verification:{storedIdentifier}`) under the default id
+/// strategy (no `advanced.database.generateId` in Rakazo's config).
+pub fn deterministic_verification_id(stored: &str) -> String {
+    let digest = Sha256::digest(format!("verification:{stored}").as_bytes());
+    b64url(&digest[..24])
+}
+
+/// Deterministic reservation row id for `reserveVerificationValue`
+/// (db/internal-adapter.mjs): base64url of SHA-256(`reserve:{identifier}`)
+/// over the LOGICAL identifier, full digest.
+pub fn reserve_verification_id(identifier: &str) -> String {
+    let digest = Sha256::digest(format!("reserve:{identifier}").as_bytes());
+    b64url(&digest)
+}
 
 fn row_to_user(row: &sqlx::postgres::PgRow) -> PgAuthResult<UserRecord> {
     let created: DateTime<Utc> = row
@@ -754,8 +860,9 @@ impl PgAuthStore {
         Ok((user, token, session))
     }
 
-    /// Open a session for a user: returns the raw token (presented once)
-    /// and the stored record (hash only).
+    /// Open a session for a user: returns the raw token (presented once);
+    /// the row stores it raw, like TS. The returned record's
+    /// `token_hash` stays the SHA-256 hex of the token (in-memory shape).
     pub async fn create_session(
         &self,
         user_id: &str,
@@ -793,7 +900,7 @@ impl PgAuthStore {
         sqlx::query(INSERT_SESSION_SQL)
             .bind(&session.id)
             .bind(unix_to_dt(session.expires_at_unix))
-            .bind(&session.token_hash)
+            .bind(&token)
             .bind(unix_to_dt(session.created_at_unix))
             .bind(unix_to_dt(session.updated_at_unix))
             .bind(&session.user_id)
@@ -804,36 +911,64 @@ impl PgAuthStore {
     }
 
     /// Resolve a presented session token to user+session. Expired rows
-    /// are deleted and answer `None` (mirrors in-memory resolve).
+    /// are deleted and answer `None` (mirrors in-memory resolve). Live
+    /// rows older than the BA `updateAge` slide their expiry forward,
+    /// conditionally on the `updatedAt` just read (TS get-session).
     pub async fn resolve_session_token(
         &self,
         token: &str,
         now_unix: i64,
     ) -> PgAuthResult<Option<(UserRecord, SessionRecord)>> {
-        let Some(found) = self.session_by_token(token).await? else {
+        let Some((user, mut session)) = self.session_by_token(token).await? else {
             return Ok(None);
         };
-        if found.0.is_deactivated() {
+        if user.is_deactivated() {
             return Ok(None);
         }
-        if now_unix >= found.1.expires_at_unix {
+        if now_unix >= session.expires_at_unix {
             let _ = self.delete_session(token).await;
             return Ok(None);
         }
-        Ok(Some(found))
+        if now_unix >= session.updated_at_unix + SESSION_UPDATE_AGE_SECONDS {
+            let new_expires = now_unix + SESSION_EXPIRES_IN_SECONDS;
+            let done = sqlx::query(UPDATE_SESSION_REFRESH_SQL)
+                .bind(&session.id)
+                .bind(unix_to_dt(new_expires))
+                .bind(unix_to_dt(now_unix))
+                .bind(unix_to_dt(session.updated_at_unix))
+                .execute(&self.pool)
+                .await;
+            if let Ok(done) = done
+                && done.rows_affected() > 0
+            {
+                session.expires_at_unix = new_expires;
+                session.updated_at_unix = now_unix;
+            }
+        }
+        Ok(Some((user, session)))
     }
 
     /// Session lookup by presented (raw) token, without the expiry
-    /// sweep `resolve_session_token` applies.
+    /// sweep `resolve_session_token` applies. The raw token is tried
+    /// first (TS rows; everything this twin writes now), then the
+    /// pre-cutover Rust hash form.
     pub async fn session_by_token(
         &self,
         token: &str,
     ) -> PgAuthResult<Option<(UserRecord, SessionRecord)>> {
         let row = sqlx::query(SESSION_BY_TOKEN_SQL)
-            .bind(hash_session_token(token))
+            .bind(token)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| AuthError::internal(e.to_string()))?;
+        let row = match row {
+            Some(r) => Some(r),
+            None => sqlx::query(SESSION_BY_TOKEN_SQL)
+                .bind(hash_session_token(token))
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AuthError::internal(e.to_string()))?,
+        };
         let Some(r) = row else {
             return Ok(None);
         };
@@ -856,9 +991,9 @@ impl PgAuthStore {
                 user_id: r
                     .try_get("user_id")
                     .map_err(|e| AuthError::internal(e.to_string()))?,
-                token_hash: r
-                    .try_get("token_hash")
-                    .map_err(|e| AuthError::internal(e.to_string()))?,
+                // Record shape keeps the in-memory meaning (SHA-256 hex
+                // of the token); the column itself holds the raw token.
+                token_hash: hash_session_token(token),
                 expires_at_unix: dt_to_unix(expires),
                 created_at_unix: dt_to_unix(created),
                 updated_at_unix: dt_to_unix(updated),
@@ -866,9 +1001,11 @@ impl PgAuthStore {
         )))
     }
 
-    /// Delete the session for a presented token; true when a row went.
+    /// Delete the session for a presented token (raw TS form or legacy
+    /// Rust hash form); true when a row went.
     pub async fn delete_session(&self, token: &str) -> PgAuthResult<bool> {
         let done = sqlx::query(DELETE_SESSION_SQL)
+            .bind(token)
             .bind(hash_session_token(token))
             .execute(&self.pool)
             .await
@@ -1334,6 +1471,74 @@ impl PgAuthStore {
     // precise in TS (`expiresAt.getTime()`), unlike the second-based
     // OTP/reset rows above.
 
+    async fn verification_by_id(&self, id: &str) -> PgAuthResult<Option<(String, String, i64)>> {
+        let row = sqlx::query(VERIFICATION_BY_ID_SQL)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        match row {
+            Some(r) => {
+                let expires: DateTime<Utc> = r
+                    .try_get("expires_at")
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                Ok(Some((
+                    r.try_get("id")
+                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                    r.try_get("value")
+                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                    expires.timestamp_millis(),
+                )))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Insert under the deterministic `createOrFindVerification` id,
+    /// replacing value/expiry on conflict (a concurrent TS insert of the
+    /// same code converges instead of erroring).
+    async fn insert_verification_deterministic(
+        &self,
+        identifier: &str,
+        value: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> PgAuthResult<()> {
+        let id = deterministic_verification_id(identifier);
+        let expires = DateTime::<Utc>::from_timestamp_millis(expires_at_ms).unwrap_or_default();
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_default();
+        sqlx::query(INSERT_VERIFICATION_UPSERT_SQL)
+            .bind(&id)
+            .bind(identifier)
+            .bind(value)
+            .bind(expires)
+            .bind(now)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AuthError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn insert_verification_with_id(
+        &self,
+        id: &str,
+        stored_identifier: &str,
+        value: &str,
+        expires: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        sqlx::query(INSERT_VERIFICATION_SQL)
+            .bind(id)
+            .bind(stored_identifier)
+            .bind(value)
+            .bind(expires)
+            .bind(now)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+    }
+
     async fn insert_verification_ms(
         &self,
         identifier: &str,
@@ -1356,11 +1561,12 @@ impl PgAuthStore {
         Ok(())
     }
 
-    /// Latest row for an identifier as `(value, expires_at_ms)`; expired
-    /// rows still read (callers compare expiry, TS `findVerificationValue`).
-    pub async fn find_verification(&self, identifier: &str) -> PgAuthResult<Option<(String, i64)>> {
+    /// Latest row for a STORED identifier as `(value, expires_at_ms)`;
+    /// expired rows still read (callers compare expiry, TS
+    /// `findVerificationValue`).
+    async fn find_verification_stored(&self, stored: &str) -> PgAuthResult<Option<(String, i64)>> {
         let row = sqlx::query(VERIFICATION_BY_IDENTIFIER_SQL)
-            .bind(identifier)
+            .bind(stored)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| AuthError::internal(e.to_string()))?;
@@ -1379,8 +1585,25 @@ impl PgAuthStore {
         }
     }
 
+    /// Latest row for a LOGICAL identifier as `(value, expires_at_ms)`.
+    /// Applies the `storeIdentifier` transform like TS
+    /// `findVerificationValue`, falling back to the plain identifier when
+    /// the hashed form misses (pre-transform rows).
+    pub async fn find_verification(&self, identifier: &str) -> PgAuthResult<Option<(String, i64)>> {
+        let stored = stored_identifier(identifier);
+        if let Some(found) = self.find_verification_stored(&stored).await? {
+            return Ok(Some(found));
+        }
+        if stored != identifier {
+            return self.find_verification_stored(identifier).await;
+        }
+        Ok(None)
+    }
+
     /// Replace-point create (delete + insert in one transaction), the
-    /// singleton shape every proof/code identifier keeps.
+    /// singleton shape every proof/code identifier keeps. The logical
+    /// identifier runs through the `storeIdentifier` transform (TS
+    /// `createVerificationValue`); identity identifiers stay plain.
     pub async fn put_verification(
         &self,
         identifier: &str,
@@ -1388,13 +1611,14 @@ impl PgAuthStore {
         expires_at_ms: i64,
         now_ms: i64,
     ) -> PgAuthResult<()> {
+        let stored = stored_identifier(identifier);
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| AuthError::internal(e.to_string()))?;
         sqlx::query(DELETE_VERIFICATION_BY_IDENTIFIER_SQL)
-            .bind(identifier)
+            .bind(&stored)
             .execute(&mut *tx)
             .await
             .map_err(|e| AuthError::internal(e.to_string()))?;
@@ -1402,7 +1626,7 @@ impl PgAuthStore {
         let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_default();
         sqlx::query(INSERT_VERIFICATION_SQL)
             .bind(new_id("verification"))
-            .bind(identifier)
+            .bind(&stored)
             .bind(value)
             .bind(expires)
             .bind(now)
@@ -1416,37 +1640,61 @@ impl PgAuthStore {
         Ok(())
     }
 
+    /// Delete by LOGICAL identifier (transformed like TS
+    /// `deleteVerificationByIdentifier`).
     pub async fn delete_verification(&self, identifier: &str) -> PgAuthResult<()> {
-        self.delete_verification_by_identifier(identifier).await
+        self.delete_verification_by_identifier(&stored_identifier(identifier))
+            .await
     }
 
     /// Atomic consume (TS `consumeVerificationValue`): rows are deleted
-    /// before the caller judges expiry or value.
+    /// before the caller judges expiry or value, and the latest row by
+    /// `createdAt` is the one returned. Tries the stored (transformed)
+    /// identifier first, then the plain one, like TS. Expired rows still
+    /// return here — Rust callers judge expiry themselves (the identity
+    /// confirm flow maps them to its expired error), where TS consume
+    /// folds expiry into a null return.
     pub async fn consume_verification(
         &self,
         identifier: &str,
     ) -> PgAuthResult<Option<(String, i64)>> {
-        let row = sqlx::query(CONSUME_VERIFICATION_SQL)
-            .bind(identifier)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
-        match row {
-            Some(r) => {
-                let expires: DateTime<Utc> = r
-                    .try_get("expiresAt")
-                    .map_err(|e| AuthError::internal(e.to_string()))?;
-                Ok(Some((
-                    r.try_get("value")
-                        .map_err(|e| AuthError::internal(e.to_string()))?,
-                    expires.timestamp_millis(),
-                )))
-            }
-            None => Ok(None),
+        let stored = stored_identifier(identifier);
+        let mut candidates = vec![stored.clone()];
+        if stored != identifier {
+            candidates.push(identifier.to_string());
         }
+        for candidate in &candidates {
+            let rows = sqlx::query(CONSUME_VERIFICATION_SQL)
+                .bind(candidate)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| AuthError::internal(e.to_string()))?;
+            if rows.is_empty() {
+                continue;
+            }
+            let latest = rows.iter().max_by_key(|r| {
+                r.try_get::<Option<DateTime<Utc>>, _>("createdAt")
+                    .ok()
+                    .flatten()
+            });
+            let Some(r) = latest else {
+                continue;
+            };
+            let expires: DateTime<Utc> = r
+                .try_get("expiresAt")
+                .map_err(|e| AuthError::internal(e.to_string()))?;
+            return Ok(Some((
+                r.try_get("value")
+                    .map_err(|e| AuthError::internal(e.to_string()))?,
+                expires.timestamp_millis(),
+            )));
+        }
+        Ok(None)
     }
 
-    /// First-writer-wins reserve (TS `reserveVerificationValue`): an
+    /// First-writer-wins reserve (TS `reserveVerificationValue`): the row
+    /// id is BA's deterministic reservation id over the logical
+    /// identifier, so the primary key is the gate shared with TS. An
     /// unexpired holder refuses; an expired holder frees its slot.
     pub async fn reserve_verification(
         &self,
@@ -1455,15 +1703,38 @@ impl PgAuthStore {
         expires_at_ms: i64,
         now_ms: i64,
     ) -> PgAuthResult<bool> {
-        if let Some((_, expires_at)) = self.find_verification(identifier).await? {
-            if expires_at > now_ms {
-                return Ok(false);
+        let stored = stored_identifier(identifier);
+        let id = reserve_verification_id(identifier);
+        let expires = DateTime::<Utc>::from_timestamp_millis(expires_at_ms).unwrap_or_default();
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_default();
+        match self
+            .insert_verification_with_id(&id, &stored, value, expires, now)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if is_unique_violation(&e) => {
+                let Some((_, _, held_expires)) = self.verification_by_id(&id).await? else {
+                    return Ok(false);
+                };
+                if held_expires > now_ms {
+                    return Ok(false);
+                }
+                sqlx::query(DELETE_VERIFICATION_BY_ID_SQL)
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                match self
+                    .insert_verification_with_id(&id, &stored, value, expires, now)
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(e) if is_unique_violation(&e) => Ok(false),
+                    Err(e) => Err(AuthError::internal(e.to_string())),
+                }
             }
-            self.delete_verification_by_identifier(identifier).await?;
+            Err(e) => Err(AuthError::internal(e.to_string())),
         }
-        self.insert_verification_ms(identifier, value, expires_at_ms, now_ms)
-            .await?;
-        Ok(true)
     }
 
     /// Encrypts OAuth tokens written before sealing was enabled
@@ -1546,19 +1817,29 @@ impl PgAuthStore {
         }
     }
 
+    /// Delete both the TS-form and legacy OTP identifiers for an email.
+    async fn delete_otp_identifiers(&self, email: &str) -> PgAuthResult<()> {
+        self.delete_verification_by_identifier(&sign_in_otp_identifier(email))
+            .await?;
+        self.delete_verification_by_identifier(&legacy_otp_identifier(email))
+            .await?;
+        Ok(())
+    }
+
     /// Issue a fresh sign-in code (replaces any outstanding one); mirrors
-    /// in-memory `issue_otp`. Only hashes reach the database.
+    /// in-memory `issue_otp`. Writes the TS row form (plain
+    /// `sign-in-otp-{email}` identifier, `{hash}:{used}` value,
+    /// deterministic row id) so TS can read it back.
     pub async fn issue_otp(&self, email: &str, now_unix: i64) -> PgAuthResult<String> {
         let email = normalize_email(email)?;
         let code = generate_otp().map_err(|e| AuthError::internal(e.to_string()))?;
-        let row = StoredOtp::new(&format!("{OTP_IDENTIFIER_PREFIX}{email}"), &code, now_unix);
-        self.delete_verification_by_identifier(&row.identifier_hash)
-            .await?;
-        self.insert_verification(
-            &row.identifier_hash,
-            &otp_value_json(&row),
-            row.expires_at_unix,
-            now_unix,
+        let row = StoredOtp::new(&sign_in_otp_identifier(&email), &code, now_unix);
+        self.delete_otp_identifiers(&email).await?;
+        self.insert_verification_deterministic(
+            &sign_in_otp_identifier(&email),
+            &otp_to_stored_value(&row),
+            row.expires_at_unix * 1000,
+            now_unix * 1000,
         )
         .await?;
         Ok(code)
@@ -1575,31 +1856,38 @@ impl PgAuthStore {
         now_unix: i64,
     ) -> PgAuthResult<(UserRecord, String, SessionRecord)> {
         let email = normalize_email(email)?;
-        let probe = StoredOtp::new(&format!("{OTP_IDENTIFIER_PREFIX}{email}"), code, now_unix);
-        let identifier = probe.identifier_hash;
-        let Some((row_id, value, expires_at)) =
-            self.verification_by_identifier(&identifier).await?
-        else {
+        // TS rows first (`sign-in-otp-{email}` plain), then the legacy
+        // Rust hex-hashed identifier.
+        let ts_identifier = sign_in_otp_identifier(&email);
+        let legacy_identifier = legacy_otp_identifier(&email);
+        let found = match self.verification_by_identifier(&ts_identifier).await? {
+            Some(v) => Some((ts_identifier.clone(), v)),
+            None => self
+                .verification_by_identifier(&legacy_identifier)
+                .await?
+                .map(|v| (legacy_identifier.clone(), v)),
+        };
+        let Some((identifier, (row_id, value, expires_at))) = found else {
             return Err(AuthError::otp_invalid());
         };
-        let mut stored = otp_from_value(&identifier, &value, expires_at)?;
+        let mut stored = otp_from_stored_value(&identifier, &value, expires_at)?;
         if stored.attempts_remaining == 0 {
-            self.delete_verification_by_identifier(&identifier).await?;
+            self.delete_otp_identifiers(&email).await?;
             return Err(AuthError::otp_too_many_attempts());
         }
         if otp_is_expired(stored.expires_at_unix, now_unix) {
-            self.delete_verification_by_identifier(&identifier).await?;
+            self.delete_otp_identifiers(&email).await?;
             return Err(AuthError::otp_expired());
         }
         if !stored.verifies(code, now_unix) {
             stored.attempts_remaining = stored.attempts_remaining.saturating_sub(1);
             if stored.attempts_remaining == 0 {
-                self.delete_verification_by_identifier(&identifier).await?;
+                self.delete_otp_identifiers(&email).await?;
                 Err(AuthError::otp_too_many_attempts())
             } else {
                 sqlx::query(UPDATE_VERIFICATION_VALUE_SQL)
                     .bind(&row_id)
-                    .bind(otp_value_json(&stored))
+                    .bind(otp_to_stored_value(&stored))
                     .bind(unix_to_dt(now_unix))
                     .execute(&self.pool)
                     .await
@@ -1607,7 +1895,7 @@ impl PgAuthStore {
                 Err(AuthError::otp_invalid())
             }
         } else {
-            self.delete_verification_by_identifier(&identifier).await?;
+            self.delete_otp_identifiers(&email).await?;
             let user = match self.user_by_email(&email).await? {
                 Some(user) => user,
                 None => {
@@ -1665,12 +1953,12 @@ impl PgAuthStore {
             return Ok(None);
         };
         let token = generate_session_token().map_err(|e| AuthError::internal(e.to_string()))?;
-        let identifier = format!("{RESET_IDENTIFIER_PREFIX}{}", hash_session_token(&token));
-        self.insert_verification(
+        let identifier = reset_password_identifier(&token);
+        self.insert_verification_ms(
             &identifier,
             &user.id,
-            now_unix + RESET_TOKEN_EXPIRES_IN_SECONDS,
-            now_unix,
+            (now_unix + RESET_TOKEN_EXPIRES_IN_SECONDS) * 1000,
+            now_unix * 1000,
         )
         .await?;
         Ok(Some(token))
@@ -1688,9 +1976,18 @@ impl PgAuthStore {
         validate_password(new_password)?;
         let password_hash =
             hash_password(new_password).map_err(|e| AuthError::internal(e.to_string()))?;
-        let identifier = format!("{RESET_IDENTIFIER_PREFIX}{}", hash_session_token(token));
-        let Some((_, user_id, expires_at)) = self.verification_by_identifier(&identifier).await?
-        else {
+        // TS rows first (base64url-hashed `reset-password:{token}`), then
+        // the legacy Rust `reset-password:{hex}` form.
+        let ts_identifier = reset_password_identifier(token);
+        let legacy_identifier = format!("{RESET_IDENTIFIER_PREFIX}{}", hash_session_token(token));
+        let found = match self.verification_by_identifier(&ts_identifier).await? {
+            Some(v) => Some((ts_identifier.clone(), v)),
+            None => self
+                .verification_by_identifier(&legacy_identifier)
+                .await?
+                .map(|v| (legacy_identifier.clone(), v)),
+        };
+        let Some((identifier, (_, user_id, expires_at))) = found else {
             return Err(AuthError::invalid_token());
         };
         if now_unix >= expires_at {
@@ -1698,6 +1995,10 @@ impl PgAuthStore {
             return Err(AuthError::invalid_token());
         }
         self.delete_verification_by_identifier(&identifier).await?;
+        if identifier == ts_identifier {
+            self.delete_verification_by_identifier(&legacy_identifier)
+                .await?;
+        }
         let now = unix_to_dt(now_unix);
         let mut tx = self
             .pool
@@ -1865,7 +2166,7 @@ impl PgAuthStore {
             .bind(record.counter as i32)
             .bind(&record.device_type)
             .bind(record.backed_up)
-            .bind(&record.transports)
+            .bind(transports_column_form(&record.transports))
             .bind(unix_to_dt(record.created_at_unix))
             .bind(record.aaguid.as_deref())
             .execute(&self.pool)
@@ -1922,40 +2223,89 @@ impl PgAuthStore {
     }
 }
 
-fn otp_value_json(row: &StoredOtp) -> String {
-    serde_json::json!({
-        "codeHash": row.code_hash,
-        "attemptsRemaining": row.attempts_remaining,
-    })
-    .to_string()
+/// Encode a stored OTP in the TS row form (`{hash}:{attemptsUsed}`).
+/// The in-memory `attempts_remaining` budget maps to BA's used-count:
+/// used = allowed - remaining.
+fn otp_to_stored_value(row: &StoredOtp) -> String {
+    let used = OTP_ALLOWED_ATTEMPTS.saturating_sub(row.attempts_remaining);
+    encode_stored_otp(&row.code_hash, used)
 }
 
-fn otp_from_value(
+/// Parse a stored OTP row value. TS form (`{b64url(sha256(code))}:{used}`)
+/// is the norm; the pre-cutover Rust JSON form
+/// (`{"codeHash":..,"attemptsRemaining":..}`) still reads.
+fn otp_from_stored_value(
     identifier_hash: &str,
     value: &str,
     expires_at_unix: i64,
 ) -> PgAuthResult<StoredOtp> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(value).map_err(|e| AuthError::internal(e.to_string()))?;
+    if value.trim_start().starts_with('{') {
+        let parsed: serde_json::Value =
+            serde_json::from_str(value).map_err(|e| AuthError::internal(e.to_string()))?;
+        return Ok(StoredOtp {
+            identifier_hash: identifier_hash.to_owned(),
+            code_hash: parsed
+                .get("codeHash")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            expires_at_unix,
+            attempts_remaining: parsed
+                .get("attemptsRemaining")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_default() as u32,
+        });
+    }
+    let (code_hash, used) = decode_stored_otp(value)
+        .ok_or_else(|| AuthError::internal("stored OTP value is not in TS form".to_string()))?;
     Ok(StoredOtp {
         identifier_hash: identifier_hash.to_owned(),
-        code_hash: parsed
-            .get("codeHash")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned(),
+        code_hash,
         expires_at_unix,
-        attempts_remaining: parsed
-            .get("attemptsRemaining")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_default() as u32,
+        attempts_remaining: OTP_ALLOWED_ATTEMPTS.saturating_sub(used),
     })
 }
 
+/// Stored transports in the Rust in-memory form (comma-joined). The TS
+/// plugin stores comma-separated (`"usb,nfc,ble,internal"`, Prisma
+/// `String?`); a JSON-array string (`'["internal"]'`) is also accepted so
+/// a row written by any array-stringifying adapter reads identically.
+fn normalize_transports(stored: Option<&str>) -> String {
+    let Some(stored) = stored else {
+        return String::new();
+    };
+    let stored = stored.trim();
+    if stored.starts_with('[')
+        && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(stored)
+    {
+        return items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    stored.to_owned()
+}
+
+/// The column form TS writes: `None` (SQL NULL) when no transport is
+/// recorded, never an empty string.
+fn transports_column_form(transports: &str) -> Option<String> {
+    let normalized = normalize_transports(Some(transports));
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
 fn row_to_passkey(row: &sqlx::postgres::PgRow) -> PgAuthResult<CredentialRecord> {
+    // `passkey.createdAt` is nullable in the Prisma schema; a NULL reads
+    // as the epoch instead of failing the whole credential list.
     let created: DateTime<Utc> = row
-        .try_get("created_at")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
+        .try_get::<Option<DateTime<Utc>>, _>("created_at")
+        .map_err(|e| AuthError::internal(e.to_string()))?
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     let public_key_text: String = row
         .try_get("public_key")
         .map_err(|e| AuthError::internal(e.to_string()))?;
@@ -1987,10 +2337,11 @@ fn row_to_passkey(row: &sqlx::postgres::PgRow) -> PgAuthResult<CredentialRecord>
         backed_up: row
             .try_get("backed_up")
             .map_err(|e| AuthError::internal(e.to_string()))?,
-        transports: row
-            .try_get::<Option<String>, _>("transports")
-            .map_err(|e| AuthError::internal(e.to_string()))?
-            .unwrap_or_default(),
+        transports: normalize_transports(
+            row.try_get::<Option<String>, _>("transports")
+                .map_err(|e| AuthError::internal(e.to_string()))?
+                .as_deref(),
+        ),
         aaguid: row
             .try_get("aaguid")
             .map_err(|e| AuthError::internal(e.to_string()))?,
@@ -2003,6 +2354,34 @@ fn row_to_passkey(row: &sqlx::postgres::PgRow) -> PgAuthResult<CredentialRecord>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transports_stored_forms_normalize_to_comma_joined() {
+        // TS plugin form (comma-separated) passes through unchanged.
+        assert_eq!(
+            normalize_transports(Some("usb,nfc,ble,internal")),
+            "usb,nfc,ble,internal"
+        );
+        assert_eq!(normalize_transports(Some("internal")), "internal");
+        // NULL and empty both read as none recorded.
+        assert_eq!(normalize_transports(None), "");
+        assert_eq!(normalize_transports(Some("")), "");
+        // A JSON-array string form reads as the same comma-joined value.
+        assert_eq!(normalize_transports(Some("[\"internal\"]")), "internal");
+        assert_eq!(normalize_transports(Some("[\"usb\", \"nfc\"]")), "usb,nfc");
+        assert_eq!(normalize_transports(Some("[]")), "");
+        // Writes use the TS column form: NULL when none, comma-joined else.
+        assert_eq!(transports_column_form(""), None);
+        assert_eq!(transports_column_form("[]"), None);
+        assert_eq!(
+            transports_column_form("[\"internal\"]").as_deref(),
+            Some("internal")
+        );
+        assert_eq!(
+            transports_column_form("usb,nfc").as_deref(),
+            Some("usb,nfc")
+        );
+    }
 
     #[test]
     fn sql_shapes_use_better_auth_tables() {
@@ -2070,22 +2449,71 @@ mod tests {
             "{}",
             passkey_by_credential_id_sql()
         );
-        assert_eq!(OTP_IDENTIFIER_PREFIX, "sign-in:");
+        assert_eq!(OTP_IDENTIFIER_PREFIX, "sign-in-otp-");
+        assert_eq!(LEGACY_OTP_IDENTIFIER_PREFIX, "sign-in:");
         assert_eq!(RESET_IDENTIFIER_PREFIX, "reset-password:");
         assert_eq!(CHALLENGE_IDENTIFIER_PREFIX, "passkey-challenge:");
     }
 
+    /// TS/Better Auth 1.7.30 storage fixtures (Node-computed vectors).
+    #[test]
+    fn ts_identifier_and_id_fixtures() {
+        assert_eq!(
+            sign_in_otp_identifier("ts-otp@example.com"),
+            "sign-in-otp-ts-otp@example.com"
+        );
+        assert_eq!(
+            reset_password_identifier("TsResetToken0123456789"),
+            "UJxaeasbI5u-GYZNdSNI8lXACj3-9DmAQxFNm4C0yjo"
+        );
+        // createOrFindVerification id over the stored (plain) OTP identifier.
+        assert_eq!(
+            deterministic_verification_id("sign-in-otp-ts-otp@example.com"),
+            "hyEOMsABKnrdZnqq2Iq5GQ4Wr7_MuO4x"
+        );
+        // reserveVerificationValue id over the logical identifier.
+        assert_eq!(
+            reserve_verification_id("identity-attempt-user_ts_fixture_1-0"),
+            "CkXHEciPUWPrwCw0_yKsTPBthnccDkLkkejftT83OYE"
+        );
+        // storeIdentifier transform: hashed overrides hash, identity rows plain.
+        assert_eq!(
+            stored_identifier("reset-password:TsResetToken0123456789"),
+            "UJxaeasbI5u-GYZNdSNI8lXACj3-9DmAQxFNm4C0yjo"
+        );
+        assert_eq!(
+            stored_identifier("identity-code-session_1"),
+            "identity-code-session_1"
+        );
+        assert_eq!(
+            stored_identifier("sign-in-otp-a@example.test"),
+            "sign-in-otp-a@example.test"
+        );
+    }
+
     #[test]
     fn otp_value_roundtrips_attempts_and_hash() {
-        let row = StoredOtp::new("sign-in:a@example.test", "123456", 1_700_000_000);
-        let restored = otp_from_value(
-            &row.identifier_hash,
-            &otp_value_json(&row),
-            row.expires_at_unix,
-        )
-        .expect("otp value decodes");
-        assert_eq!(restored, row);
-        assert!(restored.verifies("123456", 1_700_000_000));
+        let row = StoredOtp::new("sign-in-otp:a@example.test", "042069", 1_700_000_000);
+        let stored = otp_to_stored_value(&row);
+        // TS form for code 042069 at issue: b64url(sha256(code)) + ":0".
+        assert_eq!(stored, "Fhry2lJ7yw-VAKt-rmAONcvyq0z9r_C0Xxhq1gyXOhQ:0");
+        let restored =
+            otp_from_stored_value("sign-in-otp-a@example.test", &stored, row.expires_at_unix)
+                .expect("otp value decodes");
+        assert_eq!(restored.code_hash, row.code_hash);
+        assert_eq!(restored.attempts_remaining, row.attempts_remaining);
+        assert!(restored.verifies("042069", 1_700_000_000));
+        // Two TS wrong guesses (used=2) leave one attempt.
+        let exhausted =
+            otp_from_stored_value("id", "Fhry2lJ7yw-VAKt-rmAONcvyq0z9r_C0Xxhq1gyXOhQ:2", 0)
+                .expect("ts value decodes");
+        assert_eq!(exhausted.attempts_remaining, 1);
+        // Legacy Rust JSON rows still read.
+        let legacy =
+            otp_from_stored_value("id", "{\"codeHash\":\"abc\",\"attemptsRemaining\":2}", 5)
+                .expect("legacy json decodes");
+        assert_eq!(legacy.code_hash, "abc");
+        assert_eq!(legacy.attempts_remaining, 2);
     }
 
     #[test]

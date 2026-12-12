@@ -925,6 +925,325 @@ impl WebauthnPasskeyVerifier {
     }
 }
 
+/// One decoded COSE field value: an integer label's payload is either
+/// an int (kty/alg/crv) or a byte string (coordinates, RSA n/e); which
+/// is which depends on the kty that may appear later in the map, so
+/// both are kept until the whole map is read.
+#[cfg(feature = "passkey-real")]
+enum CoseScalar {
+    Int(i64),
+    Bytes(Vec<u8>),
+}
+
+/// Minimal cursor over CBOR input: major types for unsigned/negative
+/// ints, byte strings, arrays, maps and simple values, with the
+/// definite-length widths 24-27. Indefinite lengths and reserved
+/// additional information are malformed here and fail closed.
+#[cfg(feature = "passkey-real")]
+struct CborCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(feature = "passkey-real")]
+impl<'a> CborCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take_n(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn take(&mut self, n: u64) -> Option<&'a [u8]> {
+        self.take_n(usize::try_from(n).ok()?)
+    }
+
+    fn head(&mut self) -> Option<(u8, u64)> {
+        let first = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        let major = first >> 5;
+        let info = first & 0x1f;
+        let arg = match info {
+            0..=23 => u64::from(info),
+            24 => u64::from(self.take_n(1)?[0]),
+            25 => {
+                let b = self.take_n(2)?;
+                u64::from(u16::from_be_bytes([b[0], b[1]]))
+            }
+            26 => {
+                let b = self.take_n(4)?;
+                u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            }
+            27 => {
+                let b = self.take_n(8)?;
+                u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            }
+            _ => return None,
+        };
+        Some((major, arg))
+    }
+
+    fn int(&mut self) -> Option<i64> {
+        let (major, arg) = self.head()?;
+        match major {
+            0 => i64::try_from(arg).ok(),
+            1 => Some((-1i64).checked_sub(i64::try_from(arg).ok()?)?),
+            _ => None,
+        }
+    }
+
+    fn scalar(&mut self) -> Option<CoseScalar> {
+        let (major, arg) = self.head()?;
+        match major {
+            0 => Some(CoseScalar::Int(i64::try_from(arg).ok()?)),
+            1 => Some(CoseScalar::Int(
+                (-1i64).checked_sub(i64::try_from(arg).ok()?)?,
+            )),
+            2 => Some(CoseScalar::Bytes(self.take(arg)?.to_vec())),
+            _ => None,
+        }
+    }
+
+    /// Skip one item of any major type (unknown COSE labels such as a
+    /// kid byte string). Depth-bounded so nested garbage cannot smash
+    /// the stack; container counts above the remaining byte count are
+    /// impossible (every item takes at least one byte) and rejected.
+    fn skip(&mut self, depth: u32) -> Option<()> {
+        if depth == 0 {
+            return None;
+        }
+        let (major, arg) = self.head()?;
+        let remaining = (self.bytes.len() - self.pos) as u64;
+        match major {
+            0 | 1 | 7 => Some(()),
+            2 | 3 => {
+                self.take(arg)?;
+                Some(())
+            }
+            4 => {
+                if arg > remaining {
+                    return None;
+                }
+                for _ in 0..arg {
+                    self.skip(depth - 1)?;
+                }
+                Some(())
+            }
+            5 => {
+                let items = arg.checked_mul(2)?;
+                if items > remaining {
+                    return None;
+                }
+                for _ in 0..items {
+                    self.skip(depth - 1)?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Parse one raw COSE_Key CBOR map (the SimpleWebAuthn
+/// `credential.publicKey` bytes Better Auth stores base64-encoded)
+/// into a webauthn-rs [`COSEKey`](webauthn_rs::prelude::COSEKey):
+/// labels 1 (kty), 3 (alg), -1 (crv, or RSA n), -2 (x, or RSA e),
+/// -3 (y). Unknown kty/alg/crv, a kty/alg mismatch, wrong scalar
+/// types, EC2/OKP coordinate lengths that do not match the curve,
+/// trailing bytes and any other malformed CBOR return `None`.
+#[cfg(feature = "passkey-real")]
+fn parse_cose_cbor(bytes: &[u8]) -> Option<webauthn_rs::prelude::COSEKey> {
+    use webauthn_rs::prelude::*;
+    let mut cur = CborCursor::new(bytes);
+    let (major, count) = cur.head()?;
+    if major != 5 || count > bytes.len() as u64 {
+        return None;
+    }
+    let mut kty: Option<i64> = None;
+    let mut alg: Option<i64> = None;
+    let mut field_m1: Option<CoseScalar> = None;
+    let mut field_m2: Option<CoseScalar> = None;
+    let mut field_m3: Option<CoseScalar> = None;
+    for _ in 0..count {
+        match cur.int()? {
+            1 => {
+                if kty.is_some() {
+                    return None;
+                }
+                kty = Some(cur.int()?);
+            }
+            3 => {
+                if alg.is_some() {
+                    return None;
+                }
+                alg = Some(cur.int()?);
+            }
+            -1 => {
+                if field_m1.is_some() {
+                    return None;
+                }
+                field_m1 = Some(cur.scalar()?);
+            }
+            -2 => {
+                if field_m2.is_some() {
+                    return None;
+                }
+                field_m2 = Some(cur.scalar()?);
+            }
+            -3 => {
+                if field_m3.is_some() {
+                    return None;
+                }
+                field_m3 = Some(cur.scalar()?);
+            }
+            _ => cur.skip(8)?,
+        }
+    }
+    if cur.pos != bytes.len() {
+        return None;
+    }
+    let algorithm = match alg? {
+        -7 => COSEAlgorithm::ES256,
+        -35 => COSEAlgorithm::ES384,
+        -36 => COSEAlgorithm::ES512,
+        -257 => COSEAlgorithm::RS256,
+        -258 => COSEAlgorithm::RS384,
+        -259 => COSEAlgorithm::RS512,
+        -37 => COSEAlgorithm::PS256,
+        -38 => COSEAlgorithm::PS384,
+        -39 => COSEAlgorithm::PS512,
+        -8 => COSEAlgorithm::EDDSA,
+        _ => return None,
+    };
+    let as_int = |field: &Option<CoseScalar>| match field {
+        Some(CoseScalar::Int(value)) => Some(*value),
+        _ => None,
+    };
+    let as_bytes = |field: &Option<CoseScalar>| match field {
+        Some(CoseScalar::Bytes(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let key = match kty? {
+        // EC2: crv -1, x -2, y -3 (ES256/384/512 only).
+        2 => {
+            if !matches!(
+                algorithm,
+                COSEAlgorithm::ES256 | COSEAlgorithm::ES384 | COSEAlgorithm::ES512
+            ) {
+                return None;
+            }
+            let (curve, coord_len) = match as_int(&field_m1)? {
+                1 => (ECDSACurve::SECP256R1, 32),
+                2 => (ECDSACurve::SECP384R1, 48),
+                3 => (ECDSACurve::SECP521R1, 66),
+                _ => return None,
+            };
+            let x = as_bytes(&field_m2)?;
+            let y = as_bytes(&field_m3)?;
+            if x.len() != coord_len || y.len() != coord_len {
+                return None;
+            }
+            COSEKeyType::EC_EC2(COSEEC2Key {
+                curve,
+                x: x.into(),
+                y: y.into(),
+            })
+        }
+        // OKP: crv -1, x -2 (EdDSA only; X25519/X448 are ECDH-only and
+        // have no EDDSACurve, so they fail closed here).
+        1 => {
+            if algorithm != COSEAlgorithm::EDDSA {
+                return None;
+            }
+            let (curve, coord_len) = match as_int(&field_m1)? {
+                6 => (EDDSACurve::ED25519, 32),
+                7 => (EDDSACurve::ED448, 57),
+                _ => return None,
+            };
+            let x = as_bytes(&field_m2)?;
+            if x.len() != coord_len {
+                return None;
+            }
+            COSEKeyType::EC_OKP(COSEOKPKey { curve, x: x.into() })
+        }
+        // RSA: n -1, e -2 as a big-endian exponent of at most 3 bytes,
+        // right-aligned into webauthn-rs's `[u8; 3]`.
+        3 => {
+            if !matches!(
+                algorithm,
+                COSEAlgorithm::RS256
+                    | COSEAlgorithm::RS384
+                    | COSEAlgorithm::RS512
+                    | COSEAlgorithm::PS256
+                    | COSEAlgorithm::PS384
+                    | COSEAlgorithm::PS512
+            ) {
+                return None;
+            }
+            let n = as_bytes(&field_m1)?;
+            if n.is_empty() {
+                return None;
+            }
+            let e_bytes = as_bytes(&field_m2)?;
+            if e_bytes.is_empty() || e_bytes.len() > 3 {
+                return None;
+            }
+            let mut e = [0u8; 3];
+            e[3 - e_bytes.len()..].copy_from_slice(&e_bytes);
+            COSEKeyType::RSA(COSERSAKey { n: n.into(), e })
+        }
+        _ => return None,
+    };
+    Some(COSEKey {
+        type_: algorithm,
+        key,
+    })
+}
+
+/// Decode a TS-stored passkey public key into a webauthn-rs COSE key.
+/// The primary form is raw COSE CBOR: Better Auth stores
+/// `base64.encode(credential.publicKey)` (standard padded base64 of
+/// the raw COSE bytes) in the `passkey.publicKey` column, and the
+/// Postgres reader standard-base64-decodes that column into
+/// `CredentialRecord.public_key` bytes. Guarded fallback: bytes that
+/// are themselves base64/base64url text (standard or URL-safe,
+/// padded or not) are decoded first and then parsed as CBOR, so a
+/// caller that skipped the column decode still verifies. Anything
+/// else, or any malformed input in either form, returns `None`.
+#[cfg(feature = "passkey-real")]
+fn cose_key_from_cbor(bytes: &[u8]) -> Option<webauthn_rs::prelude::COSEKey> {
+    if let Some(key) = parse_cose_cbor(bytes) {
+        return Some(key);
+    }
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+    {
+        return None;
+    }
+    use base64::engine::general_purpose;
+    for decoded in [
+        general_purpose::STANDARD.decode(text),
+        general_purpose::URL_SAFE.decode(text),
+        general_purpose::STANDARD_NO_PAD.decode(text),
+        general_purpose::URL_SAFE_NO_PAD.decode(text),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(key) = parse_cose_cbor(&decoded) {
+            return Some(key);
+        }
+    }
+    None
+}
+
 /// Rebuild the webauthn-rs [`Passkey`](webauthn_rs::prelude::Passkey) for
 /// a stored credential whose native blob is absent. Rows read back from
 /// Postgres carry no native column (`auth_store_pg` decodes
@@ -933,10 +1252,13 @@ impl WebauthnPasskeyVerifier {
 /// `public_key`, and the credential id/counter/device type rode along
 /// in their own columns — enough to rebuild a verifiable credential.
 ///
-/// Returns `None` when the stored public key is not in that form (for
-/// example credentials registered by the TS system, whose `publicKey`
-/// is raw COSE bytes): the caller maps that to a verification failure,
-/// never to "unavailable".
+/// Also accepts the TS/Better Auth storage form: `publicKey` as raw
+/// COSE CBOR bytes (credentials registered before the Rust cutover),
+/// decoded by [`cose_key_from_cbor`].
+///
+/// Returns `None` when the stored public key is neither form: the
+/// caller maps that to a verification failure, never to
+/// "unavailable".
 #[cfg(feature = "passkey-real")]
 fn passkey_from_record(credential: &CredentialRecord) -> Option<webauthn_rs::prelude::Passkey> {
     if let Some(native) = &credential.native {
@@ -945,7 +1267,10 @@ fn passkey_from_record(credential: &CredentialRecord) -> Option<webauthn_rs::pre
     // The stored b64url string must decode; it is also the serde form
     // of webauthn-rs `HumanBinaryData` used for `cred_id` below.
     b64url_decode(&credential.credential_id)?;
-    let cose_key: serde_json::Value = serde_json::from_slice(&credential.public_key).ok()?;
+    let cose_key: serde_json::Value = match serde_json::from_slice(&credential.public_key) {
+        Ok(v) => v,
+        Err(_) => serde_json::to_value(cose_key_from_cbor(&credential.public_key)?).ok()?,
+    };
     // Backup eligibility is not a stored column (registration records
     // the synced-platform defaults); synced passkeys assert BE=1 and
     // webauthn-rs rejects an BE mismatch, so infer it from the device
@@ -1699,5 +2024,213 @@ mod tests {
             verifier.finish_authentication(&chal, &assertion, &rec),
             Err(PasskeyError::VerificationFailed)
         ));
+    }
+
+    /// A record as the Postgres reader yields it for a TS-registered
+    /// credential: `native: None`, device fields from the stored
+    /// columns, and the public key bytes the caller supplies (raw
+    /// COSE CBOR for the TS form).
+    #[cfg(feature = "passkey-real")]
+    fn ts_format_record(verified: &VerifiedRegistration, public_key: Vec<u8>) -> CredentialRecord {
+        let mut rec = record(&verified.credential_id, "user_1");
+        rec.public_key = public_key;
+        rec.counter = verified.counter;
+        rec.device_type = verified.device_type.clone();
+        rec.backed_up = verified.backed_up;
+        rec.native = None;
+        rec
+    }
+
+    #[cfg(feature = "passkey-real")]
+    #[test]
+    fn real_verifier_ts_cbor_synced_round_trip() {
+        let config = PasskeyConfig::localhost();
+        let verifier = WebauthnPasskeyVerifier::new(&config).unwrap();
+        let key = test_signing_key();
+        let cose = cose_key_cbor(&key);
+        let cred_id = b"ts-cbor-synced-cred".to_vec();
+
+        let (_options, chal) = verifier
+            .generate_registration_options(&config, "user_1", "ada@example.test", "Ada", &[], None)
+            .unwrap();
+        let resp = registration_response(&chal, &cred_id, &cose);
+        let verified = verifier.finish_registration(&chal, &resp).unwrap();
+        assert_eq!(verified.device_type, "multiDevice");
+
+        // TS-format row: the column holds standard base64 of the raw
+        // COSE CBOR and the PG reader decodes it back to those bytes.
+        let rec = ts_format_record(&verified, cose.clone());
+        let (_auth_options, chal2) = verifier
+            .generate_authentication_options(&config, &[])
+            .unwrap();
+        let assertion = assertion_response(&chal2, &cred_id, &key, 1, true);
+        let auth = verifier
+            .finish_authentication(&chal2, &assertion, &rec)
+            .unwrap();
+        assert_eq!(auth.new_counter, 1);
+
+        // Guarded second encoding: the stored bytes are the base64
+        // text itself (standard padded, URL-safe padded, or
+        // URL-safe unpadded) rather than the decoded CBOR.
+        for encoded in [
+            base64::engine::general_purpose::STANDARD.encode(&cose),
+            base64::engine::general_purpose::URL_SAFE.encode(&cose),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&cose),
+        ] {
+            let rec = ts_format_record(&verified, encoded.into_bytes());
+            let (_auth_options, chal3) = verifier
+                .generate_authentication_options(&config, &[])
+                .unwrap();
+            let assertion = assertion_response(&chal3, &cred_id, &key, 1, true);
+            let auth = verifier
+                .finish_authentication(&chal3, &assertion, &rec)
+                .unwrap();
+            assert_eq!(auth.new_counter, 1);
+        }
+    }
+
+    #[cfg(feature = "passkey-real")]
+    #[test]
+    fn real_verifier_ts_cbor_device_bound_round_trip() {
+        use p256::ecdsa::signature::Signer;
+        let config = PasskeyConfig::localhost();
+        let verifier = WebauthnPasskeyVerifier::new(&config).unwrap();
+        let key = test_signing_key();
+        let cose = cose_key_cbor(&key);
+        let cred_id = b"ts-cbor-device-bound".to_vec();
+
+        let (_options, chal) = verifier
+            .generate_registration_options(&config, "user_1", "ada@example.test", "Ada", &[], None)
+            .unwrap();
+        // Device-bound registration: UP | UV | AT, no BE/BS flags.
+        let mut auth = Vec::new();
+        auth.extend(Sha256::digest(b"localhost"));
+        auth.push(0x45);
+        auth.extend(0u32.to_be_bytes());
+        auth.extend([0u8; 16]);
+        auth.extend((cred_id.len() as u16).to_be_bytes());
+        auth.extend(&cred_id);
+        auth.extend(&cose);
+        let mut att = Vec::new();
+        cbor_head(5, 3, &mut att);
+        cbor_text("fmt", &mut att);
+        cbor_text("none", &mut att);
+        cbor_text("attStmt", &mut att);
+        cbor_head(5, 0, &mut att);
+        cbor_text("authData", &mut att);
+        cbor_bytes(&auth, &mut att);
+        let resp = json!({
+            "id": b64url(&cred_id),
+            "rawId": b64url(&cred_id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": client_data_json(&chal, "webauthn.create"),
+                "attestationObject": b64url(&att),
+                "transports": ["internal"],
+            },
+            "clientExtensionResults": {},
+        });
+        let verified = verifier.finish_registration(&chal, &resp).unwrap();
+        assert_eq!(verified.device_type, "singleDevice");
+        assert!(!verified.backed_up);
+
+        // TS-format row for the device-bound credential.
+        let rec = ts_format_record(&verified, cose.clone());
+        let (_auth_options, chal2) = verifier
+            .generate_authentication_options(&config, &[])
+            .unwrap();
+        // Device-bound assertion: UP | UV, no BE/BS flags.
+        let mut auth = Vec::new();
+        auth.extend(Sha256::digest(b"localhost"));
+        auth.push(0x05);
+        auth.extend(1u32.to_be_bytes());
+        let client = client_data_json(&chal2, "webauthn.get");
+        let client_bytes = b64url_decode(&client).unwrap();
+        let mut msg = auth.clone();
+        msg.extend(Sha256::digest(&client_bytes));
+        let sig: p256::ecdsa::Signature = key.sign(&msg);
+        let assertion = json!({
+            "id": b64url(&cred_id),
+            "rawId": b64url(&cred_id),
+            "type": "public-key",
+            "response": {
+                "authenticatorData": b64url(&auth),
+                "clientDataJSON": client,
+                "signature": b64url(sig.to_der().as_bytes()),
+                "userHandle": null,
+            },
+            "clientExtensionResults": {},
+        });
+        let auth = verifier
+            .finish_authentication(&chal2, &assertion, &rec)
+            .unwrap();
+        assert_eq!(auth.new_counter, 1);
+    }
+
+    #[cfg(feature = "passkey-real")]
+    #[test]
+    fn cose_key_from_cbor_parses_and_rejects() {
+        use webauthn_rs::prelude::*;
+        fn cose_custom(kty: i64, alg: i64, crv: i64, coord_len: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            cbor_head(5, 5, &mut out);
+            cbor_int(1, &mut out);
+            cbor_int(kty, &mut out);
+            cbor_int(3, &mut out);
+            cbor_int(alg, &mut out);
+            cbor_int(-1, &mut out);
+            cbor_int(crv, &mut out);
+            cbor_int(-2, &mut out);
+            cbor_bytes(&vec![7u8; coord_len], &mut out);
+            cbor_int(-3, &mut out);
+            cbor_bytes(&vec![9u8; coord_len], &mut out);
+            out
+        }
+
+        let cose = cose_key_cbor(&test_signing_key());
+        let parsed = cose_key_from_cbor(&cose).expect("valid EC2 COSE CBOR parses");
+        assert_eq!(parsed.type_, COSEAlgorithm::ES256);
+        match parsed.key {
+            COSEKeyType::EC_EC2(ec2) => {
+                assert_eq!(ec2.curve, ECDSACurve::SECP256R1);
+                assert_eq!(ec2.x.len(), 32);
+                assert_eq!(ec2.y.len(), 32);
+            }
+            other => panic!("expected EC2 key, got {other:?}"),
+        }
+
+        // Garbage, truncation and trailing bytes fail closed.
+        assert!(cose_key_from_cbor(b"").is_none());
+        assert!(cose_key_from_cbor(b"public-key-bytes").is_none());
+        assert!(cose_key_from_cbor(&[0xa5, 1, 2]).is_none());
+        let mut trailing = cose.clone();
+        trailing.push(0x00);
+        assert!(cose_key_from_cbor(&trailing).is_none());
+
+        // Unknown kty (4 = symmetric), unknown alg, unknown crv, a
+        // kty/alg mismatch and a short coordinate all fail closed.
+        assert!(cose_key_from_cbor(&cose_custom(4, -7, 1, 32)).is_none());
+        assert!(cose_key_from_cbor(&cose_custom(2, -999, 1, 32)).is_none());
+        assert!(cose_key_from_cbor(&cose_custom(2, -7, 9, 32)).is_none());
+        assert!(cose_key_from_cbor(&cose_custom(2, -257, 1, 32)).is_none());
+        assert!(cose_key_from_cbor(&cose_custom(2, -7, 1, 16)).is_none());
+
+        // The base64-text encodings of the same CBOR parse too.
+        assert!(
+            cose_key_from_cbor(
+                base64::engine::general_purpose::STANDARD
+                    .encode(&cose)
+                    .as_bytes()
+            )
+            .is_some()
+        );
+        assert!(
+            cose_key_from_cbor(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(&cose)
+                    .as_bytes()
+            )
+            .is_some()
+        );
     }
 }

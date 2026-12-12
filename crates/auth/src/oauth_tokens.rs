@@ -13,8 +13,21 @@
 //! `rkz1` ciphertext is legacy plaintext and opens as itself; with no
 //! data key configured, sealing is a plaintext pass-through, matching
 //! the TS key-absent/dev shape.
+//!
+//! Reads additionally accept values sealed by the TS server itself
+//! (database cutover): Better Auth 1.7.30 `symmetricEncrypt` with the
+//! plain-string secret config Rakazo passes is XChaCha20-Poly1305 under
+//! `SHA-256(BETTER_AUTH_SECRET)`, `managedNonce` layout (24-byte nonce
+//! prefix, 16-byte tag suffix), lowercase hex. The versioned-secret
+//! envelope `$ba$<version>$<hex>` strips to the same payload. Writes
+//! stay `rkz1`: after cutover Rust is the sole writer, so no TS-readable
+//! format is required (see `open_one` for the read order).
 
 use base64::Engine as _;
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead as _, KeyInit as _},
+};
 use sha2::{Digest, Sha256};
 
 use crate::content_crypto::{ContentLocation, DataKey, is_ciphertext, open_text, seal_text};
@@ -97,13 +110,102 @@ pub fn oauth_token_location(
     }
 }
 
+// ---------------------------------------------------------------------------
+// TS/Better Auth sealed values (database cutover reads)
+//
+// Better Auth 1.7.30 (`better-auth/crypto`): with a string key — what
+// Rakazo configures via `secret: env.authSecret`, so
+// `auth.$context.secretConfig` is the raw string — `symmetricEncrypt`
+// is `rawEncrypt(secret, data)`: key = SHA-256(secret), XChaCha20-
+// Poly1305 (IETF, 16-byte tag) under `@noble/ciphers` `managedNonce`
+// (random 24-byte nonce prepended), lowercase hex. A versioned
+// `SecretConfig` (BETTER_AUTH_SECRETS) wraps the same hex as
+// `$ba$<version>$<hex>`. Better Auth's own read-side shape test
+// (`isLikelyEncrypted`) is that envelope or even-length all-hex.
+// ---------------------------------------------------------------------------
+
+/// Better Auth XChaCha20 nonce length in the `managedNonce` layout.
+const TS_NONCE_LEN: usize = 24;
+/// Smallest TS payload: nonce + tag over an empty plaintext.
+const TS_MIN_PAYLOAD_LEN: usize = TS_NONCE_LEN + 16;
+/// Smallest bare-hex TS ciphertext, in hex characters.
+const TS_MIN_HEX_LEN: usize = TS_MIN_PAYLOAD_LEN * 2;
+const TS_ENVELOPE_PREFIX: &str = "$ba$";
+
+/// The raw `BETTER_AUTH_SECRET` value TS seals OAuth tokens with.
+/// TS (`resolveAuthSecret`) returns the env value untrimmed; it is
+/// `None` only when absent or all-whitespace (the dev-placeholder
+/// fallback is deliberately not mirrored: a Rust deployment must set
+/// the real secret to read TS-sealed rows).
+pub fn ts_oauth_secret_from_env(getter: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let value = getter("BETTER_AUTH_SECRET")?;
+    if value.chars().all(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some(value)
+}
+
+/// The hex payload of a `$ba$<version>$<hex>` envelope, if shaped
+/// like one. The version is not selected against: the caller supplies
+/// the one secret it holds (Rakazo's string config writes no envelope;
+/// a versioned deployment that rotated secrets needs its old secret).
+fn ts_envelope_hex(value: &str) -> Option<&str> {
+    let rest = value.strip_prefix(TS_ENVELOPE_PREFIX)?;
+    let (version, hex) = rest.split_once('$')?;
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) || hex.is_empty() {
+        return None;
+    }
+    Some(hex)
+}
+
+fn is_ts_bare_hex(value: &str) -> bool {
+    value.len() >= TS_MIN_HEX_LEN
+        && value.len().is_multiple_of(2)
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether a value is shaped like Better Auth `symmetricEncrypt`
+/// output: the `$ba$` envelope or bare hex of at least nonce+tag
+/// length (Better Auth `isLikelyEncrypted`, length-gated so short
+/// hex plaintext tokens are not mistaken for ciphertext).
+pub fn is_ts_ciphertext(value: &str) -> bool {
+    ts_envelope_hex(value).is_some_and(|hex| {
+        !hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    }) || is_ts_bare_hex(value)
+}
+
+/// Opens one Better Auth-sealed value (bare hex or `$ba$` envelope)
+/// under the raw auth secret: XChaCha20-Poly1305 with key
+/// `SHA-256(secret)`, nonce = first 24 payload bytes, tag = last 16.
+/// Tampered, wrong-key, or misshapen values read as `None`, matching
+/// TS `openIdToken` catch-to-null.
+pub fn open_ts_oauth_token(value: &str, secret: &str) -> Option<String> {
+    let hex = ts_envelope_hex(value).unwrap_or(value);
+    let bytes = hex_bytes(hex)?;
+    if bytes.len() < TS_MIN_PAYLOAD_LEN {
+        return None;
+    }
+    let key = Sha256::digest(secret.as_bytes());
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    let plaintext = cipher
+        .decrypt(
+            XNonce::from_slice(&bytes[..TS_NONCE_LEN]),
+            &bytes[TS_NONCE_LEN..],
+        )
+        .ok()?;
+    // TS decodes with a lossy UTF-8 TextDecoder; tokens are text.
+    Some(String::from_utf8_lossy(&plaintext).into_owned())
+}
+
 fn seal_one(
     key: Option<&DataKey>,
     location: &ContentLocation,
     value: Option<String>,
 ) -> Option<String> {
     let value = value?;
-    if value.is_empty() || is_ciphertext(&value) {
+    if value.is_empty() || is_ciphertext(&value) || is_ts_ciphertext(&value) {
+        // Already sealed (rkz1, or a TS value not yet rewritten): the
+        // TS sweep is idempotent the same way (`isEncrypted` test).
         return Some(value);
     }
     match key {
@@ -114,16 +216,41 @@ fn seal_one(
 
 fn open_one(
     key: Option<&DataKey>,
+    ts_secret: Option<&str>,
     location: &ContentLocation,
     value: Option<String>,
 ) -> Option<String> {
     let value = value?;
-    if !is_ciphertext(&value) {
-        // Pre-encryption plaintext (or a token that never sealed).
+    if is_ciphertext(&value) {
+        let key = key?;
+        let inner = open_text(key, location, &value).ok()?;
+        // An earlier sweep may have sealed a TS value under rkz1:
+        // unwrap it too. An envelope that does not open is unreadable;
+        // bare hex that does not open was sealed here as plaintext.
+        if is_ts_ciphertext(&inner)
+            && let Some(secret) = ts_secret
+        {
+            if let Some(plaintext) = open_ts_oauth_token(&inner, secret) {
+                return Some(plaintext);
+            }
+            if ts_envelope_hex(&inner).is_some() {
+                return None;
+            }
+        }
+        return Some(inner);
+    }
+    if is_ts_ciphertext(&value) {
+        // TS-sealed row (cutover). With a secret configured, a value
+        // in this shape that does not open is absent, never plaintext
+        // (TS `openIdToken`/`decryptOAuthToken` fail the same way).
+        // Without one, plaintext-storage mode passes it through.
+        if let Some(secret) = ts_secret {
+            return open_ts_oauth_token(&value, secret);
+        }
         return Some(value);
     }
-    let key = key?;
-    open_text(key, location, &value).ok()
+    // Pre-encryption plaintext (or a token that never sealed).
+    Some(value)
 }
 
 /// Seals the three token columns. Already-sealed values pass through
@@ -159,7 +286,9 @@ pub fn seal_oauth_tokens(
 
 /// Opens the three token columns. Legacy plaintext passes through;
 /// ciphertext that does not open under this key/location reads as
-/// absent (TS `openIdToken` catch-to-null).
+/// absent (TS `openIdToken` catch-to-null). TS-sealed values are not
+/// attempted here (no raw auth secret); use
+/// [`open_oauth_tokens_with_ts_secret`] on the cutover path.
 #[allow(clippy::too_many_arguments)]
 pub fn open_oauth_tokens(
     key: Option<&DataKey>,
@@ -170,19 +299,50 @@ pub fn open_oauth_tokens(
     refresh_token: Option<String>,
     id_token: Option<String>,
 ) -> (Option<String>, Option<String>, Option<String>) {
+    open_oauth_tokens_with_ts_secret(
+        key,
+        None,
+        user_id,
+        provider_id,
+        account_id,
+        access_token,
+        refresh_token,
+        id_token,
+    )
+}
+
+/// Opens the three token columns, trying in order: `rkz1` under
+/// `key`, the TS/Better Auth format under `ts_secret` (the raw
+/// `BETTER_AUTH_SECRET`, see [`ts_oauth_secret_from_env`]), then
+/// legacy plaintext. A TS-shaped value that does not open under a
+/// configured secret reads as absent.
+#[allow(clippy::too_many_arguments)]
+pub fn open_oauth_tokens_with_ts_secret(
+    key: Option<&DataKey>,
+    ts_secret: Option<&str>,
+    user_id: &str,
+    provider_id: &str,
+    account_id: &str,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+) -> (Option<String>, Option<String>, Option<String>) {
     (
         open_one(
             key,
+            ts_secret,
             &oauth_token_location(user_id, provider_id, account_id, "accessToken"),
             access_token,
         ),
         open_one(
             key,
+            ts_secret,
             &oauth_token_location(user_id, provider_id, account_id, "refreshToken"),
             refresh_token,
         ),
         open_one(
             key,
+            ts_secret,
             &oauth_token_location(user_id, provider_id, account_id, "idToken"),
             id_token,
         ),
@@ -190,9 +350,11 @@ pub fn open_oauth_tokens(
 }
 
 /// Whether one stored token still needs sealing (the TS
-/// `encryptStoredOAuthTokens` sweep test per column).
+/// `encryptStoredOAuthTokens` sweep test per column): `rkz1` and
+/// TS-shaped values are already sealed.
 pub fn oauth_token_needs_sealing(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.is_empty() && !is_ciphertext(value))
+    value
+        .is_some_and(|value| !value.is_empty() && !is_ciphertext(value) && !is_ts_ciphertext(value))
 }
 
 /// Stored ID tokens were verified at linking time; bind their subject
@@ -584,5 +746,202 @@ mod tests {
         assert!(!identity_code_hash_matches(&hash, "123457"));
         assert!(!identity_code_hash_matches("zz", "123456"));
         assert_eq!(parse_identity_code_value("bogus"), None);
+    }
+
+    // TS/Better Auth 1.7.30 vectors: secret is oidc.test.ts's test
+    // secret; ciphertexts were produced by the real
+    // `better-auth/crypto` symmetricEncrypt (XChaCha20-Poly1305,
+    // key=SHA-256(secret), nonce 000102..1617 prefix) and verified to
+    // decrypt through better-auth `symmetricDecrypt`. Plaintexts:
+    // TS_ACCESS_PLAIN / TS_ID_PLAIN below.
+    const TS_SECRET: &str = "offline-test-secret-with-at-least-32-characters";
+    const TS_ACCESS_PLAIN: &str = "fake-access-token-from-ts";
+    const TS_ACCESS_HEX: &str = "000102030405060708090a0b0c0d0e0f1011121314151617481ef9282fad08a839bc8ab9812223633ca6d30416d0e6ee58f6b6f48fad59e2437f460a746c80e826";
+    const TS_ID_PLAIN: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdWJqZWN0LTEifQ.signaturepart";
+    const TS_ID_HEX: &str = "000102030405060708090a0b0c0d0e0f10111213141516174b06d825608b08a213a6b3c7a03701371ce2ff4f57d8b2d051de2d29acbd3568e623224b1e65207c00ae529cc0a1ce549fdcbdcecc4256584e654d53852baec09fc639d04edec4ed2d38a93d3f";
+
+    #[test]
+    fn ts_bare_hex_opens_under_raw_secret() {
+        assert_eq!(
+            open_ts_oauth_token(TS_ACCESS_HEX, TS_SECRET).as_deref(),
+            Some(TS_ACCESS_PLAIN)
+        );
+        assert_eq!(
+            open_ts_oauth_token(TS_ID_HEX, TS_SECRET).as_deref(),
+            Some(TS_ID_PLAIN)
+        );
+        // Full column open: TS values read with no rkz1 key, and also
+        // when an rkz1 key is configured (rkz1 is tried first, TS next).
+        for key in [None, Some(key())] {
+            let opened = open_oauth_tokens_with_ts_secret(
+                key.as_ref(),
+                Some(TS_SECRET),
+                "user_1",
+                "oidc",
+                "acct-1",
+                Some(TS_ACCESS_HEX.into()),
+                None,
+                Some(TS_ID_HEX.into()),
+            );
+            assert_eq!(opened.0.as_deref(), Some(TS_ACCESS_PLAIN));
+            assert_eq!(opened.2.as_deref(), Some(TS_ID_PLAIN));
+        }
+    }
+
+    #[test]
+    fn ts_envelope_opens() {
+        let enveloped = format!("$ba$1${TS_ACCESS_HEX}");
+        assert!(is_ts_ciphertext(&enveloped));
+        assert_eq!(
+            open_ts_oauth_token(&enveloped, TS_SECRET).as_deref(),
+            Some(TS_ACCESS_PLAIN)
+        );
+        let opened = open_oauth_tokens_with_ts_secret(
+            None,
+            Some(TS_SECRET),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(enveloped),
+            None,
+            None,
+        );
+        assert_eq!(opened.0.as_deref(), Some(TS_ACCESS_PLAIN));
+    }
+
+    #[test]
+    fn ts_wrong_secret_and_tamper_open_to_nothing() {
+        assert_eq!(
+            open_ts_oauth_token(TS_ACCESS_HEX, "wrong-secret-wrong-secret-wrong"),
+            None
+        );
+        let mut tampered = TS_ACCESS_HEX.to_string();
+        tampered.replace_range(tampered.len() - 1..tampered.len(), "0");
+        assert_eq!(open_ts_oauth_token(&tampered, TS_SECRET), None);
+        let opened = open_oauth_tokens_with_ts_secret(
+            Some(&key()),
+            Some(TS_SECRET),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(tampered),
+            Some(format!("$ba$2${TS_ACCESS_HEX}")),
+            Some(TS_ACCESS_HEX.into()),
+        );
+        assert_eq!(opened.0, None, "tampered bare hex is absent, not plaintext");
+        assert_eq!(
+            opened.1.as_deref(),
+            Some(TS_ACCESS_PLAIN),
+            "envelope version is stripped; the held secret opens it"
+        );
+        // Wrong secret through the column open is also absent.
+        let wrong = open_oauth_tokens_with_ts_secret(
+            None,
+            Some("wrong-secret-wrong-secret-wrong"),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(TS_ACCESS_HEX.into()),
+            None,
+            None,
+        );
+        assert_eq!(wrong.0, None);
+    }
+
+    #[test]
+    fn ts_shape_without_secret_and_legacy_plaintext_pass_through() {
+        // No TS secret configured: pre-existing pass-through behavior.
+        let opened = open_oauth_tokens(
+            None,
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(TS_ACCESS_HEX.into()),
+            Some("legacy-access".into()),
+            Some("legacy.id.token".into()),
+        );
+        assert_eq!(opened.0.as_deref(), Some(TS_ACCESS_HEX));
+        assert_eq!(opened.1.as_deref(), Some("legacy-access"));
+        assert_eq!(opened.2.as_deref(), Some("legacy.id.token"));
+        // Short hex plaintext is below the TS shape gate.
+        assert!(!is_ts_ciphertext("deadbeefcafe"));
+        let short = open_oauth_tokens_with_ts_secret(
+            None,
+            Some(TS_SECRET),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some("deadbeefcafe".into()),
+            None,
+            None,
+        );
+        assert_eq!(short.0.as_deref(), Some("deadbeefcafe"));
+    }
+
+    #[test]
+    fn ts_values_are_not_resealed() {
+        let key = key();
+        let sealed = seal_oauth_tokens(
+            Some(&key),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(TS_ACCESS_HEX.into()),
+            Some(format!("$ba$1${TS_ACCESS_HEX}")),
+            Some(TS_ID_HEX.into()),
+        );
+        assert_eq!(sealed.0.as_deref(), Some(TS_ACCESS_HEX));
+        assert_eq!(sealed.2.as_deref(), Some(TS_ID_HEX));
+        assert!(!oauth_token_needs_sealing(Some(TS_ACCESS_HEX)));
+        assert!(!oauth_token_needs_sealing(Some("$ba$1$abcd")));
+        assert!(oauth_token_needs_sealing(Some("legacy-access")));
+    }
+
+    #[test]
+    fn ts_value_under_rkz1_from_earlier_sweep_unwraps() {
+        let key = key();
+        // Simulate a sweep that ran before TS passthrough existed:
+        // the TS hex sealed as rkz1 plaintext under the column AAD.
+        let location = oauth_token_location("user_1", "oidc", "acct-1", "accessToken");
+        let double = seal_text(&key, &location, TS_ACCESS_HEX);
+        let opened = open_oauth_tokens_with_ts_secret(
+            Some(&key),
+            Some(TS_SECRET),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(double),
+            None,
+            None,
+        );
+        assert_eq!(opened.0.as_deref(), Some(TS_ACCESS_PLAIN));
+        // A long-hex plaintext sealed by rkz1 still opens as itself
+        // when no TS secret is configured.
+        let plain_hex = "ab".repeat(50);
+        let sealed = seal_text(&key, &location, &plain_hex);
+        let opened = open_oauth_tokens(
+            Some(&key),
+            "user_1",
+            "oidc",
+            "acct-1",
+            Some(sealed),
+            None,
+            None,
+        );
+        assert_eq!(opened.0.as_deref(), Some(plain_hex.as_str()));
+    }
+
+    #[test]
+    fn ts_secret_from_env_is_raw() {
+        assert_eq!(
+            ts_oauth_secret_from_env(|name| match name {
+                "BETTER_AUTH_SECRET" => Some("  raw-secret  ".into()),
+                _ => None,
+            }),
+            Some("  raw-secret  ".to_string()),
+            "TS resolveAuthSecret returns the env value untrimmed"
+        );
+        assert_eq!(ts_oauth_secret_from_env(|_| Some("   ".into())), None);
+        assert_eq!(ts_oauth_secret_from_env(|_| None), None);
     }
 }

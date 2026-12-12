@@ -1,5 +1,19 @@
 # Changelog
 
+## checkpoint/0.2.8 — TS storage-format compatibility (database cutover)
+
+Foundation + DB formats written by the TS system are now readable by Rust, and Rust writes TS forms where shared-DB/rollback operation needs it:
+
+- Passkey `publicKey`: Rust decodes the TS storage form (standard base64 of raw COSE CBOR) with a minimal CBOR decoder for EC2/OKP/RSA keys, so passkeys registered under TS verify after cutover (synced + device-bound tests). Rust still reads its own JSON form. Reverse direction (TS reading Rust-registered keys) not established.
+- OAuth tokens: Rust opens Better Auth-sealed values (SHA-256(secret), XChaCha20-Poly1305, hex; `$ba$` envelopes) in addition to rkz1 and legacy plaintext, verified against vectors from real better-auth@1.7.30. Writes stay rkz1 (one-way TS-to-Rust cutover by design).
+- Sessions: TS stores the raw token; the PG twin now writes raw and reads raw first (legacy SHA-256-hex fallback), with sliding refresh. Sign-in OTP rows use the TS plain identifier + `b64url(sha256(code)):{attempts}` value + deterministic id; password-reset identifiers use TS whole-string base64url hashing; generic/identity/reserve verification rows use TS identifier transforms and atomic deterministic reserve. Gated PG test inserts TS-format rows and drives Rust resolution end to end.
+- API-key hashes use the TS base64url-no-pad SHA-256 form (legacy hex still verifies); passkey `transports` accepts comma-joined and JSON-array stored forms; NULL createdAt reads as epoch.
+- Verified already-compatible (no change): Argon2id PHC password hashes, account scope/idToken text passthrough, JSONB vs TEXT columns, cuid TEXT ids, enum texts.
+- Residuals: no Rust consumer yet for delete-account/export hashed-prefix verification flows (generic layer can address TS rows); passkey mobile codes remain memory-only; api_keys/invitation PG twins absent (in-memory raw tokens); messages searchTokens backfill not ported; OTP 3rd-guess error sequencing differs from TS (end state identical). Plugin encodings verified via public parity docs + in-repo sites (rakazo node_modules absent) — re-confirm against installed @better-auth dists before a real cutover.
+- Tests: 1280 passed, 0 failed, 0 ignored; clippy clean; registry 494 pin intact.
+
+# Changelog
+
 ## checkpoint/0.2.7 — final micro-gaps closed
 
 - Passkey finish no longer 501s: native-missing credentials are rebuilt from stored COSE JSON (fail-closed 401 only when unrebuildable), the no-real-verifier fallback now disables the plugin (404, TS parity) instead of pairing an options-only verifier, and a latent bug was fixed where the real verifier serialized options under a `publicKey` wrapper so generation always errored.

@@ -51,15 +51,17 @@ pub use oauth_tokens::{
     IDENTITY_PASSWORD_FAILURES, IDENTITY_PASSWORD_LOCKOUT_MS, OAUTH_TOKEN_KEY_ID,
     OIDC_CLOCK_SKEW_SECONDS, OIDC_FRESH_AGE_SECONDS, has_recent_identity_confirmation,
     hash_identity_code, identity_attempt_key, identity_code_hash_matches, identity_code_key,
-    identity_code_value, identity_confirmation_key, is_current_oidc_account,
+    identity_code_value, identity_confirmation_key, is_current_oidc_account, is_ts_ciphertext,
     oauth_token_key_from_encryption_key_hex, oauth_token_key_from_env,
     oauth_token_key_from_material, oauth_token_location, oauth_token_needs_sealing,
     oidc_auth_time_fresh, oidc_proof_expiry_ms, oidc_proof_key, open_oauth_tokens,
-    parse_identity_code_value, proof_is_current, seal_oauth_tokens,
+    open_oauth_tokens_with_ts_secret, open_ts_oauth_token, parse_identity_code_value,
+    proof_is_current, seal_oauth_tokens, ts_oauth_secret_from_env,
 };
 pub use otp::{
-    OTP_ALLOWED_ATTEMPTS, OTP_EXPIRES_IN_SECONDS, OTP_LENGTH, OtpError, StoredOtp, generate_otp,
-    hash_otp, otp_expires_at, otp_is_expired, verify_otp,
+    OTP_ALLOWED_ATTEMPTS, OTP_EXPIRES_IN_SECONDS, OTP_LENGTH, OtpError, StoredOtp,
+    decode_stored_otp, encode_stored_otp, generate_otp, hash_identifier_b64url, hash_otp,
+    otp_expires_at, otp_is_expired, sign_in_otp_identifier, verify_otp,
 };
 #[cfg(feature = "passkey-real")]
 pub use passkey::WebauthnPasskeyVerifier;
@@ -85,7 +87,7 @@ pub use scim::{
 };
 pub use sessions::{
     SESSION_TOKEN_BYTES, SessionError, generate_session_token, hash_session_token,
-    verify_session_token,
+    reset_password_identifier, verify_session_token,
 };
 pub use signed_cookie::{
     percent_decode, raw_token_from_bearer, raw_token_from_cookie, sign_or_raw, sign_session_token,

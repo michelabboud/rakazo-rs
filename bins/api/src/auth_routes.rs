@@ -118,11 +118,11 @@ use rakazo_auth::{
     is_current_oidc_account, is_messaging_email, is_mobile_challenge, mobile_challenge_matches,
     mobile_challenge_of, oauth_token_key_from_env, oidc_account_subject, oidc_auth_time_fresh,
     oidc_email_verified, oidc_from_env_vars, oidc_proof_expiry_ms, oidc_proof_key,
-    open_oauth_tokens, otp_is_expired, parse_eq_filter, parse_identity_code_value,
+    open_oauth_tokens_with_ts_secret, otp_is_expired, parse_eq_filter, parse_identity_code_value,
     parse_scim_active, pkce_s256_challenge, proof_is_current, public_sign_in_providers,
     random_b64url_token, raw_token_from_cookie, reconcile_plan, resolve_user_action,
     seal_oauth_tokens, sign_apple_client_secret, sign_or_raw, social_from_env_vars, strict_true,
-    verify_password, verify_signed_value,
+    ts_oauth_secret_from_env, verify_password, verify_signed_value,
 };
 use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
@@ -1747,11 +1747,15 @@ impl AuthStore {
     }
 
     /// Opens a stored record's tokens for callers; legacy plaintext
-    /// passes through, unopenable ciphertext reads as absent.
+    /// passes through, unopenable ciphertext reads as absent. Rows
+    /// sealed by the TS server (Better Auth format) open under the
+    /// raw `BETTER_AUTH_SECRET` when configured.
     fn open_oauth_record(&self, record: &OauthAccountRecord) -> OauthAccountRecord {
         let key = self.oauth_token_key();
-        let (access, refresh, id) = open_oauth_tokens(
+        let ts_secret = ts_oauth_secret_from_env(|name| std::env::var(name).ok());
+        let (access, refresh, id) = open_oauth_tokens_with_ts_secret(
             key.as_ref(),
+            ts_secret.as_deref(),
             &record.user_id,
             &record.provider_id,
             &record.account_id,
