@@ -53,8 +53,9 @@
 //!   app-router handlers throw FORBIDDEN for app accounts
 //!   (`routes/account.ts` deployment/security stubs).
 //! - `integrationSetup.save` answers 403 (TS handler throws FORBIDDEN).
-//! - `marketplace.catalog` answers 503: TS fetches remote registries and
-//!   the Rust port wires no such client yet.
+//! - `marketplace.catalog` merges the registry catalog (bounded reader)
+//!   with curated packs; approved submission rows await a submissions
+//!   store.
 //!   `capabilities.pluginPreview` runs the bounded GitHub preview
 //!   (`crate::plugin_preview_client` over `rakazo_adapters::plugin_preview`)
 //!   with endpoint-safety and OAuth inspection, minus browse marking.
@@ -178,6 +179,7 @@ pub struct FillState {
     /// procedures closed.
     pub auth: Option<Arc<crate::auth_routes::AuthStore>>,
     pub meeting_answers: Arc<crate::meeting_answers::MeetingAnswers>,
+    pub plugin_marketplace: Arc<rakazo_adapters::plugin_marketplace::PluginMarketplaceService>,
 }
 
 impl FillState {
@@ -198,6 +200,11 @@ impl FillState {
             skill_directory: Arc::new(crate::skill_directory::SkillDirectoryService::default()),
             auth: None,
             meeting_answers: Arc::new(crate::meeting_answers::MeetingAnswers::default()),
+            plugin_marketplace: Arc::new(
+                rakazo_adapters::plugin_marketplace::PluginMarketplaceService::new(Arc::new(
+                    crate::plugin_preview_client::HttpPluginReader::new(),
+                )),
+            ),
         }
     }
 
@@ -1771,8 +1778,23 @@ fn preview_bad_request() -> RpcError {
     RpcError::bad_request("Could not preview a supported plugin from this repository")
 }
 
+/// Timeouts, aborts, rate limits and server errors say nothing about the
+/// plugin itself (the TypeScript `isTransientFetchError` message test).
+fn is_transient_fetch_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("aborted")
+        || lower.contains("econn")
+        || lower.contains("enotfound")
+        || lower.contains("eai_again")
+        || lower.contains("fetch failed")
+        || [408u16, 429].iter().any(|code| lower.contains(&format!("http {code}")))
+        || (500..600).any(|code| lower.contains(&format!("http {code}")))
+}
+
 async fn capabilities_plugin_preview(
-    State(_state): State<FillState>,
+    State(state): State<FillState>,
     actor: ActorArg,
     body: Bytes,
 ) -> Response {
@@ -1785,19 +1807,38 @@ async fn capabilities_plugin_preview(
         }
         // TS: previewPluginInstall over the bounded GitHub fetcher, then an
         // endpoint-safety assertion per MCP server, browse marking via the
-        // marketplace service (not ported yet; catalog slice), OAuth
-        // inspection for header-less servers, and the DTO with pinned and
-        // installed source strings. Fetch/parse/endpoint failures surface
-        // as the TS BAD_REQUEST text.
+        // marketplace service, OAuth inspection for header-less servers,
+        // and the DTO with pinned and installed source strings.
+        // Fetch/parse/endpoint failures surface as the TS BAD_REQUEST text.
         let reader = crate::plugin_preview_client::HttpPluginReader::new();
         let (preview, source_ref) =
-            rakazo_adapters::plugin_preview::preview_plugin_install(&reader, &source)
-                .await
-                .map_err(|_| preview_bad_request())?;
+            match rakazo_adapters::plugin_preview::preview_plugin_install(&reader, &source).await
+            {
+                Ok(preview) => preview,
+                Err(error) => {
+                    // Only content we can't support leaves browse; a slow or
+                    // failing host is retried next time.
+                    if !is_transient_fetch_error(&error) {
+                        state.plugin_marketplace.mark_unreadable(&source);
+                    }
+                    return Err(preview_bad_request());
+                }
+            };
+        // Browse lists only plugins that install everything they run; one
+        // that turns out partial leaves it.
+        if rakazo_adapters::plugin_preview::installs_in_part(&preview) {
+            state.plugin_marketplace.mark_unreadable(&source);
+        } else {
+            state.plugin_marketplace.clear_unreadable(&source);
+        }
         for server in &preview.mcp_servers {
-            crate::plugin_preview_client::assert_remote_endpoint_public(&server.endpoint)
+            if crate::plugin_preview_client::assert_remote_endpoint_public(&server.endpoint)
                 .await
-                .map_err(|_| preview_bad_request())?;
+                .is_err()
+            {
+                state.plugin_marketplace.mark_unreadable(&source);
+                return Err(preview_bad_request());
+            }
         }
         let format = match preview.format.as_str() {
             "cursor" => rakazo_contracts::integrations::PluginPreviewFormat::Cursor,
@@ -2044,26 +2085,80 @@ async fn integration_setup_save(
     .await
 }
 
+fn to_contract_entry(
+    entry: &rakazo_adapters::plugin_marketplace::MarketplaceEntry,
+) -> rakazo_contracts::integrations::PluginMarketplaceEntry {
+    rakazo_contracts::integrations::PluginMarketplaceEntry {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        display_name: entry.display_name.clone(),
+        description: entry.description.clone(),
+        keywords: entry.keywords.clone(),
+        category: entry.category.clone(),
+        logo: entry.logo.clone(),
+        homepage: entry.homepage.clone(),
+        domains: entry.domains.clone(),
+        registry: entry.registry.clone(),
+        source: entry.source.clone(),
+        installed_source: entry.installed_source.clone(),
+        has_connector: entry.has_connector,
+        skill_count: entry.skill_count as i64,
+        featured: entry.featured,
+    }
+}
+
 async fn marketplace_catalog(
-    State(_state): State<FillState>,
+    State(state): State<FillState>,
     actor: ActorArg,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    let result = async {
         require_actor(&actor)?;
         let input: MarketplaceCatalogInput = parse(&body, "marketplace.catalog")?;
-        if let Some(query) = &input.query
-            && char_len(query.trim()) > 200
-        {
+        let query = input.query.as_deref().unwrap_or("").trim().to_string();
+        if char_len(&query) > 200 {
             return Err(bad_input("marketplace.catalog", "query"));
         }
-        // TS merges remote registries + approved entries + curated
-        // packs; the port wires no marketplace client yet.
-        Err(service_unavailable(
-            "marketplace.catalog is not available in the Rust port yet",
-        ))
-    })
-    .await
+        // TS merges the registry catalog with approved submission rows and
+        // curated packs (approved/curated win per installedSource), then
+        // re-sorts. The submissions store is not ported yet, so the
+        // approved set is empty here; curated packs and registries are live.
+        let (catalog_entries, unavailable, skipped) =
+            state.plugin_marketplace.catalog(&query).await;
+        let reviewed: BTreeSet<String> = BTreeSet::new();
+        let mut curated: Vec<rakazo_adapters::plugin_marketplace::MarketplaceEntry> =
+            rakazo_adapters::plugin_marketplace::curated_skill_packs()
+                .into_iter()
+                .filter(|entry| {
+                    !reviewed.contains(&entry.installed_source)
+                        && !state.plugin_marketplace.is_unreadable(&entry.source)
+                })
+                .collect();
+        let mut reviewed = reviewed;
+        for entry in &curated {
+            reviewed.insert(entry.installed_source.clone());
+        }
+        curated.retain(|entry| {
+            rakazo_adapters::plugin_marketplace::matches_plugin_query(entry, &query)
+        });
+        let mut merged: Vec<rakazo_adapters::plugin_marketplace::MarketplaceEntry> = curated;
+        merged.extend(
+            catalog_entries
+                .into_iter()
+                .filter(|entry| !reviewed.contains(&entry.installed_source)),
+        );
+        merged.sort_by(rakazo_adapters::plugin_marketplace::compare_plugins);
+        respond(rakazo_contracts::integrations::PluginMarketplaceCatalog {
+            entries: merged.iter().map(to_contract_entry).collect(),
+            unavailable_registries: unavailable,
+            skipped_entries: skipped as i64,
+        })
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error_response(error),
+    }
 }
 
 async fn marketplace_skill_directory_search(

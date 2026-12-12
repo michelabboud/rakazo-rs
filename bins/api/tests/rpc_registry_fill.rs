@@ -12,7 +12,9 @@ use axum::{
 };
 use rakazo_api::{
     auth_guard::{ActorContext, ActorResolver, SignedInGuard},
-    rpc_registry_fill::{CallStatus, FillStore, ReviewCommentRecord, router_with_guard_and_store},
+    rpc_registry_fill::{
+        CallStatus, FillState, FillStore, ReviewCommentRecord, router_with_guard_state,
+    },
     store::InMemoryStore,
 };
 use rakazo_contracts::{
@@ -62,12 +64,41 @@ fn harness() -> Harness {
             },
         );
     }
-    let app = router_with_guard_and_store(
-        bts.clone(),
-        fill.clone(),
+    let state = FillState {
+        bts: bts.clone(),
+        fill: fill.clone(),
+        updater: rakazo_api::updater_client::UpdaterClient::default(),
+        release_freshness: Arc::new(rakazo_api::release_freshness::ReleaseFreshnessService::default()),
+        skill_directory: Arc::new(rakazo_api::skill_directory::SkillDirectoryService::default()),
+        auth: None,
+        meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::default()),
+        plugin_marketplace: test_marketplace(),
+    };
+    let app = router_with_guard_state(
+        state,
         SignedInGuard::new(ActorResolver::static_map(tokens)),
     );
     Harness { app, bts, fill, me }
+}
+
+fn test_marketplace() -> Arc<rakazo_adapters::plugin_marketplace::PluginMarketplaceService> {
+    // No network in unit scope: a reader that 404s everything, exercised
+    // through the real service with curated packs still merging.
+    struct NoNetwork;
+    impl rakazo_adapters::plugin_preview::PluginTextReader for NoNetwork {
+        fn read<'a>(
+            &'a self,
+            _url: String,
+            _max_bytes: usize,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>,
+        > {
+            Box::pin(async { Err("HTTP 404".to_string()) })
+        }
+    }
+    Arc::new(
+        rakazo_adapters::plugin_marketplace::PluginMarketplaceService::new(Arc::new(NoNetwork)),
+    )
 }
 
 async fn call(app: &Router, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
@@ -1010,11 +1041,37 @@ async fn honest_refusals_for_unwired_and_forbidden_procedures() {
             .ends_with("/integrations/setup")
     );
 
-    // Unwired remote-backed procedures answer 503, never fixtures.
-    for (path, payload) in [("/rpc/marketplace/catalog", json!({ "json": {} }))] {
-        let (status, body) = call(&h.app, path, Some("tok1"), payload).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
-    }
+    // marketplace.catalog is wired: curated packs always merge; registry
+    // availability depends on outbound GitHub access, so only the curated
+    // entry and the response shape are asserted here.
+    let (status, body) = call(
+        &h.app,
+        "/rpc/marketplace/catalog",
+        Some("tok1"),
+        json!({ "json": {} }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["json"]["entries"].is_array());
+    assert!(body["json"]["unavailableRegistries"].is_array());
+    assert!(body["json"]["skippedEntries"].is_number());
+    let curated_present = body["json"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "rakazo:last30days");
+    assert!(curated_present, "curated pack missing: {body}");
+
+    // A query matching nothing filters curated packs out too.
+    let (status, body) = call(
+        &h.app,
+        "/rpc/marketplace/catalog",
+        Some("tok1"),
+        json!({ "json": { "query": "zzzz-no-match-zzzz" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["entries"].as_array().unwrap().len(), 0);
 
     // capabilities.pluginPreview is wired to the bounded GitHub preview:
     // a non-HTTPS source refuses before any fetch with the TS BAD_REQUEST.
@@ -1157,6 +1214,7 @@ fn updater_harness(client: rakazo_api::updater_client::UpdaterClient) -> Harness
         ),
         auth: None,
         meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
+        plugin_marketplace: test_marketplace(),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1281,6 +1339,7 @@ async fn release_freshness_admin_behind_notice_over_http() {
         ),
         auth: None,
         meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
+        plugin_marketplace: test_marketplace(),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1338,6 +1397,7 @@ async fn skill_directory_search_over_stub_http() {
         ),
         auth: None,
         meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
+        plugin_marketplace: test_marketplace(),
     };
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1447,6 +1507,7 @@ async fn credential_pairing_requires_confirmation_and_persists_key() {
         ),
         auth: Some(Arc::clone(&auth)),
         meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
+        plugin_marketplace: test_marketplace(),
     };
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -1583,6 +1644,7 @@ async fn meetings_ask_answers_over_shared_store() {
         ),
         auth: None,
         meeting_answers: Arc::new(rakazo_api::meeting_answers::MeetingAnswers::canned()),
+        plugin_marketplace: test_marketplace(),
     };
     let mut tokens = HashMap::new();
     tokens.insert(

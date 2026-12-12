@@ -1022,7 +1022,7 @@ pub struct PluginMarketplaceEntry {
     pub display_name: String,
     pub description: String,
     pub keywords: Vec<String>,
-    pub category: String,
+    pub category: Option<String>,
     pub logo: Option<String>,
     pub homepage: Option<String>,
     pub domains: Vec<String>,
