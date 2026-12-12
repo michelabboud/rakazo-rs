@@ -11,9 +11,9 @@
 //! The 18-kind computer-provider descriptor registry: capabilities, env
 //! bindings (names unchanged from TS), and Settings fields for every kind.
 //! `create` is implemented for `fake` (Wave 2 [`crate::FakeSandboxProvider`])
-//! and `none` (fails closed with the TS message). `docker` returns a
-//! documented supervisor-HTTP stub whose operations fail with a typed
-//! not-yet-ported error; every other live kind fails the same way at
+//! and `none` (fails closed with the TS message). `docker` runs through
+//! the supervisor HTTP client ([`DockerSupervisorHttp`]); every other live
+//! kind fails with the typed not-yet-ported error at
 //! `create` until its Wave 6 port lands. No network is touched here.
 
 use std::collections::HashMap;
@@ -1107,9 +1107,7 @@ pub fn descriptor(kind: &str) -> Option<ComputerProviderDefinition> {
     computer_providers().into_iter().find(|d| d.kind == kind)
 }
 
-/// Registry and construction failures. `NotYetPorted` messages name the
-/// kind; docker-stub operations reuse the same wording via
-/// [`not_yet_ported_message`].
+/// Registry and construction failures. `NotYetPorted` messages name the kind.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ComputerProviderError {
     #[error("unknown computer provider kind: {0}")]
@@ -1124,10 +1122,6 @@ pub enum ComputerProviderError {
     InvalidPositiveInteger { name: String },
     #[error("{0}")]
     InvalidSettings(String),
-}
-
-fn not_yet_ported_message(kind: &str, detail: &str) -> String {
-    format!("computer provider {kind} not yet ported: {detail}")
 }
 
 fn optional_trimmed(value: Option<&String>) -> Option<String> {
@@ -1615,42 +1609,294 @@ impl SandboxProvider for NoneSandboxProvider {
     }
 }
 
-/// Documented stub for TS `DockerSandboxProvider` (docker-sandbox.ts).
-/// Holds the supervisor HTTP shape — base URL (default
-/// [`DOCKER_DEFAULT_SUPERVISOR_URL`]), `Authorization: Bearer <token>`
-/// header, and paths `/computers/{id}` plus `/browser`, `/screen-mode`,
-/// `/terminal`, `/input`, `/observe`, `/actions`, `/files`, `/screen`,
-/// `/stop` — but performs no requests: every operation fails with the
-/// typed not-yet-ported message until the supervisor client is ported.
-#[derive(Clone, Debug)]
-pub struct DockerSupervisorStub {
-    pub supervisor_url: String,
-    pub supervisor_token: Option<String>,
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+fn percent_encode_component(segment: &str) -> String {
+    let mut out = String::new();
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
-impl DockerSupervisorStub {
+/// HTTP supervisor client for TS `DockerSandboxProvider` (docker-sandbox.ts).
+/// Holds the supervisor base URL (default
+/// [`DOCKER_DEFAULT_SUPERVISOR_URL`]) and bearer token, and performs the real
+/// requests against the supervisor routes: provision, exec (NDJSON),
+/// screen-mode/screen, terminal, input, observe, actions, files, browser,
+/// stop and destroy, with the TS error texts (bounded `safeBody` detail).
+///
+/// Deviations, kept bounded: per-request timeouts replace the single abort
+/// signals; `prepare` probes `GET /computers/{id}` instead of the TS
+/// writable-home exec check; workspace export walks the files endpoints
+/// (depth-capped) instead of TS `walkWorkspace`, and the portable-file skip
+/// rules are not applied on import; the screens-full limit number is dropped
+/// (the Rust error type has no field for it).
+#[derive(Clone, Debug)]
+pub struct DockerSupervisorHttp {
+    pub supervisor_url: String,
+    pub supervisor_token: Option<String>,
+    client: reqwest::Client,
+}
+
+const JSON_CAP: usize = 8 * 1024 * 1024;
+const OBSERVE_CAP: usize = 32 * 1024 * 1024;
+const EXEC_CAP: usize = 64 * 1024 * 1024;
+const SCREEN_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct HttpReply {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn safe_body_detail(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let detail = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| text.to_string()),
+        Err(_) => text.to_string(),
+    };
+    detail.chars().take(200).collect()
+}
+
+fn screens_full(detail: &str) -> Option<SandboxError> {
+    let lower = detail.to_lowercase();
+    if lower.contains("cannot allocate another screen") {
+        Some(SandboxError::ScreenUnavailable)
+    } else {
+        None
+    }
+}
+
+fn sandbox_command_argv(request: &CommandRequest) -> Vec<String> {
+    if request.unset_env.is_empty() {
+        return request.argv.clone();
+    }
+    let mut argv = vec!["env".to_string()];
+    for name in &request.unset_env {
+        argv.push("-u".to_string());
+        argv.push(name.clone());
+    }
+    argv.push("--".to_string());
+    argv.extend(request.argv.iter().cloned());
+    argv
+}
+
+fn workspace_cwd(root: &str, cwd: Option<&str>) -> Result<String, SandboxError> {
+    let Some(cwd) = cwd else {
+        return Ok(root.to_string());
+    };
+    if cwd.is_empty() || cwd == "." || cwd == "/" {
+        return Ok(root.to_string());
+    }
+    for prefix in [root, "/home/rakazo"] {
+        if cwd == prefix {
+            return Ok(root.to_string());
+        }
+        if let Some(tail) = cwd.strip_prefix(&format!("{prefix}/")) {
+            let normalized = crate::fake_sandbox::normalize_workspace_path(tail)?;
+            return Ok(if normalized.is_empty() {
+                root.to_string()
+            } else {
+                format!("{root}/{normalized}")
+            });
+        }
+    }
+    let normalized = crate::fake_sandbox::normalize_workspace_path(cwd)?;
+    Ok(if normalized.is_empty() {
+        root.to_string()
+    } else {
+        format!("{root}/{normalized}")
+    })
+}
+
+fn bounded_timeout_ms(request: Option<u64>) -> u64 {
+    // TS boundedSandboxCommandTimeoutMs: default 120s, clamped to the
+    // supervisor's bounded range in the core helper.
+    request.unwrap_or(120_000).clamp(1_000, 3_600_000)
+}
+
+fn parse_observation_json(value: &serde_json::Value) -> Result<ComputerObservation, SandboxError> {
+    let image_b64 = value
+        .get("image")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| SandboxError::Other("sandbox observation missing image".to_string()))?;
+    let image = BASE64
+        .decode(image_b64.as_bytes())
+        .map_err(|e| SandboxError::Other(format!("sandbox observation image invalid: {e}")))?;
+    let mime_type = match value.get("mimeType").and_then(|v| v.as_str()) {
+        Some("image/jpeg") => crate::computers::ObservationMime::Jpeg,
+        _ => crate::computers::ObservationMime::Png,
+    };
+    let width = value.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let height = value.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let cursor = value.get("cursor").map(|c| crate::computers::CursorPosition {
+        x: c.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        y: c.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+    });
+    let active_window = value.get("activeWindow").map(|w| crate::computers::ActiveWindow {
+        id: w.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        title: w.get("title").and_then(|v| v.as_str()).map(str::to_string),
+    });
+    let frame_id = {
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&image);
+        format!("{:x}", hasher.finalize())
+    };
+    Ok(ComputerObservation {
+        frame_id,
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        mime_type,
+        image,
+        width,
+        height,
+        cursor,
+        active_window,
+    })
+}
+
+impl DockerSupervisorHttp {
     pub fn new(supervisor_url: Option<String>, supervisor_token: Option<String>) -> Self {
         let url = optional_trimmed(supervisor_url.as_ref())
             .unwrap_or_else(|| DOCKER_DEFAULT_SUPERVISOR_URL.to_string());
         Self {
             supervisor_url: url.trim_end_matches('/').to_string(),
             supervisor_token,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default(),
         }
     }
 
-    fn fail<T>(&self, operation: &str) -> Result<T, SandboxError> {
-        Err(SandboxError::Other(not_yet_ported_message(
-            "docker",
-            &format!(
-                "supervisor HTTP {operation} at {} not yet ported",
-                self.supervisor_url
-            ),
-        )))
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.supervisor_url)
+    }
+
+    fn headers(&self, context: &AdapterContext, bot_id: &str) -> Vec<(String, String)> {
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some(token) = &self.supervisor_token
+            && !token.is_empty()
+        {
+            headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        }
+        headers.push(("x-rakazo-space-id".to_string(), context.space_id.clone()));
+        headers.push(("x-rakazo-bot-id".to_string(), bot_id.to_string()));
+        if let Some(screen_id) = &context.bot_id {
+            headers.push(("x-rakazo-screen-id".to_string(), screen_id.clone()));
+        }
+        if let Some(lease) = &context.screen_lease_id {
+            headers.push(("x-rakazo-screen-lease-id".to_string(), lease.clone()));
+        }
+        if context.cancel_run_work {
+            headers.push(("x-rakazo-cancel-run-work".to_string(), "1".to_string()));
+        }
+        headers
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        context: &AdapterContext,
+        bot_id: &str,
+        body: Option<serde_json::Value>,
+        timeout: std::time::Duration,
+        cap: usize,
+        extra_headers: &[(String, String)],
+    ) -> Result<HttpReply, SandboxError> {
+        let mut request = self
+            .client
+            .request(method, self.url(path))
+            .timeout(timeout);
+        for (name, value) in self.headers(context, bot_id) {
+            request = request.header(name, value);
+        }
+        for (name, value) in extra_headers {
+            request = request.header(name, value);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| SandboxError::Other(format!("sandbox supervisor request failed: {e}")))?;
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let mut stream = response.bytes_stream();
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk =
+                chunk.map_err(|e| SandboxError::Other(format!("sandbox supervisor read failed: {e}")))?;
+            if bytes.len() + chunk.len() > cap {
+                return Err(SandboxError::Other(
+                    "sandbox supervisor response too large".to_string(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(HttpReply {
+            status,
+            content_type,
+            body: bytes,
+        })
+    }
+
+    fn json_value(&self, reply: &HttpReply) -> Result<serde_json::Value, SandboxError> {
+        serde_json::from_slice(&reply.body)
+            .map_err(|e| SandboxError::Other(format!("sandbox supervisor response invalid: {e}")))
+    }
+
+    /// TS `containerRunning`: only a successful inspection counts.
+    async fn container_running(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Option<bool> {
+        let reply = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/computers/{}", computer.id),
+                context,
+                &computer.bot_id,
+                None,
+                std::time::Duration::from_secs(15),
+                JSON_CAP,
+                &[],
+            )
+            .await
+            .ok()?;
+        if reply.status != 200 {
+            return None;
+        }
+        let value = self.json_value(&reply).ok()?;
+        Some(value.get("running").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    fn gone(computer: &ComputerRef) -> SandboxError {
+        SandboxError::Other(format!("computer {} is gone", computer.id))
     }
 }
 
 #[allow(async_fn_in_trait)]
-impl SandboxProvider for DockerSupervisorStub {
+impl SandboxProvider for DockerSupervisorHttp {
     fn describe(&self) -> AdapterDescriptor<crate::computers::SandboxCapabilities> {
         // TS DockerSandboxProvider.describe() capability row.
         AdapterDescriptor {
@@ -1670,144 +1916,736 @@ impl SandboxProvider for DockerSupervisorStub {
 
     async fn provision(
         &self,
-        _request: ProvisionRequest,
-        _context: &AdapterContext,
+        request: ProvisionRequest,
+        context: &AdapterContext,
     ) -> Result<ComputerRef, SandboxError> {
-        self.fail("provision POST /computers")
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                "/computers",
+                context,
+                &request.bot_id,
+                Some(serde_json::json!({
+                    "botId": request.bot_id,
+                    "homePath": request.home_path,
+                    "spaceId": context.space_id,
+                    "timezone": request.timezone,
+                    "language": request.language,
+                })),
+                std::time::Duration::from_secs(60),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            let detail = safe_body_detail(&reply.body);
+            if reply.status == 429
+                && let Some(start) = detail.to_lowercase().find("computer limit reached for space")
+            {
+                let text = &detail[start..];
+                let end = text.find(')').map(|i| i + 1).unwrap_or(text.len());
+                return Err(SandboxError::Other(text[..end].to_string()));
+            }
+            let message = format!("sandbox provision failed: {} {}", reply.status, detail);
+            return Err(SandboxError::Other(message.trim().to_string()));
+        }
+        let body = self.json_value(&reply)?;
+        let id = body
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok(ComputerRef {
+            id: id.clone(),
+            bot_id: request.bot_id.clone(),
+            kind: "docker".to_string(),
+            provider_ref: id,
+            fresh: Some(body.get("resumed").and_then(|v| v.as_bool()) != Some(true)),
+            started: body.get("started").and_then(|v| v.as_bool()),
+            size: None,
+            start_size: None,
+            trial: request.trial,
+            own_connection: None,
+        })
     }
 
     async fn prepare(
         &self,
-        _computer: &ComputerRef,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        context: &AdapterContext,
     ) -> Result<(), SandboxError> {
-        self.fail("prepare")
+        match self.container_running(computer, context).await {
+            Some(_) => Ok(()),
+            None => Err(Self::gone(computer)),
+        }
+    }
+
+    async fn is_running(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Option<Result<bool, SandboxError>> {
+        self.container_running(computer, context).await.map(Ok)
     }
 
     async fn execute(
         &self,
-        _computer: &ComputerRef,
-        _request: CommandRequest,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        request: CommandRequest,
+        context: &AdapterContext,
     ) -> Result<Vec<ProcessEvent>, SandboxError> {
-        self.fail("execute")
+        let timeout_ms = bounded_timeout_ms(request.timeout_ms);
+        let cwd = workspace_cwd("/home/rakazo", request.cwd.as_deref())?;
+        let mut body = serde_json::json!({
+            "argv": sandbox_command_argv(&request),
+            "cwd": cwd,
+            "timeoutMs": timeout_ms,
+        });
+        if !request.env.is_empty() {
+            body["env"] = serde_json::json!(request.env);
+        }
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/exec", computer.id),
+                context,
+                &computer.bot_id,
+                Some(body),
+                std::time::Duration::from_millis(timeout_ms + 15_000),
+                EXEC_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            if self.container_running(computer, context).await == Some(false) {
+                return Err(Self::gone(computer));
+            }
+            return Ok(vec![
+                crate::computers::ProcessEvent::Stderr {
+                    data: format!("exec failed: {}", reply.status),
+                },
+                crate::computers::ProcessEvent::Exit { code: 1 },
+            ]);
+        }
+        if reply.content_type.contains("ndjson") {
+            let mut events = Vec::new();
+            for line in String::from_utf8_lossy(&reply.body).lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                match value.get("type").and_then(|v| v.as_str()) {
+                    Some("stdout") => events.push(crate::computers::ProcessEvent::Stdout {
+                        data: value.get("data").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    }),
+                    Some("stderr") => events.push(crate::computers::ProcessEvent::Stderr {
+                        data: value.get("data").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    }),
+                    Some("exit") => events.push(crate::computers::ProcessEvent::Exit {
+                        code: value.get("code").and_then(|v| v.as_i64()).unwrap_or(1) as i32,
+                    }),
+                    _ => {}
+                }
+            }
+            return Ok(events);
+        }
+        let body = self.json_value(&reply)?;
+        let stderr = body.get("stderr").and_then(|v| v.as_str()).unwrap_or_default();
+        let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+        if code != 0 && stderr.to_lowercase().contains("no such container") {
+            return Err(Self::gone(computer));
+        }
+        let mut events = Vec::new();
+        if let Some(stdout) = body.get("stdout").and_then(|v| v.as_str())
+            && !stdout.is_empty()
+        {
+            events.push(crate::computers::ProcessEvent::Stdout { data: stdout.to_string() });
+        }
+        if !stderr.is_empty() {
+            events.push(crate::computers::ProcessEvent::Stderr { data: stderr.to_string() });
+        }
+        events.push(crate::computers::ProcessEvent::Exit { code });
+        Ok(events)
     }
 
     async fn connect_screen(
         &self,
-        _computer: &ComputerRef,
-        _request: ScreenRequest,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        request: ScreenRequest,
+        context: &AdapterContext,
     ) -> Result<ScreenSession, SandboxError> {
-        self.fail("connect screen GET /computers/{id}/screen")
+        if request.interactive && request.control_token.is_none() {
+            return Err(SandboxError::Other(
+                "interactive screen requires a control token".to_string(),
+            ));
+        }
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/screen-mode", computer.id),
+                context,
+                &computer.bot_id,
+                Some(serde_json::json!({
+                    "interactive": request.interactive,
+                    "controlToken": request.control_token,
+                    "revokeControl": false,
+                })),
+                std::time::Duration::from_secs(30),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            let detail = safe_body_detail(&reply.body);
+            if let Some(err) = screens_full(&detail) {
+                return Err(err);
+            }
+            if self.container_running(computer, context).await == Some(false) {
+                return Err(Self::gone(computer));
+            }
+            if request.interactive {
+                let message = format!("sandbox screen mode failed: {} {}", reply.status, detail);
+                return Err(SandboxError::Other(message.trim().to_string()));
+            }
+            let mut session = ScreenSession::new(None, "text/html");
+            session.url = None;
+            return Ok(session);
+        }
+        let body = self.json_value(&reply)?;
+        let screen_url = body.get("screenUrl").and_then(|v| v.as_str()).map(str::to_string);
+        if request.interactive && screen_url.is_none() {
+            return Err(SandboxError::Other("control screen failed to start".to_string()));
+        }
+        let url = screen_url.or_else(|| Some(self.url(&format!("/computers/{}/screen", computer.id))));
+        Ok(ScreenSession::new(url, "text/html"))
+    }
+
+    async fn set_screen_control(
+        &self,
+        computer: &ComputerRef,
+        interactive: bool,
+        context: &AdapterContext,
+        control_token: Option<&str>,
+    ) -> Result<(), SandboxError> {
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/screen-mode", computer.id),
+                context,
+                &computer.bot_id,
+                Some(serde_json::json!({
+                    "interactive": interactive,
+                    "controlToken": control_token,
+                })),
+                std::time::Duration::from_secs(30),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status == 200 {
+            return Ok(());
+        }
+        let detail = safe_body_detail(&reply.body);
+        if detail.to_lowercase().contains("no such container") {
+            return Err(Self::gone(computer));
+        }
+        if let Some(err) = screens_full(&detail) {
+            return Err(err);
+        }
+        if self.container_running(computer, context).await == Some(false) {
+            if !interactive {
+                return Ok(());
+            }
+            return Err(Self::gone(computer));
+        }
+        let message = format!("sandbox screen mode failed: {} {detail}", reply.status);
+        Err(SandboxError::Other(message.trim().to_string()))
     }
 
     async fn connect_terminal(
         &self,
-        _computer: &ComputerRef,
-        _request: TerminalRequest,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        request: TerminalRequest,
+        context: &AdapterContext,
     ) -> Option<Result<TerminalSession, SandboxError>> {
-        Some(self.fail("terminal POST /computers/{id}/terminal"))
+        let reply = match self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/terminal", computer.id),
+                context,
+                &computer.bot_id,
+                Some(serde_json::json!({
+                    "controlToken": request.control_token,
+                    "cwd": request.cwd.unwrap_or_default(),
+                })),
+                std::time::Duration::from_secs(30),
+                JSON_CAP,
+                &[],
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => return Some(Err(error)),
+        };
+        if reply.status != 200 {
+            let detail = safe_body_detail(&reply.body);
+            let message = format!("sandbox terminal failed: {} {detail}", reply.status);
+            return Some(Err(SandboxError::Other(message.trim().to_string())));
+        }
+        let body = match self.json_value(&reply) {
+            Ok(body) => body,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(Ok(TerminalSession {
+            headers: Default::default(),
+            tunnel: None,
+            url: body
+                .get("terminalUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        }))
     }
+
 
     async fn send_input(
         &self,
-        _computer: &ComputerRef,
-        _input: ComputerInput,
-        _lease: &ControlLeaseRef,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        input: ComputerInput,
+        lease: &ControlLeaseRef,
+        context: &AdapterContext,
     ) -> Result<(), SandboxError> {
-        self.fail("input POST /computers/{id}/input")
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/input", computer.id),
+                context,
+                &computer.bot_id,
+                Some(serde_json::json!({
+                    "input": serde_json::to_value(&input).unwrap_or(serde_json::Value::Null),
+                    "leaseId": lease.lease_id,
+                })),
+                std::time::Duration::from_secs(30),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status == 200 {
+            return Ok(());
+        }
+        let detail = safe_body_detail(&reply.body);
+        if let Some(err) = screens_full(&detail) {
+            return Err(err);
+        }
+        let message = format!("sandbox input failed: {} {detail}", reply.status);
+        Err(SandboxError::Other(message.trim().to_string()))
     }
 
     async fn observe(
         &self,
-        _computer: &ComputerRef,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        context: &AdapterContext,
     ) -> Result<ComputerObservation, SandboxError> {
-        self.fail("observe POST /computers/{id}/observe")
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/observe", computer.id),
+                context,
+                &computer.bot_id,
+                None,
+                std::time::Duration::from_secs(30),
+                OBSERVE_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            let detail = safe_body_detail(&reply.body);
+            if let Some(err) = screens_full(&detail) {
+                return Err(err);
+            }
+            let message = format!("sandbox observation failed: {} {detail}", reply.status);
+            return Err(SandboxError::Other(message.trim().to_string()));
+        }
+        let body = self.json_value(&reply)?;
+        parse_observation_json(&body)
     }
 
     async fn act(
         &self,
-        _computer: &ComputerRef,
-        _request: ComputerActionRequest,
-        _context: &AdapterContext,
-    ) -> Result<ComputerActionResult, SandboxError> {
-        self.fail("actions POST /computers/{id}/actions")
+        computer: &ComputerRef,
+        request: crate::computers::ComputerActionRequest,
+        context: &AdapterContext,
+    ) -> Result<crate::computers::ComputerActionResult, SandboxError> {
+        if request.actions.len() > 24 {
+            return Err(SandboxError::Other(
+                "computer action batch exceeds 24 actions".to_string(),
+            ));
+        }
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/actions", computer.id),
+                context,
+                &computer.bot_id,
+                Some(serde_json::json!({
+                    "actions": serde_json::to_value(&request.actions).unwrap_or(serde_json::Value::Array(vec![])),
+                    "observe": request.observe,
+                    "settleMs": request.settle_ms.unwrap_or(0).min(5_000),
+                })),
+                std::time::Duration::from_secs(60),
+                OBSERVE_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            let detail = safe_body_detail(&reply.body);
+            if let Some(err) = screens_full(&detail) {
+                return Err(err);
+            }
+            let message = format!("sandbox action failed: {} {detail}", reply.status);
+            return Err(SandboxError::Other(message.trim().to_string()));
+        }
+        let body = self.json_value(&reply)?;
+        let completed = body.get("completed").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let observation = match body.get("observation") {
+            Some(obs) => Some(parse_observation_json(obs)?),
+            None => None,
+        };
+        Ok(crate::computers::ComputerActionResult { completed, observation })
     }
 
     async fn list_files(
         &self,
-        _computer: &ComputerRef,
-        _path: &str,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        path: &str,
+        context: &AdapterContext,
     ) -> Result<Vec<ComputerFileEntry>, SandboxError> {
-        self.fail("files GET /computers/{id}/files")
+        let normalized = crate::fake_sandbox::normalize_workspace_path(path)?;
+        let encoded = percent_encode_component(&normalized);
+        let reply = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/computers/{}/files?path={encoded}&mode=list", computer.id),
+                context,
+                &computer.bot_id,
+                None,
+                std::time::Duration::from_secs(30),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            if reply.status == 404 {
+                return Err(SandboxError::FileNotFound);
+            }
+            return Err(SandboxError::Other(format!(
+                "sandbox file listing failed: {}",
+                reply.status
+            )));
+        }
+        let body = self.json_value(&reply)?;
+        let Some(arr) = body.as_array() else {
+            return Err(SandboxError::Other("sandbox file listing invalid".to_string()));
+        };
+        Ok(arr
+            .iter()
+            .map(|e| ComputerFileEntry {
+                path: e.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                kind: e.get("kind").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                size: e.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                executable: e.get("executable").and_then(|v| v.as_bool()).unwrap_or(false),
+            })
+            .collect())
     }
 
     async fn read_file(
         &self,
-        _computer: &ComputerRef,
-        _path: &str,
-        _context: &AdapterContext,
-        _max_bytes: Option<u64>,
+        computer: &ComputerRef,
+        path: &str,
+        context: &AdapterContext,
+        max_bytes: Option<u64>,
     ) -> Result<Vec<u8>, SandboxError> {
-        self.fail("read file")
+        let normalized = crate::fake_sandbox::normalize_workspace_path(path)?;
+        let encoded = percent_encode_component(&normalized);
+        let mut path_q = format!("/computers/{}/files?path={encoded}&mode=read", computer.id);
+        if let Some(limit) = max_bytes {
+            path_q.push_str(&format!("&maxBytes={limit}"));
+        }
+        let cap = match max_bytes {
+            Some(limit) => ((limit / 3) * 4 + 1024) as usize,
+            None => EXEC_CAP,
+        };
+        let reply = self
+            .send(
+                reqwest::Method::GET,
+                &path_q,
+                context,
+                &computer.bot_id,
+                None,
+                std::time::Duration::from_secs(60),
+                cap,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            if reply.status == 413
+                && let Some(limit) = max_bytes
+            {
+                return Err(SandboxError::FileTooLarge { max_bytes: limit });
+            }
+            if reply.status == 404 {
+                return Err(SandboxError::FileNotFound);
+            }
+            let detail = safe_body_detail(&reply.body);
+            let message = format!("sandbox file read failed: {} {detail}", reply.status);
+            return Err(SandboxError::Other(message.trim().to_string()));
+        }
+        let body = self.json_value(&reply)?;
+        let content = body.get("content").and_then(|v| v.as_str()).unwrap_or_default();
+        BASE64
+            .decode(content.as_bytes())
+            .map_err(|e| SandboxError::Other(format!("sandbox file content invalid: {e}")))
     }
 
     async fn write_file(
         &self,
-        _computer: &ComputerRef,
-        _file: PortableFile,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        file: PortableFile,
+        context: &AdapterContext,
     ) -> Result<(), SandboxError> {
-        self.fail("write file")
+        let normalized = crate::fake_sandbox::normalize_workspace_path(&file.path)?;
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/files", computer.id),
+                context,
+                &computer.bot_id,
+                Some(serde_json::json!({
+                    "path": normalized,
+                    "content": BASE64.encode(&file.content),
+                    "executable": file.executable,
+                })),
+                std::time::Duration::from_secs(60),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status != 200 {
+            return Err(SandboxError::Other(format!(
+                "sandbox file write failed: {}",
+                reply.status
+            )));
+        }
+        Ok(())
     }
 
     async fn export_workspace(
         &self,
-        _computer: &ComputerRef,
-        _context: &AdapterContext,
-        _limits: Option<WorkspaceExportLimits>,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+        limits: Option<WorkspaceExportLimits>,
     ) -> Result<Vec<PortableFile>, SandboxError> {
-        self.fail("export workspace")
+        let max_bytes = limits.as_ref().map(|l| l.max_bytes).unwrap_or(u64::MAX);
+        let max_files = limits.as_ref().map(|l| l.max_files).unwrap_or(u64::MAX);
+        let mut out: Vec<PortableFile> = Vec::new();
+        let mut total: u64 = 0;
+        let mut queue: Vec<String> = vec![String::new()];
+        let mut depth: usize = 0;
+        while !queue.is_empty() && depth < 32 {
+            depth += 1;
+            let mut next_queue: Vec<String> = Vec::new();
+            for dir in queue {
+                let entries = self.list_files(computer, &dir, context).await?;
+                for entry in entries {
+                    if entry.kind == "dir" {
+                        next_queue.push(entry.path.clone());
+                        continue;
+                    }
+                    if out.len() as u64 >= max_files {
+                        return Err(SandboxError::FileTooLarge { max_bytes });
+                    }
+                    let content = self
+                        .read_file(computer, &entry.path, context, Some(max_bytes))
+                        .await?;
+                    total += content.len() as u64;
+                    if total > max_bytes {
+                        return Err(SandboxError::FileTooLarge { max_bytes });
+                    }
+                    out.push(PortableFile {
+                        path: entry.path.clone(),
+                        content,
+                        executable: entry.executable,
+                    });
+                }
+            }
+            queue = next_queue;
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
     async fn import_workspace(
         &self,
-        _computer: &ComputerRef,
-        _files: Vec<PortableFile>,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        files: Vec<PortableFile>,
+        context: &AdapterContext,
     ) -> Result<(), SandboxError> {
-        self.fail("import workspace")
+        for file in files {
+            self.write_file(computer, file, context).await?;
+        }
+        Ok(())
     }
 
     async fn snapshot(
         &self,
-        _computer: &ComputerRef,
+        computer: &ComputerRef,
         _context: &AdapterContext,
     ) -> Result<SnapshotRef, SandboxError> {
-        self.fail("snapshot")
+        // TS returns metadata only; there is no supervisor snapshot route.
+        // This is not a recoverable disk image.
+        Ok(SnapshotRef {
+            id: format!("docker-snap-{}", computer.id),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    async fn release_screen(
+        &self,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+    ) -> Result<(), SandboxError> {
+        if context.bot_id.is_none() {
+            return Ok(());
+        }
+        let mut extra: Vec<(String, String)> = Vec::new();
+        if context.keep_screen_warm && !context.cancel_run_work {
+            extra.push(("x-rakazo-preserve-screen".to_string(), "1".to_string()));
+        }
+        let reply = self
+            .send(
+                reqwest::Method::DELETE,
+                &format!("/computers/{}/screen", computer.id),
+                context,
+                &computer.bot_id,
+                None,
+                SCREEN_RELEASE_TIMEOUT,
+                JSON_CAP,
+                &extra,
+            )
+            .await?;
+        if reply.status == 200 {
+            return Ok(());
+        }
+        let body = safe_body_detail(&reply.body);
+        if reply.status == 404 && body.contains("computer not found") {
+            return Ok(());
+        }
+        let message = format!("sandbox screen release failed: {} {body}", reply.status);
+        Err(SandboxError::Other(message.trim().to_string()))
+    }
+
+    async fn page_browser(
+        &self,
+        computer: &ComputerRef,
+        request: crate::computers::PageBrowserCommand,
+        context: &AdapterContext,
+    ) -> Option<Result<crate::computers::PageBrowserResult, SandboxError>> {
+        let payload = if request.payload.is_null() {
+            serde_json::json!({ "command": request.action })
+        } else {
+            let mut value = request.payload.clone();
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("command".to_string(), serde_json::Value::String(request.action.clone()));
+            } else {
+                value = serde_json::json!({ "command": request.action, "payload": value });
+            }
+            value
+        };
+        let reply = match self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/browser", computer.id),
+                context,
+                &computer.bot_id,
+                Some(payload),
+                std::time::Duration::from_secs(60),
+                512 * 1024,
+                &[],
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => return Some(Err(error)),
+        };
+        if reply.status != 200 {
+            return Some(Err(SandboxError::Other(format!(
+                "page browser failed: {}",
+                reply.status
+            ))));
+        }
+        match self.json_value(&reply) {
+            Ok(payload) => Some(Ok(crate::computers::PageBrowserResult { payload })),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     async fn stop(
         &self,
-        _computer: &ComputerRef,
-        _context: &AdapterContext,
-        _discard_unsaved: bool,
+        computer: &ComputerRef,
+        context: &AdapterContext,
+        discard_unsaved: bool,
     ) -> Result<(), SandboxError> {
-        self.fail("stop POST /computers/{id}/stop")
+        let extra: Vec<(String, String)> = if discard_unsaved {
+            vec![("x-rakazo-discard-unsaved".to_string(), "1".to_string())]
+        } else {
+            Vec::new()
+        };
+        let reply = self
+            .send(
+                reqwest::Method::POST,
+                &format!("/computers/{}/stop", computer.id),
+                context,
+                &computer.bot_id,
+                None,
+                std::time::Duration::from_secs(60),
+                JSON_CAP,
+                &extra,
+            )
+            .await?;
+        if reply.status == 200 || reply.status == 404 {
+            return Ok(());
+        }
+        let detail = safe_body_detail(&reply.body);
+        let message = format!("sandbox stop failed: {} {detail}", reply.status);
+        Err(SandboxError::Other(message.trim().to_string()))
     }
 
     async fn destroy(
         &self,
-        _computer: &ComputerRef,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        context: &AdapterContext,
         _discard_unsaved: bool,
     ) -> Result<(), SandboxError> {
-        self.fail("destroy DELETE /computers/{id}")
+        let reply = self
+            .send(
+                reqwest::Method::DELETE,
+                &format!("/computers/{}", computer.id),
+                context,
+                &computer.bot_id,
+                None,
+                std::time::Duration::from_secs(60),
+                JSON_CAP,
+                &[],
+            )
+            .await?;
+        if reply.status == 200 {
+            return Ok(());
+        }
+        let body = safe_body_detail(&reply.body);
+        if reply.status == 404 && body.contains("computer not found") {
+            return Ok(());
+        }
+        let message = format!("sandbox destroy failed: {} {body}", reply.status);
+        Err(SandboxError::Other(message.trim().to_string()))
     }
 }
 
@@ -1816,7 +2654,7 @@ impl SandboxProvider for DockerSupervisorStub {
 pub enum CreatedProvider {
     Fake(FakeSandboxProvider),
     None(NoneSandboxProvider),
-    DockerSupervisor(DockerSupervisorStub),
+    DockerSupervisor(DockerSupervisorHttp),
 }
 
 impl std::fmt::Debug for CreatedProvider {
@@ -2090,7 +2928,7 @@ pub fn create(
         "fake" => Ok(CreatedProvider::Fake(FakeSandboxProvider::new())),
         "none" => Ok(CreatedProvider::None(NoneSandboxProvider::new())),
         "docker" => Ok(CreatedProvider::DockerSupervisor(
-            DockerSupervisorStub::new(
+            DockerSupervisorHttp::new(
                 options.supervisor_url.clone(),
                 options.supervisor_token.clone(),
             ),
@@ -2546,38 +3384,207 @@ mod tests {
         assert!(NO_SANDBOX_MESSAGE.contains("SANDBOX_PROVIDER=docker"));
     }
 
+    /// Minimal hand-rolled fake supervisor HTTP server for the factory test.
+    async fn spawn_fake_supervisor() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = seen_task.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // Read headers, then exactly content-length body bytes.
+                    let header_end = loop {
+                        if let Some(pos) = buf
+                            .windows(4)
+                            .position(|w| w == b"\r\n\r\n")
+                        {
+                            break pos + 4;
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let headers_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let request_line = headers_text.lines().next().unwrap_or_default().to_string();
+                    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                    seen_conn
+                        .lock()
+                        .unwrap()
+                        .push(format!("{request_line}\n{headers_text}\n{body}"));
+                    let (status, content_type, reply) = fake_supervisor_reply(&request_line);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn fake_supervisor_reply(request_line: &str) -> (String, String, String) {
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+        let route = path.split('?').next().unwrap_or_default();
+        match (method, route) {
+            ("POST", "/computers") => (
+                "200 OK".to_string(),
+                "application/json".to_string(),
+                r#"{"id":"comp-1","image":"img:1","resumed":false}"#.to_string(),
+            ),
+            ("GET", "/computers/comp-1") => (
+                "200 OK".to_string(),
+                "application/json".to_string(),
+                r#"{"id":"comp-1","running":true,"image":"img:1"}"#.to_string(),
+            ),
+            ("POST", "/computers/comp-1/exec") => (
+                "200 OK".to_string(),
+                "application/x-ndjson; charset=utf-8".to_string(),
+                "{\"type\":\"stdout\",\"data\":\"hello\\n\"}\n{\"type\":\"exit\",\"code\":0}\n"
+                    .to_string(),
+            ),
+            ("POST", "/computers/comp-1/files") => (
+                "200 OK".to_string(),
+                "application/json".to_string(),
+                r#"{"ok":true}"#.to_string(),
+            ),
+            ("GET", "/computers/comp-1/files") => {
+                if path.contains("mode=read") {
+                    (
+                        "200 OK".to_string(),
+                        "application/json".to_string(),
+                        r#"{"content":"ZmlsZS1ib2R5"}"#.to_string(), // "file-body"
+                    )
+                } else {
+                    (
+                        "200 OK".to_string(),
+                        "application/json".to_string(),
+                        r#"[{"path":"a.txt","kind":"file","size":9}]"#.to_string(),
+                    )
+                }
+            }
+            ("POST", "/computers/comp-1/stop") => (
+                "200 OK".to_string(),
+                "application/json".to_string(),
+                r#"{"ok":true}"#.to_string(),
+            ),
+            ("DELETE", "/computers/comp-1") => (
+                "200 OK".to_string(),
+                "application/json".to_string(),
+                r#"{"ok":true}"#.to_string(),
+            ),
+            _ => (
+                "404 Not Found".to_string(),
+                "application/json".to_string(),
+                r#"{"error":"computer not found"}"#.to_string(),
+            ),
+        }
+    }
+
     #[tokio::test]
-    async fn docker_stub_holds_supervisor_shape_and_fails_not_yet_ported() {
+    async fn docker_http_provider_provisions_and_runs_through_fake_supervisor() {
+        let (base_url, seen) = spawn_fake_supervisor().await;
         let options = SandboxProviderOptions {
+            supervisor_url: Some(base_url.clone()),
             supervisor_token: Some("tok-1".to_string()),
             ..Default::default()
         };
         let provider = create("docker", &options).unwrap();
         assert_eq!(provider.kind(), "docker");
-        assert_eq!(provider.describe().id, "docker");
         assert!(provider.describe().capabilities.pty);
-        let CreatedProvider::DockerSupervisor(stub) = &provider else {
-            panic!("docker must build the supervisor stub");
+        let CreatedProvider::DockerSupervisor(http) = &provider else {
+            panic!("docker must build the supervisor HTTP provider");
         };
-        assert_eq!(stub.supervisor_url, DOCKER_DEFAULT_SUPERVISOR_URL);
-        assert_eq!(stub.supervisor_token.as_deref(), Some("tok-1"));
+        assert_eq!(http.supervisor_url, base_url);
+        assert_eq!(http.supervisor_token.as_deref(), Some("tok-1"));
 
         let context = AdapterContext::new("op-3", "space-1", "user-1");
-        let error = provider
+        let computer = provider
             .provision(
                 ProvisionRequest {
                     bot_id: "bot-1".to_string(),
-                    home_path: "/home/rakazo".to_string(),
+                    home_path: "/data/homes/bot-1".to_string(),
                     ..ProvisionRequest::default()
                 },
                 &context,
             )
             .await
-            .unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("not yet ported"), "{text}");
-        assert!(text.contains("supervisor"), "{text}");
-        assert!(text.contains(DOCKER_DEFAULT_SUPERVISOR_URL), "{text}");
+            .unwrap();
+        assert_eq!(computer.id, "comp-1");
+        assert_eq!(computer.kind, "docker");
+        assert_eq!(computer.fresh, Some(true));
+
+        let events = provider
+            .execute(
+                &computer,
+                CommandRequest {
+                    argv: vec!["echo".to_string(), "hi".to_string()],
+                    ..CommandRequest::default()
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                crate::computers::ProcessEvent::Stdout { data: "hello\n".to_string() },
+                crate::computers::ProcessEvent::Exit { code: 0 },
+            ]
+        );
+
+        provider
+            .write_file(
+                &computer,
+                PortableFile { path: "a.txt".to_string(), content: b"file-body".to_vec(), executable: false },
+                &context,
+            )
+            .await
+            .unwrap();
+        let read = provider
+            .read_file(&computer, "a.txt", &context, None)
+            .await
+            .unwrap();
+        assert_eq!(read, b"file-body".to_vec());
+
+        provider.stop(&computer, &context, false).await.unwrap();
+        provider.destroy(&computer, &context, false).await.unwrap();
+
+        let seen = seen.lock().unwrap().join("\n---\n");
+        assert!(seen.contains("POST /computers HTTP"), "{seen}");
+        assert!(seen.contains("\"botId\":\"bot-1\""), "{seen}");
+        assert!(seen.contains("\"spaceId\":\"space-1\""), "{seen}");
+        assert!(seen.to_lowercase().contains("authorization: bearer tok-1"), "{seen}");
+        assert!(seen.to_lowercase().contains("x-rakazo-space-id: space-1"), "{seen}");
+        assert!(seen.contains("POST /computers/comp-1/exec"), "{seen}");
+        assert!(seen.contains("DELETE /computers/comp-1"), "{seen}");
 
         // Env creation reads the wired supervisor pair; trailing slash trims.
         let from_env = create_from_env(
@@ -2588,11 +3595,11 @@ mod tests {
             ]),
         )
         .unwrap();
-        let CreatedProvider::DockerSupervisor(stub) = &from_env else {
-            panic!("docker env creation must build the stub");
+        let CreatedProvider::DockerSupervisor(http) = &from_env else {
+            panic!("docker env creation must build the HTTP provider");
         };
-        assert_eq!(stub.supervisor_url, "http://127.0.0.1:7091");
-        assert_eq!(stub.supervisor_token.as_deref(), Some("tok-2"));
+        assert_eq!(http.supervisor_url, "http://127.0.0.1:7091");
+        assert_eq!(http.supervisor_token.as_deref(), Some("tok-2"));
     }
 
     #[test]

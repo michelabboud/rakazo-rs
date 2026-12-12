@@ -29,7 +29,7 @@ pub mod voice_providers;
 
 pub use agent_runtime::*;
 pub use computer_providers::{
-    ComputerProviderDefinition, ComputerProviderError, CreatedProvider, DockerSupervisorStub,
+    ComputerProviderDefinition, ComputerProviderError, CreatedProvider, DockerSupervisorHttp,
     EnvBinding, KNOWN_KINDS, NoneSandboxProvider, SandboxKindCapabilities, SandboxProviderOptions,
     SettingsBlock, SettingsField, SettingsFieldKind, SignInDefinition, computer_providers, create,
     create_from_env, descriptor, is_known_kind, is_unavailable, resolve_options, validate_settings,
