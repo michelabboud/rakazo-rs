@@ -1,5 +1,14 @@
 # Changelog
 
+## checkpoint/0.2.12 — review criticals C1+C2 and H3 fixed
+
+- C1 (critical): durable ids are OS-random (`getrandom`) via a shared `unique_id` foundation helper in `store_pg`, used by the PG store, rpc_bots2, and public API task creation. Per-process counter+PID ids are gone for durable rows, and public task creation is insert-only (no ON CONFLICT reset of an existing run). Regression test: two fresh API states mint disjoint task id sets.
+- C2 (critical): bot-targeted `threads.send` now creates the durable run in the send transaction — PG twin inserts the `rakazo_runs` row, cancels superseded queued runs for the thread/bot, and enqueues `run.continue` with the same SQL the queue uses; the in-memory store records runs (`memory_run`) with the same supersede semantics. Gated PG proof (`pg_threads_send_creates_durable_run_and_job`) plus an HTTP-level memory regression test (nonce replay returns the same run; second send cancels the first). Group sends keep receipt-only behavior.
+- H3 (high): single-mode startup. The worker builds queue + run store from one mode decision (`build_queue_and_run_store` in the lib): explicit Postgres requires both stores on Postgres and any connect/schema failure is a fatal startup error. The API fails fast at boot when `RAKAZO_STORE=postgres` is explicit but no pool is configured, instead of silently serving in-memory stores.
+- Tests: 1290 passed, 0 failed, 0 ignored (workspace run before import-only clippy fix; worker+api suites re-verified after); clippy clean.
+
+# Changelog
+
 ## checkpoint/0.2.11 — independent QA plan + code review (hexe gpt-6.3-astra)
 
 - `docs/qa-plan.md`: executable QA plan for the migration (freeze/disk discipline, offline gates, contract coverage, PG18 persistence proofs, crypto/format interoperability, cross-runtime cutover and rollback, binary/provider/recovery drills, 55-workflow acceptance matrix, external prerequisites, prioritized execution order).

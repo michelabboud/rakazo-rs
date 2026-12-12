@@ -228,6 +228,164 @@ async fn pg_cutover_http_flow_over_postgres() {
     pool.close().await;
 }
 
+/// Review C2 regression (gated): a bot-targeted `threads.send` over
+/// Postgres must create the durable run row AND enqueue the
+/// `run.continue` wakeup in the send transaction, and a second send
+/// must cancel the superseded queued run. Before the fix the receipt
+/// carried a minted run id with no row and no job behind it.
+#[tokio::test]
+async fn pg_threads_send_creates_durable_run_and_job() {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping: TEST_DATABASE_URL unset");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skipping: TEST_DATABASE_URL empty");
+        return;
+    }
+    // SAFETY: single-threaded access within this test binary.
+    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    rakazo_db::migrate::migrate_all(&pool)
+        .await
+        .expect("apply exported base schema via rakazo-db migrate path");
+
+    let state = AppState::new(Some(url.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, live_router(state)).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let run = nonce();
+    let email = format!("pgsendrun-{run}@example.com");
+
+    let signup = client
+        .post(format!("{base}/api/auth/sign-up/email"))
+        .json(&serde_json::json!({
+            "email": email, "password": "correct horse battery", "name": "Pg Send Run"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signup.status(), 200, "sign-up must succeed over PG");
+    let signup_body = signup.json::<serde_json::Value>().await.unwrap();
+    let token = signup_body["token"].as_str().unwrap().to_owned();
+    let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
+    let cookie = format!("better-auth.session_token={token}");
+
+    let created = client
+        .post(format!("{base}/rpc/bots/create"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"name": "PgSendRunBot"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "bots.create must accept the session");
+    let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let space_id = bot["spaceId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("space_{user_id}"));
+
+    let sent1 = client
+        .post(format!("{base}/rpc/threads/send"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id, "text": "durable run one", "clientNonce": format!("c2-{run}-1")}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent1.status(), 200, "first send");
+    let sent1_body = sent1.json::<serde_json::Value>().await.unwrap();
+    let run1 = sent1_body["json"]["runId"]
+        .as_str()
+        .expect("run id")
+        .to_owned();
+
+    // Durable run row + queued wakeup exist for the receipt id.
+    let row1 =
+        sqlx::query("SELECT bot_id, prompt, status FROM public.rakazo_runs WHERE run_id = $1")
+            .bind(&run1)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .expect("rakazo_runs row for send receipt");
+    assert_eq!(row1.try_get::<String, _>("bot_id").unwrap(), bot_id);
+    assert_eq!(
+        row1.try_get::<String, _>("prompt").unwrap(),
+        "durable run one"
+    );
+    assert_eq!(row1.try_get::<String, _>("status").unwrap(), "queued");
+
+    let job1 =
+        sqlx::query("SELECT task, payload::text AS payload FROM public.rakazo_jobs WHERE key = $1")
+            .bind(format!("run:{run1}"))
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .expect("run.continue job row");
+    assert_eq!(job1.try_get::<String, _>("task").unwrap(), "run.continue");
+    assert!(
+        job1.try_get::<String, _>("payload")
+            .unwrap()
+            .contains(&run1)
+    );
+
+    // Second send: supersedes the first queued run.
+    let sent2 = client
+        .post(format!("{base}/rpc/threads/send"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id, "text": "durable run two", "clientNonce": format!("c2-{run}-2")}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent2.status(), 200, "second send");
+    let sent2_body = sent2.json::<serde_json::Value>().await.unwrap();
+    let run2 = sent2_body["json"]["runId"]
+        .as_str()
+        .expect("run id")
+        .to_owned();
+    assert_ne!(run1, run2);
+
+    let status_of = |run_id: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("SELECT status FROM public.rakazo_runs WHERE run_id = $1")
+                .bind(run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .try_get::<String, _>("status")
+                .unwrap()
+        }
+    };
+    assert_eq!(status_of(run1.clone()).await, "cancelled");
+    assert_eq!(status_of(run2.clone()).await, "queued");
+
+    // Cleanup run/job rows, then the shared bot/user cleanup.
+    for run_id in [&run1, &run2] {
+        let _ = sqlx::query("DELETE FROM public.rakazo_jobs WHERE key = $1")
+            .bind(format!("run:{run_id}"))
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM public.rakazo_runs WHERE run_id = $1")
+            .bind(run_id)
+            .execute(&pool)
+            .await;
+    }
+    cleanup(&pool, &space_id, &user_id).await;
+    // SAFETY: same single-test-binary access as the set above.
+    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    pool.close().await;
+}
+
 async fn cleanup(pool: &PgPool, space_id: &str, user_id: &str) {
     let _ = sqlx::query(
         r#"DELETE FROM "messages" WHERE "threadId" IN

@@ -1965,12 +1965,10 @@ impl PgBots2Store {
     }
 
     fn new_id(&self, prefix: &str) -> String {
-        let n = self.next_counter();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() % 1_000_000_000)
-            .unwrap_or(0);
-        format!("{prefix}_pg_{}_{nanos}_{n}", std::process::id())
+        // Durable ids are OS-random (review C1): per-process counters
+        // collide across replicas/restarts. Counter still sequences
+        // unrelated in-memory ordering uses (webhook secrets etc.).
+        crate::store_pg::unique_id(prefix)
     }
 
     fn next_webhook_secret(&self, bot_id: &str) -> String {

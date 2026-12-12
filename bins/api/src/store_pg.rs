@@ -140,15 +140,27 @@ pub fn iso_of(ts: DateTime<Utc>) -> String {
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// `bot_pg_...` / `thread_pg_...` style ids for rows the twin creates
-/// (the in-memory `next_id` shape, unique per process + wall clock).
-fn new_id(prefix: &str) -> String {
+/// `bot_pg_<128-bit random hex>` ids for durable rows the twin
+/// creates. OS-random (getrandom): per-process counters plus PID are
+/// NOT unique across replicas or restarts (review C1), so durable
+/// primary keys must never derive from them. Counter/time remain only
+/// as a fallback if the OS RNG is unavailable.
+pub(crate) fn unique_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("{prefix}_pg_{hex}");
+    }
     let n = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() % 1_000_000_000)
         .unwrap_or(0);
     format!("{prefix}_pg_{}_{nanos}_{n}", std::process::id())
+}
+
+fn new_id(prefix: &str) -> String {
+    unique_id(prefix)
 }
 
 fn check_len(field: &str, value: &str, min: usize, max: usize) -> PgStoreResult<()> {
@@ -1847,6 +1859,57 @@ impl PgStore {
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
+        }
+        // Durable run creation (review C2): TS creates task+run in the
+        // send transaction and wakes the worker after commit. The Rust
+        // worker consumes `rakazo_runs` + `run.continue` jobs, so a
+        // bot-targeted send must do the same here: insert the queued
+        // run row, cancel superseded queued runs for this thread/bot
+        // (thread-target.ts cancelSupersededQueuedRuns), and enqueue
+        // the wakeup — all in this transaction. Group sends (no single
+        // bot target) keep the previous receipt-only behavior.
+        if let Some(bot_id) = &input.target.bot_id {
+            sqlx::raw_sql(crate::public_api::CREATE_RUNS_TABLE_SQL)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                "INSERT INTO public.rakazo_runs \
+                 (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events) \
+                 VALUES ($1,$2,$3,$4,NULL,NULL,'queued','[\"queued\"]'::jsonb,0,'[]'::jsonb)",
+            )
+            .bind(&run_id)
+            .bind(bot_id)
+            .bind(&thread_id)
+            .bind(&text)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE public.rakazo_runs \
+                 SET status='cancelled', status_history = status_history || '\"cancelled\"'::jsonb, updated_at=now() \
+                 WHERE thread_id=$1 AND bot_id=$2 AND status='queued' AND run_id <> $3",
+            )
+            .bind(&thread_id)
+            .bind(bot_id)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
+                .bind("run.continue")
+                .bind(serde_json::json!({ "runId": run_id }))
+                .bind(None::<String>)
+                .bind(None::<chrono::DateTime<chrono::Utc>>)
+                .bind(None::<i32>)
+                .bind(Some(format!("run:{run_id}")))
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
         tx.commit().await?;
         let seq = i64::from(seq_i32);

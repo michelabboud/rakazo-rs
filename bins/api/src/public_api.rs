@@ -757,7 +757,7 @@ struct Core {
     bots: Mutex<Vec<SeedBot>>,
     tasks: Mutex<HashMap<String, Arc<TaskCell>>>,
     runtime: Arc<ScriptedAgentRuntime>,
-    counter: AtomicU64,
+
     open_follows: Mutex<HashMap<String, usize>>,
     requests_per_minute: u32,
     wait_timeout_ms: AtomicU64,
@@ -806,7 +806,7 @@ impl PublicApiState {
                 bots: Mutex::new(Vec::new()),
                 tasks: Mutex::new(HashMap::new()),
                 runtime: Arc::new(ScriptedAgentRuntime::new()),
-                counter: AtomicU64::new(0),
+
                 open_follows: Mutex::new(HashMap::new()),
                 requests_per_minute: API_KEY_RATE_LIMIT.max_requests,
                 wait_timeout_ms: AtomicU64::new(NON_STREAMING_WAIT_MS),
@@ -1113,8 +1113,10 @@ impl PublicApiState {
     }
 
     fn next_task_id(&self) -> String {
-        let n = self.core.counter.fetch_add(1, Ordering::Relaxed);
-        format!("task_{n}_{}", std::process::id())
+        // Globally unique (review C1): this id is also the durable
+        // run primary key in Postgres mode, so per-process counter +
+        // PID collisions across replicas/restarts must be impossible.
+        crate::store_pg::unique_id("task")
     }
 
     fn callback_secret(&self, caller: &KeyCaller, callback_url: &str) -> String {
@@ -1289,13 +1291,13 @@ impl PublicApiState {
                 .unwrap_or_else(|| format!("thread_{}", bot.id)),
             None => format!("thread_{}", bot.id),
         };
+        // Insert-only (review C1): task ids are globally unique, so a
+        // conflict means a genuine duplicate submission bug — surface
+        // the error instead of resetting the existing durable run.
         sqlx::query(
             "INSERT INTO public.rakazo_runs \
              (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events) \
-             VALUES ($1,$2,$3,$4,$5,$6,'queued','[\"queued\"]'::jsonb,0,'[]'::jsonb) \
-             ON CONFLICT (run_id) DO UPDATE SET prompt=EXCLUDED.prompt, \
-               model_provider=EXCLUDED.model_provider, model_id=EXCLUDED.model_id, status='queued', \
-               status_history='[\"queued\"]'::jsonb, fence=0, events='[]'::jsonb, updated_at=now()",
+             VALUES ($1,$2,$3,$4,$5,$6,'queued','[\"queued\"]'::jsonb,0,'[]'::jsonb)",
         )
         .bind(&task_id)
         .bind(&bot.id)
@@ -2417,6 +2419,22 @@ mod tests {
         task: CliPublicTask,
         #[serde(default)]
         callback_secret: Option<String>,
+    }
+
+    #[test]
+    fn task_ids_never_collide_across_states() {
+        // Review C1 regression: two fresh API states (replicas or a
+        // restarted process reusing a PID) sharing Postgres must mint
+        // disjoint task/run ids. OS-random ids make collisions
+        // practically impossible; this guards against regressing to
+        // per-process counters.
+        let (a, _) = PublicApiState::seeded_for_tests();
+        let (b, _) = PublicApiState::seeded_for_tests();
+        let ids_a: std::collections::HashSet<String> = (0..200).map(|_| a.next_task_id()).collect();
+        let ids_b: std::collections::HashSet<String> = (0..200).map(|_| b.next_task_id()).collect();
+        assert_eq!(ids_a.len(), 200);
+        assert_eq!(ids_b.len(), 200);
+        assert!(ids_a.is_disjoint(&ids_b));
     }
 
     fn seeded_router() -> (Router, String) {

@@ -1064,6 +1064,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn threads_send_creates_durable_run_and_cancels_superseded() {
+        // Review C2 regression: a bot-targeted send must create a
+        // durable run record (not a bare minted receipt id), a nonce
+        // replay must return the same run, and a second send must
+        // cancel the superseded queued run (TS semantics).
+        let (app, store) = guarded_app();
+        let (status, body) =
+            call1(&app, "/rpc/bots/create", json!({"json": {"name": "Chief"}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bot_id = body["json"]["id"].as_str().expect("bot id").to_owned();
+
+        let (status, first) = call1(
+            &app,
+            "/rpc/threads/send",
+            json!({"json": {"botId": bot_id.clone(), "text": "first", "clientNonce": "n1"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let run1 = first["json"]["runId"].as_str().expect("run id").to_owned();
+        let run = store.memory_run(&run1).expect("durable run record");
+        assert_eq!(run.status, "queued");
+        assert_eq!(run.bot_id, bot_id);
+        assert_eq!(run.prompt, "first");
+
+        let (status, replay) = call1(
+            &app,
+            "/rpc/threads/send",
+            json!({"json": {"botId": bot_id.clone(), "text": "first", "clientNonce": "n1"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["json"]["runId"], run1);
+
+        let (status, second) = call1(
+            &app,
+            "/rpc/threads/send",
+            json!({"json": {"botId": bot_id.clone(), "text": "second", "clientNonce": "n2"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        let run2 = second["json"]["runId"].as_str().expect("run id").to_owned();
+        assert_ne!(run1, run2);
+        assert_eq!(store.memory_run(&run1).expect("run1").status, "cancelled");
+        assert_eq!(store.memory_run(&run2).expect("run2").status, "queued");
+        assert_eq!(store.memory_run(&run2).expect("run2").prompt, "second");
+    }
+
+    #[tokio::test]
     async fn spaces_create_list_get_round_trip() {
         let (app, _store) = guarded_app();
 

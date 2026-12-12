@@ -42,6 +42,7 @@ use rakazo_contracts::ids::RunStatus;
 use rakazo_db::{ClaimedJob, Job};
 
 use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
+use crate::config::{QueueKind, WorkerConfig};
 use crate::health::{HealthStatus, now_ms};
 use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
@@ -102,6 +103,39 @@ impl HandlerRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
+    }
+}
+
+/// Single-mode store construction (review H3): the resolved queue
+/// kind picks ONE mode for both the job queue and the run store.
+/// Postgres mode requires both stores on Postgres — any connect or
+/// schema failure is a fatal startup error, never a per-store silent
+/// fallback into split-brain memory state (acked jobs referencing
+/// runs an in-memory store cannot load). Memory mode (explicit
+/// `WAKEUP_DRIVER=memory`, or the no-database dev fallback) puts both
+/// stores in memory, consistently.
+pub async fn build_queue_and_run_store(
+    config: &WorkerConfig,
+) -> Result<(Arc<WorkerQueue>, Arc<RunStore>), String> {
+    match config.queue_kind {
+        QueueKind::Memory => Ok((Arc::new(WorkerQueue::memory()), Arc::new(RunStore::new()))),
+        QueueKind::Pg => {
+            let url = config.database_url.as_deref().unwrap_or_default();
+            let pg = crate::queue::connect_pg(url, config.pool_max)
+                .await
+                .map_err(|e| format!("job queue unreachable: {e}"))?;
+            pg.migrate()
+                .await
+                .map_err(|e| format!("job queue schema install failed: {e}"))?;
+            let pool = crate::queue::connect_pool(url, config.pool_max)
+                .await
+                .map_err(|e| format!("run store unreachable: {e}"))?;
+            crate::run_store::ensure_run_schema(&pool)
+                .await
+                .map_err(|e| format!("run store schema install failed: {e}"))?;
+            tracing::info!("stores: Postgres lease queue + rakazo_runs (single mode)");
+            Ok((Arc::new(WorkerQueue::pg(pg)), Arc::new(RunStore::pg(pool))))
+        }
     }
 }
 
@@ -808,5 +842,32 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn single_mode_pg_failure_is_fatal_not_fallback() {
+        // Review H3 regression: explicit Postgres mode (DATABASE_URL
+        // present) with an unusable database must fail startup, never
+        // fall back per-store into split-brain memory state.
+        let config = WorkerConfig::from_get(&|key| match key {
+            "DATABASE_URL" => Some("not-a-valid-url".to_string()),
+            "WAKEUP_DRIVER" => Some("graphile".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.queue_kind, QueueKind::Pg);
+        match build_queue_and_run_store(&config).await {
+            Ok(_) => panic!("explicit PG with unusable database must fail startup"),
+            Err(err) => assert!(err.contains("unreachable"), "fatal PG error: {err}"),
+        }
+
+        // Memory mode stays consistent: both stores memory, no error.
+        let config = WorkerConfig::from_get(&|key| match key {
+            "WAKEUP_DRIVER" => Some("memory".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.queue_kind, QueueKind::Memory);
+        assert!(build_queue_and_run_store(&config).await.is_ok());
     }
 }

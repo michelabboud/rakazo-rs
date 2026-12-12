@@ -265,7 +265,22 @@ struct Inner {
     published_inbound_origin: Option<String>,
     /// Admin emails, lowercased (`RAKAZO_ADMIN_EMAILS` seam).
     admin_emails: BTreeSet<String>,
+    /// Run records created by bot-targeted sends (review C2): the
+    /// receipt's run id resolves here instead of being a bare minted
+    /// string. Superseded queued runs are cancelled on the next send
+    /// to the same thread/bot (TS cancelSupersededQueuedRuns).
+    runs: BTreeMap<String, MemoryRun>,
     counter: u64,
+}
+
+/// One send-created run record in the in-memory store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRun {
+    pub run_id: String,
+    pub bot_id: String,
+    pub thread_id: String,
+    pub prompt: String,
+    pub status: String,
 }
 
 impl Inner {
@@ -1386,6 +1401,25 @@ impl InMemoryStore {
             stored.reply_quote = message.reply_quote.clone();
         }
         let run_id = inner.next_id("run");
+        if let Some(bot_id) = &input.target.bot_id {
+            for existing in inner
+                .runs
+                .values_mut()
+                .filter(|r| r.thread_id == thread_id && r.bot_id == *bot_id && r.status == "queued")
+            {
+                existing.status = "cancelled".to_string();
+            }
+            inner.runs.insert(
+                run_id.clone(),
+                MemoryRun {
+                    run_id: run_id.clone(),
+                    bot_id: bot_id.clone(),
+                    thread_id: thread_id.clone(),
+                    prompt: text.clone(),
+                    status: "queued".to_string(),
+                },
+            );
+        }
         let output = ThreadSendOutput {
             task_id: run_id.clone(),
             run_id,
@@ -1412,6 +1446,12 @@ impl InMemoryStore {
             record.bot.updated_at = now_iso();
         }
         Ok((output, Some(message)))
+    }
+
+    /// The durable run record a bot-targeted send created (review
+    /// C2), if the run id came from this store.
+    pub fn memory_run(&self, run_id: &str) -> Option<MemoryRun> {
+        self.lock().runs.get(run_id).cloned()
     }
 
     /// `threads.markRead`: advance capped at

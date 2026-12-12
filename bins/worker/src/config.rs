@@ -9,7 +9,11 @@
 //! Postgres lease queue (`PgJobQueue`, same job names and payloads) and,
 //! per the Wave-5 assignment, falls back to the in-memory queue with a
 //! warning when no database URL is present, so a bare `cargo run` and the
-//! test harness both boot without Postgres.
+//! test harness both boot without Postgres. Store selection is
+//! single-mode (review H3): the resolved kind picks Postgres or memory
+//! for BOTH the queue and the run store; explicit Postgres with an
+//! unreachable database is a fatal startup error, never a per-store
+//! fallback.
 
 use rakazo_db::parse_positive_integer;
 

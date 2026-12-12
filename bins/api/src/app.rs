@@ -151,8 +151,12 @@ pub fn live_router(state: AppState) -> Router {
     // subscribe resolution (see `BtsStore`/`Bots2Store`).
     let pg = selected_pg_stores(&state);
     if store_kind_from_env() == StoreKind::Postgres && pg.is_none() {
-        tracing::warn!(
-            "RAKAZO_STORE=postgres requested but no database pool is configured; serving the in-memory stores"
+        // Review H3: explicit Postgres with no pool is a fatal startup
+        // misconfiguration, not a silent in-memory serve — split-mode
+        // serving would issue sessions/bots the durable stores never
+        // see. Fail fast at boot instead.
+        panic!(
+            "RAKAZO_STORE=postgres requires a database pool (set DATABASE_URL); refusing to serve in-memory stores in explicit Postgres mode"
         );
     }
     let auth_store = match &pg {
