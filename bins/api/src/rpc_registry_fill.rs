@@ -51,8 +51,7 @@
 //!   app-router handlers throw FORBIDDEN for app accounts
 //!   (`routes/account.ts` deployment/security stubs).
 //! - `integrationSetup.save` answers 403 (TS handler throws FORBIDDEN).
-//! - `marketplace.catalog`, `marketplace.skillDirectorySearch`,
-//!   `capabilities.pluginPreview` and
+//! - `marketplace.catalog`, `capabilities.pluginPreview` and
 //!   `meetings.ask` (answer generation) answer 503: TS fetches remote
 //!   registries/repos or a model answerer, and the Rust port wires no
 //!   such client yet. `releaseFreshness` runs the TS admin gate, then
@@ -153,6 +152,7 @@ pub struct FillState {
     pub fill: Arc<FillStore>,
     pub updater: crate::updater_client::UpdaterClient,
     pub release_freshness: Arc<crate::release_freshness::ReleaseFreshnessService>,
+    pub skill_directory: Arc<crate::skill_directory::SkillDirectoryService>,
 }
 
 impl FillState {
@@ -170,6 +170,7 @@ impl FillState {
             release_freshness: Arc::new(
                 crate::release_freshness::ReleaseFreshnessService::default(),
             ),
+            skill_directory: Arc::new(crate::skill_directory::SkillDirectoryService::default()),
         }
     }
 
@@ -177,6 +178,15 @@ impl FillState {
     /// `fresh`; tests point this at a stub sidecar).
     pub fn with_updater_client(mut self, updater: crate::updater_client::UpdaterClient) -> Self {
         self.updater = updater;
+        self
+    }
+
+    /// Attach a skill-directory service (tests point it at a stub).
+    pub fn with_skill_directory(
+        mut self,
+        service: Arc<crate::skill_directory::SkillDirectoryService>,
+    ) -> Self {
+        self.skill_directory = service;
         self
     }
 
@@ -1874,27 +1884,34 @@ async fn marketplace_catalog(
 }
 
 async fn marketplace_skill_directory_search(
-    State(_state): State<FillState>,
+    State(state): State<FillState>,
     actor: ActorArg,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
-        require_actor(&actor)?;
-        let input: SkillDirectorySearchInput = parse(&body, "marketplace.skillDirectorySearch")?;
-        let query = input.query.trim();
-        if char_len(query) < 2 || char_len(query) > 100 {
-            return Err(bad_input(
-                "marketplace.skillDirectorySearch",
-                "query must be at least 2 characters",
-            ));
-        }
-        // TS searches the remote skill directory over the network;
-        // no directory client is wired in the port yet.
-        Err(service_unavailable(
-            "marketplace.skillDirectorySearch is not available in the Rust port yet",
-        ))
-    })
-    .await
+    let ctx = match require_actor(&actor) {
+        Ok(ctx) => ctx,
+        Err(error) => return error_response(error),
+    };
+    let _ = ctx;
+    let input: SkillDirectorySearchInput = match parse(&body, "marketplace.skillDirectorySearch") {
+        Ok(input) => input,
+        Err(error) => return error_response(error),
+    };
+    // TS contract schema: trimmed query 2..=100 chars (400 outside).
+    let query = input.query.trim();
+    if char_len(query) < 2 || char_len(query) > 100 {
+        return error_response(bad_input(
+            "marketplace.skillDirectorySearch",
+            "query must be at least 2 characters",
+        ));
+    }
+    match state.skill_directory.search(query).await {
+        Ok(results) => match respond(json!({ "results": results })) {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
+        Err(error) => error_response(error),
+    }
 }
 
 async fn mcp_assignments_replace(

@@ -34,6 +34,7 @@ pub mod rpc_skills2;
 pub mod rpc_threads2;
 pub mod rpc_vault2;
 pub mod rpc_voice2;
+pub mod skill_directory;
 pub mod store;
 pub mod store_pg;
 pub mod threads_stream;

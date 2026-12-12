@@ -1014,10 +1014,6 @@ async fn honest_refusals_for_unwired_and_forbidden_procedures() {
     for (path, payload) in [
         ("/rpc/marketplace/catalog", json!({ "json": {} })),
         (
-            "/rpc/marketplace/skillDirectorySearch",
-            json!({ "json": { "query": "git" } }),
-        ),
-        (
             "/rpc/capabilities/pluginPreview",
             json!({ "json": { "source": "https://github.com/example/plugin" } }),
         ),
@@ -1147,6 +1143,9 @@ fn updater_harness(client: rakazo_api::updater_client::UpdaterClient) -> Harness
         release_freshness: Arc::new(
             rakazo_api::release_freshness::ReleaseFreshnessService::disabled(),
         ),
+        skill_directory: Arc::new(
+            rakazo_api::skill_directory::SkillDirectoryService::default(),
+        ),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1266,6 +1265,9 @@ async fn release_freshness_admin_behind_notice_over_http() {
         fill: Arc::clone(&fill),
         updater: rakazo_api::updater_client::UpdaterClient::from_getters(&|_| None, None),
         release_freshness: Arc::new(service),
+        skill_directory: Arc::new(
+            rakazo_api::skill_directory::SkillDirectoryService::default(),
+        ),
     };
     let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
         state,
@@ -1278,6 +1280,88 @@ async fn release_freshness_admin_behind_notice_over_http() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["json"]["latestRelease"], "v1.2.3");
     assert_eq!(body["json"]["daysBehind"], 14);
+}
+
+#[tokio::test]
+async fn skill_directory_search_over_stub_http() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let _ = n;
+                let body = "{\"skills\":[{\"id\":\"s1\",\"name\":\"Git Helper\",\"source\":\"Octo/Git-Tools\",\"installs\":7}]}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.ok();
+                socket.flush().await.ok();
+            });
+        }
+    });
+
+    let bts = Arc::new(InMemoryStore::new());
+    let fill = Arc::new(FillStore::new());
+    let state = rakazo_api::rpc_registry_fill::FillState {
+        bts,
+        fill,
+        updater: rakazo_api::updater_client::UpdaterClient::from_getters(&|_| None, None),
+        release_freshness: Arc::new(
+            rakazo_api::release_freshness::ReleaseFreshnessService::disabled(),
+        ),
+        skill_directory: Arc::new(
+            rakazo_api::skill_directory::SkillDirectoryService::with_base_url(format!(
+                "http://127.0.0.1:{port}/api/search"
+            )),
+        ),
+    };
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tok1".to_owned(),
+        ActorContext {
+            actor: actor("user_1", "space_1"),
+            session_id: Some("session_1".into()),
+            space_paused: Some(false),
+            user_labs: vec![],
+            browser_session_cookie: None,
+            native_session_id: None,
+        },
+    );
+    let app = rakazo_api::rpc_registry_fill::router_with_guard_state(
+        state,
+        SignedInGuard::new(ActorResolver::static_map(tokens)),
+    );
+
+    let (status, body) = call(
+        &app,
+        "/rpc/marketplace/skillDirectorySearch",
+        Some("tok1"),
+        json!({ "json": { "query": "git" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["json"]["results"][0]["name"], "Git Helper");
+    assert_eq!(body["json"]["results"][0]["source"], "https://github.com/octo/git-tools");
+    assert_eq!(body["json"]["results"][0]["installs"], 7);
+
+    // Schema bounds: 1-char trimmed query is a 400 before any lookup.
+    let (status, body) = call(
+        &app,
+        "/rpc/marketplace/skillDirectorySearch",
+        Some("tok1"),
+        json!({ "json": { "query": "g" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 #[tokio::test]
