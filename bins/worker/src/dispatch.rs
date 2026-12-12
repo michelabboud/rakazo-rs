@@ -174,6 +174,24 @@ pub async fn build_queue_and_run_store(
     }
 }
 
+/// The Postgres routine repository for the scheduler tick (H7 slice 2),
+/// on its own pool; `None` on the memory queue kind, where the in-memory
+/// routine store drives the tick instead.
+pub async fn pg_routine_repository(
+    config: &WorkerConfig,
+) -> Result<Option<rakazo_db::RoutineRepository>, String> {
+    match config.queue_kind {
+        QueueKind::Memory => Ok(None),
+        QueueKind::Pg => {
+            let url = config.database_url.as_deref().unwrap_or_default();
+            let pool = crate::queue::connect_pool(url, config.pool_max)
+                .await
+                .map_err(|e| format!("routine repository unreachable: {e}"))?;
+            Ok(Some(rakazo_db::RoutineRepository::new(pool)))
+        }
+    }
+}
+
 /// Registry with the core handler: `run.continue` over the selected runtime.
 pub fn default_registry(store: Arc<RunStore>, runtime: WorkerRuntime) -> HandlerRegistry {
     default_registry_with_exporter(store, runtime, Arc::new(crate::telemetry::NoopSpanExporter))

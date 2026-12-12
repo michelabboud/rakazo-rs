@@ -16,7 +16,10 @@
 //!
 //! Tick model: [`tick_routines`] claims every due routine once (fenced by
 //! claim token + the advanced `nextRunAt`), creates its run, enqueues
-//! `run.continue`, enqueues the next wakeup, and settles the claim. The
+//! `run.continue`, enqueues the next wakeup, and settles the claim. On the
+//! Postgres queue kind [`tick_routines_pg`] instead claims due rows from
+//! the shared `routines` table via `RoutineRepository::claim_due` (H7
+//! slice 2: one transaction fences, advances, and creates the occurrence). The
 //! `routine.wakeup` handler is the TS job-shaped twin of the same wake:
 //! a stale `scheduledFor` (no longer the routine's `nextRunAt`) is acked
 //! as a no-op, so a duplicated wakeup can never fire the same occurrence
@@ -364,6 +367,68 @@ pub async fn wake_claimed(
         );
     }
     Ok(run_id)
+}
+
+/// One Postgres scheduler tick (H7 slice 2): the repository claims due
+/// rows under `FOR UPDATE SKIP LOCKED` and commits each occurrence's
+/// task+run with its schedule advance in one transaction; this tick only
+/// enqueues the wakeups (`run.continue` keyed by run, `routine.wakeup`
+/// for the successor). The enqueued `routine.wakeup` still lands on the
+/// in-memory handler, which acks it as unknown — the PG scan, not the
+/// wakeup job, is the durable driver here (the PG wakeup-handler twin is
+/// deferred). Returns the run ids fired.
+pub async fn tick_routines_pg(
+    queue: &WorkerQueue,
+    repo: &rakazo_db::RoutineRepository,
+    now: i64,
+    limit: i64,
+) -> Vec<String> {
+    let outcome = match repo.claim_due(now, limit).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::warn!(%error, "PG routine claim failed; retrying next tick");
+            return Vec::new();
+        }
+    };
+    if outcome.skipped_past_end > 0 || outcome.skipped_no_thread > 0 {
+        tracing::warn!(
+            skipped_past_end = outcome.skipped_past_end,
+            skipped_no_thread = outcome.skipped_no_thread,
+            "routine claim skipped rows without firing"
+        );
+    }
+    let mut fired = Vec::new();
+    for fire in &outcome.fires {
+        let enqueued = queue
+            .enqueue(&Job {
+                name: crate::dispatch::RUN_CONTINUE_TASK.to_string(),
+                payload: serde_json::json!({"runId": fire.run_id}),
+                queue_name: None,
+                available_at: None,
+                max_attempts: None,
+                replace_key: Some(format!("run:{}", fire.run_id)),
+            })
+            .await;
+        if let Err(error) = enqueued {
+            // The occurrence is committed; the run row stays queued and a
+            // later manual wake or rescan of queued runs can still fire it.
+            tracing::error!(
+                routine_id = %fire.routine_id, run_id = %fire.run_id, %error,
+                "run.continue enqueue failed after PG routine claim commit"
+            );
+            continue;
+        }
+        if let Some(next) = fire.next_run_at_ms
+            && let Err(error) = queue.enqueue(&routine_wakeup_job(&fire.routine_id, next)).await
+        {
+            tracing::warn!(
+                routine_id = %fire.routine_id, %error,
+                "successor routine.wakeup enqueue failed; PG tick scan will still claim it"
+            );
+        }
+        fired.push(fire.run_id.clone());
+    }
+    fired
 }
 
 /// One scheduler tick: claim all due routines and fire each once.

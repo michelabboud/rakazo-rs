@@ -51,8 +51,8 @@ pub use queue::{
     JOB_QUEUE_POLICY, Job, LEASE_SECS, NACK_JOB_SQL, PgJobQueue,
 };
 pub use routines::{
-    RoutinePatch, RoutineRecord, RoutineRepository, RoutineRunRecord, next_run_at_ms,
-    test_run_nonce, zone_offset_ms,
+    DueFire, RoutineClaimOutcome, RoutinePatch, RoutineRecord, RoutineRepository,
+    RoutineRunRecord, next_run_at_ms, test_run_nonce, timer_nonce, zone_offset_ms,
 };
 pub use row_security::{
     CURRENT_RLS_SETTINGS_SQL, ConnectionCredentials, DbContext, LOCAL_SETTINGS_SQL,

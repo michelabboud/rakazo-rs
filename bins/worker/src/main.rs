@@ -101,6 +101,12 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     let routine_store = Arc::new(RoutineStore::new());
+    // H7 slice 2: on the Postgres queue kind the scheduler tick claims due
+    // routine rows from the shared `routines` table (the table the API
+    // writes); the in-memory store above remains the memory-kind driver.
+    let pg_routines = dispatch::pg_routine_repository(&config)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     let mut registry = dispatch::default_registry_with_exporter(
         Arc::clone(&store),
         worker_runtime,
@@ -154,16 +160,24 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         let tick_routines = Arc::clone(&routine_store);
         let tick_stop = stopping.clone();
         let tick_owner = config.worker_id.clone();
+        let tick_pg = pg_routines.clone();
         tokio::spawn(async move {
             while !tick_stop.is_aborted() {
-                routines::tick_routines(
-                    &tick_queue,
-                    &tick_runs,
-                    &tick_routines,
-                    &tick_owner,
-                    now_ms(),
-                )
-                .await;
+                match &tick_pg {
+                    Some(repo) => {
+                        routines::tick_routines_pg(&tick_queue, repo, now_ms(), 25).await;
+                    }
+                    None => {
+                        routines::tick_routines(
+                            &tick_queue,
+                            &tick_runs,
+                            &tick_routines,
+                            &tick_owner,
+                            now_ms(),
+                        )
+                        .await;
+                    }
+                }
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !tick_stop.is_aborted() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;

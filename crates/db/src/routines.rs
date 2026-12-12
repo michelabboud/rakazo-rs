@@ -596,6 +596,192 @@ impl RoutineRepository {
         Ok((run_id.to_string(), group, true))
     }
 
+    /// Claim every due routine once (H7 slice 2; TS `wakeRoutine` fenced
+    /// claim in `run-routines.ts`): in one transaction, lock due active rows
+    /// `FOR UPDATE SKIP LOCKED` (due first, then id), advance each schedule
+    /// to its successor occurrence, stamp `lastRunAt`, and commit the
+    /// occurrence's task + run (timer nonce `routine-timer:<id>:<slot>`)
+    /// plus the worker's `rakazo_runs` mirror when that table exists. The
+    /// row lock is the fence TS gets from its `updateMany` predicate
+    /// (active + `nextRunAt` still naming the slot + ends unchanged),
+    /// extended with its bot-not-archived and space-not-paused guards.
+    /// A slot past `endsAt` deactivates without firing; a successor past
+    /// `endsAt` (`runBeforeEnd`) leaves a recurring routine active with no
+    /// next fire (TS `routineEnded` terminal shape), while a spent
+    /// one-shot deactivates. Rows without any thread are skipped in place.
+    pub async fn claim_due(&self, now_ms: i64, limit: i64) -> Result<RoutineClaimOutcome> {
+        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
+        let has_runs_mirror: bool = sqlx::query(
+            "SELECT to_regclass('public.rakazo_runs') IS NOT NULL AS present",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(DbError::from)?
+        .try_get("present")
+        .unwrap_or(false);
+        let rows = sqlx::query(
+            r#"SELECT r.id, r."spaceId", r."botId", r."userId", r.prompt, r.crons, r.timezone,
+                 r."endsAt", r."nextRunAt", r."modelProvider", r."modelId",
+                 r."thinkingLevel", r.watch,
+                 COALESCE(r."threadId", (
+                   SELECT t.id FROM threads t
+                   WHERE t."botId" = r."botId" AND t."groupId" IS NULL
+                   ORDER BY t."createdAt" ASC, t.id ASC LIMIT 1
+                 )) AS thread_id
+               FROM routines r
+               WHERE r.active AND r."nextRunAt" IS NOT NULL AND r."nextRunAt" <= $1
+                 AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r."botId" AND b."archivedAt" IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM spaces s WHERE s.id = r."spaceId" AND s."pausedAt" IS NOT NULL)
+               ORDER BY r."nextRunAt" ASC, r.id ASC
+               LIMIT $2
+               FOR UPDATE OF r SKIP LOCKED"#,
+        )
+        .bind(ts_to_dt(now_ms))
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(DbError::from)?;
+        let mut outcome = RoutineClaimOutcome::default();
+        let now_dt = ts_to_dt(now_ms);
+        for row in &rows {
+            let routine_id: String = row.try_get("id").unwrap_or_default();
+            let space_id: String = row.try_get("spaceId").unwrap_or_default();
+            let bot_id: String = row.try_get("botId").unwrap_or_default();
+            let scheduled_ms = opt_ts(row, "nextRunAt").unwrap_or_default();
+            let ends_ms = opt_ts(row, "endsAt");
+            if ends_ms.is_some_and(|ends| scheduled_ms > ends) {
+                sqlx::query(
+                    r#"UPDATE routines SET active = false, "nextRunAt" = NULL, "updatedAt" = $2 WHERE id = $1"#,
+                )
+                .bind(&routine_id)
+                .bind(now_dt)
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+                outcome.skipped_past_end += 1;
+                continue;
+            }
+            let Some(thread_id) = row.try_get::<Option<String>, _>("thread_id").ok().flatten()
+            else {
+                outcome.skipped_no_thread += 1;
+                continue;
+            };
+            let crons: Vec<String> = row.try_get("crons").unwrap_or_default();
+            let timezone: String = row.try_get("timezone").unwrap_or_default();
+            let cron_refs: Vec<&str> = crons.iter().map(String::as_str).collect();
+            let one_shot_only = rakazo_core::routines::is_one_shot_routine_crons(&cron_refs);
+            let raw_next = next_run_at_ms(&crons, &timezone, scheduled_ms, now_ms);
+            let successor = raw_next.filter(|next| ends_ms.is_none_or(|ends| *next <= ends));
+            let last_run_before_end =
+                ends_ms.is_some() && raw_next.is_some() && successor.is_none() && !one_shot_only;
+            let active_next = successor.is_some() || last_run_before_end;
+            sqlx::query(
+                r#"UPDATE routines
+                   SET "lastRunAt" = $2, "nextRunAt" = $3, active = $4, "updatedAt" = $5
+                   WHERE id = $1 AND "nextRunAt" = $6"#,
+            )
+            .bind(&routine_id)
+            .bind(now_dt)
+            .bind(successor.map(ts_to_dt))
+            .bind(active_next)
+            .bind(now_dt)
+            .bind(ts_to_dt(scheduled_ms))
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+            let has_watch = row.try_get::<Option<JsonValue>, _>("watch").ok().flatten().is_some();
+            let nonce = if !has_watch && !one_shot_only {
+                Some(timer_nonce(&routine_id, scheduled_ms))
+            } else {
+                None
+            };
+            let run_id = format!("run-routine-{routine_id}-{scheduled_ms}");
+            let task_id = format!("task-{run_id}");
+            let prompt: String = row.try_get("prompt").unwrap_or_default();
+            let model_provider: Option<String> = row.try_get("modelProvider").ok().flatten();
+            let model_id: Option<String> = row.try_get("modelId").ok().flatten();
+            let thinking_level: Option<String> = row.try_get("thinkingLevel").ok().flatten();
+            sqlx::query(
+                r#"INSERT INTO tasks (id, "spaceId", "botId", "threadId", "userId", prompt, status, "createdAt", "updatedAt")
+                   VALUES ($1,$2,$3,$4,$5,$6,'queued',$7,$8)
+                   ON CONFLICT (id) DO NOTHING"#,
+            )
+            .bind(&task_id)
+            .bind(&space_id)
+            .bind(&bot_id)
+            .bind(&thread_id)
+            .bind(row.try_get::<String, _>("userId").unwrap_or_default())
+            .bind(&prompt)
+            .bind(now_dt)
+            .bind(now_dt)
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+            let inserted = sqlx::query(
+                r#"INSERT INTO runs (id, "spaceId", "botId", "threadId", "taskId", "userId", status, trigger,
+                     "modelProvider", "modelId", "thinkingLevel", "clientNonce", "routineId", "createdAt", "updatedAt")
+                   VALUES ($1,$2,$3,$4,$5,$6,'queued','routine',$7,$8,$9,$10,$11,$12,$13)
+                   ON CONFLICT ("spaceId", "clientNonce") DO NOTHING
+                   RETURNING id"#,
+            )
+            .bind(&run_id)
+            .bind(&space_id)
+            .bind(&bot_id)
+            .bind(&thread_id)
+            .bind(&task_id)
+            .bind(row.try_get::<String, _>("userId").unwrap_or_default())
+            .bind(&model_provider)
+            .bind(&model_id)
+            .bind(&thinking_level)
+            .bind(&nonce)
+            .bind(&routine_id)
+            .bind(now_dt)
+            .bind(now_dt)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(DbError::from)?;
+            // Nonce replay (a racing claim already fired this slot):
+            // resolve the winner so the caller wakes that run.
+            let fired_run_id = if inserted.is_some() {
+                run_id.clone()
+            } else {
+                sqlx::query(r#"SELECT id FROM runs WHERE "spaceId" = $1 AND "clientNonce" = $2"#)
+                    .bind(&space_id)
+                    .bind(&nonce)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(DbError::from)?
+                    .and_then(|r| r.try_get::<String, _>("id").ok())
+                    .unwrap_or(run_id.clone())
+            };
+            if has_runs_mirror {
+                sqlx::query(
+                    r#"INSERT INTO public.rakazo_runs
+                       (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events)
+                       VALUES ($1,$2,$3,$4,$5,$6,'queued','["queued"]'::jsonb,0,'[]'::jsonb)
+                       ON CONFLICT (run_id) DO NOTHING"#,
+                )
+                .bind(&fired_run_id)
+                .bind(&bot_id)
+                .bind(&thread_id)
+                .bind(&prompt)
+                .bind(&model_provider)
+                .bind(&model_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
+            }
+            outcome.fires.push(DueFire {
+                routine_id,
+                run_id: fired_run_id,
+                scheduled_for_ms: scheduled_ms,
+                next_run_at_ms: successor,
+            });
+        }
+        tx.commit().await.map_err(DbError::from)?;
+        Ok(outcome)
+    }
+
     /// Recent runs of one routine, newest first (the history view).
     pub async fn list_routine_runs(
         &self,
@@ -638,6 +824,32 @@ impl RoutineRepository {
 /// taking the key; the previous release's bare prefix can never collide.
 pub fn test_run_nonce(user_id: &str, client_nonce: &str) -> String {
     format!("routine-run:{user_id}:{client_nonce}")
+}
+
+/// TS `routineTimerNonce`: one scheduled occurrence, one run, however often
+/// the wakeup fires. `scheduled_for_ms` renders as the slot's ISO instant.
+pub fn timer_nonce(routine_id: &str, scheduled_for_ms: i64) -> String {
+    let iso = ts_to_dt(scheduled_for_ms)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    format!("routine-timer:{routine_id}:{iso}")
+}
+
+/// One fired occurrence from [`RoutineRepository::claim_due`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DueFire {
+    pub routine_id: String,
+    pub run_id: String,
+    pub scheduled_for_ms: i64,
+    pub next_run_at_ms: Option<i64>,
+}
+
+/// What one claim pass did: the fires, plus rows skipped without firing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoutineClaimOutcome {
+    pub fires: Vec<DueFire>,
+    pub skipped_past_end: u32,
+    pub skipped_no_thread: u32,
 }
 
 /// One `runs` row as the routine history view reads it.
