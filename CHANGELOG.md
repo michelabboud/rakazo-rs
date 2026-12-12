@@ -1,5 +1,16 @@
 # Changelog
 
+## checkpoint/0.2.4 — gap closure
+
+- `threads/subscribe` SSE frames now carry `data: {"json":<event>}` exactly like TS oRPC; the strict frame test is un-ignored and passing (0 ignored tests workspace-wide). Retained `id:`/heartbeat-comment lines are ignored by TS clients.
+- The 49 other-class fill procedures are store-backed (shared FillStore + shared BTS store wired in `build_router`), with round-trip tests; two procedures stay typed 503 by design (pairing-secret minting, update-claim). A few TS-forbidden procedures now return 403 per current TS.
+- Postgres store selection in `live_router` was broken (never called `selected_pg_stores`) and is fixed: `RAKAZO_STORE=postgres` installs PG auth + bots/threads stores; a gated `pg_cutover` test drives sign-up → session → bots → threads over HTTP on real PostgreSQL 18 and asserts rows land in PG. Remaining typed gaps on PG: spaces/bots.update-remove-reorder, rpc_bots2 class, OTP/reset/passkey credentials (no PG twins yet).
+- Worker run lifecycle proven against a local fake model server through the real dispatch path; CLI proven against the real api binary in-process (no stub server).
+- Six of thirteen previously untested workflows gained seam tests (A12, B6, C3, E1, E6, F6); seven remain blocked on missing Rust code paths (E2, E5, E8, F1, F3, F4, F5 in docs/qa-comparison.md), recorded honestly there.
+- Tests: 1174 passed, 0 failed, 0 ignored; clippy clean.
+
+# Changelog
+
 ## checkpoint/0.2.3 — QA vs original
 
 - Registry completeness: the full contract has 494 procedures (388 client-called + 106 other; earlier counts missed the 7 nested `credentialProviders/*`). Every procedure now resolves non-404; the 49 previously missing other-class procedures return typed responses (401 unauthenticated, 400 invalid input, fixture-shaped success when authenticated; two intentionally typed 503s where minting a pairing secret or claiming an update started would be fabrication). A registry test pins the 494 inventory and posts all of them.

@@ -5,10 +5,12 @@
 //!
 //! This module owns its SQL as string constants (the `CAPITALIZED_..._SQL`
 //! pattern from `rakazo-db`'s queue), executed with sqlx against a caller
-//! supplied pool. Method names and inputs mirror the in-memory store so the
-//! integrator can swap it behind `rpc_bts` once those handlers take a trait
-//! or enum backend; nothing here is wired into the router yet and the
-//! in-memory store stays the default (see `app.rs` `StoreKind`).
+//! supplied pool. Method names and inputs mirror the in-memory store.
+//! `rpc_bts` handlers branch on `BtsStore::Postgres` over this twin when
+//! `RAKAZO_STORE=postgres` selects it (`app.rs` `selected_pg_stores`); the
+//! in-memory store stays the default. Procedures with no twin here
+//! (bots.update/remove/reorder, spaces.*) answer typed 501 on the PG
+//! backend instead of silently serving memory state.
 //!
 //! Deliberate differences from the in-memory twin, forced by the schema:
 //! - No auto-provisioned actor space: `spaces` rows need an
@@ -39,9 +41,12 @@ use rakazo_contracts::{
     bots_avatar::{resolve_bot_avatar_set, validate_bot_avatar_value},
     bots_memory::MemoryScopeSchema,
     ids::{Actor, ConversationMode, ReplyMode, ThinkingLevel},
-    threads::{MessageAuthor, ThreadMessage, ThreadMessagePage},
+    threads::{
+        MessageAuthor, ThreadMessage, ThreadMessagePage, ThreadSendInput, ThreadSendOutput,
+        send_has_content, thread_target_problem,
+    },
     threads_message_blocks::{MessageBlock, MessageRole},
-    threads_rpc::{MarkReadInput, MarkReadOutput, ThreadMessagesInput},
+    threads_rpc::{MarkReadInput, MarkReadOutput, MarkUnreadInput, OkOutput, ThreadMessagesInput},
 };
 use sqlx::{PgPool, Row};
 
@@ -54,6 +59,9 @@ pub enum PgStoreError {
     NotFound,
     Conflict(String),
     BadRequest(String),
+    /// `expectedThreadId` mismatch on send (the in-memory
+    /// `StoreError::ChatMoved` twin; handlers answer 409 CHAT_MOVED).
+    ChatMoved,
     Db(String),
 }
 
@@ -63,6 +71,7 @@ impl std::fmt::Display for PgStoreError {
             PgStoreError::NotFound => f.write_str("not found"),
             PgStoreError::Conflict(m) => write!(f, "conflict: {m}"),
             PgStoreError::BadRequest(m) => write!(f, "bad request: {m}"),
+            PgStoreError::ChatMoved => f.write_str("chat moved"),
             PgStoreError::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -268,6 +277,80 @@ pub const UPSERT_READ_STATE_SQL: &str = r#"INSERT INTO "thread_reads"
   ON CONFLICT ("threadId", "userId") DO UPDATE SET
     "lastReadSeq" = EXCLUDED."lastReadSeq",
     "unread" = CASE WHEN $6 THEN FALSE ELSE "thread_reads"."unread" END"#;
+
+/// `threads.send` nonce replay probe: prior output for this nonce.
+pub const SEND_NONCE_SQL: &str = r#"SELECT "seq" AS seq, "runId" AS run_id
+  FROM "messages" WHERE "threadId" = $1 AND "clientNonce" = $2"#;
+
+/// Row-lock the thread inside the send transaction so seq allocation
+/// (MAX+1) cannot race a concurrent send into the same thread.
+pub const LOCK_THREAD_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "id" = $1 FOR UPDATE"#;
+
+/// Next message seq in the thread (contiguous from 1, mirroring the
+/// in-memory `append_message`).
+pub const NEXT_SEQ_SQL: &str =
+    r#"SELECT COALESCE(MAX("seq"), 0) + 1 FROM "messages" WHERE "threadId" = $1"#;
+
+/// Append one user message. $5 carries blocks as JSONB text; reply
+/// quotes ride the TS column as NULL (the in-memory detailed send also
+/// drops `replyQuotes` — see `send_message_detailed`).
+pub const INSERT_MESSAGE_SQL: &str = r#"INSERT INTO "messages"
+  ("id", "threadId", "seq", "role", "blocks", "botId", "authorUserId",
+   "replyToMessageId", "replyQuote", "runId", "clientNonce",
+   "searchTokens", "createdAt")
+  VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11,
+   ARRAY[]::INTEGER[], $12)"#;
+
+/// Send moves the author's existing read row to the new seq (TS
+/// `markThreadReadForAuthor`; no row is created).
+pub const AUTHOR_READ_ADVANCE_SQL: &str = r#"UPDATE "thread_reads"
+  SET "unread" = FALSE,
+      "lastReadSeq" = GREATEST("lastReadSeq", $3)
+  WHERE "threadId" = $1 AND "userId" = $2"#;
+
+/// Touch the bot row on send (preview itself derives from the latest
+/// message in [`BOT_SELECT`]).
+pub const TOUCH_BOT_SQL: &str = r#"UPDATE "bots" SET "updatedAt" = $2 WHERE "id" = $1"#;
+
+/// `threads.markUnread` with a message divider: cursor above it.
+pub const MARK_UNREAD_WITH_MESSAGE_SQL: &str = r#"INSERT INTO "thread_reads"
+  ("threadId", "userId", "spaceId", "unread", "lastReadSeq")
+  VALUES ($1, $2, $3, TRUE, $4)
+  ON CONFLICT ("threadId", "userId") DO UPDATE SET
+    "unread" = TRUE, "lastReadSeq" = EXCLUDED."lastReadSeq""#;
+
+/// `threads.markUnread` without a divider: flag only, cursor kept
+/// (new rows start caught up at the latest seq).
+pub const MARK_UNREAD_PLAIN_SQL: &str = r#"INSERT INTO "thread_reads"
+  ("threadId", "userId", "spaceId", "unread", "lastReadSeq")
+  VALUES ($1, $2, $3, TRUE, $4)
+  ON CONFLICT ("threadId", "userId") DO UPDATE SET
+    "unread" = TRUE"#;
+
+/// Subscribe resolution by bot (no space wall: thread ids are global,
+/// mirroring the in-memory resolver the live stream mounts).
+pub const RESOLVE_SUBSCRIBE_BOT_SQL: &str = r#"SELECT t."id" AS thread_id,
+  t."spaceId" AS space_id
+  FROM "threads" t JOIN "bots" b ON b."id" = t."botId"
+  WHERE t."botId" = $1"#;
+
+/// Subscribe resolution by group (bot id falls back to the thread id,
+/// mirroring the in-memory resolver).
+pub const RESOLVE_SUBSCRIBE_GROUP_SQL: &str = r#"SELECT t."id" AS thread_id,
+  t."spaceId" AS space_id
+  FROM "threads" t JOIN "chat_groups" g ON g."id" = t."groupId"
+  WHERE t."groupId" = $1"#;
+
+/// Subscribe resolution by direct thread id.
+pub const RESOLVE_SUBSCRIBE_THREAD_SQL: &str = r#"SELECT t."id" AS thread_id,
+  t."spaceId" AS space_id, t."botId" AS bot_id
+  FROM "threads" t WHERE t."id" = $1"#;
+
+/// Session-resolver membership probes (PG twin of
+/// `InMemoryStore::space_membership`): no space row reads as `None`.
+pub const SPACE_EXISTS_SQL: &str = r#"SELECT EXISTS(SELECT 1 FROM "spaces" WHERE "id" = $1)"#;
+pub const SPACE_MEMBER_EXISTS_SQL: &str = r#"SELECT EXISTS(
+  SELECT 1 FROM "space_members" WHERE "spaceId" = $1 AND "userId" = $2)"#;
 
 // ---------------------------------------------------------------------------
 // PgStore
@@ -752,6 +835,286 @@ impl PgStore {
             ok: true,
             unread_after_seq: advance.unread_after_seq,
         })
+    }
+
+    /// `threads.send`: appends the user message in a transaction
+    /// (thread row locked, seq = latest+1), replays on `clientNonce`,
+    /// and moves the author's existing read row to the new seq —
+    /// mirroring `InMemoryStore::send_message_detailed` (no run row is
+    /// created; the returned ids are reserved, as in memory).
+    /// Attachments/mentions/reply-quotes inputs are dropped the same
+    /// way the in-memory detailed send drops them (text block only).
+    pub async fn send_message_detailed(
+        &self,
+        actor: &Actor,
+        input: &ThreadSendInput,
+    ) -> PgStoreResult<(ThreadSendOutput, Option<ThreadMessage>)> {
+        if let Some(problem) = thread_target_problem(&input.target.bot_id, &input.target.group_id) {
+            return Err(PgStoreError::BadRequest(problem.into()));
+        }
+        if !send_has_content(input) {
+            return Err(PgStoreError::BadRequest(
+                "Provide text, at least one attachment, or a quote".into(),
+            ));
+        }
+        if let Some(text) = &input.text {
+            check_len("text", text, 0, 100_000)?;
+        }
+        let thread_id = self
+            .resolve_thread_id(
+                actor,
+                input.target.bot_id.as_deref(),
+                input.target.group_id.as_deref(),
+                false,
+            )
+            .await?;
+        if let Some(expected) = &input.expected_thread_id
+            && *expected != thread_id
+        {
+            return Err(PgStoreError::ChatMoved);
+        }
+        if let Some(nonce) = &input.client_nonce {
+            let replay = sqlx::query(SEND_NONCE_SQL)
+                .bind(&thread_id)
+                .bind(nonce)
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(row) = replay {
+                let seq = i64::from(row.try_get::<i32, _>("seq").map_err(db_err)?);
+                let run_id: Option<String> = row.try_get("run_id").map_err(db_err)?;
+                let run_id = run_id.unwrap_or_default();
+                return Ok((
+                    ThreadSendOutput {
+                        task_id: run_id.clone(),
+                        run_id,
+                        seq,
+                        run_ids: None,
+                    },
+                    None,
+                ));
+            }
+        }
+        let text = input.text.clone().unwrap_or_default();
+        let blocks = vec![MessageBlock::Text {
+            text: text.clone(),
+            peer_inline: None,
+        }];
+        let blocks_text = serde_json::to_string(&blocks)
+            .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?;
+        let message_id = new_id("msg");
+        let run_id = new_id("run");
+        let now = Utc::now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(LOCK_THREAD_SQL)
+            .bind(&thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let next_row = sqlx::query(NEXT_SEQ_SQL)
+            .bind(&thread_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let seq_i32: i32 = next_row.try_get(0).map_err(db_err)?;
+        let role = enum_to_text(&MessageRole::User).unwrap_or_else(|| "user".into());
+        sqlx::query(INSERT_MESSAGE_SQL)
+            .bind(&message_id)
+            .bind(&thread_id)
+            .bind(seq_i32)
+            .bind(&role)
+            .bind(&blocks_text)
+            .bind(input.target.bot_id.as_deref())
+            .bind(actor.user_id.as_str())
+            .bind(input.reply_to_message_id.as_deref())
+            .bind(input.reply_quote.as_deref())
+            .bind(&run_id)
+            .bind(input.client_nonce.as_deref())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(AUTHOR_READ_ADVANCE_SQL)
+            .bind(&thread_id)
+            .bind(actor.user_id.as_str())
+            .bind(seq_i32)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(bot_id) = &input.target.bot_id {
+            sqlx::query(TOUCH_BOT_SQL)
+                .bind(bot_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        let seq = i64::from(seq_i32);
+        let message = ThreadMessage {
+            id: message_id,
+            thread_id: thread_id.clone(),
+            seq,
+            role: MessageRole::User,
+            blocks,
+            bot_id: input.target.bot_id.clone(),
+            author: Some(MessageAuthor {
+                id: actor.user_id.as_str().to_owned(),
+                name: actor.email.clone(),
+            }),
+            reply_to_message_id: input.reply_to_message_id.clone(),
+            reply_quote: input.reply_quote.clone(),
+            reply_quotes: None,
+            reply_preview: None,
+            run_id: None,
+            call_id: None,
+            created_at: iso_of(now),
+        };
+        Ok((
+            ThreadSendOutput {
+                task_id: run_id.clone(),
+                run_id,
+                seq,
+                run_ids: None,
+            },
+            Some(message),
+        ))
+    }
+
+    /// `threads.markUnread`: with `messageId` the divider moves above
+    /// that message (unknown message -> NotFound, thread-read-state.ts);
+    /// without, the chat is marked unread without moving the cursor
+    /// (new rows start caught up). Mirrors
+    /// `InMemoryStore::mark_unread`.
+    pub async fn mark_unread(
+        &self,
+        actor: &Actor,
+        input: &MarkUnreadInput,
+    ) -> PgStoreResult<OkOutput> {
+        let thread_id = self
+            .resolve_thread_id(
+                actor,
+                input.target.bot_id.as_deref(),
+                input.target.group_id.as_deref(),
+                false,
+            )
+            .await?;
+        if let Some(message_id) = &input.message_id {
+            let row = sqlx::query(MESSAGE_SEQ_BY_ID_SQL)
+                .bind(message_id)
+                .bind(&thread_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            let seq_row = spi_ok(row)?;
+            let seq: i32 = seq_row.try_get(0).map_err(db_err)?;
+            sqlx::query(MARK_UNREAD_WITH_MESSAGE_SQL)
+                .bind(&thread_id)
+                .bind(actor.user_id.as_str())
+                .bind(actor.space_id.as_str())
+                .bind(seq - 1)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            let latest_row = sqlx::query(LATEST_SEQ_SQL)
+                .bind(&thread_id)
+                .fetch_one(&self.pool)
+                .await?;
+            let latest: i32 = latest_row.try_get(0).map_err(db_err)?;
+            sqlx::query(MARK_UNREAD_PLAIN_SQL)
+                .bind(&thread_id)
+                .bind(actor.user_id.as_str())
+                .bind(actor.space_id.as_str())
+                .bind(latest)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(OkOutput { ok: true })
+    }
+
+    /// Subscribe-stream resolution (PG twin of
+    /// `InMemoryStore::resolve_subscribe_thread`):
+    /// `(thread_id, bot_id, space_id)`, `None` for an unknown target.
+    pub async fn resolve_subscribe_thread(
+        &self,
+        bot_id: Option<&str>,
+        group_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> PgStoreResult<Option<(String, String, String)>> {
+        if let Some(bot_id) = bot_id {
+            let row = sqlx::query(RESOLVE_SUBSCRIBE_BOT_SQL)
+                .bind(bot_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            return match row {
+                Some(r) => Ok(Some((
+                    r.try_get::<String, _>("thread_id").map_err(db_err)?,
+                    bot_id.to_owned(),
+                    r.try_get::<String, _>("space_id").map_err(db_err)?,
+                ))),
+                None => Ok(None),
+            };
+        }
+        if let Some(group_id) = group_id {
+            let row = sqlx::query(RESOLVE_SUBSCRIBE_GROUP_SQL)
+                .bind(group_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            return match row {
+                Some(r) => {
+                    let tid: String = r.try_get("thread_id").map_err(db_err)?;
+                    Ok(Some((
+                        tid.clone(),
+                        tid,
+                        r.try_get::<String, _>("space_id").map_err(db_err)?,
+                    )))
+                }
+                None => Ok(None),
+            };
+        }
+        let Some(thread_id) = thread_id else {
+            return Ok(None);
+        };
+        let row = sqlx::query(RESOLVE_SUBSCRIBE_THREAD_SQL)
+            .bind(thread_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(r) => {
+                let tid: String = r.try_get("thread_id").map_err(db_err)?;
+                let bot: Option<String> = r.try_get("bot_id").map_err(db_err)?;
+                Ok(Some((
+                    tid.clone(),
+                    bot.unwrap_or(tid),
+                    r.try_get::<String, _>("space_id").map_err(db_err)?,
+                )))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Space membership for the live session resolver (PG twin of
+    /// `InMemoryStore::space_membership`): `None` when the space row
+    /// does not exist yet, `Some(member?)` otherwise.
+    pub async fn space_membership(
+        &self,
+        space_id: &str,
+        user_id: &str,
+    ) -> PgStoreResult<Option<bool>> {
+        let exists_row = sqlx::query(SPACE_EXISTS_SQL)
+            .bind(space_id)
+            .fetch_one(&self.pool)
+            .await?;
+        if !exists_row.try_get::<bool, _>(0).map_err(db_err)? {
+            return Ok(None);
+        }
+        let member_row = sqlx::query(SPACE_MEMBER_EXISTS_SQL)
+            .bind(space_id)
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(Some(member_row.try_get::<bool, _>(0).map_err(db_err)?))
+    }
+}
+
+/// `NotFound` when the optional row is absent (markUnread divider).
+fn spi_ok(row: Option<sqlx::postgres::PgRow>) -> PgStoreResult<sqlx::postgres::PgRow> {
+    match row {
+        Some(r) => Ok(r),
+        None => not_found(),
     }
 }
 

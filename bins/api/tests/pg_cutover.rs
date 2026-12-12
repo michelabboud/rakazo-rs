@@ -1,0 +1,263 @@
+//! Postgres cutover proof (gated): boots the served `live_router`
+//! with `RAKAZO_STORE=postgres` over a real pool and drives the hot
+//! flow over HTTP — sign-up -> session -> bots.create/list ->
+//! threads.send -> threads.subscribe first frame — then asserts the
+//! rows landed in Postgres tables, so a silent in-memory fallback
+//! cannot pass.
+//!
+//! Gated like the `pg_` unit tests: skips cleanly (pass) when
+//! `TEST_DATABASE_URL` is unset/empty. Run with e.g.
+//! `TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55442/rakazo_qa`.
+//! The exported base schema is applied through the project's own
+//! migrate path (`rakazo_db::migrate::migrate_all`, the
+//! `crates/db/migrations/0001_base.sql` runner), never hand-rolled DDL.
+
+use futures_util::StreamExt;
+use rakazo_api::app::{AppState, live_router, selected_pg_stores};
+use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+
+fn nonce() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
+#[tokio::test]
+async fn pg_cutover_http_flow_over_postgres() {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping: TEST_DATABASE_URL unset");
+        return;
+    };
+    if url.trim().is_empty() {
+        eprintln!("skipping: TEST_DATABASE_URL empty");
+        return;
+    }
+    // This integration-test binary is its own process with this one
+    // test, so the env selection cannot leak into sibling binaries
+    // (and no other thread here reads the variable concurrently).
+    // SAFETY: single-threaded access within this test binary.
+    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    rakazo_db::migrate::migrate_all(&pool)
+        .await
+        .expect("apply exported base schema via rakazo-db migrate path");
+
+    let state = AppState::new(Some(url.clone()));
+    assert!(
+        selected_pg_stores(&state).is_some(),
+        "RAKAZO_STORE=postgres + pool must resolve the PG store twins"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, live_router(state)).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let run = nonce();
+    let email = format!("pgcutover-{run}@example.com");
+
+    // Unauthenticated guarded procedure stays a typed 401.
+    let denied = client
+        .post(format!("{base}/rpc/bots/create"))
+        .json(&serde_json::json!({"json": {"name": "Nope"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+
+    // Sign-up over HTTP (PG-backed AuthStore), then get-session
+    // resolves the issued session token.
+    let signup = client
+        .post(format!("{base}/api/auth/sign-up/email"))
+        .json(&serde_json::json!({
+            "email": email, "password": "correct horse battery", "name": "Pg Cutover"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signup.status(), 200, "sign-up must succeed over PG");
+    let signup_body = signup.json::<serde_json::Value>().await.unwrap();
+    let token = signup_body["token"].as_str().unwrap().to_owned();
+    let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
+    let cookie = format!("better-auth.session_token={token}");
+
+    let session = client
+        .get(format!("{base}/api/auth/get-session"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session.status(), 200);
+    let session_body = session.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(
+        session_body["user"]["email"], email,
+        "get-session must resolve the PG-issued session: {session_body}"
+    );
+
+    // bots.create + list under the session cookie (PG-backed store).
+    let created = client
+        .post(format!("{base}/rpc/bots/create"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"name": "PgCutoverBot"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "bots.create must accept the session");
+    let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
+    assert_eq!(bot["name"], "PgCutoverBot");
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let space_id = bot["spaceId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("space_{user_id}"));
+
+    let listed = client
+        .post(format!("{base}/rpc/bots/list"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {}}))
+        .send()
+        .await
+        .unwrap();
+    let listed_body = listed.json::<serde_json::Value>().await.unwrap();
+    let names: Vec<String> = listed_body["json"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        names.contains(&"PgCutoverBot".to_owned()),
+        "bots.list must contain the PG-created bot: {names:?}"
+    );
+
+    // threads.send under the same session, then subscribe replays it.
+    let sent = client
+        .post(format!("{base}/rpc/threads/send"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id, "text": "hello pg cutover"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 200, "threads.send must accept the session");
+    let sent_body = sent.json::<serde_json::Value>().await.unwrap();
+    assert!(
+        sent_body["json"]["seq"]
+            .as_i64()
+            .is_some_and(|seq| seq >= 1),
+        "send output carries a seq: {sent_body}"
+    );
+
+    let mut stream = client
+        .post(format!("{base}/rpc/threads/subscribe"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({"json": {"botId": bot_id, "cursor": -1}}))
+        .send()
+        .await
+        .unwrap()
+        .bytes_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("first subscribe frame arrives")
+        .expect("stream item")
+        .expect("first subscribe frame bytes");
+    let text = String::from_utf8_lossy(&first);
+    assert!(
+        text.contains("thread.message.created") && text.contains("hello pg cutover"),
+        "first frame replays the send event: {text}"
+    );
+    drop(stream);
+
+    // Postgres persistence: the HTTP flow above must have written the
+    // real tables (a memory fallback would leave these empty).
+    let user_row = sqlx::query(r#"SELECT "id" FROM "user" WHERE "email" = $1"#)
+        .bind(&email)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .expect("user row in PG");
+    assert_eq!(user_row.try_get::<String, _>("id").unwrap(), user_id);
+
+    let session_count: i64 =
+        sqlx::query(r#"SELECT COUNT(*) AS c FROM "session" WHERE "userId" = $1"#)
+            .bind(&user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .try_get("c")
+            .unwrap();
+    assert!(session_count >= 1, "session row in PG: {session_count}");
+
+    let bot_row = sqlx::query(r#"SELECT "name" AS name FROM "bots" WHERE "id" = $1"#)
+        .bind(&bot_id)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .expect("bot row in PG");
+    assert_eq!(
+        bot_row.try_get::<String, _>("name").unwrap(),
+        "PgCutoverBot"
+    );
+
+    let message_count: i64 = sqlx::query(
+        r#"SELECT COUNT(*) AS c FROM "messages" m
+           JOIN "threads" t ON t."id" = m."threadId"
+           WHERE t."botId" = $1 AND m."blocks"::text LIKE $2"#,
+    )
+    .bind(&bot_id)
+    .bind("%hello pg cutover%")
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .try_get("c")
+    .unwrap();
+    assert_eq!(message_count, 1, "message row in PG: {message_count}");
+
+    // Cleanup this run's rows (shared QA database stays reusable).
+    cleanup(&pool, &space_id, &user_id).await;
+    // SAFETY: same single-test-binary access as the set above.
+    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    pool.close().await;
+}
+
+async fn cleanup(pool: &PgPool, space_id: &str, user_id: &str) {
+    let _ = sqlx::query(
+        r#"DELETE FROM "messages" WHERE "threadId" IN
+           (SELECT "id" FROM "threads" WHERE "spaceId" = $1)"#,
+    )
+    .bind(space_id)
+    .execute(pool)
+    .await;
+    let _ = sqlx::query(r#"DELETE FROM "thread_reads" WHERE "spaceId" = $1"#)
+        .bind(space_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(r#"DELETE FROM "threads" WHERE "spaceId" = $1"#)
+        .bind(space_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(r#"DELETE FROM "bots" WHERE "spaceId" = $1"#)
+        .bind(space_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(r#"DELETE FROM "session" WHERE "userId" = $1"#)
+        .bind(user_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(r#"DELETE FROM "account" WHERE "userId" = $1"#)
+        .bind(user_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(r#"DELETE FROM "user" WHERE "id" = $1"#)
+        .bind(user_id)
+        .execute(pool)
+        .await;
+}

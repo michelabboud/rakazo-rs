@@ -470,4 +470,41 @@ mod tests {
             .clone();
         assert!(other.validate().is_ok());
     }
+
+    /// B6 (qa-comparison): the subagent card event and the group handoff
+    /// event are first-class product events with their TS wire names
+    /// (`thread.subagent`, `group.handoff` in threads/events.ts).
+    #[test]
+    fn thread_subagent_and_group_handoff_events_round_trip() {
+        let mut subagent = sample_event(ProductEventType::ThreadSubagent, Some("run_1"));
+        subagent.payload = json!({
+            "agentId": "agent_1",
+            "name": "helper",
+            "task": "research venues",
+            "status": "running"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let json = serde_json::to_string(&subagent).unwrap();
+        assert!(json.contains("\"type\":\"thread.subagent\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ProductEvent>(&json).unwrap(),
+            subagent
+        );
+        assert!(subagent.validate().is_ok());
+
+        let mut handoff = sample_event(ProductEventType::GroupHandoff, Some("run_1"));
+        handoff.payload = json!({ "targetBotId": "bot_2", "message": "over to you" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let json = serde_json::to_string(&handoff).unwrap();
+        assert!(json.contains("\"type\":\"group.handoff\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ProductEvent>(&json).unwrap(),
+            handoff
+        );
+        assert!(handoff.validate().is_ok());
+    }
 }

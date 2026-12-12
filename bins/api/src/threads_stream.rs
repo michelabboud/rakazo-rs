@@ -22,8 +22,10 @@
 //! with UNAUTHORIZED. Dropped frames (peer/background classification in
 //! TS) still re-check the session but do not restart the silence window.
 //!
-//! This port serves the same frames as Axum SSE (`data:` JSON lines) at
-//! `POST /rpc/threads/subscribe` (GET with query params also accepted):
+//! This port serves the same frames as Axum SSE (`data:` lines of
+//! `{"json": <ProductEvent>}`, the oRPC eventIterator envelope the TS
+//! clients parse) at `POST /rpc/threads/subscribe` (GET with query
+//! params also accepted):
 //! heartbeat frames carry an SSE `: heartbeat` comment line as well, and
 //! non-heartbeat frames carry `id: <seq>`. Cursor comes from the body,
 //! then `?cursor=`, then `Last-Event-ID`, defaulting to -1 (replay all).
@@ -362,11 +364,16 @@ pub fn heartbeat_event(
     }
 }
 
-/// Renders one frame: `data:` carries the `ProductEvent` JSON (the
-/// eventIterator item), `id:` carries `seq` for resume, and heartbeat
+/// Renders one frame: `data:` carries the oRPC eventIterator envelope
+/// `{"json": <ProductEvent>}` (TS mobile `api-live.ts` `emitFrame` reads
+/// only `parsed.json`), `id:` carries `seq` for resume, and heartbeat
 /// frames also carry the `: heartbeat` SSE comment line.
 pub fn product_event_to_sse(event: &ProductEvent) -> Result<Event, serde_json::Error> {
-    let data = serde_json::to_string(event)?;
+    #[derive(Serialize)]
+    struct JsonEnvelope<'a> {
+        json: &'a ProductEvent,
+    }
+    let data = serde_json::to_string(&JsonEnvelope { json: event })?;
     let mut sse = Event::default().id(event.seq.to_string()).data(data);
     if event.type_ == ProductEventType::Heartbeat {
         sse = sse.comment("heartbeat");

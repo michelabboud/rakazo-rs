@@ -57,10 +57,13 @@ impl AppState {
 /// Store backend selected by `RAKAZO_STORE` (Wave 8): `memory`
 /// (default, unchanged behavior) or `postgres`, which resolves the
 /// [`crate::store_pg::PgStore`] / [`crate::auth_store_pg::PgAuthStore`]
-/// twins over the state's pool via [`selected_pg_stores`]. The
-/// `rpc_bts` / `auth_routes` handlers still take the concrete
-/// in-memory stores, so the router keeps serving memory until the
-/// integrator swaps those handler seams; this selection is the gate.
+/// twins over the state's pool via [`selected_pg_stores`]. When
+/// selected, [`live_router`] serves auth sessions, bots/threads and
+/// subscribe resolution from Postgres (`rpc_bts::BtsStore::Postgres`,
+/// the PG-delegating `AuthStore`); procedures without a PG twin yet
+/// (bots2 archive/import class, bots update/remove/reorder,
+/// spaces.*) answer typed 501 or keep the memory store as documented
+/// at those seams — never a silent split-brain for create/list/send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreKind {
     Memory,
@@ -118,7 +121,8 @@ pub fn router_with_bts(
 ) -> Router {
     build_router(
         state,
-        store,
+        store.clone(),
+        rpc_bts::BtsStore::Memory(store),
         guard,
         crate::auth_routes::AuthStore::new_in_memory(),
         None,
@@ -137,23 +141,53 @@ pub fn router_with_bts(
 /// TS single-database wiring (`http/rpc-route.ts` builds the actor
 /// from the same session store the auth routes issue).
 pub fn live_router(state: AppState) -> Router {
-    let auth_store = crate::auth_routes::AuthStore::new_in_memory();
     let store = std::sync::Arc::new(crate::store::InMemoryStore::new());
     let event_source = std::sync::Arc::new(threads_stream::InMemoryEventSource::new());
-    let guard = crate::auth_guard::SignedInGuard::new(session_actor_resolver(
+    // `RAKAZO_STORE=postgres` + a pool selects the PG twins for auth,
+    // the session guard, bots/threads and subscribe resolution. The
+    // bots2 procedures (archive/import/...) have no PG twin yet and
+    // keep the memory store beside the PG backend (see `BtsStore`).
+    let pg = selected_pg_stores(&state);
+    if store_kind_from_env() == StoreKind::Postgres && pg.is_none() {
+        tracing::warn!(
+            "RAKAZO_STORE=postgres requested but no database pool is configured; serving the in-memory stores"
+        );
+    }
+    let auth_store = match &pg {
+        Some((_, pg_auth)) => {
+            crate::auth_routes::AuthStore::new_in_memory().with_pg_backend(pg_auth.clone())
+        }
+        None => crate::auth_routes::AuthStore::new_in_memory(),
+    };
+    let guard = crate::auth_guard::SignedInGuard::new(session_actor_resolver_with_pg(
         auth_store.clone(),
         store.clone(),
+        pg.clone(),
     ));
     let resolver_store = store.clone();
+    let pg_resolver = pg.clone();
     let mut threads_state = threads_stream::ThreadsStreamState::new(event_source.clone());
     threads_state.resolve_thread = std::sync::Arc::new(move |target| {
         let store = resolver_store.clone();
+        let pg = pg_resolver.clone();
         Box::pin(async move {
-            let (thread_id, bot_id, space_id) = store.resolve_subscribe_thread(
-                target.bot_id.as_deref(),
-                target.group_id.as_deref(),
-                target.thread_id.as_deref(),
-            )?;
+            let resolved = match &pg {
+                Some((pg_store, _)) => pg_store
+                    .resolve_subscribe_thread(
+                        target.bot_id.as_deref(),
+                        target.group_id.as_deref(),
+                        target.thread_id.as_deref(),
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                None => store.resolve_subscribe_thread(
+                    target.bot_id.as_deref(),
+                    target.group_id.as_deref(),
+                    target.thread_id.as_deref(),
+                ),
+            };
+            let (thread_id, bot_id, space_id) = resolved?;
             Some(threads_stream::ResolvedThread {
                 thread_id,
                 bot_id,
@@ -161,9 +195,14 @@ pub fn live_router(state: AppState) -> Router {
             })
         })
     });
+    let bts_store = match &pg {
+        Some((pg_store, _)) => rpc_bts::BtsStore::Postgres(pg_store.clone()),
+        None => rpc_bts::BtsStore::Memory(store.clone()),
+    };
     build_router(
         state,
         store,
+        bts_store,
         Some(guard),
         auth_store,
         Some(event_source),
@@ -180,9 +219,27 @@ pub fn session_actor_resolver(
     auth: crate::auth_routes::AuthStore,
     store: std::sync::Arc<crate::store::InMemoryStore>,
 ) -> crate::auth_guard::ActorResolver {
+    session_actor_resolver_with_pg(auth, store, None)
+}
+
+/// [`session_actor_resolver`] with the Postgres twins installed: when
+/// `pg` is `Some`, session resolution still goes through `auth` (which
+/// delegates to its PG backend when one is installed — see
+/// `AuthStore::with_pg_backend`) and space membership reads
+/// `PgStore::space_membership` over `spaces`/`space_members`;
+/// otherwise both reads stay in-memory.
+pub fn session_actor_resolver_with_pg(
+    auth: crate::auth_routes::AuthStore,
+    store: std::sync::Arc<crate::store::InMemoryStore>,
+    pg: Option<(
+        std::sync::Arc<crate::store_pg::PgStore>,
+        std::sync::Arc<crate::auth_store_pg::PgAuthStore>,
+    )>,
+) -> crate::auth_guard::ActorResolver {
     crate::auth_guard::ActorResolver::from_fn(move |shape| {
         let auth = auth.clone();
         let store = store.clone();
+        let pg = pg.clone();
         async move {
             let secret = auth.secret();
             let Some(raw) = shape.presented_raw_token(secret.as_deref()) else {
@@ -192,7 +249,11 @@ pub fn session_actor_resolver(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let Some((user, session)) = auth.resolve_session_token(&raw, now_unix) else {
+            let resolved = auth
+                .resolve_session_token(&raw, now_unix)
+                .await
+                .map_err(|e| crate::auth_guard::AuthGuardError::Internal(e.message.clone()))?;
+            let Some((user, session)) = resolved else {
                 return Ok(None);
             };
             let space_id = shape
@@ -202,7 +263,16 @@ pub fn session_actor_resolver(
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("space_{}", user.id));
-            if store.space_membership(&space_id, &user.id) == Some(false) {
+            let refused = match &pg {
+                Some((pg_store, _)) => match pg_store.space_membership(&space_id, &user.id).await {
+                    Ok(membership) => membership == Some(false),
+                    Err(err) => {
+                        return Err(crate::auth_guard::AuthGuardError::Internal(err.to_string()));
+                    }
+                },
+                None => store.space_membership(&space_id, &user.id) == Some(false),
+            };
+            if refused {
                 return Ok(None);
             }
             let (Ok(user_id), Ok(space_id)) = (
@@ -230,7 +300,10 @@ pub fn session_actor_resolver(
 
 fn build_router(
     state: AppState,
+    // Memory store for the bots2 procedures (no PG twin yet); the
+    // bots/threads/spaces procedures run over `bts_store` instead.
     store: std::sync::Arc<crate::store::InMemoryStore>,
+    bts_store: rpc_bts::BtsStore,
     guard: Option<crate::auth_guard::SignedInGuard>,
     auth_store: crate::auth_routes::AuthStore,
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
@@ -241,15 +314,33 @@ fn build_router(
         None => crate::rpc_bots2::router(store.clone()),
     };
     let fill_router = match &guard {
-        Some(guard) => crate::rpc_registry_fill::router_with_guard(guard.clone()),
-        None => crate::rpc_registry_fill::router(),
+        Some(guard) => crate::rpc_registry_fill::router_with_guard_and_store(
+            store.clone(),
+            std::sync::Arc::new(crate::rpc_registry_fill::FillStore::new()),
+            guard.clone(),
+        ),
+        None => crate::rpc_registry_fill::router_with_store(
+            store.clone(),
+            std::sync::Arc::new(crate::rpc_registry_fill::FillStore::new()),
+        ),
     };
-    let bts_router = match (&guard, &event_source) {
-        (Some(guard), Some(source)) => {
-            rpc_bts::router_with_guard_and_events(store.clone(), guard.clone(), source.clone())
-        }
-        (Some(guard), None) => rpc_bts::router_with_guard(store.clone(), guard.clone()),
-        (None, _) => rpc_bts::router(store.clone()),
+    let bts_router = match &bts_store {
+        rpc_bts::BtsStore::Postgres(pg_store) => match (&guard, &event_source) {
+            (Some(guard), Some(source)) => rpc_bts::router_with_guard_and_events_pg(
+                pg_store.clone(),
+                guard.clone(),
+                source.clone(),
+            ),
+            (Some(guard), None) => rpc_bts::router_with_guard_pg(pg_store.clone(), guard.clone()),
+            (None, _) => rpc_bts::router_pg(pg_store.clone()),
+        },
+        rpc_bts::BtsStore::Memory(_) => match (&guard, &event_source) {
+            (Some(guard), Some(source)) => {
+                rpc_bts::router_with_guard_and_events(store.clone(), guard.clone(), source.clone())
+            }
+            (Some(guard), None) => rpc_bts::router_with_guard(store.clone(), guard.clone()),
+            (None, _) => rpc_bts::router(store.clone()),
+        },
     };
     // The subscribe router carries its own state, so merge only after both
     // routers are fully built (Router<()>), then layer the shared middleware.

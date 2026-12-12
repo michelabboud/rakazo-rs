@@ -43,13 +43,16 @@
 //! dev console sink. Failures are logged and never change the generic
 //! HTTP answers, mirroring the TS fire-and-forget catch.
 //!
-//! TODO(wave-8+): Postgres twin of `AuthStore` over the Better Auth
-//! user/session/account/verification tables (this module's store methods
-//! are the seam); signup allowlist/policy hook (`admission` in
-//! index.ts); session-create bootstrap hook (first space auto-create,
-//! `apps/api/src/auth/session-hooks.ts`); rate limits
-//! (`authRateLimitOptions`); encrypted-at-rest mobile codes (TS
-//! `symmetricEncrypt` — here memory-only for the 5-minute TTL).
+//! Postgres backend (wave-8+): with `auth_store_pg::PgAuthStore`
+//! installed via [`AuthStore::with_pg_backend`] (`RAKAZO_STORE=postgres`
+//! in `app.rs`), the email/password + session hot paths above delegate
+//! to the Better Auth user/session/account tables; OTP, password-reset
+//! tokens and passkey state have no PG twin yet and stay in-memory.
+//! TODO(wave-8+): PG twins for those seams; signup allowlist/policy
+//! hook (`admission` in index.ts); session-create bootstrap hook
+//! (first space auto-create, `apps/api/src/auth/session-hooks.ts`);
+//! rate limits (`authRateLimitOptions`); encrypted-at-rest mobile
+//! codes (TS `symmetricEncrypt` — here memory-only for the 5-minute TTL).
 //!
 //! Wire shapes are serde structs (Better Auth field names); `rakazo-*`
 //! contracts carry no auth DTOs, so the camelCase names below are the
@@ -408,7 +411,9 @@ struct Inner {
     reset_by_hash: HashMap<String, ResetRecord>,
 }
 
-/// Cloneable handle over one in-memory auth database.
+/// Cloneable handle over one auth database: in-memory by default, or
+/// the Postgres twin when [`AuthStore::with_pg_backend`] installs one
+/// (`RAKAZO_STORE=postgres`, see `app.rs` `selected_pg_stores`).
 #[derive(Clone)]
 pub struct AuthStore {
     inner: Arc<Mutex<Inner>>,
@@ -416,6 +421,12 @@ pub struct AuthStore {
     /// legacy/dev presentation mode.
     secret: Arc<Mutex<Option<String>>>,
     passkey: Arc<Mutex<PasskeyService>>,
+    /// Postgres backend: when set, the email/password + session hot
+    /// paths (sign-up/sign-in, session resolve/create/delete, user by
+    /// id) delegate to this twin. OTP, password-reset tokens and
+    /// passkey state stay in-memory (no PG twin yet — see the
+    /// `auth_store_pg` module doc).
+    pg: Option<Arc<crate::auth_store_pg::PgAuthStore>>,
 }
 
 impl Default for AuthStore {
@@ -430,7 +441,23 @@ impl AuthStore {
             inner: Arc::new(Mutex::new(Inner::default())),
             secret: Arc::new(Mutex::new(secret_from_env())),
             passkey: Arc::new(Mutex::new(PasskeyService::from_env())),
+            pg: None,
         }
+    }
+
+    /// Builder: serve the email/password + session hot paths from the
+    /// Postgres twin (`RAKAZO_STORE=postgres` selection in `app.rs`).
+    pub fn with_pg_backend(self, pg: Arc<crate::auth_store_pg::PgAuthStore>) -> Self {
+        Self {
+            pg: Some(pg),
+            ..self
+        }
+    }
+
+    /// The installed Postgres backend, when any (the live session
+    /// resolver in `app.rs` resolves sessions through it directly).
+    pub fn pg_backend(&self) -> Option<Arc<crate::auth_store_pg::PgAuthStore>> {
+        self.pg.clone()
     }
 
     /// Builder: set the signing secret (`BETTER_AUTH_SECRET` value).
@@ -477,19 +504,27 @@ impl AuthStore {
         raw_token_from_cookie(presented, self.secret().as_deref())
     }
 
-    pub fn get_user_by_id(&self, user_id: &str) -> Option<UserRecord> {
+    pub async fn get_user_by_id(&self, user_id: &str) -> AuthResult<Option<UserRecord>> {
+        if let Some(pg) = &self.pg {
+            return pg.user_by_id(user_id).await;
+        }
         let inner = self.lock();
-        let email = inner.users_by_id.get(user_id)?;
-        inner.users_by_email.get(email).cloned()
+        Ok(match inner.users_by_id.get(user_id) {
+            Some(email) => inner.users_by_email.get(email).cloned(),
+            None => None,
+        })
     }
 
     /// Open a fresh session for an existing user (passkey sign-in).
     /// Returns the raw token; callers sign it for presentation.
-    pub fn create_session_for_user(
+    pub async fn create_session_for_user(
         &self,
         user_id: &str,
         now_unix: i64,
     ) -> AuthResult<(String, SessionRecord)> {
+        if let Some(pg) = &self.pg {
+            return pg.create_session(user_id, now_unix).await;
+        }
         let mut inner = self.lock();
         create_session(&mut inner, user_id, now_unix)
     }
@@ -500,13 +535,16 @@ impl AuthStore {
 
     /// Create the user and its first session (open sign-up gets a session
     /// at once, TS `emailVerification.sendOnSignUp` comment).
-    pub fn sign_up(
+    pub async fn sign_up(
         &self,
         email: &str,
         password: &str,
         name: Option<&str>,
         now_unix: i64,
     ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+        if let Some(pg) = &self.pg {
+            return pg.sign_up(email, password, name, now_unix).await;
+        }
         let email = normalize_email(email)?;
         validate_password(password)?;
         let password_hash =
@@ -537,12 +575,15 @@ impl AuthStore {
     }
 
     /// Verify credentials and open a session.
-    pub fn sign_in(
+    pub async fn sign_in(
         &self,
         email: &str,
         password: &str,
         now_unix: i64,
     ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+        if let Some(pg) = &self.pg {
+            return pg.sign_in(email, password, now_unix).await;
+        }
         let email = normalize_email(email)?;
         let user = {
             let inner = self.lock();
@@ -683,34 +724,58 @@ impl AuthStore {
 
     /// Resolve a presented session token (cookie value or Bearer) to its
     /// user+session. Expired sessions are dropped.
-    pub fn resolve_session_token(
+    pub async fn resolve_session_token(
         &self,
         token: &str,
         now_unix: i64,
-    ) -> Option<(UserRecord, SessionRecord)> {
+    ) -> AuthResult<Option<(UserRecord, SessionRecord)>> {
+        if let Some(pg) = &self.pg {
+            // Accept signed-new and raw-legacy presentations (a
+            // tampered signature never falls back to its raw prefix),
+            // exactly like the in-memory branch below.
+            let Some(raw) = self.raw_session_token(token) else {
+                return Ok(None);
+            };
+            return pg.resolve_session_token(&raw, now_unix).await;
+        }
         // Accept signed-new and raw-legacy presentations (a tampered
         // signature never falls back to its raw prefix).
-        let raw = self.raw_session_token(token)?;
+        let Some(raw) = self.raw_session_token(token) else {
+            return Ok(None);
+        };
         let hash = hash_session_token(&raw);
         let mut inner = self.lock();
-        let session = inner.sessions_by_hash.get(&hash)?.clone();
+        let Some(session) = inner.sessions_by_hash.get(&hash).cloned() else {
+            return Ok(None);
+        };
         if now_unix >= session.expires_at_unix {
             inner.sessions_by_hash.remove(&hash);
-            return None;
+            return Ok(None);
         }
-        let email = inner.users_by_id.get(&session.user_id)?;
-        let user = inner.users_by_email.get(email)?.clone();
-        Some((user, session))
+        let Some(email) = inner.users_by_id.get(&session.user_id).cloned() else {
+            return Ok(None);
+        };
+        let Some(user) = inner.users_by_email.get(&email).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some((user, session)))
     }
 
     /// End the presented session, if it exists. Signing out twice is fine.
-    pub fn sign_out(&self, token: &str) {
+    pub async fn sign_out(&self, token: &str) -> AuthResult<()> {
+        if let Some(pg) = &self.pg {
+            let raw = self
+                .raw_session_token(token)
+                .unwrap_or_else(|| token.to_owned());
+            return pg.sign_out(&raw).await;
+        }
         let raw = self
             .raw_session_token(token)
             .unwrap_or_else(|| token.to_owned());
         self.lock()
             .sessions_by_hash
             .remove(&hash_session_token(&raw));
+        Ok(())
     }
 }
 
@@ -954,12 +1019,15 @@ async fn sign_up(
     State(state): State<AuthState>,
     Json(body): Json<SignUpEmailRequest>,
 ) -> Result<Response, AuthError> {
-    let (user, token, _session) = state.store.sign_up(
-        &body.email,
-        &body.password,
-        body.name.as_deref(),
-        now_unix(),
-    )?;
+    let (user, token, _session) = state
+        .store
+        .sign_up(
+            &body.email,
+            &body.password,
+            body.name.as_deref(),
+            now_unix(),
+        )
+        .await?;
     Ok(signed_in_response(&state.store, user, token))
 }
 
@@ -969,7 +1037,8 @@ async fn sign_in(
 ) -> Result<Response, AuthError> {
     let (user, token, _session) = state
         .store
-        .sign_in(&body.email, &body.password, now_unix())?;
+        .sign_in(&body.email, &body.password, now_unix())
+        .await?;
     Ok(signed_in_response(&state.store, user, token))
 }
 
@@ -978,7 +1047,7 @@ async fn sign_out(
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
     if let Some(token) = presented_token(&headers, &state.store) {
-        state.store.sign_out(&token);
+        state.store.sign_out(&token).await?;
     }
     let mut response = Json(SuccessResponse { success: true }).into_response();
     if let Ok(value) = axum::http::HeaderValue::from_str(&clear_cookie_value()) {
@@ -994,7 +1063,11 @@ async fn get_session(
     let Some(token) = presented_token(&headers, &state.store) else {
         return Ok(Json(serde_json::Value::Null).into_response());
     };
-    match state.store.resolve_session_token(&token, now_unix()) {
+    match state
+        .store
+        .resolve_session_token(&token, now_unix())
+        .await?
+    {
         Some((user, session)) => Ok(Json(GetSessionResponse {
             session: session_dto(&session),
             user: user_dto(&user),
@@ -1124,18 +1197,22 @@ pub struct MobilePasskeyChallengeQuery {
 
 /// Resolve the required session user (TS `sensitiveSessionMiddleware`):
 /// no resolvable session is a typed 401.
-fn require_session_user(store: &AuthStore, headers: &HeaderMap) -> AuthResult<UserRecord> {
+async fn require_session_user(store: &AuthStore, headers: &HeaderMap) -> AuthResult<UserRecord> {
     let token = presented_token(headers, store).ok_or_else(AuthError::unauthorized)?;
     store
         .resolve_session_token(&token, now_unix())
+        .await?
         .map(|(user, _session)| user)
         .ok_or_else(AuthError::unauthorized)
 }
 
-fn optional_session_user(store: &AuthStore, headers: &HeaderMap) -> Option<UserRecord> {
+async fn optional_session_user(store: &AuthStore, headers: &HeaderMap) -> Option<UserRecord> {
     let token = presented_token(headers, store)?;
     store
         .resolve_session_token(&token, now_unix())
+        .await
+        .ok()
+        .flatten()
         .map(|(user, _)| user)
 }
 
@@ -1306,7 +1383,7 @@ async fn generate_registration_options(
     if service.config().is_none() {
         return Err(AuthError::passkey_not_configured());
     }
-    let user = require_session_user(&state.store, &headers)?;
+    let user = require_session_user(&state.store, &headers).await?;
     if let Some(attachment) = query.authenticator_attachment.as_deref()
         && !matches!(attachment, "platform" | "cross-platform")
     {
@@ -1351,7 +1428,7 @@ async fn generate_authentication_options(
     if service.config().is_none() {
         return Err(AuthError::passkey_not_configured());
     }
-    let user = optional_session_user(&state.store, &headers);
+    let user = optional_session_user(&state.store, &headers).await;
     let credentials = match &user {
         Some(user) => service.store().list_for_user(&user.id),
         None => Vec::new(),
@@ -1379,7 +1456,7 @@ async fn verify_registration(
     if service.config().is_none() {
         return Err(AuthError::passkey_not_configured());
     }
-    let user = require_session_user(&state.store, &headers)?;
+    let user = require_session_user(&state.store, &headers).await?;
     let stored = consume_challenge(&state.store, &headers, Ceremony::Registration)?;
     if stored.user_id != user.id {
         return Err(AuthError::not_allowed_to_register_passkey());
@@ -1424,7 +1501,7 @@ async fn verify_registration(
         return Err(AuthError::previously_registered());
     }
     if body.create_session == Some(true) {
-        let (raw_token, session) = state.store.create_session_for_user(&user.id, now)?;
+        let (raw_token, session) = state.store.create_session_for_user(&user.id, now).await?;
         let payload = serde_json::json!({
             "session": session_json_with_token(&state.store, &session, &raw_token),
             "user": user_dto(&user),
@@ -1479,8 +1556,9 @@ async fn verify_authentication(
     let user = state
         .store
         .get_user_by_id(&record.user_id)
+        .await?
         .ok_or_else(|| AuthError::internal("User not found"))?;
-    let (raw_token, session) = state.store.create_session_for_user(&user.id, now)?;
+    let (raw_token, session) = state.store.create_session_for_user(&user.id, now).await?;
     let payload = serde_json::json!({
         "session": session_json_with_token(&state.store, &session, &raw_token),
         "user": user_dto(&user),
@@ -1514,7 +1592,7 @@ async fn list_passkeys(
     State(state): State<AuthState>,
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
-    let user = require_session_user(&state.store, &headers)?;
+    let user = require_session_user(&state.store, &headers).await?;
     let service = state.store.passkey_service();
     let rows: Vec<serde_json::Value> = service
         .store()
@@ -1548,7 +1626,7 @@ async fn delete_passkey(
     headers: HeaderMap,
     Json(body): Json<DeletePasskeyRequest>,
 ) -> Result<Response, AuthError> {
-    let user = require_session_user(&state.store, &headers)?;
+    let user = require_session_user(&state.store, &headers).await?;
     let record = owned_passkey(
         &state.store,
         &user,
@@ -1566,7 +1644,7 @@ async fn update_passkey(
     headers: HeaderMap,
     Json(body): Json<UpdatePasskeyRequest>,
 ) -> Result<Response, AuthError> {
-    let user = require_session_user(&state.store, &headers)?;
+    let user = require_session_user(&state.store, &headers).await?;
     let name = body.name.trim();
     if name.is_empty() {
         return Err(AuthError::new("BAD_REQUEST", "name is required", 400));
@@ -2129,7 +2207,13 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(store.resolve_session_token(&token1, NOW + 60).is_some());
+        assert!(
+            store
+                .resolve_session_token(&token1, NOW + 60)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Request is generic; the raw token only exists for the email.
         let request = post_json(
@@ -2153,22 +2237,32 @@ mod tests {
         assert_eq!(reset.status(), StatusCode::OK);
 
         assert!(
-            store.resolve_session_token(&token1, NOW + 120).is_none(),
+            store
+                .resolve_session_token(&token1, NOW + 120)
+                .await
+                .unwrap()
+                .is_none(),
             "signup session revoked"
         );
         assert!(
-            store.resolve_session_token(&token2, NOW + 120).is_none(),
+            store
+                .resolve_session_token(&token2, NOW + 120)
+                .await
+                .unwrap()
+                .is_none(),
             "signin session revoked"
         );
         assert!(
             store
                 .sign_in("ada@example.test", "old password 1", NOW + 120)
+                .await
                 .is_err(),
             "old password dead"
         );
         assert!(
             store
                 .sign_in("ada@example.test", "new password 2", NOW + 120)
+                .await
                 .is_ok(),
             "new password works"
         );
@@ -2344,12 +2438,15 @@ mod tests {
         assert!(
             store
                 .resolve_session_token(&session_token, now_unix() + 60)
+                .await
+                .unwrap()
                 .is_none(),
             "reset revoked the signup session"
         );
         assert!(
             store
                 .sign_in("ada@example.test", "new password 2", now_unix() + 60)
+                .await
                 .is_ok()
         );
     }
@@ -2685,6 +2782,7 @@ mod tests {
         // Seed a credential directly, then drive sign-in over HTTP.
         let user_id = store
             .sign_in("ada@example.test", "correct horse 1", NOW)
+            .await
             .unwrap()
             .0
             .id;

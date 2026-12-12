@@ -3389,4 +3389,173 @@ mod tests {
         );
         assert!(text.contains("couldn't answer"), "{text}");
     }
+
+    /// A12 (qa-comparison): publishing a bot draft derives the stored
+    /// version's abilities from its source (TS `pageAbilities` in
+    /// packages/page-kit/src/validate.ts: `askBot` -> ask, `notify` ->
+    /// notify, a `rakazo/page` star import -> all, in ask/notify order).
+    /// Drives the real comment -> askRevision -> seed draft -> publish ->
+    /// get lifecycle; the sandboxed Sucrase compile itself is not ported.
+    #[test]
+    fn publish_derives_abilities_from_draft_source() {
+        let store = Pages2Store::new_seeded();
+        let page = "page_fixture_3";
+        let mut version = 1_i64;
+        let mut publish_one = |n: u64, draft_source: &str, expected: Value| {
+            let submission = format!("11111111-2222-4333-8444-55555555555{n}");
+            let made = call(
+                &store,
+                &reviewer(),
+                "pageReviews",
+                "comment",
+                json!({"pageId": page, "submissionId": submission, "version": version, "section": "Intro", "body": "Needs work"}),
+            )
+            .unwrap();
+            let comment_id = made["id"].as_str().unwrap().to_owned();
+            call(
+                &store,
+                &reviewer(),
+                "pageReviews",
+                "askRevision",
+                json!({"pageId": page, "commentId": comment_id}),
+            )
+            .unwrap();
+            let request_id = {
+                let inner = store.lock();
+                inner
+                    .requests
+                    .iter()
+                    .rev()
+                    .find(|r| r.comment_id == comment_id)
+                    .expect("revision request created")
+                    .id
+                    .clone()
+            };
+            assert!(store.seed_revision_draft(&request_id, "draft-code", draft_source));
+            let published = call(
+                &store,
+                &owner(),
+                "pageReviews",
+                "publish",
+                json!({"pageId": page, "requestId": request_id}),
+            )
+            .unwrap();
+            version += 1;
+            assert_eq!(published["version"], version);
+            let detail = call(&store, &owner(), "pages", "get", json!({"pageId": page})).unwrap();
+            assert_eq!(detail["code"], "draft-code");
+            assert_eq!(detail["abilities"], expected, "source: {draft_source}");
+        };
+        publish_one(
+            7,
+            "export default function Page() { notify('done'); return null; }",
+            json!(["notify"]),
+        );
+        // Textual order is notify-then-ask; stored order stays ask, notify.
+        publish_one(
+            8,
+            "export default function Page() { notify('done'); askBot('hi'); return null; }",
+            json!(["ask", "notify"]),
+        );
+        publish_one(
+            9,
+            "import * as Kit from \"rakazo/page\";\nexport default function Page() { return null; }",
+            json!(["ask", "notify"]),
+        );
+    }
+
+    /// A12: ability helpers match as whole identifiers only (TS counts
+    /// `TokenType.name` tokens equal to the helper name; `askBotExtra`
+    /// or `$askBot` is a different name, `obj.askBot` is the same name).
+    #[test]
+    fn derive_abilities_matches_whole_identifiers_only() {
+        assert_eq!(
+            derive_abilities("const askBotExtra = 1; const myaskBot = 2; notify_();"),
+            Vec::<PageAbility>::new()
+        );
+        assert_eq!(derive_abilities("$askBot();"), Vec::<PageAbility>::new());
+        assert_eq!(derive_abilities("kit.askBot();"), vec![PageAbility::Ask]);
+        assert_eq!(
+            derive_abilities("notify(); askBot();"),
+            vec![PageAbility::Ask, PageAbility::Notify]
+        );
+    }
+
+    /// A12: `pageLiveBindings` edges through the real followSource path
+    /// (TS packages/page-kit/src/compile.ts): a BOM-prefixed pragma is
+    /// read, while invalid JSON, a non-object declaration, an empty
+    /// tool, and over-limit args all read as "no valid declaration".
+    #[test]
+    fn live_binding_pragma_edges() {
+        let store = Pages2Store::new_seeded();
+        let mk = |id: &str, source: String| {
+            store.seed_page(SeedPage {
+                id: id.into(),
+                title: "Live".into(),
+                space_id: FIXTURE_SPACE.into(),
+                user_id: FIXTURE_USER.into(),
+                bot_id: None,
+                group_id: None,
+                member_user_id: None,
+                visibility: PageVisibility::Private,
+                pinned_at: None,
+                icon: None,
+                icon_color: None,
+                created_at: SEED_TIME.into(),
+                updated_at: SEED_TIME.into(),
+                share_token: None,
+                versions: vec![SeedVersion {
+                    version: 1,
+                    title: "Live".into(),
+                    code: source.clone(),
+                    source,
+                    images: BTreeMap::new(),
+                    abilities: vec![],
+                }],
+            });
+        };
+        let follow = |id: &str| {
+            call(
+                &store,
+                &owner(),
+                "pages",
+                "followSource",
+                json!({"pageId": id, "sourceId": "s"}),
+            )
+        };
+        mk(
+            "page_live_bom",
+            "\u{feff}/* page-sources\n{\"s\":{\"live\":{\"tool\":\"t.x\",\"refreshSeconds\":30}}}\n*/\nexport default 1;"
+                .to_owned(),
+        );
+        let tick = follow("page_live_bom").unwrap();
+        assert_eq!(tick[0]["everySeconds"], 30);
+        for (id, source) in [
+            (
+                "page_live_badjson",
+                "/* page-sources\n{not json}\n*/\nexport default 1;",
+            ),
+            (
+                "page_live_array",
+                "/* page-sources\n[1,2]\n*/\nexport default 1;",
+            ),
+            (
+                "page_live_notool",
+                "/* page-sources\n{\"s\":{\"live\":{\"tool\":\"  \"}}}\n*/\nexport default 1;",
+            ),
+        ] {
+            mk(id, source.to_owned());
+            let err = follow(id).unwrap_err();
+            assert_eq!(err.code, "PAGE_SOURCE_FORBIDDEN", "{id}");
+        }
+        let blob = "x".repeat(PAGE_LIVE_ARGS_MAX_BYTES);
+        mk(
+            "page_live_bigargs",
+            format!(
+                "/* page-sources\n{{\"s\":{{\"live\":{{\"tool\":\"t.x\",\"args\":{{\"blob\":\"{blob}\"}}}}}}}}\n*/\nexport default 1;"
+            ),
+        );
+        let err = follow("page_live_bigargs").unwrap_err();
+        assert_eq!(err.code, "PAGE_SOURCE_FORBIDDEN");
+    }
 }

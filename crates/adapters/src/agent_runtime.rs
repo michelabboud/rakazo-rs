@@ -656,7 +656,11 @@ impl fmt::Debug for YieldedAnswer {
 /// field names. The `yielded` answer callback is not serialized.
 #[allow(clippy::large_enum_variant)] // TS union is flat; usage payload stays inline.
 #[derive(Clone, Debug, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AgentRuntimeEvent {
     Text {
         text: String,
@@ -1117,6 +1121,38 @@ mod tests {
         assert_eq!(json["inputTokens"], 12);
         assert_eq!(json["provider"], "scripted");
         assert_eq!(usage.usage_record().unwrap().usage.output_tokens, Some(40));
+    }
+
+    /// B6 (qa-comparison): the subagent runtime event the thread card
+    /// consumes serializes with the `subagent` type tag and lowercase
+    /// status (TS `AgentRuntimeEvent.Subagent`).
+    #[test]
+    fn subagent_event_serializes_with_status() {
+        let event = AgentRuntimeEvent::Subagent {
+            agent_id: "agent_1".to_string(),
+            name: "helper".to_string(),
+            task: "research venues".to_string(),
+            status: SubagentStatus::Running,
+            progress: Some("reading".to_string()),
+            result: None,
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "subagent");
+        assert_eq!(json["agentId"], "agent_1");
+        assert_eq!(json["name"], "helper");
+        assert_eq!(json["task"], "research venues");
+        assert_eq!(json["status"], "running");
+        assert_eq!(json["progress"], "reading");
+        assert!(json.get("result").is_none(), "{json}");
+        for (status, wire) in [
+            (SubagentStatus::Completed, "completed"),
+            (SubagentStatus::Failed, "failed"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                serde_json::Value::String(wire.to_string())
+            );
+        }
     }
 
     #[test]

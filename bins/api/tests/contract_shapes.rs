@@ -905,7 +905,6 @@ async fn seeded_subscribe_router() -> Router {
 }
 
 #[tokio::test]
-#[ignore = "wave7 F3 mismatch: threads_stream frames are bare events, not {json:event} SSE data (mobile api-live.ts parses parsed.json). Request unwrap (F2) landed; un-ignore when frames wrap."]
 async fn threads_subscribe_post_envelope_and_frame_shape() {
     let router = seeded_subscribe_router().await;
     let response = router
@@ -961,8 +960,7 @@ async fn threads_subscribe_post_envelope_and_frame_shape() {
 async fn threads_subscribe_error_envelope_matches_ts_shape() {
     // Through the merged app router the pre-stream 400 is wrapped by the
     // app.rs envelope middleware (F1). The standalone subscribe router
-    // still answers bare until threads_stream.rs wraps its own errors;
-    // frame shape (F3) stays ignored below.
+    // still answers bare until threads_stream.rs wraps its own errors.
     let response = post_raw("/rpc/threads/subscribe", json!({ "json": {} })).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = body_json(response).await;

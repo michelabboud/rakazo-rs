@@ -2466,6 +2466,67 @@ impl InMemoryStore {
     }
 }
 
+/// Registry-fill read seams (appended for `rpc_registry_fill`): the
+/// `botSections.list` output and the whole-chat message list behind
+/// `threads.exportMarkdown` (TS `listBotSections`, `loadAllMessages`).
+impl InMemoryStore {
+    /// `botSections.list`: the actor's space sections, position then
+    /// createdAt order (TS `listBotSectionsForSpaces` orderBy).
+    pub fn list_sections(&self, actor: &Actor) -> Vec<BotSection> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let mut rows: Vec<BotSection> = inner
+            .sections
+            .iter()
+            .filter(|((space_id, _), _)| space_id == actor.space_id.as_str())
+            .map(|(_, section)| section.clone())
+            .collect();
+        rows.sort_by(|a, b| {
+            a.position
+                .cmp(&b.position)
+                .then(a.created_at.cmp(&b.created_at))
+                .then(a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    /// Whole-chat export read: `(display name, every message ascending)`
+    /// for a bot/group target, archived targets included (TS
+    /// `exportChat` over `resolveThreadTarget` with includeArchived).
+    /// Chats past the TS export bound are refused as a bad request.
+    pub fn export_thread_messages(
+        &self,
+        actor: &Actor,
+        bot_id: Option<&str>,
+        group_id: Option<&str>,
+    ) -> StoreResult<(String, Vec<ThreadMessage>)> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let thread_id = Self::resolve_thread_id(&inner, actor, bot_id, group_id, true)?;
+        let name = if let Some(bot_id) = bot_id {
+            get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?
+                .bot
+                .name
+                .clone()
+        } else {
+            let group_id = group_id.ok_or(StoreError::NotFound)?;
+            inner
+                .groups
+                .get(group_id)
+                .filter(|g| g.space_id == actor.space_id.as_str())
+                .map(|g| g.name.clone())
+                .ok_or(StoreError::NotFound)?
+        };
+        let thread = inner.threads.get(&thread_id).ok_or(StoreError::NotFound)?;
+        if thread.messages.len() > 20_000 {
+            return Err(StoreError::BadRequest(
+                "This chat is too long to export".into(),
+            ));
+        }
+        Ok((name, thread.messages.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

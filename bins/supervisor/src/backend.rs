@@ -1648,4 +1648,140 @@ mod tests {
             .await
             .unwrap();
     }
+
+    /// E6 (qa-comparison): replaying one recorded computer session
+    /// against two fresh fake backends yields identical outcomes.
+    /// Mirrors the TS computer-replay fixture shape (navigate ->
+    /// snapshot -> act -> exported CSV read back, contacts CSV bytes
+    /// from packages/testkit/src/computers/computer-replay-fixture.ts);
+    /// the live Docker/OpenRouter replay stays operator-gated.
+    #[tokio::test]
+    async fn fake_backend_replays_recorded_session_deterministically() {
+        const CONTACTS_CSV: &[u8] =
+            b"name,email\nAlex Example,alex@example.test\nSam Example,sam@example.test\n";
+        const EXPORT_FIXTURE_URL: &str = "http://127.0.0.1:8765/";
+
+        async fn run_recorded_session(
+            backend: &FakeBackend,
+        ) -> (String, Vec<u8>, Vec<&'static str>, usize, String) {
+            let spec = ComputerSpecConfig::from_env(&|_| None, &[]).unwrap();
+            let created = backend
+                .create(
+                    &spec,
+                    CreateComputerRequest {
+                        bot_id: "bot-1".into(),
+                        home_path: "/data/homes/bot-1".into(),
+                        space_id: "space-1".into(),
+                        timezone: None,
+                        language: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let id = created.id;
+            let who = identity("bot-1", "space-1");
+            let navigated = backend
+                .browser(
+                    &id,
+                    &who,
+                    BrowserRequest {
+                        command: "navigate".into(),
+                        url: Some(EXPORT_FIXTURE_URL.to_string()),
+                        downloads: None,
+                        action_count: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(navigated["url"], EXPORT_FIXTURE_URL);
+            let snapshot = backend
+                .browser(
+                    &id,
+                    &who,
+                    BrowserRequest {
+                        command: "snapshot".into(),
+                        url: None,
+                        downloads: None,
+                        action_count: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            let snapshot_url = snapshot["url"].as_str().unwrap().to_owned();
+            let acted = backend
+                .browser(
+                    &id,
+                    &who,
+                    BrowserRequest {
+                        command: "act".into(),
+                        url: None,
+                        downloads: None,
+                        action_count: 1,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(acted["completed"], 1);
+            // The fixture's Download CSV effect, replayed as the file
+            // write the recorded session produced.
+            backend
+                .write_file(
+                    &id,
+                    &who,
+                    "Downloads/contacts.csv",
+                    CONTACTS_CSV.to_vec(),
+                    false,
+                )
+                .await
+                .unwrap();
+            let outcome = backend
+                .actions(
+                    &id,
+                    &who,
+                    vec![
+                        ComputerAction::Pointer {
+                            x: 10.0,
+                            y: 20.0,
+                            button: Some(PointerButton::Left),
+                            action_type: PointerActionType::Click,
+                        },
+                        ComputerAction::Key {
+                            key: "Return".into(),
+                            modifiers: None,
+                        },
+                        ComputerAction::Clipboard {
+                            text: "exported".into(),
+                        },
+                        ComputerAction::Wait { ms: 10.0 },
+                    ],
+                    true,
+                    0,
+                )
+                .await
+                .unwrap();
+            let csv = backend
+                .read_file(&id, &who, "Downloads/contacts.csv", None)
+                .await
+                .unwrap();
+            (
+                snapshot_url,
+                csv,
+                backend.applied_action_kinds(&id),
+                outcome.completed,
+                outcome.observation.expect("observe=true").image,
+            )
+        }
+
+        let first = run_recorded_session(&FakeBackend::new()).await;
+        let second = run_recorded_session(&FakeBackend::new()).await;
+        assert_eq!(first, second, "replay must be deterministic");
+        assert_eq!(first.0, EXPORT_FIXTURE_URL);
+        assert_eq!(first.1, CONTACTS_CSV);
+        assert_eq!(first.2, vec!["pointer", "key", "clipboard", "wait"]);
+        assert_eq!(first.3, 4);
+        assert!(
+            !first.4.is_empty(),
+            "observation carries the placeholder PNG"
+        );
+    }
 }

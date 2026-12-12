@@ -1,5 +1,6 @@
-//! Bots / threads / spaces RPC procedures over the shared in-memory
-//! store (`store.rs`), ported from TS:
+//! Bots / threads / spaces RPC procedures over the shared store
+//! (`store.rs` in memory, `store_pg.rs` when `RAKAZO_STORE=postgres`
+//! selects it — see [`BtsStore`]), ported from TS:
 //! - `apps/api/src/routes/bots.ts` (+ `bot-details.ts` for `bots.get`):
 //!   list / get / create / update / remove / reorder.
 //! - `apps/api/src/routes/threads.ts`: messages (page) / send /
@@ -49,12 +50,23 @@ use crate::{
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
     rpc::RpcError,
     store::{InMemoryStore, StoreError},
+    store_pg::{PgStore, PgStoreError},
 };
+
+/// Store backend for the bots/threads/spaces procedures: the in-memory
+/// store (default) or its Postgres twin (`RAKAZO_STORE=postgres`
+/// selection in `app.rs`). Procedures without a PG twin (bots
+/// update/remove/reorder, spaces.*) answer typed 501 on the PG backend.
+#[derive(Clone)]
+pub enum BtsStore {
+    Memory(Arc<InMemoryStore>),
+    Postgres(Arc<PgStore>),
+}
 
 /// Axum state for the bots/threads/spaces router.
 #[derive(Clone)]
 pub struct BtsState {
-    pub store: Arc<InMemoryStore>,
+    pub store: BtsStore,
     /// Live event source `threads.send` publishes
     /// `thread.message.created` into (TS `appendEventInTransaction` +
     /// `events.notify`); `None` on the legacy/test mounts.
@@ -77,7 +89,18 @@ macro_rules! proc_route {
 pub fn router(store: Arc<InMemoryStore>) -> Router {
     build_router(
         BtsState {
-            store,
+            store: BtsStore::Memory(store),
+            event_source: None,
+        },
+        None,
+    )
+}
+
+/// Postgres-backend twin of [`router`] (unguarded).
+pub fn router_pg(store: Arc<PgStore>) -> Router {
+    build_router(
+        BtsState {
+            store: BtsStore::Postgres(store),
             event_source: None,
         },
         None,
@@ -89,7 +112,18 @@ pub fn router(store: Arc<InMemoryStore>) -> Router {
 pub fn router_with_guard(store: Arc<InMemoryStore>, guard: SignedInGuard) -> Router {
     build_router(
         BtsState {
-            store,
+            store: BtsStore::Memory(store),
+            event_source: None,
+        },
+        Some(guard),
+    )
+}
+
+/// Postgres-backend twin of [`router_with_guard`].
+pub fn router_with_guard_pg(store: Arc<PgStore>, guard: SignedInGuard) -> Router {
+    build_router(
+        BtsState {
+            store: BtsStore::Postgres(store),
             event_source: None,
         },
         Some(guard),
@@ -106,7 +140,23 @@ pub fn router_with_guard_and_events(
 ) -> Router {
     build_router(
         BtsState {
-            store,
+            store: BtsStore::Memory(store),
+            event_source: Some(event_source),
+        },
+        Some(guard),
+    )
+}
+
+/// Postgres-backend twin of [`router_with_guard_and_events`] (the
+/// served binary's PG mount; see `app::live_router`).
+pub fn router_with_guard_and_events_pg(
+    store: Arc<PgStore>,
+    guard: SignedInGuard,
+    event_source: Arc<crate::threads_stream::InMemoryEventSource>,
+) -> Router {
+    build_router(
+        BtsState {
+            store: BtsStore::Postgres(store),
             event_source: Some(event_source),
         },
         Some(guard),
@@ -178,6 +228,47 @@ fn store_error(err: StoreError) -> RpcError {
     }
 }
 
+/// Postgres-twin error mapping (same wire codes as [`store_error`];
+/// raw database detail stays server-side behind the generic 500).
+fn pg_error(err: PgStoreError) -> RpcError {
+    match err {
+        PgStoreError::NotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Not found".into(),
+            status: 404,
+        },
+        PgStoreError::Conflict(message) => RpcError {
+            code: "CONFLICT",
+            message,
+            status: 409,
+        },
+        PgStoreError::BadRequest(message) => RpcError::bad_request(message),
+        PgStoreError::ChatMoved => RpcError {
+            code: "CHAT_MOVED",
+            message: "This chat moved. Refresh and try again.".into(),
+            status: 409,
+        },
+        PgStoreError::Db(detail) => {
+            tracing::warn!(error = %detail, "postgres store error");
+            RpcError {
+                code: "INTERNAL_SERVER_ERROR",
+                message: "Internal Server Error".into(),
+                status: 500,
+            }
+        }
+    }
+}
+
+/// Procedures with no Postgres twin yet (`bots.update`/remove/reorder,
+/// `spaces.*`): typed 501 instead of serving the empty memory store.
+fn pg_not_implemented(procedure: &str) -> RpcError {
+    RpcError {
+        code: "NOT_IMPLEMENTED",
+        message: format!("{procedure} is not available on the Postgres store yet"),
+        status: 501,
+    }
+}
+
 /// Unwrap the oRPC `{"json": ...}` request envelope (bare JSON and empty
 /// bodies accepted, mirroring `rpc::handle_rpc`).
 fn envelope_input(body: &Bytes) -> Result<Value, RpcError> {
@@ -218,9 +309,9 @@ type RpcResult = Result<Response, RpcError>;
 
 async fn run_rpc<F>(f: F) -> Response
 where
-    F: FnOnce() -> RpcResult,
+    F: std::future::Future<Output = RpcResult>,
 {
-    match f() {
+    match f.await {
         Ok(response) => response,
         Err(err) => error_response(err),
     }
@@ -291,11 +382,14 @@ async fn bots_list(
     actor: Option<Extension<ActorContext>>,
     _body: Bytes,
 ) -> Response {
-    run_rpc(|| {
-        let output: BotsListOutput = match &actor {
-            Some(Extension(ctx)) => state.store.list_bots(&ctx.actor),
+    run_rpc(async {
+        let output: BotsListOutput = match (&state.store, &actor) {
+            (_, Some(Extension(ctx))) => match &state.store {
+                BtsStore::Memory(store) => store.list_bots(&ctx.actor),
+                BtsStore::Postgres(store) => store.list_bots(&ctx.actor).await.map_err(pg_error)?,
+            },
             // Fixture fallback documented in the module header.
-            None => fixture_bots(),
+            _ => fixture_bots(),
         };
         respond(output)
     })
@@ -307,13 +401,18 @@ async fn bots_get(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: rakazo_contracts::bots_rpc::BotIdInput = parse(&body, "bots.get")?;
-        let bot = state
-            .store
-            .get_bot(&ctx.actor, &input.bot_id)
-            .map_err(store_error)?;
+        let bot = match &state.store {
+            BtsStore::Memory(store) => store
+                .get_bot(&ctx.actor, &input.bot_id)
+                .map_err(store_error)?,
+            BtsStore::Postgres(store) => store
+                .get_bot(&ctx.actor, &input.bot_id)
+                .await
+                .map_err(pg_error)?,
+        };
         respond(bot)
     })
     .await
@@ -324,13 +423,16 @@ async fn bots_create(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: CreateBotInput = parse(&body, "bots.create")?;
-        let bot = state
-            .store
-            .create_bot(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let bot = match &state.store {
+            BtsStore::Memory(store) => store.create_bot(&ctx.actor, &input).map_err(store_error)?,
+            BtsStore::Postgres(store) => store
+                .create_bot(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
+        };
         respond(bot)
     })
     .await
@@ -341,13 +443,13 @@ async fn bots_update(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: UpdateBotInput = parse(&body, "bots.update")?;
-        let bot = state
-            .store
-            .update_bot(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let bot = match &state.store {
+            BtsStore::Memory(store) => store.update_bot(&ctx.actor, &input).map_err(store_error)?,
+            BtsStore::Postgres(_) => return Err(pg_not_implemented("bots.update")),
+        };
         respond(bot)
     })
     .await
@@ -358,13 +460,13 @@ async fn bots_remove(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: RemoveBotInput = parse(&body, "bots.remove")?;
-        let output: RemoveBotOutput = state
-            .store
-            .remove_bot(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let output: RemoveBotOutput = match &state.store {
+            BtsStore::Memory(store) => store.remove_bot(&ctx.actor, &input).map_err(store_error)?,
+            BtsStore::Postgres(_) => return Err(pg_not_implemented("bots.remove")),
+        };
         respond(output)
     })
     .await
@@ -375,13 +477,15 @@ async fn bots_reorder(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: ReorderBotsInput = parse(&body, "bots.reorder")?;
-        state
-            .store
-            .reorder_bots(&ctx.actor, &input)
-            .map_err(store_error)?;
+        match &state.store {
+            BtsStore::Memory(store) => store
+                .reorder_bots(&ctx.actor, &input)
+                .map_err(store_error)?,
+            BtsStore::Postgres(_) => return Err(pg_not_implemented("bots.reorder")),
+        }
         respond(OkOutput { ok: true })
     })
     .await
@@ -394,7 +498,7 @@ async fn threads_messages(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: ThreadMessagesInput = parse(&body, "threads.messages")?;
         if input.before.is_some_and(|before| before < 0) {
@@ -402,10 +506,15 @@ async fn threads_messages(
                 "threads.messages input is invalid: before must be >= 0".to_owned(),
             ));
         }
-        let page = state
-            .store
-            .thread_messages(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let page = match &state.store {
+            BtsStore::Memory(store) => store
+                .thread_messages(&ctx.actor, &input)
+                .map_err(store_error)?,
+            BtsStore::Postgres(store) => store
+                .thread_messages(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
+        };
         respond(page)
     })
     .await
@@ -416,15 +525,21 @@ async fn threads_send(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    let result = (|| -> Result<(ActorContext, ThreadSendInput, rakazo_contracts::threads::ThreadSendOutput, Option<rakazo_contracts::threads::ThreadMessage>), RpcError> {
+    let result = async {
         let ctx = require_actor(&actor)?;
         let input: ThreadSendInput = parse(&body, "threads.send")?;
-        let (output, message) = state
-            .store
-            .send_message_detailed(&ctx.actor, &input)
-            .map_err(store_error)?;
-        Ok((ctx, input, output, message))
-    })();
+        let (output, message) = match &state.store {
+            BtsStore::Memory(store) => store
+                .send_message_detailed(&ctx.actor, &input)
+                .map_err(store_error)?,
+            BtsStore::Postgres(store) => store
+                .send_message_detailed(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
+        };
+        Ok::<_, RpcError>((ctx, input, output, message))
+    }
+    .await;
     let (ctx, input, output, message) = match result {
         Ok(parts) => parts,
         Err(err) => return error_response(err),
@@ -468,7 +583,7 @@ async fn threads_mark_read(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: MarkReadInput = parse(&body, "threads.markRead")?;
         if input.displayed_seq.is_some_and(|seq| seq < 0) {
@@ -476,10 +591,13 @@ async fn threads_mark_read(
                 "threads.markRead input is invalid: displayedSeq must be >= 0".to_owned(),
             ));
         }
-        let output: MarkReadOutput = state
-            .store
-            .mark_read(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let output: MarkReadOutput = match &state.store {
+            BtsStore::Memory(store) => store.mark_read(&ctx.actor, &input).map_err(store_error)?,
+            BtsStore::Postgres(store) => store
+                .mark_read(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
+        };
         respond(output)
     })
     .await
@@ -490,13 +608,18 @@ async fn threads_mark_unread(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: MarkUnreadInput = parse(&body, "threads.markUnread")?;
-        let output = state
-            .store
-            .mark_unread(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let output = match &state.store {
+            BtsStore::Memory(store) => {
+                store.mark_unread(&ctx.actor, &input).map_err(store_error)?
+            }
+            BtsStore::Postgres(store) => store
+                .mark_unread(&ctx.actor, &input)
+                .await
+                .map_err(pg_error)?,
+        };
         respond(output)
     })
     .await
@@ -509,9 +632,12 @@ async fn spaces_list(
     actor: Option<Extension<ActorContext>>,
     _body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
-        let output: SpaceNavigation = state.store.list_spaces(&ctx.actor);
+        let output: SpaceNavigation = match &state.store {
+            BtsStore::Memory(store) => store.list_spaces(&ctx.actor),
+            BtsStore::Postgres(_) => return Err(pg_not_implemented("spaces.list")),
+        };
         respond(output)
     })
     .await
@@ -522,13 +648,13 @@ async fn spaces_get(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: SpaceIdInput = parse(&body, "spaces.get")?;
-        let space: Space = state
-            .store
-            .get_space(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let space: Space = match &state.store {
+            BtsStore::Memory(store) => store.get_space(&ctx.actor, &input).map_err(store_error)?,
+            BtsStore::Postgres(_) => return Err(pg_not_implemented("spaces.get")),
+        };
         respond(space)
     })
     .await
@@ -539,13 +665,15 @@ async fn spaces_create(
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_rpc(|| {
+    run_rpc(async {
         let ctx = require_actor(&actor)?;
         let input: CreateSpaceInput = parse(&body, "spaces.create")?;
-        let space: Space = state
-            .store
-            .create_space(&ctx.actor, &input)
-            .map_err(store_error)?;
+        let space: Space = match &state.store {
+            BtsStore::Memory(store) => store
+                .create_space(&ctx.actor, &input)
+                .map_err(store_error)?,
+            BtsStore::Postgres(_) => return Err(pg_not_implemented("spaces.create")),
+        };
         respond(space)
     })
     .await

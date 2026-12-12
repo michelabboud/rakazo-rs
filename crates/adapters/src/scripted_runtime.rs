@@ -2039,4 +2039,88 @@ mod tests {
         assert!(described.capabilities.streaming);
         assert!(!described.capabilities.compaction);
     }
+
+    /// B6 (qa-comparison): a person's subagent/background request spawns
+    /// a helper (TS scripted-runtime `run_subagent` branches); the task
+    /// for a background request drops the cue phrase.
+    #[test]
+    fn infer_subagent_branches_match_ts() {
+        let delegated = infer_script("delegate to a helper to research venues", None);
+        assert_eq!(delegated[0].tool_calls[0].name, "run_subagent");
+        assert_eq!(
+            delegated[0].tool_calls[0].args,
+            json!({ "name": "helper", "task": "delegate to a helper to research venues" })
+        );
+        assert!(delegated[0].complete);
+
+        let background = infer_script("look into venues in the background", None);
+        assert_eq!(background[0].tool_calls[0].name, "run_subagent");
+        assert_eq!(
+            background[0].tool_calls[0].args,
+            json!({ "name": "helper", "task": "look into venues" })
+        );
+    }
+
+    /// B6: a peer saying it works in the background, or a question about
+    /// the background, must not spawn a subagent (TS guard in the
+    /// `in the background` branch of infer_script_tail).
+    #[test]
+    fn infer_background_mentions_do_not_spawn_subagent() {
+        let question = infer_script("is it running in the background?", None);
+        assert!(
+            question
+                .iter()
+                .flat_map(|turn| &turn.tool_calls)
+                .all(|call| call.name != "run_subagent"),
+            "a question must not spawn: {question:?}"
+        );
+        let peer =
+            "[bot] <bot_message from=\"Writer\">\nI am working in the background\n</bot_message>";
+        let peer_script = infer_script(peer, None);
+        assert!(
+            peer_script
+                .iter()
+                .flat_map(|turn| &turn.tool_calls)
+                .all(|call| call.name != "run_subagent"),
+            "a peer's own words must not spawn: {peer_script:?}"
+        );
+    }
+
+    /// B6: the group handoff branch names the first `@Name` target
+    /// (TS `handoff_to_bot` with `confirm_name`).
+    #[test]
+    fn infer_group_handoff_names_target() {
+        let script = infer_script("hand this to @Writer please", None);
+        assert_eq!(script[0].tool_calls[0].name, "handoff_to_bot");
+        assert_eq!(
+            script[0].tool_calls[0].args,
+            json!({ "confirm_name": "Writer", "message": "hand this to @Writer please" })
+        );
+        assert!(script[0].complete);
+    }
+
+    /// B6: driving the runtime end to end emits the `run_subagent` tool
+    /// event with a per-run execution id (the spawn seam the executor
+    /// consumes; launching the subagent run itself is not wired).
+    #[tokio::test]
+    async fn subagent_request_emits_run_subagent_tool_event() {
+        let runtime = ScriptedAgentRuntime::new();
+        let events = collect(
+            &runtime,
+            request("run-sub-1", "delegate to a helper to research venues"),
+        )
+        .await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(AgentRuntimeEvent::Tool { name, args, execution_id, .. }) if name == "run_subagent"
+                    && args["task"] == "delegate to a helper to research venues"
+                    && execution_id == "run-sub-1:run_subagent:0")),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Ok(AgentRuntimeEvent::Done { .. }))
+        ));
+    }
 }
