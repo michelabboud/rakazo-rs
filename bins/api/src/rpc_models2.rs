@@ -818,8 +818,8 @@ fn validate_connect_input(
             || enabled
                 .iter()
                 .any(|id| id.trim().is_empty() || id.len() > 512))
-        {
-            return Err(bad("enabledModelIds are invalid"));
+    {
+        return Err(bad("enabledModelIds are invalid"));
     }
     if connect.provider == OPENAI_COMPATIBLE_PROVIDER_ID {
         if !connect
@@ -1015,11 +1015,12 @@ fn upsert_credential(
     inner.next_credential += 1;
     let mut enabled = connect.enabled_model_ids.clone();
     if provider == OPENAI_COMPATIBLE_PROVIDER_ID
-        && let Some(model_id) = &model_id {
-            let ids = enabled.get_or_insert_with(Vec::new);
-            if !ids.contains(model_id) {
-                ids.push(model_id.clone());
-            }
+        && let Some(model_id) = &model_id
+    {
+        let ids = enabled.get_or_insert_with(Vec::new);
+        if !ids.contains(model_id) {
+            ids.push(model_id.clone());
+        }
     }
     let cred = ModelCredential {
         preserve_model_order: None,
@@ -1260,8 +1261,9 @@ impl Models2Store {
                     cred.thinking_level = login.thinking_level;
                 }
                 if let Some(label) = &login.label
-                    && !label.trim().is_empty() {
-                        cred.label = label.trim().to_owned();
+                    && !label.trim().is_empty()
+                {
+                    cred.label = label.trim().to_owned();
                 }
                 cred.clone()
             }
@@ -1569,8 +1571,9 @@ impl Models2Store {
             .media
             .retain(|_, choice| !removed_ids.contains(&choice.credential_id));
         if !inner.credentials.iter().any(|cred| cred.is_default)
-            && let Some(first) = inner.credentials.first_mut() {
-                first.is_default = true;
+            && let Some(first) = inner.credentials.first_mut()
+        {
+            first.is_default = true;
         }
         Ok(to_value(ok_true()))
     }
@@ -1699,20 +1702,21 @@ impl Models2Store {
             parse(input, "models.organizationConnections.select")?;
         let mut inner = self.lock();
         if let Some(expected) = &parsed.expected_id
-            && inner.org_selected.as_ref() != Some(expected) {
-                return Err(conflict("The selected organization model changed."));
+            && inner.org_selected.as_ref() != Some(expected)
+        {
+            return Err(conflict("The selected organization model changed."));
         }
         if let Some(id) = &parsed.id
             && !inner
                 .org_connections
                 .iter()
                 .any(|conn| &conn.connection.id == id)
-            {
-                return Err(RpcError {
-                    code: "NOT_FOUND",
-                    message: "Organization model connection not found".to_owned(),
-                    status: client_error_status(ClientErrorKind::NotFound),
-                });
+        {
+            return Err(RpcError {
+                code: "NOT_FOUND",
+                message: "Organization model connection not found".to_owned(),
+                status: client_error_status(ClientErrorKind::NotFound),
+            });
         }
         inner.org_selected = parsed.id;
         Ok(to_value(ok_true()))

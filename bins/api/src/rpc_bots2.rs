@@ -46,7 +46,7 @@ use rakazo_contracts::{
         CreateBotFromTemplateInput, CreateBotFromTemplateOutput, ReviewBotTemplateShareInput,
         ShareBotTemplateInput,
     },
-    ids::{ComputerMode},
+    ids::ComputerMode,
     integrations::{
         AGENT_IMPORT_MAX_FILES, AgentImportCreateInput, AgentImportFile, AgentImportGroupsInput,
         AgentImportInstruction, AgentImportInstructionRole, AgentImportManyInput,

@@ -50,16 +50,15 @@ use axum::{
 };
 use rakazo_contracts::{
     account::{
-        AccountChatPreferences, AccountTokenOutput, AdoptTimezoneInput, AiConsentAllowInput,
-        AiConsentDeclineInput, AiConsentQuery, AiConsentRevokeInput, AiConsentStatus, AiDataUse,
-        AiRecipient, AnalyticsModelSignInStepInput, AnalyticsScreenInput, AppBootstrap,
-        AppConnectedInput, AuditEvent, AuditEventListInput, AuditEventPage, AvatarStyle,
-        BootstrapInput, ChatPreferences, ExportManifest, ExportManifestBot, FirstBotOutput,
-        HealthOutput, Me, OkOutput, OnboardingChecklist, OnboardingChecklistStep,
-        OnboardingChecklistStepId, OnboardingStartOutput, PreferencesUpdateInput, SignupSurvey,
-        UrlOutput, AI_DISCLOSURE_VERSION,
-        SIGNUP_SURVEY_REASON_MAX, SIGNUP_SURVEY_SOURCE_MAX, is_valid_time_zone,
-        signup_survey_asks_team_size,
+        AI_DISCLOSURE_VERSION, AccountChatPreferences, AccountTokenOutput, AdoptTimezoneInput,
+        AiConsentAllowInput, AiConsentDeclineInput, AiConsentQuery, AiConsentRevokeInput,
+        AiConsentStatus, AiDataUse, AiRecipient, AnalyticsModelSignInStepInput,
+        AnalyticsScreenInput, AppBootstrap, AppConnectedInput, AuditEvent, AuditEventListInput,
+        AuditEventPage, AvatarStyle, BootstrapInput, ChatPreferences, ExportManifest,
+        ExportManifestBot, FirstBotOutput, HealthOutput, Me, OkOutput, OnboardingChecklist,
+        OnboardingChecklistStep, OnboardingChecklistStepId, OnboardingStartOutput,
+        PreferencesUpdateInput, SIGNUP_SURVEY_REASON_MAX, SIGNUP_SURVEY_SOURCE_MAX, SignupSurvey,
+        UrlOutput, is_valid_time_zone, signup_survey_asks_team_size,
     },
     bots::{Bot, FIRST_BOT_SPAWN_KEY},
     bots_avatar::{BOT_COLOR_LIST, BotAvatarSet, resolve_bot_avatar_set},
@@ -98,7 +97,9 @@ const CHECKLIST_REWARD_CENTS: i64 = 200;
 const ONBOARDING_WINDOW_SECS: i64 = 30 * 24 * 60 * 60;
 
 fn now_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 fn id_of(value: &str) -> Id {
@@ -118,14 +119,16 @@ pub fn fixture_actor() -> Actor {
 /// SHA-256 hex (TS `createHash("sha256")` for consent scopes/recipient keys).
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
     ];
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -514,7 +517,10 @@ impl AccountStore {
             created_at: SEED_TIME.into(),
         }];
         let mut memberships = HashMap::new();
-        memberships.insert((FIXTURE_ORG.to_owned(), FIXTURE_USER.to_owned()), "owner".into());
+        memberships.insert(
+            (FIXTURE_ORG.to_owned(), FIXTURE_USER.to_owned()),
+            "owner".into(),
+        );
         let mut space_org = HashMap::new();
         space_org.insert(FIXTURE_SPACE.to_owned(), FIXTURE_ORG.to_owned());
         let mut spaces = HashMap::new();
@@ -619,7 +625,6 @@ impl AccountStore {
             .cloned()
             .collect()
     }
-
 }
 
 fn ensure_user_locked(inner: &mut Inner, actor: &Actor) -> UserRecord {
@@ -641,7 +646,11 @@ fn resolve_labs(stored: &[String]) -> Vec<String> {
 
 /// TS `toggleStoredLab`: filter the feature out, re-append when enabled.
 fn toggle_stored_lab(stored: &[String], feature: &str, enabled: bool) -> Vec<String> {
-    let mut next: Vec<String> = stored.iter().filter(|s| s.as_str() != feature).cloned().collect();
+    let mut next: Vec<String> = stored
+        .iter()
+        .filter(|s| s.as_str() != feature)
+        .cloned()
+        .collect();
     if enabled {
         next.push(feature.to_owned());
     }
@@ -697,15 +706,12 @@ fn me_dto(user: &UserRecord, actor: &Actor) -> Me {
             notification_sounds: user.notification_sounds,
         }),
         timezone: Some(user.timezone.clone()),
-        locale: Some(
-            user.locale
-                .map(|locale| {
-                    serde_json::to_value(locale)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default()
-                }),
-        ),
+        locale: Some(user.locale.map(|locale| {
+            serde_json::to_value(locale)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })),
         billing_enabled: user.billing_enabled,
         needs_signup_survey: Some(user.billing_enabled && user.signup_survey.is_none()),
         signup_survey_before_payment: Some(false),
@@ -985,7 +991,10 @@ const FOCUS_OPTIONS: [FocusOption; 4] = [
 ];
 
 fn consent_key(actor: &Actor) -> (String, String) {
-    (actor.user_id.as_str().to_owned(), actor.space_id.as_str().to_owned())
+    (
+        actor.user_id.as_str().to_owned(),
+        actor.space_id.as_str().to_owned(),
+    )
 }
 
 impl AccountStore {
@@ -1010,15 +1019,20 @@ impl AccountStore {
                 Vec::new()
             };
             return AiConsentStatus {
-                scope: consent_scope(actor.user_id.as_str(), actor.space_id.as_str(), Some(page_id)),
+                scope: consent_scope(
+                    actor.user_id.as_str(),
+                    actor.space_id.as_str(),
+                    Some(page_id),
+                ),
                 version: AI_DISCLOSURE_VERSION.into(),
                 recipients,
                 privacy_url: Some(AI_PRIVACY_URL.into()),
             };
         }
-        let uses = query.uses.clone().unwrap_or_else(|| {
-            vec![AiDataUse::Model, AiDataUse::Memory, AiDataUse::Voice]
-        });
+        let uses = query
+            .uses
+            .clone()
+            .unwrap_or_else(|| vec![AiDataUse::Model, AiDataUse::Memory, AiDataUse::Voice]);
         let declined: HashSet<String> = inner.declines.get(&key).cloned().unwrap_or_default();
         let recipients = recipient_seeds()
             .into_iter()
@@ -1183,13 +1197,8 @@ impl AccountStore {
         }
     }
 
-    fn api_keys_create(
-        &self,
-        actor: &Actor,
-        input: &Value,
-    ) -> Result<CreatedApiKeyDto, RpcError> {
-        let parsed: rakazo_contracts::account::ApiKeyCreateInput =
-            parse(input, "apiKeys.create")?;
+    fn api_keys_create(&self, actor: &Actor, input: &Value) -> Result<CreatedApiKeyDto, RpcError> {
+        let parsed: rakazo_contracts::account::ApiKeyCreateInput = parse(input, "apiKeys.create")?;
         let name = parsed.name.trim();
         if name.is_empty() || name.chars().count() > API_KEY_NAME_LIMIT {
             return Err(RpcError::bad_request(
@@ -1220,10 +1229,7 @@ impl AccountStore {
         };
         let dto = Self::api_key_dto(&record);
         inner.api_keys.push(record);
-        Ok(CreatedApiKeyDto {
-            key_row: dto,
-            key,
-        })
+        Ok(CreatedApiKeyDto { key_row: dto, key })
     }
 
     fn audit_events(
@@ -1269,8 +1275,7 @@ impl AccountStore {
             return Err(forbidden());
         }
         // Owners/admins read everyone's; a plain member only their own.
-        let forced_actor = (role == "member")
-            .then(|| actor.user_id.as_str().to_owned());
+        let forced_actor = (role == "member").then(|| actor.user_id.as_str().to_owned());
         let mut rows: Vec<&AuditEvent> = inner
             .audit_events
             .iter()
@@ -1405,12 +1410,16 @@ impl AccountStore {
     fn prompt_focus(&self, bot: &BotRecord) {
         let mut inner = self.lock();
         let thread = &bot.thread_id;
-        let already_asks = inner.messages.iter().filter(|m| &m.thread_id == thread).any(|m| {
-            m.role == MessageRole::User
-                || m.blocks.iter().any(|b| {
-                    matches!(b, MessageBlock::Choice { .. } | MessageBlock::Ask { .. })
-                })
-        });
+        let already_asks = inner
+            .messages
+            .iter()
+            .filter(|m| &m.thread_id == thread)
+            .any(|m| {
+                m.role == MessageRole::User
+                    || m.blocks.iter().any(|b| {
+                        matches!(b, MessageBlock::Choice { .. } | MessageBlock::Ask { .. })
+                    })
+            });
         if already_asks {
             return;
         }
@@ -1437,11 +1446,7 @@ impl AccountStore {
     }
 
     /// TS `answerPendingChoice`: answer the first pending choice block.
-    fn answer_pending_choice_static(
-        inner: &mut Inner,
-        bot: &BotRecord,
-        answer_id: &str,
-    ) -> bool {
+    fn answer_pending_choice_static(inner: &mut Inner, bot: &BotRecord, answer_id: &str) -> bool {
         let thread = bot.thread_id.clone();
         let pending = inner
             .messages
@@ -1449,14 +1454,22 @@ impl AccountStore {
             .filter(|m| m.thread_id == thread)
             .find(|m| {
                 m.blocks.iter().any(|b| {
-                    matches!(b, MessageBlock::Choice { answer_id: None, .. })
+                    matches!(
+                        b,
+                        MessageBlock::Choice {
+                            answer_id: None,
+                            ..
+                        }
+                    )
                 })
             });
         let Some(message) = pending else {
             return false;
         };
         for block in &mut message.blocks {
-            if let MessageBlock::Choice { answer_id: slot, .. } = block
+            if let MessageBlock::Choice {
+                answer_id: slot, ..
+            } = block
                 && slot.is_none()
             {
                 *slot = Some(answer_id.to_owned());
@@ -1619,7 +1632,9 @@ impl AccountStore {
                 && inner.thread_space.get(&m.thread_id).map(|s| s.as_str())
                     == Some(space_id.as_str())
         });
-        let connect_app = inner.connected_apps.contains(&(space_id.clone(), user_id.clone()));
+        let connect_app = inner
+            .connected_apps
+            .contains(&(space_id.clone(), user_id.clone()));
         let bot_count = inner
             .bots
             .iter()
@@ -1733,11 +1748,7 @@ impl AccountStore {
         Ok(me_dto(&user, actor))
     }
 
-    fn bootstrap(
-        &self,
-        actor: &Actor,
-        input: &BootstrapInput,
-    ) -> Result<AppBootstrap, RpcError> {
+    fn bootstrap(&self, actor: &Actor, input: &BootstrapInput) -> Result<AppBootstrap, RpcError> {
         let mut inner = self.lock();
         let user = ensure_user_locked(&mut inner, actor);
         let space_id = actor.space_id.as_str().to_owned();
@@ -1793,9 +1804,8 @@ impl AccountStore {
             .unwrap_or(Value::Null)
         });
         let space_seed = inner.spaces.get(&space_id);
-        let first_bot_due = bots.is_empty()
-            && archived_bots.is_empty()
-            && !Self::has_chat_history(&inner, actor);
+        let first_bot_due =
+            bots.is_empty() && archived_bots.is_empty() && !Self::has_chat_history(&inner, actor);
         let space = Space {
             id: actor.space_id.clone(),
             name: space_seed
@@ -1815,14 +1825,18 @@ impl AccountStore {
         };
         Ok(AppBootstrap {
             me: me_dto(&user, actor),
-            bots: bots.iter().map(bot_dto).map(|b| {
-                serde_json::to_value(b).unwrap_or(Value::Null)
-            }).collect(),
+            bots: bots
+                .iter()
+                .map(bot_dto)
+                .map(|b| serde_json::to_value(b).unwrap_or(Value::Null))
+                .collect(),
             groups: Vec::new(),
             bot_sections: Vec::new(),
-            archived_bots: archived_bots.iter().map(bot_dto).map(|b| {
-                serde_json::to_value(b).unwrap_or(Value::Null)
-            }).collect(),
+            archived_bots: archived_bots
+                .iter()
+                .map(bot_dto)
+                .map(|b| serde_json::to_value(b).unwrap_or(Value::Null))
+                .collect(),
             archived_groups: Vec::new(),
             thread,
             routines: Vec::new(),
@@ -1833,11 +1847,7 @@ impl AccountStore {
         })
     }
 
-    fn export_bot(
-        &self,
-        actor: &Actor,
-        bot_id: &str,
-    ) -> Result<ExportManifest, RpcError> {
+    fn export_bot(&self, actor: &Actor, bot_id: &str) -> Result<ExportManifest, RpcError> {
         let inner = self.lock();
         let bot = Self::bot_in_space(&inner, actor, bot_id)?;
         let mut history: Vec<ThreadMessage> = inner
@@ -1951,7 +1961,10 @@ impl AccountStore {
                 let mut inner = self.lock();
                 // TS bestEffort-looks-up the pending sign-in; capture only
                 // when one is pending for this actor, always answer ok.
-                if inner.pending_logins.get(&parsed.login_id).map(|u| u.as_str())
+                if inner
+                    .pending_logins
+                    .get(&parsed.login_id)
+                    .map(|u| u.as_str())
                     == Some(actor.user_id.as_str())
                 {
                     inner.captured.push(json!({
@@ -1970,7 +1983,10 @@ impl AccountStore {
                     .filter(|k| k.user_id == actor.user_id.as_str())
                     .collect();
                 mine.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
-                out(mine.iter().map(|k| Self::api_key_dto(k)).collect::<Vec<_>>())
+                out(mine
+                    .iter()
+                    .map(|k| Self::api_key_dto(k))
+                    .collect::<Vec<_>>())
             }
             ("apiKeys", "create") => out(self.api_keys_create(actor, input)?),
             ("apiKeys", "revoke") => {
@@ -2079,7 +2095,9 @@ impl AccountStore {
                     .min_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
                 out(OnboardingStartOutput {
                     ok: true,
-                    first_bot: first.map(|b| b.id == parsed.bot_id.as_str()).unwrap_or(false),
+                    first_bot: first
+                        .map(|b| b.id == parsed.bot_id.as_str())
+                        .unwrap_or(false),
                 })
             }
             ("onboarding", "promptFocus") => {
@@ -2093,11 +2111,7 @@ impl AccountStore {
             }
             ("onboarding", "choose") => {
                 let parsed: ChooseInput = parse(input, "onboarding.choose")?;
-                out(self.onboarding_choose(
-                    actor,
-                    parsed.bot_id.as_str(),
-                    &parsed.option_id,
-                )?)
+                out(self.onboarding_choose(actor, parsed.bot_id.as_str(), &parsed.option_id)?)
             }
             ("onboarding", "dismissFocus") => {
                 let parsed: BotIdInput = parse(input, "onboarding.dismissFocus")?;
@@ -2178,25 +2192,29 @@ pub fn router_with_guard(store: Arc<AccountStore>, guard: SignedInGuard) -> Rout
 }
 
 fn build_router(store: Arc<AccountStore>, guard: Option<SignedInGuard>) -> Router {
-    const SINGLE: [(&str, &str); 3] = [
-        ("health", ""),
-        ("me", ""),
-        ("bootstrap", ""),
-    ];
+    const SINGLE: [(&str, &str); 3] = [("health", ""), ("me", ""), ("bootstrap", "")];
     const NESTED: [(&str, &str, &str); 25] = [
         ("/rpc/aiConsent/status", "aiConsent", "status"),
         ("/rpc/aiConsent/allow", "aiConsent", "allow"),
         ("/rpc/aiConsent/decline", "aiConsent", "decline"),
         ("/rpc/aiConsent/revoke", "aiConsent", "revoke"),
         ("/rpc/analytics/screen", "analytics", "screen"),
-        ("/rpc/analytics/modelSignInStep", "analytics", "modelSignInStep"),
+        (
+            "/rpc/analytics/modelSignInStep",
+            "analytics",
+            "modelSignInStep",
+        ),
         ("/rpc/apiKeys/list", "apiKeys", "list"),
         ("/rpc/apiKeys/create", "apiKeys", "create"),
         ("/rpc/apiKeys/revoke", "apiKeys", "revoke"),
         ("/rpc/apiKeys/settingsPage", "apiKeys", "settingsPage"),
         ("/rpc/audit/events", "audit", "events"),
         ("/rpc/preferences/update", "preferences", "update"),
-        ("/rpc/preferences/adoptTimezone", "preferences", "adoptTimezone"),
+        (
+            "/rpc/preferences/adoptTimezone",
+            "preferences",
+            "adoptTimezone",
+        ),
         ("/rpc/onboarding/signupSurvey", "onboarding", "signupSurvey"),
         ("/rpc/onboarding/checklist", "onboarding", "checklist"),
         ("/rpc/onboarding/firstBot", "onboarding", "firstBot"),
@@ -2227,9 +2245,7 @@ fn build_router(store: Arc<AccountStore>, guard: Option<SignedInGuard>) -> Route
     }
     let authed = authed.with_state(state.clone());
     let authed = match guard {
-        Some(guard) => {
-            authed.layer(middleware::from_fn_with_state(guard, signed_in_guard))
-        }
+        Some(guard) => authed.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
         None => authed,
     };
     let health = Router::new()
@@ -2322,7 +2338,13 @@ mod tests {
             .expect("procedure succeeds")
     }
 
-    fn call_err(store: &AccountStore, who: &Actor, domain: &str, proc: &str, input: Value) -> RpcError {
+    fn call_err(
+        store: &AccountStore,
+        who: &Actor,
+        domain: &str,
+        proc: &str,
+        input: Value,
+    ) -> RpcError {
         store
             .dispatch(who, domain, proc, &input)
             .expect_err("procedure fails")
@@ -2383,7 +2405,10 @@ mod tests {
             json!({"botId": "bot_fixture_helper"}),
         );
         assert_eq!(boot_helper["thread"]["threadId"], "thread_fixture_helper");
-        assert_eq!(boot_helper["thread"]["messages"][0]["id"], "msg_fixture_helper_1");
+        assert_eq!(
+            boot_helper["thread"]["messages"][0]["id"],
+            "msg_fixture_helper_1"
+        );
     }
 
     #[test]
@@ -2555,13 +2580,7 @@ mod tests {
         let status = call(&store, &who, "aiConsent", "status", json!({}));
         assert_eq!(status["recipients"][1]["allowed"], true);
         assert_eq!(status["recipients"][1]["declined"], false);
-        let revoked = call(
-            &store,
-            &who,
-            "aiConsent",
-            "revoke",
-            json!({"key": null}),
-        );
+        let revoked = call(&store, &who, "aiConsent", "revoke", json!({"key": null}));
         assert_eq!(revoked["recipients"][0]["allowed"], false);
 
         // uses filter narrows the disclosure.
@@ -2630,13 +2649,7 @@ mod tests {
     fn api_keys_lifecycle_and_identity_gate() {
         let store = AccountStore::new_seeded();
         let who = fixture();
-        let err = call_err(
-            &store,
-            &who,
-            "apiKeys",
-            "create",
-            json!({"name": "  "}),
-        );
+        let err = call_err(&store, &who, "apiKeys", "create", json!({"name": "  "}));
         assert_eq!(err.code, "BAD_REQUEST");
 
         let created = call(&store, &who, "apiKeys", "create", json!({"name": "CLI"}));
@@ -2821,7 +2834,9 @@ mod tests {
         let chief = store.thread_messages("thread_fixture_chief");
         assert_eq!(chief.len(), 1);
         match &chief[0].blocks[0] {
-            MessageBlock::Choice { question, options, .. } => {
+            MessageBlock::Choice {
+                question, options, ..
+            } => {
                 assert_eq!(question, "What do you want me on first?");
                 assert_eq!(options.len(), 4);
             }
@@ -2958,8 +2973,18 @@ mod tests {
         assert_eq!(err.code, "IDENTITY_CONFIRMATION_REQUIRED");
 
         let page = call(&store, &who, "export", "accountPage", Value::Null);
-        assert!(page["url"].as_str().unwrap().ends_with("/account-data/export"));
-        assert!(page["importUrl"].as_str().unwrap().ends_with("/account-data/import"));
+        assert!(
+            page["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/account-data/export")
+        );
+        assert!(
+            page["importUrl"]
+                .as_str()
+                .unwrap()
+                .ends_with("/account-data/import")
+        );
     }
 
     #[test]

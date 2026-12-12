@@ -2265,11 +2265,12 @@ impl McpStore {
             let label = mcp_client_label(redirect_uri);
             let mut inner = self.lock();
             if let Ok(client_id) = Id::new(client_id)
-                && !inner.mcp_clients.iter().any(|c| c.id == client_id) {
-                    inner.mcp_clients.push(McpClientSummary {
-                        id: client_id,
-                        label,
-                    });
+                && !inner.mcp_clients.iter().any(|c| c.id == client_id)
+            {
+                inner.mcp_clients.push(McpClientSummary {
+                    id: client_id,
+                    label,
+                });
             }
         } else {
             url.push(separator);

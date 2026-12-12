@@ -1116,12 +1116,13 @@ impl MessagingStore {
             dto = connection_dto(&inner, &mine, &updated);
         }
         if parsed.accept
-            && let Some(identity_id) = requester_identity_id {
-                self.platform.notify(
-                    &identity_id,
-                    &parsed.connection_id,
-                    "Your connection request was accepted. Your agents can now message each other.",
-                );
+            && let Some(identity_id) = requester_identity_id
+        {
+            self.platform.notify(
+                &identity_id,
+                &parsed.connection_id,
+                "Your connection request was accepted. Your agents can now message each other.",
+            );
         }
         Ok(to_value(&dto))
     }

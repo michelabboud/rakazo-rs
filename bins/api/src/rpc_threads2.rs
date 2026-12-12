@@ -476,15 +476,16 @@ impl Threads2Store {
             None,
         );
         if let Some(nonce) = client_nonce
-            && let Some(thread) = inner.threads.get_mut(thread_id) {
-                thread.nonces.insert(
-                    nonce.to_owned(),
-                    NonceRecord {
-                        message_id: Some(message.id.clone()),
-                        send_output: None,
-                        run_ids: Vec::new(),
-                    },
-                );
+            && let Some(thread) = inner.threads.get_mut(thread_id)
+        {
+            thread.nonces.insert(
+                nonce.to_owned(),
+                NonceRecord {
+                    message_id: Some(message.id.clone()),
+                    send_output: None,
+                    run_ids: Vec::new(),
+                },
+            );
         }
         message
     }
@@ -1760,8 +1761,8 @@ impl Threads2Store {
                     .cloned()
                     .unwrap_or_default();
                 let values: BTreeMap<String, Value> = input.values.clone().unwrap_or_default();
-                let checked = check_tool_question_values(&fields, &values)
-                    .map_err(StoreError::BadRequest)?;
+                let checked =
+                    check_tool_question_values(&fields, &values).map_err(StoreError::BadRequest)?;
                 Some(format!(
                     "sealed:{}",
                     serde_json::to_string(&checked).unwrap_or_default()

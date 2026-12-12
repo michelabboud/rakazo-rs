@@ -150,6 +150,16 @@ pub fn router_with_bts(
     .merge(crate::rpc_orgs::router())
     .merge(crate::rpc_models2::router())
     .merge(crate::rpc_messaging2::router())
+    .merge(crate::rpc_pages2::router())
+    .merge(crate::rpc_misc2::router())
+    .merge(crate::rpc_skills2::router())
+    .merge(crate::rpc_meetings2::router())
+    .merge(crate::rpc_mail2::router())
+    .merge(crate::rpc_routines2::router())
+    .merge(crate::rpc_vault2::router())
+    .merge(crate::rpc_voice2::router())
+    .merge(crate::rpc_artifacts2::router())
+    .merge(crate::rpc_billing2::router())
     .merge(crate::monitoring::router(
         crate::monitoring::MonitorState::from_env(),
     ))

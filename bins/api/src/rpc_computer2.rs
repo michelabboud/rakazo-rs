@@ -1570,16 +1570,17 @@ fn provider_view(
     if same {
         let stored = saved.as_ref().expect("same provider");
         if !stored.grant
-            && let Some(descriptor) = provider_descriptor(&provider) {
-                for f in &descriptor.fields {
-                    let value = stored.values.get(&f.key).cloned().unwrap_or_default();
-                    if f.kind == rakazo_contracts::models::ProviderSettingsFieldKind::Secret {
-                        saved_secrets.insert(f.key.clone(), !value.is_empty());
-                    } else {
-                        values.insert(f.key.clone(), value);
-                    }
+            && let Some(descriptor) = provider_descriptor(&provider)
+        {
+            for f in &descriptor.fields {
+                let value = stored.values.get(&f.key).cloned().unwrap_or_default();
+                if f.kind == rakazo_contracts::models::ProviderSettingsFieldKind::Secret {
+                    saved_secrets.insert(f.key.clone(), !value.is_empty());
+                } else {
+                    values.insert(f.key.clone(), value);
                 }
             }
+        }
     }
     let providers = provider_descriptors()
         .into_iter()
