@@ -14,14 +14,16 @@
 //! follow the TS spec and hermes-llm, while config/usage/error discipline
 //! follows pi.rs. TS wins on conflict.
 //!
-//! `PiAgentRuntime` streams one OpenAI-compatible `POST /chat/completions`
-//! per `run` call into [`AgentRuntimeEvent`]s: content deltas become `text`,
+//! `PiAgentRuntime` drives an OpenAI-compatible `POST /chat/completions`
+//! response loop into [`AgentRuntimeEvent`]s: content deltas become `text`,
 //! reasoning deltas become the `thinking` lifecycle, accumulated tool calls
-//! become `tool` events at finish, the usage chunk becomes one `usage`
-//! event, and the stream ends with `done`. Tool *execution* and multi-turn
-//! looping stay with the caller-side tool hooks (later wave); this slice
-//! accumulates and reports calls. Live calls happen only against the
-//! configured endpoint; tests use a local TCP stub (offline).
+//! become `tool` events at finish and — when the request carries an
+//! `execute_tool` hook — are executed in provider order, their correlated
+//! results appended for the next response (review H5). Usage is emitted per
+//! response; the loop ends on a tool-free response, the wrap-up budget, or
+//! abort. Without an execute hook the first tool response ends the run
+//! (events only), matching the pre-loop behavior. Live calls happen only
+//! against the configured endpoint; tests use a local TCP stub (offline).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,7 +34,7 @@ use serde_json::{Value, json};
 
 use crate::agent_runtime::{
     AgentRunModel, AgentRunRequest, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeError,
-    AgentRuntimeEvent, AgentUsage, HistoryRole,
+    AgentRuntimeEvent, AgentToolCompletion, AgentUsage, HistoryRole,
 };
 use crate::pi_sse::{SseAccumulator, SseChunk};
 use crate::types::{AbortSignal, AdapterDescriptor, BoxFuture, PartialAdapterContext};
@@ -41,6 +43,16 @@ use crate::types::{AbortSignal, AdapterDescriptor, BoxFuture, PartialAdapterCont
 pub const LOCAL_PROVIDER_ID: &str = "local";
 /// TS `OPENAI_COMPATIBLE_PROVIDER_ID` (contracts).
 pub const OPENAI_COMPATIBLE_PROVIDER_ID: &str = "openai-compatible";
+
+/// TS `WRAP_UP_PROMPT` (continuation.prompt.ts `automated(...)`): steered
+/// once when the run's tool-call budget is used up.
+const WRAP_UP_PROMPT: &str = "[Automated message from Rakazo, not from the user] You have used all the tool calls this task allows. Do not call more tools. Reply now with your result: what you found or did, and what is still unfinished.";
+/// TS `WRAP_UP_STOPPED_NOTE` (pi-runtime-tools.ts): terminal text when the
+/// model calls tools again after the wrap-up steer.
+const WRAP_UP_STOPPED_NOTE: &str = "I stopped here because this task used all its tool calls.";
+/// Absolute guard when no wrap-up budget is configured: the loop can never
+/// spin on provider tool calls forever.
+const MAX_TOOL_CALLS_HARD: u64 = 100;
 
 /// TS `MODEL_OUTPUT_LIMIT_ERROR` (core runs/run-error.ts), surfaced when a
 /// `length` finish produced no text (pi-runtime-errors.ts `providerFailureText`).
@@ -556,10 +568,10 @@ fn build_messages(request: &AgentRunRequest) -> Vec<Value> {
 }
 
 /// Request body for the OpenAI-compatible streaming completions call.
-fn build_body(request: &AgentRunRequest, config: &PiRuntimeConfig) -> Value {
+fn build_body(request: &AgentRunRequest, config: &PiRuntimeConfig, messages: &[Value]) -> Value {
     let mut body = json!({
         "model": config.model_id,
-        "messages": build_messages(request),
+        "messages": Value::Array(messages.to_vec()),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -601,8 +613,10 @@ fn cleanup(
         .remove(run_id);
 }
 
-/// The TS async-generator body, one completion deep: resolve config, POST,
-/// stream deltas into events, then usage + tool calls + done. A length
+/// The TS async-generator body: resolve config, then loop POSTs — stream
+/// deltas into events, emit per-response usage, execute accumulated tool
+/// calls through the request hook and append their results — until a
+/// tool-free response, the wrap-up budget, or abort. A length
 /// finish with no text fails with `MODEL_OUTPUT_LIMIT_ERROR`
 /// (pi-runtime-errors.ts `providerFailureText`); stream errors and HTTP
 /// failures surface sanitized with their status prefix.
@@ -675,11 +689,23 @@ async fn run_pi(
         .chain(std::iter::once(config.api_key.clone()))
         .collect();
 
+    let mut messages = build_messages(&request);
+    let mut all_text = String::new();
+    let mut tool_call_count: u64 = 0;
+    let mut wrap_up_sent = false;
+    let execute_tool = request.execute_tool.clone();
+
+    loop {
+    if aborted() {
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some("stopped".to_string()))));
+        cleanup(&running, &request.run_id, &controller);
+        return;
+    }
     let mut builder = client
         .post(config.completions_url())
         .bearer_auth(&config.api_key)
         .header("accept", "text/event-stream")
-        .json(&build_body(&request, &config));
+        .json(&build_body(&request, &config, &messages));
     for (name, value) in &config.headers {
         builder = builder.header(name, value);
     }
@@ -727,7 +753,7 @@ async fn run_pi(
 
     let mut acc = SseAccumulator::new();
     let mut stream = response.bytes_stream();
-    let mut text = String::new();
+    let mut response_text = String::new();
     let mut thinking_active = false;
     let mut tools: HashMap<u64, PendingToolCall> = HashMap::new();
     let mut tool_order: Vec<u64> = Vec::new();
@@ -773,7 +799,8 @@ async fn run_pi(
                         let _ = sender
                             .unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
                     }
-                    text.push_str(&fragment);
+                    response_text.push_str(&fragment);
+                    all_text.push_str(&fragment);
                     let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Text { text: fragment }));
                 }
                 SseChunk::ToolDelta {
@@ -842,7 +869,7 @@ async fn run_pi(
     if thinking_active {
         let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
     }
-    if finish_reason.as_deref() == Some("length") && text.trim().is_empty() && tools.is_empty() {
+    if finish_reason.as_deref() == Some("length") && response_text.trim().is_empty() && tools.is_empty() {
         fail(
             &sender,
             &running,
@@ -880,12 +907,150 @@ async fn run_pi(
             response: Some(0),
         }));
     }
-    let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    })));
-    cleanup(&running, &request.run_id, &controller);
+    if tools.is_empty() {
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(if all_text.is_empty() {
+            None
+        } else {
+            Some(all_text.clone())
+        })));
+        cleanup(&running, &request.run_id, &controller);
+        return;
+    }
+    let Some(execute_tool) = &execute_tool else {
+        // No execution hook wired: report the calls and finish with the
+        // accumulated text, exactly as the single-response slice did.
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(if all_text.is_empty() {
+            None
+        } else {
+            Some(all_text.clone())
+        })));
+        cleanup(&running, &request.run_id, &controller);
+        return;
+    };
+    if wrap_up_sent {
+        // The model called tools again after the wrap-up steer: end the
+        // loop with the TS stopped note appended to the streamed text.
+        let done_text = if all_text.trim().is_empty() {
+            let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Text {
+                text: WRAP_UP_STOPPED_NOTE.to_string(),
+            }));
+            WRAP_UP_STOPPED_NOTE.to_string()
+        } else {
+            let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Text {
+                text: format!("\n\n{WRAP_UP_STOPPED_NOTE}"),
+            }));
+            format!("{all_text}\n\n{WRAP_UP_STOPPED_NOTE}")
+        };
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some(done_text))));
+        cleanup(&running, &request.run_id, &controller);
+        return;
+    }
+
+    // Execute the batch in provider order. Malformed arguments and
+    // undeclared tools are recoverable error results fed back to the
+    // model (TS pi-runtime catch discipline); hook failures sanitize.
+    let mut assistant_calls: Vec<Value> = Vec::new();
+    let mut tool_messages: Vec<Value> = Vec::new();
+    for (seq, index) in tool_order.iter().enumerate() {
+        let call = tools.get(index).expect("tool slot recorded above");
+        let execution_id = format!("{}:{}:{}", request.run_id, call.name, seq);
+        let call_id = call
+            .id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| execution_id.clone());
+        assistant_calls.push(json!({
+            "id": call_id,
+            "type": "function",
+            "function": { "name": call.name, "arguments": call.arguments },
+        }));
+        let started = std::time::Instant::now();
+        let declared = request.tools.iter().any(|tool| tool.name == call.name);
+        let parsed = serde_json::from_str::<Value>(&call.arguments);
+        let (content, result_value, error_value): (String, Option<Value>, Option<Value>) =
+            match (declared, parsed) {
+                (false, _) => {
+                    let message = format!("Tool '{}' is not available in this run.", call.name);
+                    (message.clone(), None, Some(json!(message)))
+                }
+                (true, Err(error)) => {
+                    let message = truncate_error(&sanitize_provider_text(
+                        &format!("Invalid arguments for tool '{}': {error}", call.name),
+                        &secrets,
+                    ));
+                    (message.clone(), None, Some(json!(message)))
+                }
+                (true, Ok(args)) => {
+                    match execute_tool(call.name.clone(), args, execution_id.clone(), None, None)
+                        .await
+                    {
+                        Ok(value) => {
+                            let text = match &value {
+                                Value::String(text) => text.clone(),
+                                Value::Null => String::new(),
+                                other => other.to_string(),
+                            };
+                            (text, Some(value), None)
+                        }
+                        Err(error) => {
+                            let message =
+                                truncate_error(&sanitize_provider_text(&error, &secrets));
+                            (message.clone(), None, Some(json!(message)))
+                        }
+                    }
+                }
+            };
+        if let Some(on_completed) = &request.on_tool_completed {
+            on_completed(AgentToolCompletion {
+                name: call.name.clone(),
+                execution_id: execution_id.clone(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                result: result_value,
+                error: error_value,
+                paused: false,
+            })
+            .await;
+        }
+        tool_messages.push(json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": content,
+        }));
+        tool_call_count += 1;
+    }
+    messages.push(json!({
+        "role": "assistant",
+        "content": if response_text.is_empty() { Value::Null } else { json!(response_text) },
+        "tool_calls": assistant_calls,
+    }));
+    messages.extend(tool_messages);
+
+    if let Some(limit) = request.wrap_up_after_tool_calls
+        && tool_call_count >= limit
+        && !wrap_up_sent
+    {
+        wrap_up_sent = true;
+        messages.push(json!({ "role": "user", "content": WRAP_UP_PROMPT }));
+    }
+    if tool_call_count >= MAX_TOOL_CALLS_HARD {
+        let note = format!(
+            "I stopped after reaching the limit of {MAX_TOOL_CALLS_HARD} tool calls in this turn. Send another message to continue."
+        );
+        let done_text = if all_text.trim().is_empty() {
+            note.clone()
+        } else {
+            format!("{all_text}\n\n{note}")
+        };
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some(done_text))));
+        cleanup(&running, &request.run_id, &controller);
+        return;
+    }
+    if aborted() {
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some("stopped".to_string()))));
+        cleanup(&running, &request.run_id, &controller);
+        return;
+    }
+    }
 }
 
 /// Provider error body → message: `error.message`, top-level `message`,
@@ -1029,6 +1194,86 @@ mod tests {
         (port, rx)
     }
 
+    /// Sequential stub: serves each response to successive connections,
+    /// capturing every request body in order.
+    async fn stub_server_seq(
+        responses: Vec<String>,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut captured: Vec<String> = Vec::new();
+            for response in &responses {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&buf).into_owned());
+                socket.write_all(response.as_bytes()).await.ok();
+                socket.flush().await.ok();
+            }
+            let _ = tx.send(captured);
+        });
+        (port, rx)
+    }
+
+    fn file_read_tool() -> crate::agent_runtime::ConnectorTool {
+        crate::agent_runtime::ConnectorTool {
+            name: "file_read".to_string(),
+            previous_name: None,
+            description: "Read a file".to_string(),
+            input_schema: json!({ "type": "object" }),
+            read_only: Some(true),
+            label: None,
+        }
+    }
+
+    fn tool_call_body(arguments: &str) -> String {
+        format!(
+            concat!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"function\":{{\"name\":\"file_read\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n",
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            arguments.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    }
+
+    fn text_body(text: &str) -> String {
+        format!(
+            concat!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}]}}\n\n",
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16}}}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            text
+        )
+    }
+
     fn sse_response(body: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1141,6 +1386,146 @@ mod tests {
             events.last(),
             Some(Ok(AgentRuntimeEvent::Done { .. }))
         ));
+    }
+
+    #[tokio::test]
+    async fn tool_loop_executes_call_and_answers_with_result() {
+        let responses = vec![
+            sse_response(&tool_call_body("{\"path\":\"/x.txt\"}")),
+            sse_response(&text_body("the file says hi")),
+        ];
+        let (port, captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-loop", m);
+        req.tools = vec![file_read_tool()];
+        let calls: Arc<std::sync::Mutex<Vec<(String, Value, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        req.execute_tool = Some(Arc::new(move |name, args, execution_id, _meta, _observer| {
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((name, args, execution_id));
+                Ok(json!("file contents here"))
+            })
+        }));
+        let completions: Arc<std::sync::Mutex<Vec<AgentToolCompletion>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let completed = Arc::clone(&completions);
+        req.on_tool_completed = Some(Arc::new(move |completion| {
+            let completed = Arc::clone(&completed);
+            Box::pin(async move {
+                completed.lock().unwrap().push(completion);
+            })
+        }));
+        let events = collect(&runtime, req).await;
+        let bodies = captured.await.unwrap();
+        assert_eq!(bodies.len(), 2, "two provider responses");
+        // Second request carries the correlated tool result + call id.
+        assert!(bodies[1].contains("\"tool_call_id\":\"call_1\""), "{}", bodies[1]);
+        assert!(bodies[1].contains("file contents here"), "{}", bodies[1]);
+        assert!(bodies[1].contains("\"id\":\"call_1\""), "assistant call preserved: {}", bodies[1]);
+        // Exactly one actual invocation, with the parsed arguments.
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "file_read");
+        assert_eq!(calls[0].1, json!({ "path": "/x.txt" }));
+        assert_eq!(calls[0].2, "run-loop:file_read:0");
+        let completions = completions.lock().unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].result, Some(json!("file contents here")));
+        assert!(completions[0].error.is_none());
+        let last = events.last().unwrap();
+        match last {
+            Ok(AgentRuntimeEvent::Done { text }) => {
+                assert_eq!(text.as_deref(), Some("the file says hi"));
+            }
+            other => panic!("expected done, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_loop_malformed_arguments_feed_recoverable_error() {
+        let responses = vec![
+            sse_response(&tool_call_body("{oops")),
+            sse_response(&text_body("sorry, bad call")),
+        ];
+        let (port, captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-badargs", m);
+        req.tools = vec![file_read_tool()];
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        req.execute_tool = Some(Arc::new(move |name, _args, _id, _meta, _observer| {
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                recorded.lock().unwrap().push(name);
+                Ok(json!("should not run"))
+            })
+        }));
+        let events = collect(&runtime, req).await;
+        let bodies = captured.await.unwrap();
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "malformed arguments never execute"
+        );
+        assert!(
+            bodies[1].contains("Invalid arguments for tool 'file_read'"),
+            "recoverable error fed back: {}",
+            bodies[1]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Ok(AgentRuntimeEvent::Done { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_loop_wrap_up_steers_once_then_stops() {
+        let responses = vec![
+            sse_response(&tool_call_body("{\"path\":\"/a\"}")),
+            sse_response(&tool_call_body("{\"path\":\"/b\"}")),
+        ];
+        let (port, captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-wrap", m);
+        req.tools = vec![file_read_tool()];
+        req.wrap_up_after_tool_calls = Some(1);
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        req.execute_tool = Some(Arc::new(move |name, _args, _id, _meta, _observer| {
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                recorded.lock().unwrap().push(name);
+                Ok(json!("contents"))
+            })
+        }));
+        let events = collect(&runtime, req).await;
+        let bodies = captured.await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1, "second batch never executes");
+        assert!(
+            bodies[1].contains("You have used all the tool calls this task allows"),
+            "wrap-up steer sent once: {}",
+            bodies[1]
+        );
+        match events.last() {
+            Some(Ok(AgentRuntimeEvent::Done { text })) => {
+                assert!(
+                    text.as_deref()
+                        .is_some_and(|t| t.contains(WRAP_UP_STOPPED_NOTE)),
+                    "stopped note terminates: {text:?}"
+                );
+            }
+            other => panic!("expected done, got {other:?}"),
+        }
     }
 
     #[tokio::test]
