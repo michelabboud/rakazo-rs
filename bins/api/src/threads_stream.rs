@@ -52,6 +52,7 @@ pub enum SubscribeError {
     /// TS `resolveThreadTarget` isolation miss -> NOT_FOUND.
     ThreadNotFound,
     StorageUnavailable,
+    Internal,
 }
 
 impl fmt::Display for SubscribeError {
@@ -60,6 +61,7 @@ impl fmt::Display for SubscribeError {
             Self::BadRequest(message) => write!(f, "{message}"),
             Self::ThreadNotFound => write!(f, "Thread not found"),
             Self::StorageUnavailable => write!(f, "Service Unavailable"),
+            Self::Internal => write!(f, "Internal Server Error"),
         }
     }
 }
@@ -70,6 +72,7 @@ impl SubscribeError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::ThreadNotFound => StatusCode::NOT_FOUND,
             Self::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -78,6 +81,7 @@ impl SubscribeError {
             Self::BadRequest(_) => "BAD_REQUEST",
             Self::ThreadNotFound => "NOT_FOUND",
             Self::StorageUnavailable => "SERVICE_UNAVAILABLE",
+            Self::Internal => "INTERNAL_SERVER_ERROR",
         }
     }
 }

@@ -210,11 +210,19 @@ fn parse_store_kind_rejects_unknown_values() {
 }
 
 #[tokio::test]
-async fn subscribe_target_storage_outage_is_retryable() {
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgresql://localhost/subscribe_outage_test")
-        .unwrap();
+async fn live_pool_bounds_the_wait_for_a_connection() {
+    let state = AppState::new(Some("postgresql://localhost/app_pool_test".to_owned()));
+    let pool = state.pool.unwrap();
+    let timeout = pool.options().get_acquire_timeout();
     pool.close().await;
+    assert!(timeout > Duration::from_secs(1));
+    assert!(
+        timeout <= Duration::from_secs(5),
+        "acquire timeout: {timeout:?}"
+    );
+}
+
+async fn subscribe_target_response(pool: PgPool) -> (StatusCode, HeaderMap, Value) {
     let mut state = threads_stream::ThreadsStreamState::new(std::sync::Arc::new(
         threads_stream::InMemoryEventSource::new(),
     ));
@@ -224,10 +232,48 @@ async fn subscribe_target_storage_outage_is_retryable() {
     );
     let router = threads_stream::threads_subscribe_router(state)
         .layer(middleware::from_fn(wrap_rpc_error_envelope));
-    let (status, headers, body) =
-        call_get(router, "/rpc/threads/subscribe?threadId=thread-test").await;
+    call_get(router, "/rpc/threads/subscribe?threadId=thread-test").await
+}
+
+#[tokio::test]
+async fn subscribe_target_storage_outage_is_retryable() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgresql://localhost/subscribe_outage_test")
+        .unwrap();
+    pool.close().await;
+    let (status, headers, body) = subscribe_target_response(pool).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(headers[RETRY_AFTER], "5");
     assert_eq!(body["json"]["code"], "SERVICE_UNAVAILABLE");
     assert_eq!(body["json"]["status"], 503);
+}
+
+#[test]
+fn subscribe_target_decode_error_is_internal() {
+    let error = sqlx::Error::ColumnNotFound("fixture".to_owned());
+    let response = subscribe_target_lookup_failure(error).into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!response.headers().contains_key(RETRY_AFTER));
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn subscribe_target_permanent_query_error_is_internal() {
+    let options: sqlx::postgres::PgConnectOptions = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL is required for this test")
+        .parse()
+        .unwrap_or_else(|_| panic!("valid TEST_DATABASE_URL is required for this test"));
+    let search_path = crate::store_pg::unique_id("subscribe_test");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(options.options([("search_path", search_path)]))
+        .await
+        .unwrap_or_else(|_| panic!("could not connect to test database"));
+    let (status, headers, body) = subscribe_target_response(pool.clone()).await;
+    pool.close().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!headers.contains_key(RETRY_AFTER));
+    assert_eq!(
+        body,
+        json!({"json": {"code": "INTERNAL_SERVER_ERROR", "message": "Internal Server Error", "status": 500}})
+    );
 }

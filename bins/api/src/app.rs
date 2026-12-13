@@ -1,8 +1,11 @@
 //! Served routes and shared stores. TypeScript references: apps/api/src/app.ts
 //! and http/rpc-route.ts.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::{
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -17,15 +20,18 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 use crate::{
-    auth_guard::{AuthGuardError, ProductSessionGuard, require_product_session},
+    auth_guard::{AuthGuardError, ProductSessionGuard, TrustedOrigins, require_product_session},
     health, public_api, rpc, rpc_bts, threads_stream,
 };
 
 /// TS `MAX_RPC_REQUEST_BYTES` (http/request-body-limit.ts): 16 MiB.
 pub const MAX_RPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+// Give short queries time to release a connection and leave room for a fresh handshake.
+const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +47,7 @@ impl AppState {
         let pool = database_url.as_deref().and_then(|url| {
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(4)
+                .acquire_timeout(DATABASE_ACQUIRE_TIMEOUT)
                 .connect_lazy(url)
                 .ok()
         });
@@ -122,6 +129,11 @@ pub fn router_with_bts(
     store: std::sync::Arc<crate::store::InMemoryStore>,
     guard: Option<crate::auth_guard::SignedInGuard>,
 ) -> Router {
+    let guard = guard.map(|guard| {
+        let trusted_origins =
+            TrustedOrigins::from_process().unwrap_or_else(|error| panic!("{error}"));
+        ProductSessionGuard::new(guard, trusted_origins)
+    });
     build_router(
         state,
         store.clone(),
@@ -140,6 +152,12 @@ pub fn router_with_bts(
 /// The served binary shares its auth store with the signed-in guard
 /// and its thread event source with subscribers.
 pub fn live_router(state: AppState) -> Router {
+    try_live_router(state).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Build the live router with validated browser origin settings.
+pub fn try_live_router(state: AppState) -> io::Result<Router> {
+    let trusted_origins = TrustedOrigins::from_process()?;
     // H1: memory-mode appends derive search tokens when a content keyring
     // is configured (PG mode seals through `PgStore`'s own ring).
     let store = match rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
@@ -168,11 +186,14 @@ pub fn live_router(state: AppState) -> Router {
         }
         None => crate::auth_routes::AuthStore::new_in_memory(),
     };
-    let guard = crate::auth_guard::SignedInGuard::new(session_actor_resolver_with_pg(
-        auth_store.clone(),
-        store.clone(),
-        pg.clone(),
-    ));
+    let guard = ProductSessionGuard::new(
+        crate::auth_guard::SignedInGuard::new(session_actor_resolver_with_pg(
+            auth_store.clone(),
+            store.clone(),
+            pg.clone(),
+        )),
+        trusted_origins,
+    );
     // H8: the subscribe replay source follows the selected store — PG
     // events + LISTEN wakeups in Postgres mode, the in-memory log else.
     let event_source_dyn: std::sync::Arc<dyn crate::threads_stream::EventSource> =
@@ -226,7 +247,7 @@ pub fn live_router(state: AppState) -> Router {
         )),
         None => crate::rpc_bots2::Bots2Store::Memory(store.clone()),
     };
-    build_router(
+    Ok(build_router(
         state,
         store,
         bts_store,
@@ -236,7 +257,7 @@ pub fn live_router(state: AppState) -> Router {
         Some(event_source),
         threads_state,
         public_state,
-    )
+    ))
 }
 
 fn store_thread_resolver(
@@ -248,20 +269,9 @@ fn store_thread_resolver(
         let pg = pg.clone();
         Box::pin(async move {
             let resolved = match &pg {
-                Some(pg_store) => pg_store
-                    .resolve_subscribe_thread(
-                        target.bot_id.as_deref(),
-                        target.group_id.as_deref(),
-                        target.thread_id.as_deref(),
-                    )
+                Some(pg_store) => resolve_pg_subscribe_target(pg_store.pool(), target)
                     .await
-                    .map_err(|_| {
-                        tracing::warn!(
-                            failure_class = "storage_unavailable",
-                            "subscribe target lookup failed"
-                        );
-                        threads_stream::SubscribeError::StorageUnavailable
-                    })?,
+                    .map_err(subscribe_target_lookup_failure)?,
                 None => store.resolve_subscribe_thread(
                     target.bot_id.as_deref(),
                     target.group_id.as_deref(),
@@ -277,6 +287,51 @@ fn store_thread_resolver(
             ))
         })
     })
+}
+
+async fn resolve_pg_subscribe_target(
+    pool: &PgPool,
+    target: threads_stream::SubscribeTarget,
+) -> Result<Option<(String, String, String)>, sqlx::Error> {
+    use crate::store_pg::{
+        RESOLVE_SUBSCRIBE_BOT_SQL, RESOLVE_SUBSCRIBE_GROUP_SQL, RESOLVE_SUBSCRIBE_THREAD_SQL,
+    };
+
+    // Keep the original SQL error available for retry classification.
+    let (statement, id, read_bot_id) = match (
+        target.bot_id.as_deref(),
+        target.group_id.as_deref(),
+        target.thread_id.as_deref(),
+    ) {
+        (Some(id), _, _) => (RESOLVE_SUBSCRIBE_BOT_SQL, id, false),
+        (None, Some(id), _) => (RESOLVE_SUBSCRIBE_GROUP_SQL, id, false),
+        (None, None, Some(id)) => (RESOLVE_SUBSCRIBE_THREAD_SQL, id, true),
+        (None, None, None) => return Ok(None),
+    };
+    let Some(row) = sqlx::query(statement).bind(id).fetch_optional(pool).await? else {
+        return Ok(None);
+    };
+    let thread: String = row.try_get("thread_id")?;
+    let bot = if read_bot_id {
+        row.try_get("bot_id")?
+    } else {
+        target.bot_id
+    }
+    .unwrap_or_else(|| thread.clone());
+    Ok(Some((thread, bot, row.try_get("space_id")?)))
+}
+
+fn subscribe_target_lookup_failure(error: sqlx::Error) -> threads_stream::SubscribeError {
+    if database_unavailable(&error) {
+        tracing::warn!(
+            failure_class = "storage_unavailable",
+            "subscribe target lookup failed"
+        );
+        threads_stream::SubscribeError::StorageUnavailable
+    } else {
+        tracing::error!(failure_class = "internal", "subscribe target lookup failed");
+        threads_stream::SubscribeError::Internal
+    }
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -575,7 +630,7 @@ fn build_router(
     store: std::sync::Arc<crate::store::InMemoryStore>,
     bts_store: rpc_bts::BtsStore,
     bots2_store: crate::rpc_bots2::Bots2Store,
-    guard: Option<crate::auth_guard::SignedInGuard>,
+    guard: Option<ProductSessionGuard>,
     auth_store: crate::auth_routes::AuthStore,
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
     threads_state: threads_stream::ThreadsStreamState,
@@ -644,10 +699,9 @@ fn build_router(
         rpc_bts::BtsStore::Memory(_) => crate::rpc_artifacts2::router(),
     };
     let subscribe_router = match &guard {
-        Some(guard) => threads_stream::threads_subscribe_router_with_session(
-            threads_state,
-            guard.resolver.clone(),
-        ),
+        Some(guard) => {
+            threads_stream::threads_subscribe_router_with_session(threads_state, guard.resolver())
+        }
         None => threads_stream::threads_subscribe_router(threads_state),
     };
     let main = Router::new()
@@ -694,7 +748,7 @@ fn build_router(
     // Layer once after all mounts so new routes require an actor by default.
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(
-            ProductSessionGuard::from_process(guard),
+            guard,
             require_product_session,
         )),
         None => router,

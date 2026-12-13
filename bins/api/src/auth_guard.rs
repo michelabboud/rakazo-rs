@@ -38,7 +38,7 @@ use serde_json::json;
 use crate::app::set_database_retry_after;
 
 mod origins;
-use origins::TrustedOrigins;
+pub(crate) use origins::TrustedOrigins;
 
 /// Header naming the space the actor acts in (web client sets it from the
 /// selected space; TS `request-session.ts:63`, `rpc.ts` `withSpaceHeaders`).
@@ -507,11 +507,15 @@ pub(crate) struct ProductSessionGuard {
 }
 
 impl ProductSessionGuard {
-    pub(crate) fn from_process(signed_in: SignedInGuard) -> Self {
+    pub(crate) fn new(signed_in: SignedInGuard, trusted_origins: TrustedOrigins) -> Self {
         Self {
             signed_in,
-            trusted_origins: TrustedOrigins::from_process(),
+            trusted_origins,
         }
+    }
+
+    pub(crate) fn resolver(&self) -> ActorResolver {
+        self.signed_in.resolver.clone()
     }
 }
 

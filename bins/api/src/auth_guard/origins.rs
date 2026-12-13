@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    env,
+    env, io,
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
@@ -21,56 +21,62 @@ const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
 const SHARED_NETWORK_METADATA_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const AWS_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
-#[derive(Clone, Default)]
-pub(super) struct TrustedOrigins(Arc<HashSet<String>>);
+#[derive(Clone)]
+pub(crate) struct TrustedOrigins(Arc<HashSet<String>>);
 
 impl TrustedOrigins {
-    pub(super) fn from_process() -> Self {
+    pub(crate) fn from_process() -> io::Result<Self> {
         Self::from_vars(|key| match env::var(key) {
             Ok(value) => Ok(Some(value)),
             Err(env::VarError::NotPresent) => Ok(None),
             Err(env::VarError::NotUnicode(_)) => Err(()),
         })
-    }
-
-    fn from_vars(get: impl Fn(&'static str) -> Result<Option<String>, ()>) -> Self {
-        Self::load(|key| get(key).map_err(|()| key)).unwrap_or_else(|setting| {
-            tracing::error!(
-                setting,
-                "invalid trusted-origin configuration; refusing cookie requests with HTTP origins"
-            );
-            Self::default()
+        .map_err(|setting| {
+            let expected = match setting {
+                "WEB_ORIGIN" | "RAKAZO_WEB_ORIGIN" | "BETTER_AUTH_URL" => "an absolute HTTP(S) URL",
+                _ => "valid Unicode",
+            };
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{setting} must be {expected}"),
+            )
         })
     }
 
-    fn load(
-        get: impl Fn(&'static str) -> Result<Option<String>, &'static str>,
+    fn from_vars(
+        get: impl Fn(&'static str) -> Result<Option<String>, ()>,
     ) -> Result<Self, &'static str> {
-        let (web_setting, web) = match nonblank(get("WEB_ORIGIN")?) {
-            Some(web) => ("WEB_ORIGIN", web),
-            None => match nonblank(get("RAKAZO_WEB_ORIGIN")?) {
-                Some(web) => ("RAKAZO_WEB_ORIGIN", web),
-                None => ("WEB_ORIGIN", DEFAULT_WEB_ORIGIN.to_owned()),
+        let read = |key| get(key).map_err(|()| key);
+        let (web_setting, web) = match nonblank(read("WEB_ORIGIN")?) {
+            Some(web) => ("WEB_ORIGIN", Some(web)),
+            None => match nonblank(read("RAKAZO_WEB_ORIGIN")?) {
+                Some(web) => ("RAKAZO_WEB_ORIGIN", Some(web)),
+                None => ("WEB_ORIGIN", None),
             },
         };
-        let web = web.trim().trim_end_matches('/');
-        let auth = nonblank(get("BETTER_AUTH_URL")?);
-        let auth = auth
+        let web_url = web
             .as_deref()
-            .map(str::trim)
-            .unwrap_or(web)
+            .unwrap_or(DEFAULT_WEB_ORIGIN)
+            .trim()
             .trim_end_matches('/');
-        let api = get("API_URL")?.unwrap_or_else(|| DEFAULT_API_ORIGIN.into());
         let mut origins = HashSet::new();
-        for (key, value) in [
-            (web_setting, web),
-            ("API_URL", &api),
-            ("BETTER_AUTH_URL", auth),
-        ] {
-            add_origin_variants(&mut origins, value).ok_or(key)?;
+        add_origin_variants(&mut origins, web_url).ok_or(web_setting)?;
+        if let Some(auth) = nonblank(read("BETTER_AUTH_URL")?) {
+            add_origin_variants(&mut origins, auth.trim().trim_end_matches('/'))
+                .ok_or("BETTER_AUTH_URL")?;
+        }
+        let api_valid = match get("API_URL") {
+            Ok(api) => {
+                let api = api.as_deref().unwrap_or(DEFAULT_API_ORIGIN).trim();
+                api.is_empty() || add_origin_variants(&mut origins, api).is_some()
+            }
+            Err(()) => false,
+        };
+        if !api_valid {
+            tracing::warn!("ignoring invalid API_URL");
         }
 
-        if get("NODE_ENV")?.as_deref() != Some("production") {
+        if read("NODE_ENV")?.as_deref() != Some("production") {
             for port in EXPO_WEB_PORTS {
                 for host in LOOPBACK_HOSTS {
                     origins.insert(format!("http://{host}:{port}"));
@@ -78,7 +84,7 @@ impl TrustedOrigins {
             }
         }
 
-        if let Some(extra) = get("RAKAZO_EXTRA_AUTH_ORIGINS")? {
+        if let Some(extra) = read("RAKAZO_EXTRA_AUTH_ORIGINS")? {
             for entry in extra
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|s| !s.is_empty())
@@ -89,6 +95,12 @@ impl TrustedOrigins {
                     tracing::warn!("ignoring invalid RAKAZO_EXTRA_AUTH_ORIGINS entry");
                 }
             }
+        }
+        if web.is_none() {
+            tracing::warn!(
+                "WEB_ORIGIN and RAKAZO_WEB_ORIGIN are unset or blank. Using the development web origin. \
+                 Browsers on any other origin will be refused when using session cookies unless that origin is separately trusted"
+            );
         }
         Ok(Self(Arc::new(origins)))
     }
@@ -191,7 +203,8 @@ mod tests {
                 )),
                 _ => None,
             }.map(str::to_owned))
-        });
+        })
+        .unwrap();
         for origin in [
             "https://app.example.test",
             "https://api.example.test",
@@ -228,7 +241,7 @@ mod tests {
 
     #[test]
     fn defaults_include_typescript_loopback_variants_and_development_origins() {
-        let trusted = TrustedOrigins::from_vars(|_| Ok(None));
+        let trusted = TrustedOrigins::from_vars(|_| Ok(None)).unwrap();
         for port in [5173, 3100, 8081, 19006] {
             for host in LOOPBACK_HOSTS {
                 assert!(trusted.allows(&format!("http://{host}:{port}")));
@@ -236,24 +249,85 @@ mod tests {
         }
         let alias = TrustedOrigins::from_vars(|key| {
             Ok((key == "RAKAZO_WEB_ORIGIN").then(|| "https://alias.example.test".to_owned()))
-        });
+        })
+        .unwrap();
         assert!(alias.allows("https://alias.example.test"));
     }
 
     #[test]
-    fn invalid_configuration_fails_closed_for_http_origins() {
+    fn blank_or_malformed_api_url_leaves_other_origins_available() {
+        for api in [" \t", "https://fixture@invalid.example.test:invalid"] {
+            let trusted = TrustedOrigins::from_vars(|key| {
+                Ok(match key {
+                    "WEB_ORIGIN" => Some("https://app.example.test"),
+                    "BETTER_AUTH_URL" => Some("https://auth.example.test"),
+                    "API_URL" => Some(api),
+                    _ => None,
+                }
+                .map(str::to_owned))
+            })
+            .unwrap();
+            assert!(trusted.allows("https://app.example.test"));
+            assert!(trusted.allows("https://auth.example.test"));
+            assert!(!trusted.allows(DEFAULT_API_ORIGIN));
+        }
+    }
+
+    #[test]
+    fn blank_web_uses_alias_and_blank_auth_uses_web() {
         let trusted = TrustedOrigins::from_vars(|key| {
-            Ok((key == "BETTER_AUTH_URL").then(|| "not a URL".to_owned()))
-        });
+            Ok(match key {
+                "WEB_ORIGIN" | "BETTER_AUTH_URL" => Some(" \t"),
+                "RAKAZO_WEB_ORIGIN" => Some("https://alias.example.test"),
+                _ => None,
+            }
+            .map(str::to_owned))
+        })
+        .unwrap();
+        assert!(trusted.allows("https://alias.example.test"));
         assert!(!trusted.allows(DEFAULT_WEB_ORIGIN));
-        assert!(!trusted.allows(DEFAULT_API_ORIGIN));
-        assert!(trusted.allows(NATIVE_ORIGIN_PREFIX));
-        assert!(trusted.allows(""));
+    }
+
+    #[test]
+    fn origin_config_warnings_name_settings_and_omit_values() {
+        use std::sync::Mutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| LOG.make_writer())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for api in [" \t", "https://fixture@invalid.example.test:invalid"] {
+                TrustedOrigins::from_vars(|key| Ok((key == "API_URL").then(|| api.to_owned())))
+                    .unwrap();
+            }
+        });
+        let log = LOG.lock().unwrap();
+        let log = String::from_utf8_lossy(&log);
+        assert_eq!(
+            log.matches("Browsers on any other origin will be refused")
+                .count(),
+            2
+        );
+        assert_eq!(log.matches("ignoring invalid API_URL").count(), 1);
+        assert!(!log.contains("fixture") && !log.contains("invalid.example.test"));
+    }
+
+    #[test]
+    fn malformed_required_origin_names_the_setting() {
+        for setting in ["WEB_ORIGIN", "RAKAZO_WEB_ORIGIN", "BETTER_AUTH_URL"] {
+            let result = TrustedOrigins::from_vars(|key| {
+                Ok((key == setting).then(|| "not a URL".to_owned()))
+            });
+            assert_eq!(result.err(), Some(setting));
+        }
     }
 
     #[test]
     fn refuses_ambiguous_or_malformed_origin_headers_for_cookie_requests() {
-        let trusted = TrustedOrigins::from_vars(|_| Ok(None));
+        let trusted = TrustedOrigins::from_vars(|_| Ok(None)).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, HeaderValue::from_static(DEFAULT_WEB_ORIGIN));
         headers.append(ORIGIN, HeaderValue::from_static(DEFAULT_API_ORIGIN));
