@@ -24,7 +24,7 @@
 //! actor (legacy mount, as in sibling modules).
 //!
 //! Store: module-scoped seeded in-memory [`Misc2Store`]
-//! (TODO(wave-8+): Postgres twins behind the same seams). Offline
+//! (PostgreSQL mounts trusted link sites and scratchpad on the same paths). Offline
 //! seams: device-flow begin/poll mint and poll local sessions (no
 //! upstream OAuth device grant; `seed_device_flow_authorized`
 //! connects one); plugin install checks digest format only (no repo
@@ -77,7 +77,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
-    rpc::RpcError,
+    rpc::{RpcError, isolation_not_found},
 };
 
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
@@ -90,9 +90,7 @@ const DEVICE_FLOW_EXPIRES_IN: i64 = 600;
 const DEVICE_FLOW_INTERVAL: i64 = 5;
 
 fn now_iso() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+    rakazo_db::pg_timestamp::iso_millis(chrono::Utc::now())
 }
 
 fn now_ms() -> i64 {
@@ -101,7 +99,7 @@ fn now_ms() -> i64 {
 
 fn iso_ms(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .map(rakazo_db::pg_timestamp::iso_millis)
         .unwrap_or_else(|| SEED_TIME.to_string())
 }
 
@@ -132,15 +130,6 @@ fn forbidden() -> RpcError {
         code: "FORBIDDEN",
         message: "Forbidden".into(),
         status: 403,
-    }
-}
-
-/// TS `IsolationError`: another scope's record answers as not found.
-fn isolation_not_found() -> RpcError {
-    RpcError {
-        code: "NOT_FOUND",
-        message: "Resource not found".into(),
-        status: 404,
     }
 }
 
@@ -2043,15 +2032,27 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store.
 pub fn router_with_store(store: Arc<Misc2Store>) -> Router {
-    build_router(store, None)
+    build_router(store, None, None)
 }
 
 /// Router with the `signedIn` guard over every procedure.
 pub fn router_with_guard(store: Arc<Misc2Store>, guard: SignedInGuard) -> Router {
-    build_router(store, Some(guard))
+    build_router(store, Some(guard), None)
 }
 
-fn build_router(store: Arc<Misc2Store>, guard: Option<SignedInGuard>) -> Router {
+pub(crate) fn router_pg(store: Arc<Misc2Store>, pool: sqlx::PgPool) -> Router {
+    let pg = PgAreas {
+        scratchpad: rakazo_db::scratchpad::ScratchpadRepository::new(pool.clone()),
+        trusted_link_sites: rakazo_db::trusted_link_sites::TrustedLinkSitesRepository::new(pool),
+    };
+    build_router(store, None, Some(Arc::new(pg)))
+}
+
+fn build_router(
+    store: Arc<Misc2Store>,
+    guard: Option<SignedInGuard>,
+    pg: Option<Arc<PgAreas>>,
+) -> Router {
     const NESTED: [(&str, &str, &str); 35] = [
         ("/rpc/capabilities/list", "capabilities", "list"),
         (
@@ -2133,7 +2134,7 @@ fn build_router(store: Arc<Misc2Store>, guard: Option<SignedInGuard>) -> Router 
         ("/rpc/trustedLinkSites/trust", "trustedLinkSites", "trust"),
         ("/rpc/trustedLinkSites/remove", "trustedLinkSites", "remove"),
     ];
-    let state = MiscState { store };
+    let state = MiscState { store, pg };
     let mut authed = Router::new();
     for (path, domain, procedure) in NESTED {
         authed = authed.route(path, procedure_route(procedure, domain));
@@ -2148,6 +2149,12 @@ fn build_router(store: Arc<Misc2Store>, guard: Option<SignedInGuard>) -> Router 
 #[derive(Clone)]
 struct MiscState {
     store: Arc<Misc2Store>,
+    pg: Option<Arc<PgAreas>>,
+}
+
+struct PgAreas {
+    scratchpad: rakazo_db::scratchpad::ScratchpadRepository,
+    trusted_link_sites: rakazo_db::trusted_link_sites::TrustedLinkSitesRepository,
 }
 
 /// One static procedure route. Static segments win over the generic
@@ -2157,10 +2164,13 @@ fn procedure_route(procedure: &'static str, domain: &'static str) -> MethodRoute
         move |State(state): State<MiscState>,
               actor: Option<Extension<ActorContext>>,
               body: Bytes| async move {
+            if state.pg.is_some() && actor.is_none() {
+                return error_response(RpcError::unauthorized());
+            }
             let actor = actor
                 .map(|Extension(ctx)| ctx.actor)
                 .unwrap_or_else(fixture_actor);
-            handle_envelope(&state.store, &actor, domain, procedure, body).await
+            handle_envelope(&state, &actor, domain, procedure, body).await
         },
     )
 }
@@ -2193,7 +2203,7 @@ async fn pg_search_query(
 }
 
 async fn handle_envelope(
-    store: &Arc<Misc2Store>,
+    state: &MiscState,
     actor: &Actor,
     domain: &str,
     procedure: &str,
@@ -2211,8 +2221,16 @@ async fn handle_envelope(
             }
         }
     };
-    let result = match (domain, procedure, store.pg_thread_search.as_deref()) {
-        ("search", "query", Some(pg)) => pg_search_query(pg, actor, &input).await,
+    let store = &state.store;
+    let result = match (domain, procedure, &state.pg, store.pg_thread_search.as_deref()) {
+        ("scratchpad", _, Some(pg), _) => {
+            crate::rpc_scratchpad_pg::dispatch(&pg.scratchpad, actor, procedure, &input).await
+        }
+        ("trustedLinkSites", _, Some(pg), _) => {
+            crate::rpc_trusted_link_sites_pg::dispatch(&pg.trusted_link_sites, actor, procedure, &input)
+                .await
+        }
+        ("search", "query", _, Some(pg)) => pg_search_query(pg, actor, &input).await,
         _ => store.dispatch(actor, domain, procedure, &input),
     };
     match result {

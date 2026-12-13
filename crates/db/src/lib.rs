@@ -33,7 +33,10 @@ pub mod routines;
 pub mod run_cancellation;
 pub mod row_security;
 pub mod schema_export;
+pub mod scratchpad;
 pub mod space_keys;
+pub mod tenant;
+pub mod trusted_link_sites;
 
 pub use branch_db::{
     BRANCH_DATABASE_COMMENT, CatalogDatabase, PrunePlan, branch_data_dir, branch_data_root,
@@ -45,6 +48,7 @@ pub use deferred::{
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
 };
 pub use api_keys::ApiKeyRepository;
+pub use conversation_scope::ensure_member_threads;
 pub use content_migration::{
     ContentMigrationMode, TableProgress, migrate_content,
 };

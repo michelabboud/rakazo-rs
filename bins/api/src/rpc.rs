@@ -157,6 +157,11 @@ impl RpcError {
     }
 }
 
+/// TS IsolationError conceals rows outside the caller's scope.
+pub(crate) fn isolation_not_found() -> RpcError {
+    RpcError::of(ClientErrorKind::NotFound, "Resource not found")
+}
+
 /// POST /rpc/<domain>/<procedure> with a `{"json": ...}` envelope.
 /// A bare (non-envelope) JSON body is also accepted as the input, and an
 /// empty body is a null input, matching void-input procedures like bots.list.

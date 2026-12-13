@@ -382,20 +382,13 @@ pub const INSERT_BOT_SQL: &str = r#"INSERT INTO "bots"
    $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
    $28, $29, $30, $31, $32, $33, $34)"#;
 
-macro_rules! space_owner_role_sql {
-    () => {
-        "EXISTS (SELECT 1 FROM regexp_split_to_table(sm.role, ',') AS assigned(value)
-                 WHERE btrim(assigned.value) = 'owner')"
-    };
-}
-
 macro_rules! bot_manager_sql {
     ($user:literal) => {
         concat!(
             "(b.\"userId\" = ",
             $user,
             " OR ",
-            space_owner_role_sql!(),
+            rakazo_db::space_owner_role_sql!("sm.role"),
             ") AS may_manage"
         )
     };

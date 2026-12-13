@@ -702,13 +702,18 @@ fn build_router(
         None => threads_stream::threads_subscribe_router(threads_state),
     };
     let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
-    let misc_store = match bts_store {
+    let misc_router = match bts_store {
         rpc_bts::BtsStore::Memory(memory) => {
-            misc_store.with_thread_search(std::sync::Arc::new(move |actor, query| {
+            let store = misc_store.with_thread_search(std::sync::Arc::new(move |actor, query| {
                 memory.search_thread_messages(actor, query)
-            }))
+            }));
+            crate::rpc_misc2::router_with_store(std::sync::Arc::new(store))
         }
-        rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg),
+        rpc_bts::BtsStore::Postgres(pg) => {
+            let pool = pg.pool().clone();
+            let store = misc_store.with_pg_thread_search(pg);
+            crate::rpc_misc2::router_pg(std::sync::Arc::new(store), pool)
+        }
     };
     let main = Router::new()
         .route("/health", get(health::health))
@@ -733,9 +738,7 @@ fn build_router(
         .merge(crate::rpc_models2::router())
         .merge(crate::rpc_messaging2::router())
         .merge(crate::rpc_pages2::router())
-        .merge(crate::rpc_misc2::router_with_store(std::sync::Arc::new(
-            misc_store,
-        )))
+        .merge(misc_router)
         .merge(crate::rpc_skills2::router())
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))
         .merge(crate::rpc_mail2::router())

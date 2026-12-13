@@ -7,6 +7,8 @@ use rakazo_auth::{
     content_crypto::{ContentLocation, DataKey, seal_text},
     content_rows::{ContentKeyRing, MasterKey, master_keys_from_env},
 };
+use rakazo_db::pg_row::new_row_id;
+pub(crate) use rakazo_db::tenant::set_tenant as set_workspace_tenant;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 pub(crate) const PERSONAL_SPACE_NAME: &str = "Personal";
@@ -61,31 +63,8 @@ fn extended_slug(user_id: &str) -> String {
     format!("{PERSONAL_SLUG_PREFIX}{user_id}-personal")
 }
 
-fn new_row_id() -> Result<String, sqlx::Error> {
-    rakazo_auth::generate_session_token()
-        .map_err(|_| configuration_error("could not generate a personal workspace row id"))
-}
-
 fn configuration_error(message: &str) -> sqlx::Error {
     sqlx::Error::Configuration(message.into())
-}
-
-pub(crate) async fn set_workspace_tenant(
-    tx: &mut Transaction<'_, Postgres>,
-    space_id: &str,
-    user_id: &str,
-) -> Result<(), sqlx::Error> {
-    let context = rakazo_db::DbContext::tenant(space_id, user_id);
-    let settings = rakazo_db::settings_for(Some(&context), "");
-    let [space, user, bypass, key] = settings.params();
-    sqlx::query(rakazo_db::LOCAL_SETTINGS_SQL)
-        .bind(space)
-        .bind(user)
-        .bind(bypass)
-        .bind(key)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }
 
 /// The caller has just inserted or exclusively locked the user row.

@@ -37,17 +37,21 @@ pub mod rpc_misc2;
 pub mod rpc_models2;
 pub mod rpc_orgs;
 pub mod rpc_pages2;
+mod rpc_pg;
 pub mod rpc_registry_fill;
 pub mod rpc_routines2;
 pub mod rpc_rrsm;
+mod rpc_scratchpad_pg;
 pub mod rpc_skills2;
 pub mod rpc_threads2;
+mod rpc_trusted_link_sites_pg;
 pub mod rpc_vault2;
 pub mod rpc_voice2;
 pub mod skill_directory;
 pub mod store;
 pub mod store_pg;
 pub mod threads_stream;
+mod trusted_link_site;
 pub mod updater_client;
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! PostgreSQL instants shared by the exported schema and Prisma's UTC timestamps.
 
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, Utc};
 use sqlx::{
     Decode, Postgres, Row, Type, ValueRef,
     error::{BoxDynError, UnexpectedNullError},
@@ -66,6 +66,11 @@ pub fn optional_utc_timestamp(
 ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     row.try_get::<PgTimestamp, _>(column)
         .map(|timestamp| timestamp.0)
+}
+
+/// JavaScript Date.toISOString renders UTC with exactly three fractional digits.
+pub fn iso_millis(timestamp: DateTime<Utc>) -> String {
+    timestamp.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub(crate) fn from_epoch_millis(ms: i64) -> Result<DateTime<Utc>, sqlx::Error> {

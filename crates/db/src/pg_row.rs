@@ -14,3 +14,9 @@ pub fn column<'r, T: Decode<'r, Postgres> + Type<Postgres>>(
     }
     row.try_get(name)
 }
+
+/// Mint an opaque row ID using the operating system's random source.
+pub fn new_row_id() -> Result<String, sqlx::Error> {
+    rakazo_auth::generate_session_token()
+        .map_err(|_| sqlx::Error::Configuration("could not generate a row id".into()))
+}
