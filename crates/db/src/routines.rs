@@ -867,6 +867,9 @@ impl RoutineRepository {
                 next_run_at_ms: successor,
             });
         }
+        outcome.fires.sort_by(|a, b| {
+            (a.scheduled_for_ms, &a.routine_id).cmp(&(b.scheduled_for_ms, &b.routine_id))
+        });
         tx.commit().await.map_err(DbError::from)?;
         Ok(outcome)
     }

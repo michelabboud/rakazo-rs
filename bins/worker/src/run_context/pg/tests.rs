@@ -880,6 +880,12 @@ async fn pg_dispatch_cancels_ineligible_runs_and_fails_a_scope_mismatch() {
         };
         let queue_name = db.id("cancel_queue");
         let claim_queue = PgJobQueue::new(db.pool.clone());
+        sqlx::query(
+            r#"INSERT INTO events (id,"spaceId","threadId","botId",seq,type,payload)
+               VALUES ($1,$2,$3,$4,10,'thread.message.created','{}')"#,
+        )
+        .bind(db.id("legacy_event")).bind(&db.space).bind(&db.thread).bind(&db.bot)
+        .execute(&db.pool).await.unwrap();
         for (suffix, reason, expected, change, undo, target) in [
             ("pause", Some("space_paused"), RunStatus::Cancelled,
                 r#"UPDATE spaces SET "pausedAt"=$2 WHERE id=$1"#,
@@ -913,6 +919,7 @@ async fn pg_dispatch_cancels_ineligible_runs_and_fails_a_scope_mismatch() {
             )
             .bind(&run.run_id).fetch_one(&db.pool).await.unwrap();
             assert_eq!((run_status.as_str(), task_status.as_str(), error), ("cancelled", "cancelled", None));
+            assert_eq!(handler(ctx.clone(), job).await.unwrap(), HandlerOutcome::Ack);
             sqlx::query(undo).bind(target).execute(&db.pool).await.unwrap();
         }
 
@@ -944,6 +951,37 @@ async fn pg_dispatch_cancels_ineligible_runs_and_fails_a_scope_mismatch() {
             .execute(&db.pool).await.unwrap();
         assert!(matches!(db.request(&deleted, None).await,
             Err(ContextError::Cancelled(Cancellation::SpaceDeleted))));
+        queue.enqueue(&Job {
+            name: RUN_CONTINUE_TASK.into(),
+            payload: json!({"runId":deleted.run_id}),
+            queue_name: Some(queue_name.clone()),
+            available_at: Some(baseline(0)),
+            max_attempts: None,
+            replace_key: None,
+        }).await.unwrap();
+        let job = claim_queue.claim(&ctx.worker_id, Some(&queue_name)).await.unwrap().unwrap();
+        assert_eq!(handler(ctx, job.clone()).await.unwrap(), HandlerOutcome::Ack);
+        assert!(queue.ack(&job).await.unwrap());
+        assert_eq!(store.status(&deleted.run_id).await.unwrap(), Some(RunStatus::Cancelled));
+
+        let chat_events: Vec<(i32, String, Value)> = sqlx::query_as(
+            r#"SELECT seq, "runId", payload FROM events
+               WHERE "spaceId"=$1 AND "threadId"=$2 AND "botId"=$3 AND type='run.cancelled'
+               ORDER BY seq"#,
+        )
+        .bind(&db.space).bind(&db.thread).bind(&db.bot).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(chat_events, [
+            (11, db.id("pause"), json!({"reason":"space_paused"})),
+            (12, db.id("deleting"), json!({"reason":"space_deleted"})),
+            (13, db.id("deactivate"), json!({"reason":"account_deactivated"})),
+            (14, db.id("former"), json!({})),
+        ]);
+        let next: i32 = sqlx::query_scalar(r#"SELECT "nextEventSeq" FROM threads WHERE id=$1"#)
+            .bind(&db.thread).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(next, 15);
+        let orphan_events: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM events WHERE "runId"=$1"#)
+            .bind(&deleted.run_id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(orphan_events, 0);
     }).await;
 }
 
@@ -973,6 +1011,31 @@ async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_se
         assert_eq!(request.model.context_window, Some(80_000));
         assert_eq!(request.model.max_tokens, Some(700));
         assert!(matches!(load(&db.pool, &run, None, Some("wrong key")).await, Err(ContextError::ModelSettings)));
+        let member_secret = db.id("secret_member");
+        sqlx::query("UPDATE secrets SET ciphertext='unreadable' WHERE id=$1")
+            .bind(&member_secret).execute(&db.pool).await.unwrap();
+        assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        sqlx::query("DELETE FROM secrets WHERE id=$1")
+            .bind(&member_secret).execute(&db.pool).await.unwrap();
+        let turn = load(&db.pool, &run, None, None).await.unwrap();
+        let mut request = rakazo_adapters::AgentRunRequest::default();
+        turn.populate(&mut request, baseline(0));
+        assert_eq!((request.model.context_window, request.model.max_tokens), (None, None));
+        sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
+            .bind(&db.bot).bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
+        assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+
+        sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
+            .bind(&db.bot).bind(format!("organization:{}", db.id("missing_connection")))
+            .execute(&db.pool).await.unwrap();
+        assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+
+        sqlx::query("UPDATE user_model_credentials SET provider='openai-compatible' WHERE id=$1")
+            .bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
+        let compatible = run.clone().with_model("openai-compatible", "selected");
+        assert!(matches!(load(&db.pool, &compatible, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        sqlx::query(r#"UPDATE bots SET "modelCredentialId"=NULL WHERE id=$1"#)
+            .bind(&db.bot).execute(&db.pool).await.unwrap();
 
         let api = db.run("deployment_limits", &db.thread, &db.member, "api", 2, "Test").await;
         sqlx::query("UPDATE public.rakazo_runs SET model_provider='openai',model_id='selected' WHERE run_id=$1")

@@ -1,3 +1,4 @@
+WITH claimed AS MATERIALIZED (
 SELECT r.id, r."spaceId", r."botId", r."userId", r.prompt, r.crons, r.timezone,
        r."endsAt", r."nextRunAt", r."modelProvider", r."modelId", r."thinkingLevel", r.watch,
        own.eligible AS member_home,
@@ -39,3 +40,6 @@ ORDER BY (home.id IS NULL AND NOT own.eligible), r."nextRunAt" ASC, r.id ASC
 LIMIT $2
 FOR UPDATE OF r SKIP LOCKED
 FOR SHARE OF b SKIP LOCKED
+)
+-- Create member threads in their unique-key order across concurrent batches.
+SELECT * FROM claimed ORDER BY "botId" COLLATE "C", "userId" COLLATE "C", "nextRunAt", id

@@ -58,7 +58,7 @@ pub(super) fn initial_messages(
         None
     };
     let configured = explicit_output.map(u64::from).or(operator_output);
-    let default = if openrouter || !local && request.model.reasoning == Some(true) {
+    let default = if !local && request.model.reasoning == Some(true) {
         REASONING_MODEL_MAX_TOKENS
     } else {
         DEFAULT_MODEL_MAX_TOKENS

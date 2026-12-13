@@ -1,6 +1,7 @@
 //! Read model limits from the resolved run's saved connection.
 
 use rakazo_adapters::AgentRunModel;
+use rakazo_adapters::pi_runtime::OPENAI_COMPATIBLE_PROVIDER_ID;
 use rakazo_auth::secret_seal::open_secret;
 use rakazo_contracts::models::{MAX_MODEL_CONTEXT_WINDOW, MAX_MODEL_MAX_TOKENS};
 use serde_json::Value;
@@ -9,6 +10,7 @@ use sqlx::PgConnection;
 use super::ContextError;
 
 const ORGANIZATION_PREFIX: &str = "organization:";
+const CREDIT_OFFERINGS_ENV: &str = "MODEL_CREDIT_OFFERINGS";
 
 #[derive(Default)]
 pub(super) struct Limits {
@@ -37,10 +39,10 @@ pub(super) async fn load(
         return Ok(Limits::default());
     }
     let organization = preferred.and_then(|id| id.strip_prefix(ORGANIZATION_PREFIX));
-    let mut selected: Option<(String, Option<String>)> = None;
+    let mut selected: Option<(String, String, Option<String>)> = None;
     if preferred.is_none() || organization.is_some() {
         selected = sqlx::query_as(
-            r#"SELECT c."secretId", c.ciphertext
+            r#"SELECT c.id, c."secretId", c.ciphertext
                FROM space_members sm
                JOIN spaces s ON s.id = sm."spaceId"
                JOIN "member" m ON m."organizationId" = s."organizationId"
@@ -56,8 +58,11 @@ pub(super) async fn load(
         .fetch_optional(&mut *conn).await?;
     }
     if selected.is_none() {
+        if organization.is_some() {
+            return Err(ContextError::ModelSettings);
+        }
         selected = sqlx::query_as(
-            r#"SELECT c."secretId", s.ciphertext
+            r#"SELECT c.id, c."secretId", s.ciphertext
                FROM user_model_credentials c
                LEFT JOIN user_model_preferences p ON p."credentialId" = c.id AND p."userId" = c."userId"
                LEFT JOIN secrets s ON s.id = c."secretId" AND s."userId" = c."userId"
@@ -70,48 +75,68 @@ pub(super) async fn load(
         .bind(user_id).bind(provider).bind(model_id).bind(preferred)
         .fetch_optional(&mut *conn).await?;
     }
-    let Some((id, ciphertext)) = selected else {
+    let Some((credential_id, id, ciphertext)) = selected else {
         return Ok(Limits::default());
     };
-    let ciphertext = ciphertext.ok_or(ContextError::ModelSettings)?;
+    let Some(ciphertext) = ciphertext else {
+        if preferred == Some(credential_id.as_str()) || provider == OPENAI_COMPATIBLE_PROVIDER_ID
+            || std::env::var_os(CREDIT_OFFERINGS_ENV).is_some()
+            || sqlx::query_scalar::<_, bool>(
+                r#"SELECT EXISTS (SELECT FROM deployment_settings WHERE id = 'default' AND "modelCreditsEnabled")"#,
+            ).fetch_one(&mut *conn).await?
+        {
+            return Err(ContextError::ModelSettings);
+        }
+        // The runtime can use operator auth for a missing unpinned personal secret.
+        tracing::debug!(provider, model = model_id, class = "model_secret_missing", "saved model limits unavailable");
+        return Ok(Limits::default());
+    };
     let key = key.filter(|key| !key.is_empty()).ok_or(ContextError::ModelSettings)?.to_owned();
     let model_id = model_id.to_owned();
     // The credential codec uses scrypt. Keep that work off the async executor.
     tokio::task::spawn_blocking(move || {
         let plaintext = open_secret(&key, &id, &ciphertext).map_err(|_| ContextError::ModelSettings)?;
-        parse_limits(&plaintext, &model_id)
+        Ok(parse_limits(&plaintext, &model_id))
     })
     .await
     .map_err(|_| ContextError::ModelSettings)?
 }
 
-fn parse_limits(plaintext: &str, model_id: &str) -> Result<Limits, ContextError> {
+fn parse_limits(plaintext: &str, model_id: &str) -> Limits {
     if !plaintext.trim_start().starts_with('{') {
         // Legacy credentials store just the API key.
-        return Ok(Limits::default());
+        return Limits::default();
     }
-    let secret: Value = serde_json::from_str(plaintext).map_err(|_| ContextError::ModelSettings)?;
-    let saved = secret.get("models").and_then(|models| models.get(model_id.trim())).unwrap_or(&secret);
-    if !saved.is_object() {
-        return Err(ContextError::ModelSettings);
-    }
-    let mut window = token_limit(saved, "contextWindow", MAX_MODEL_CONTEXT_WINDOW)?;
+    let Ok(secret) = serde_json::from_str::<Value>(plaintext.trim()) else {
+        // Older credentials can contain a literal key starting with a brace.
+        return Limits::default();
+    };
+    let saved = secret.get("models").and_then(|models| models.get(model_id.trim()))
+        .filter(|settings| settings.is_object()).unwrap_or(&secret);
+    let mut window = token_limit(saved, "contextWindow", MAX_MODEL_CONTEXT_WINDOW);
     if window.is_none() && secret["kind"] == "openai_compatible"
         && let Some(listed) = secret.get("listedModels").and_then(|models| models.get(model_id.trim()))
     {
-        window = token_limit(listed, "contextWindow", MAX_MODEL_CONTEXT_WINDOW)?;
+        window = token_limit(listed, "contextWindow", MAX_MODEL_CONTEXT_WINDOW);
     }
-    Ok(Limits {
+    Limits {
         context_window: window.map(|window| window as u64),
-        max_tokens: token_limit(saved, "maxTokens", MAX_MODEL_MAX_TOKENS)?.map(|cap| cap as u32),
+        max_tokens: token_limit(saved, "maxTokens", MAX_MODEL_MAX_TOKENS).map(|cap| cap as u32),
         reasoning: saved.get("reasoning").and_then(Value::as_bool),
-    })
+    }
 }
 
-fn token_limit(settings: &Value, field: &str, max: i64) -> Result<Option<i64>, ContextError> {
-    settings.get(field).map(|value| {
-        value.as_i64().filter(|tokens| (1..=max).contains(tokens)).ok_or(ContextError::ModelSettings)
-    }).transpose()
+fn token_limit(settings: &Value, field: &str, max: i64) -> Option<i64> {
+    let value = settings.get(field)?;
+    let class = match value.as_f64() {
+        Some(tokens) if !(1.0..=max as f64).contains(&tokens) => "out_of_range",
+        Some(tokens) if tokens.fract() != 0.0 => "not_integer",
+        Some(tokens) => return Some(tokens as i64),
+        None if value.is_null() => "null",
+        None => "wrong_type",
+    };
+    tracing::warn!(setting = field, class, "ignoring invalid saved model limit");
+    None
 }
 
 #[cfg(test)]
@@ -126,22 +151,37 @@ mod tests {
                  "models":{"specific":{"maxTokens":700},"card":{}},
                  "listedModels":{"specific":{"contextWindow":64000},"card":{"contextWindow":32000,"maxTokens":1000}}}"#,
             "specific",
-        ).unwrap().apply(&mut model);
+        ).apply(&mut model);
         assert_eq!((model.context_window, model.max_tokens), (Some(64_000), Some(700)));
         let mut model = AgentRunModel::default();
         parse_limits(
             r#"{"kind":"openai_compatible","contextWindow":8000,"maxTokens":400,
                  "models":{"card":{}},"listedModels":{"card":{"contextWindow":32000,"maxTokens":1000}}}"#,
             "card",
-        ).unwrap().apply(&mut model);
+        ).apply(&mut model);
         assert_eq!((model.context_window, model.max_tokens), (Some(32_000), None));
     }
 
     #[test]
-    fn legacy_keys_have_no_limits_and_bad_limits_fail() {
+    fn literal_keys_and_invalid_saved_limits_leave_other_settings_usable() {
+        for key in ["fixture-key", "  {legacy-key"] {
+            let mut model = AgentRunModel::default();
+            parse_limits(key, "test").apply(&mut model);
+            assert_eq!((model.context_window, model.max_tokens, model.reasoning), (None, None, None));
+        }
+        for invalid in [Value::Null, Value::Bool(true), Value::String("32".into()),
+            0.into(), (-1).into(), (MAX_MODEL_MAX_TOKENS + 1).into(), 3.5.into(),
+        ] {
+            let mut model = AgentRunModel::default();
+            parse_limits(&serde_json::json!({
+                "kind": "openai_compatible",
+                "contextWindow": invalid, "maxTokens": invalid, "reasoning": true,
+                "listedModels": {"test": {"contextWindow": 8192}},
+            }).to_string(), "test").apply(&mut model);
+            assert_eq!((model.context_window, model.max_tokens, model.reasoning), (Some(8192), None, Some(true)));
+        }
         let mut model = AgentRunModel::default();
-        parse_limits("fixture-key", "test").unwrap().apply(&mut model);
-        assert_eq!((model.context_window, model.max_tokens), (None, None));
-        assert!(matches!(parse_limits(r#"{"contextWindow":0}"#, "test"), Err(ContextError::ModelSettings)));
+        parse_limits(r#"{"contextWindow":4096.0,"maxTokens":128e0}"#, "test").apply(&mut model);
+        assert_eq!((model.context_window, model.max_tokens), (Some(4096), Some(128)));
     }
 }

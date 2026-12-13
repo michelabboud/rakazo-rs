@@ -26,6 +26,8 @@
 //! against the configured endpoint; tests use a local TCP stub (offline).
 
 use std::collections::HashMap;
+use std::error::Error;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use futures_channel::mpsc;
@@ -325,13 +327,50 @@ pub struct PiFailure {
 impl PiFailure {
     /// The fixed message that can leave the runtime.
     pub fn stream_text(&self) -> String {
-        let kind = self.kind.or_else(|| classify_failure(self.status, &self.message));
+        self.message_for(self.classified_kind())
+    }
+
+    fn classified_kind(&self) -> Option<PiRunErrorKind> {
+        self.kind.or_else(|| classify_failure(self.status, &self.message))
+    }
+
+    fn message_for(&self, kind: Option<PiRunErrorKind>) -> String {
         match (kind, self.status) {
             (Some(kind), _) => kind.user_message().into(),
             (None, Some(status)) => format!("The model provider returned HTTP {status}."),
             (None, None) => MODEL_PROVIDER_ERROR.into(),
         }
     }
+}
+
+fn transport_stage(error: &reqwest::Error, reading_body: bool) -> Option<&'static str> {
+    if error.is_timeout() {
+        return Some("timeout");
+    }
+    if reading_body || error.is_body() || error.is_decode() {
+        return Some("body");
+    }
+    if error.is_dns() {
+        return Some("dns");
+    }
+    if error.is_connect() {
+        let mut source = error.source();
+        while let Some(cause) = source {
+            // Rustls reports handshake protocol failures and early EOF as I/O errors.
+            if let Some(error) = cause.downcast_ref::<io::Error>() {
+                if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+                    return Some("tls");
+                }
+                if let Some(inner) = error.get_ref() {
+                    source = Some(inner);
+                    continue;
+                }
+            }
+            source = cause.source();
+        }
+        return Some("connect");
+    }
+    (!error.is_builder() && !error.is_redirect()).then_some("response_headers")
 }
 
 /// Classify by status + message signals, porting the signal order of TS
@@ -615,7 +654,7 @@ fn reply_anchor(text: &str) -> &str {
     &text[start..]
 }
 
-fn continuation_delta(anchor: &mut Option<&str>, held: &mut String, text: String) -> String {
+fn continuation_delta(anchor: &mut Option<&str>, held: &mut String, echoed: &mut bool, text: String) -> String {
     let Some(expected) = *anchor else {
         return text;
     };
@@ -623,6 +662,7 @@ fn continuation_delta(anchor: &mut Option<&str>, held: &mut String, text: String
     let prefix = held.trim_start();
     if let Some(tail) = prefix.strip_prefix(expected) {
         *anchor = None;
+        *echoed = true;
         tail.to_owned()
     } else if expected.starts_with(prefix) {
         String::new()
@@ -672,9 +712,27 @@ async fn run_pi(
         .cloned()
         .chain(request.model.api_key.iter().cloned())
         .collect();
-    let fail = |message: String| {
+    let provider = if request.model.provider == "scripted" { "openrouter" } else { &request.model.provider };
+    let fail = |message: String, error_kind: &str, http_status: Option<u16>, connection_stage: Option<&str>| {
+        tracing::warn!(
+            run_id = request.run_id.as_str(), provider, model = request.model.id.as_str(),
+            http_status, error_kind, connection_stage, "model request failed"
+        );
         let _ = sender.unbounded_send(Err(AgentRuntimeError::Failed(message)));
         cleanup(&running, &request.run_id, &controller);
+    };
+    let fail_transport = |error: reqwest::Error, status: Option<u16>| {
+        let stage = transport_stage(&error, status.is_some());
+        let kind = if stage.is_some() { "connection" } else { "request" };
+        fail(MODEL_CONNECTION_ERROR.into(), kind, status, stage);
+    };
+    let fail_provider = |failure: PiFailure, status| {
+        let kind = failure.classified_kind();
+        let class = kind.as_ref().map_or_else(
+            || if failure.status.is_some() { "http" } else { "provider" },
+            PiRunErrorKind::as_str,
+        );
+        fail(failure.message_for(kind), class, Some(status), None);
     };
 
     if aborted() {
@@ -696,7 +754,8 @@ async fn run_pi(
                 }
                 PiConfigError::InvalidBaseUrl(_) => MODEL_BASE_URL_ERROR,
             };
-            fail(message.into());
+            let kind = if matches!(error, PiConfigError::MissingKey { .. }) { "key" } else { "configuration" };
+            fail(message.into(), kind, None, None);
             return;
         }
     };
@@ -711,10 +770,11 @@ async fn run_pi(
             Ok(assembled) => assembled,
             Err(error) => {
                 use crate::pi_history::HistoryBudgetError;
-                fail(match error {
-                    HistoryBudgetError::InvalidLocalLimit => LOCAL_MODEL_LIMIT_ERROR.into(),
-                    HistoryBudgetError::Selection(error) => error.to_string(),
-                });
+                let (message, kind) = match error {
+                    HistoryBudgetError::InvalidLocalLimit => (LOCAL_MODEL_LIMIT_ERROR.into(), "configuration"),
+                    HistoryBudgetError::Selection(error) => (error.to_string(), "context"),
+                };
+                fail(message, kind, None, None);
                 return;
             }
         };
@@ -742,22 +802,23 @@ async fn run_pi(
     }
     let response = match builder.send().await {
         Ok(response) => response,
-        Err(_) => {
+        Err(error) => {
             if aborted() {
                 let _ =
                     sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some("stopped".to_string()))));
                 cleanup(&running, &request.run_id, &controller);
                 return;
             }
-            fail(MODEL_CONNECTION_ERROR.into());
+            fail_transport(error, None);
             return;
         }
     };
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
+        // The status alone still classifies a reply whose body cannot be read.
         let body = response.text().await.unwrap_or_default();
-        fail(PiFailure { message: body, status: Some(code), kind: None }.stream_text());
+        fail_provider(PiFailure { message: body, status: Some(code), kind: None }, code);
         return;
     }
 
@@ -766,6 +827,7 @@ async fn run_pi(
     let mut response_text = String::new();
     let mut expected_echo = continuation.as_deref();
     let mut held_echo = String::new();
+    let mut echoed = false;
     let mut thinking_active = false;
     let mut tools: HashMap<u64, PendingToolCall> = HashMap::new();
     let mut tool_order: Vec<u64> = Vec::new();
@@ -781,8 +843,8 @@ async fn run_pi(
         }
         let bytes = match chunk {
             Ok(bytes) => bytes,
-            Err(_) => {
-                fail(MODEL_CONNECTION_ERROR.into());
+            Err(error) => {
+                fail_transport(error, Some(status.as_u16()));
                 return;
             }
         };
@@ -801,7 +863,7 @@ async fn run_pi(
                         let _ = sender
                             .unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
                     }
-                    let text = continuation_delta(&mut expected_echo, &mut held_echo, fragment);
+                    let text = continuation_delta(&mut expected_echo, &mut held_echo, &mut echoed, fragment);
                     if !text.is_empty() {
                         response_text.push_str(&text);
                         all_text.push_str(&text);
@@ -858,7 +920,7 @@ async fn run_pi(
         if thinking_active {
             let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
         }
-        fail(PiFailure { message, status: None, kind: None }.stream_text());
+        fail_provider(PiFailure { message, status: None, kind: None }, status.as_u16());
         return;
     }
     if thinking_active {
@@ -878,17 +940,19 @@ async fn run_pi(
     }
     let cut = finish_reason.as_deref() == Some("length");
     let visible = !response_text.trim().is_empty();
-    let blank_continuation = continuation.is_some() && !visible && tools.is_empty();
+    let blank_continuation = continuation.is_some() && !visible && tools.is_empty()
+        && !(echoed && finish_reason.as_deref() == Some("stop"));
     if cut || blank_continuation {
         let previous_cap = max_tokens;
         let widened = max_tokens.map(|cap| cap.saturating_mul(2).min(limits.recovery_ceiling));
         let can_retry = visible || !tools.is_empty() || blank_continuation || widened > max_tokens;
         if output_recoveries == MAX_OUTPUT_RECOVERIES || !can_retry {
-            fail(if visible || continuation.is_some() {
-                MODEL_OUTPUT_CUT_ERROR.into()
+            let message = if visible || continuation.is_some() {
+                MODEL_OUTPUT_CUT_ERROR
             } else {
-                MODEL_OUTPUT_LIMIT_ERROR.into()
-            });
+                MODEL_OUTPUT_LIMIT_ERROR
+            };
+            fail(message.into(), "output", Some(status.as_u16()), None);
             return;
         }
         output_recoveries += 1;
@@ -909,16 +973,17 @@ async fn run_pi(
             .sum::<i64>() + crate::context::estimate_context_tokens(&wire_tools, None);
         let headroom = limits.window.saturating_sub(input);
         if headroom < i64::from(limits.reserve) {
-            fail(MODEL_OUTPUT_CUT_ERROR.into());
+            fail(MODEL_OUTPUT_CUT_ERROR.into(), "output", Some(status.as_u16()), None);
             return;
         }
         max_tokens = widened.map(|cap| cap.min(u32::try_from(headroom).unwrap_or(u32::MAX)));
         if !visible && tools.is_empty() && !blank_continuation && max_tokens <= previous_cap {
-            fail(MODEL_OUTPUT_LIMIT_ERROR.into());
+            fail(MODEL_OUTPUT_LIMIT_ERROR.into(), "output", Some(status.as_u16()), None);
             return;
         }
         continue;
     }
+    continuation = None;
     max_tokens = limits.send;
 
     for (seq, index) in tool_order.iter().enumerate() {
@@ -1144,20 +1209,23 @@ impl AgentRuntime for PiAgentRuntime {
 }
 
 #[cfg(test)]
+mod failure_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::PartialAdapterContext;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pub(super) fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     }
 
-    fn model(provider: &str, id: &str) -> AgentRunModel {
+    pub(super) fn model(provider: &str, id: &str) -> AgentRunModel {
         AgentRunModel {
             provider: provider.to_string(),
             id: id.to_string(),
@@ -1165,7 +1233,7 @@ mod tests {
         }
     }
 
-    fn request(run_id: &str, model: AgentRunModel) -> AgentRunRequest {
+    pub(super) fn request(run_id: &str, model: AgentRunModel) -> AgentRunRequest {
         AgentRunRequest {
             run_id: run_id.to_string(),
             bot_id: "bot-1".to_string(),
@@ -1179,7 +1247,7 @@ mod tests {
 
     /// One-shot HTTP stub: captures the request head+body, replies with
     /// `response` verbatim, then closes. Returns (port, request receiver).
-    async fn stub_server(response: String) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+    pub(super) async fn stub_server(response: String) -> (u16, tokio::sync::oneshot::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1296,14 +1364,14 @@ mod tests {
         )
     }
 
-    fn sse_response(body: &str) -> String {
+    pub(super) fn sse_response(body: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
     }
 
-    async fn collect(
+    pub(super) async fn collect(
         runtime: &PiAgentRuntime,
         request: AgentRunRequest,
     ) -> Vec<Result<AgentRuntimeEvent, AgentRuntimeError>> {
@@ -1618,7 +1686,7 @@ mod tests {
         m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
         let events = collect(&runtime, request("run-3", m)).await;
         assert_eq!(events, vec![Err(AgentRuntimeError::Failed(
-            PiRunErrorKind::Key.user_message().into(),
+            PiRunErrorKind::Auth.user_message().into(),
         ))]);
         assert_eq!(
             classify_failure(Some(401), "Incorrect API key provided"),
@@ -1629,6 +1697,7 @@ mod tests {
 
     struct CompletionCase {
         provider: &'static str,
+        reasoning: Option<bool>,
         limit: Option<u32>,
         window: Option<u64>,
         env: HashMap<String, String>,
@@ -1637,19 +1706,22 @@ mod tests {
 
     fn completion_cases() -> Vec<CompletionCase> {
         [
-            ("openai", Some(123), None, Some(("max_completion_tokens", 123))),
-            ("openai", None, None, None),
-            ("openrouter", None, None, Some(("max_tokens", 32_768))),
-            ("openrouter", None, Some(8_000), Some(("max_tokens", 2_000))),
-            ("openrouter", Some(456), None, Some(("max_tokens", 456))),
-            ("openai-compatible", None, None, None),
-            ("openai-compatible", Some(789), None, Some(("max_tokens", 789))),
-            ("deepseek", None, None, None),
-            ("local", None, None, Some(("max_tokens", 4_096))),
-        ].into_iter().map(|(provider, limit, window, expected)| CompletionCase {
-            provider, limit, window, expected, env: HashMap::new(),
+            ("openai", None, Some(123), None, Some(("max_completion_tokens", 123))),
+            ("openai", None, None, None, None),
+            ("openrouter", None, None, None, Some(("max_tokens", 4_096))),
+            ("openrouter", Some(false), None, None, Some(("max_tokens", 4_096))),
+            ("openrouter", Some(true), None, None, Some(("max_tokens", 32_768))),
+            ("openrouter", Some(true), None, Some(8_000), Some(("max_tokens", 2_000))),
+            ("openrouter", Some(true), Some(456), None, Some(("max_tokens", 456))),
+            ("openai-compatible", None, None, None, None),
+            ("openai-compatible", None, Some(789), None, Some(("max_tokens", 789))),
+            ("deepseek", None, None, None, None),
+            ("local", None, None, None, Some(("max_tokens", 4_096))),
+            ("local", Some(true), None, None, Some(("max_tokens", 4_096))),
+        ].into_iter().map(|(provider, reasoning, limit, window, expected)| CompletionCase {
+            provider, reasoning, limit, window, expected, env: HashMap::new(),
         }).chain([CompletionCase {
-            provider: "local", limit: None, window: None, expected: Some(("max_tokens", 512)),
+            provider: "local", reasoning: None, limit: None, window: None, expected: Some(("max_tokens", 512)),
             env: env(&[("RAKAZO_LOCAL_CONTEXT_WINDOW", "2048"), ("RAKAZO_LOCAL_MAX_TOKENS", "600")]),
         }]).collect()
     }
@@ -1658,6 +1730,7 @@ mod tests {
         let mut m = model(case.provider, "test-model");
         m.base_url = Some(url.into());
         m.api_key = Some("fixture".into());
+        m.reasoning = case.reasoning;
         m.max_tokens = case.limit;
         m.context_window = case.window;
         request("token-policy", m)
@@ -1728,9 +1801,12 @@ mod tests {
     fn limit_continuation_strips_a_repeated_anchor_across_chunks() {
         let mut anchor = Some("the latest answer");
         let mut held = String::new();
-        assert_eq!(continuation_delta(&mut anchor, &mut held, "the latest".into()), "");
-        assert_eq!(continuation_delta(&mut anchor, &mut held, " answer continues".into()), " continues");
-        assert_eq!(continuation_delta(&mut anchor, &mut held, " here".into()), " here");
+        let mut echoed = false;
+        assert_eq!(continuation_delta(&mut anchor, &mut held, &mut echoed, "the latest".into()), "");
+        assert!(!echoed);
+        assert_eq!(continuation_delta(&mut anchor, &mut held, &mut echoed, " answer continues".into()), " continues");
+        assert!(echoed);
+        assert_eq!(continuation_delta(&mut anchor, &mut held, &mut echoed, " here".into()), " here");
     }
 
     #[tokio::test]
@@ -1748,6 +1824,56 @@ mod tests {
         assert!(next["messages"].as_array().unwrap().iter().any(|message| {
             message["role"] == "assistant" && message["content"] == "first "
         }));
+    }
+
+    fn cut_answer_body() -> &'static str {
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Answer ends here.\"},\"finish_reason\":\"length\"}]}\n\n"
+    }
+
+    #[tokio::test]
+    async fn echoed_ending_with_stop_finishes_but_blank_continuation_fails() {
+        for (reply, expected) in [
+            ("Answer ends here.", Ok(AgentRuntimeEvent::done(Some("Answer ends here.".into())))),
+            ("", Err(AgentRuntimeError::Failed(MODEL_OUTPUT_CUT_ERROR.into()))),
+        ] {
+            let mut responses = vec![sse_response(cut_answer_body())];
+            let count = if reply.is_empty() { MAX_OUTPUT_RECOVERIES } else { 1 };
+            responses.extend(vec![sse_response(&text_body(reply)); usize::from(count)]);
+            let (port, captured) = stub_server_seq(responses).await;
+            let runtime = PiAgentRuntime::with_env(env(&[]));
+            let mut m = model("openai-compatible", "test-model");
+            m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            let events = collect(&runtime, request("echo-stop", m)).await;
+            assert_eq!(events.first(), Some(&Ok(AgentRuntimeEvent::Text { text: "Answer ends here.".into() })));
+            assert_eq!(events.iter().filter(|event| matches!(event, Ok(AgentRuntimeEvent::Text { .. }))).count(), 1);
+            assert_eq!(events.last(), Some(&expected));
+            assert_eq!(captured.await.unwrap().len(), usize::from(count) + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_response_ends_the_continuation_before_the_next_reply() {
+        for (reply, expected) in [
+            ("", "Answer ends here."),
+            ("Answer ends here. Again.", "Answer ends here.Answer ends here. Again."),
+        ] {
+            let (port, captured) = stub_server_seq(vec![
+                sse_response(cut_answer_body()),
+                sse_response(&tool_call_body("{}")),
+                sse_response(&text_body(reply)),
+            ]).await;
+            let runtime = PiAgentRuntime::with_env(env(&[]));
+            let mut m = model("openai-compatible", "test-model");
+            m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            let mut request = request("echo-tool", m);
+            request.tools = vec![file_read_tool()];
+            request.execute_tool = Some(Arc::new(|_, _, _, _, _| Box::pin(async { Ok(json!("ready")) })));
+            let events = collect(&runtime, request).await;
+            assert_eq!(events.last(), Some(&Ok(AgentRuntimeEvent::done(Some(expected.into())))));
+            let captured = captured.await.unwrap();
+            let last: Value = serde_json::from_str(captured[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(last["messages"].as_array().unwrap().last().unwrap()["content"], "ready");
+        }
     }
 
     #[tokio::test]
