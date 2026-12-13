@@ -51,7 +51,7 @@ impl Fixture {
     async fn seed(&self) -> Result<(), sqlx::Error> {
         for (user, key) in [(&self.user, &self.key), (&self.other, &self.other_key)] {
             sqlx::query(
-                r#"INSERT INTO "user" (id, email, name) VALUES ($1, $2, 'Public Task Test')"#,
+                r#"INSERT INTO "user" (id, email, name, "updatedAt") VALUES ($1, $2, 'Public Task Test', now())"#,
             )
             .bind(user)
             .bind(format!("{user}@example.test"))
@@ -89,8 +89,8 @@ impl Fixture {
         .execute(&self.pool)
         .await?;
         sqlx::query(
-            r#"INSERT INTO bots (id, "spaceId", "userId", name, color)
-               VALUES ($1,$2,$3,'Task Bot','blue')"#,
+            r#"INSERT INTO bots (id, "spaceId", "userId", name, color, "updatedAt")
+               VALUES ($1,$2,$3,'Task Bot','blue',now())"#,
         )
         .bind(&self.bot)
         .bind(&self.space)
