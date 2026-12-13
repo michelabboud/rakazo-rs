@@ -74,8 +74,7 @@
 //! in-memory (TS `symmetricEncrypt` at rest, mobile-passkey.ts; no
 //! sealing key is wired here). Memory mode is unchanged when no PG
 //! backend is installed.
-//! TODO(wave-8+): signup allowlist/policy hook (`admission` in
-//! index.ts); session-create bootstrap hook (first space auto-create,
+//! TODO(wave-8+): session-create bootstrap hook (first space auto-create,
 //! `apps/api/src/auth/session-hooks.ts`); rate limits
 //! (`authRateLimitOptions`); encrypted-at-rest mobile codes.
 //!
@@ -129,6 +128,23 @@ use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
 
 use crate::auth_guard::{RequestAuthShape, SESSION_COOKIE_NAMES};
+
+#[path = "auth_registration.rs"]
+mod registration;
+
+#[path = "auth_password_registration.rs"]
+mod password_registration;
+
+pub(crate) use password_registration::{
+    PasswordRegistration, PasswordSignIn, check_password, password_user,
+};
+pub(crate) use registration::{AdmittedEmail, SignupPolicy};
+use registration::{DirectoryAccess, DirectoryAuthError};
+
+/// Validate registration settings before the API starts listening.
+pub fn validate_registration_config() -> Result<(), &'static str> {
+    SignupPolicy::read_process().map(|_| ())
+}
 
 /// Session cookie name (Better Auth default; TS accepts the `__Secure-`
 /// prefixed twin too — see `auth_guard::SESSION_COOKIE_NAMES`).
@@ -310,7 +326,7 @@ impl AuthError {
     }
 
     pub fn otp_invalid() -> Self {
-        Self::new("OTP_INVALID", "Invalid OTP", 401)
+        Self::new("INVALID_OTP", "Invalid OTP", 400)
     }
 
     pub fn otp_expired() -> Self {
@@ -593,6 +609,86 @@ struct Inner {
     scim_subjects: HashMap<String, Option<String>>,
 }
 
+impl Inner {
+    fn insert_scim_user(&mut self, record: ScimUserRecord) -> AuthResult<()> {
+        if let Some(external_id) = &record.external_id {
+            let key = scim_external_key(external_id);
+            if self.scim_by_external.contains_key(&key) {
+                return Err(AuthError::new(
+                    "CONFLICT",
+                    "A SCIM user with this externalId already exists",
+                    409,
+                ));
+            }
+            self.scim_tombstones.remove(&key);
+            self.scim_by_external.insert(key, record.id.clone());
+        }
+        self.scim_subjects
+            .insert(record.user_id.clone(), Some(record.id.clone()));
+        self.scim_users.insert(record.id.clone(), record);
+        Ok(())
+    }
+
+    fn insert_user(&mut self, user: &UserRecord) {
+        self.users_by_id.insert(user.id.clone(), user.email.clone());
+        self.users_by_email.insert(user.email.clone(), user.clone());
+    }
+}
+
+pub(crate) fn otp_user(email: AdmittedEmail, name: Option<&str>, now_unix: i64) -> UserRecord {
+    let email = email.into_string();
+    UserRecord {
+        id: new_id("user"),
+        name: name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| email.split('@').next().unwrap_or("User"))
+            .to_owned(),
+        email,
+        password_hash: None,
+        email_verified: true,
+        image: None,
+        deactivated_at_unix: None,
+        created_at_unix: now_unix,
+        updated_at_unix: now_unix,
+    }
+}
+
+/// User data for a provider registration, built only from an admitted email.
+pub(crate) struct ExternalUser(UserRecord);
+
+impl ExternalUser {
+    pub(crate) fn into_record(self) -> UserRecord {
+        self.0
+    }
+}
+
+fn external_user(
+    email: AdmittedEmail,
+    name: String,
+    image: Option<String>,
+    email_verified: bool,
+    now: i64,
+) -> ExternalUser {
+    let email = email.into_string();
+    let name = if name.is_empty() {
+        email.split('@').next().unwrap_or("User").to_owned()
+    } else {
+        name
+    };
+    ExternalUser(UserRecord {
+        id: new_id("user"),
+        email,
+        name,
+        password_hash: None,
+        email_verified,
+        image,
+        deactivated_at_unix: None,
+        created_at_unix: now,
+        updated_at_unix: now,
+    })
+}
+
 /// One in-flight OAuth authorization request (Better Auth state +
 /// rakazo `identity-callback-*` marker, consumed at callback).
 #[derive(Debug, Clone)]
@@ -833,8 +929,7 @@ pub struct AuthStore {
     pending_oauth: Arc<Mutex<HashMap<String, PendingOAuth>>>,
     /// Signup policy (env `SIGNUPS_ENABLED`/`SIGNUP_ALLOWLIST`,
     /// TS `signupPolicyFromEnv`).
-    signup_enabled: Arc<Mutex<bool>>,
-    signup_allowlist: Arc<Mutex<Vec<String>>>,
+    signup_policy: SignupPolicy,
     /// OAuth-token sealing key (`rkz1`): derived from `ENCRYPTION_KEY`
     /// else `BETTER_AUTH_SECRET`; `None` stores plaintext (TS
     /// key-absent shape). Synced into the PG twin by
@@ -876,8 +971,7 @@ impl AuthStore {
             endpoints: Arc::new(Mutex::new(HashMap::new())),
             oidc_discovery: Arc::new(Mutex::new(HashMap::new())),
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
-            signup_enabled: Arc::new(Mutex::new(signups_open_from_env())),
-            signup_allowlist: Arc::new(Mutex::new(signup_allowlist_from_env())),
+            signup_policy: SignupPolicy::from_process(),
             token_key: Arc::new(Mutex::new(oauth_token_key_from_env(|key| {
                 std::env::var(key).ok()
             }))),
@@ -967,43 +1061,12 @@ impl AuthStore {
     }
 
     /// Builder: set the signup policy (TS `signupPolicyFromEnv`).
-    pub fn with_signup_policy(self, enabled: bool, allowlist: Vec<String>) -> Self {
-        *self.signup_enabled.lock().expect("signup policy poisoned") = enabled;
-        *self
-            .signup_allowlist
-            .lock()
-            .expect("signup policy poisoned") = allowlist
-            .into_iter()
-            .map(|entry| entry.trim().to_lowercase())
-            .filter(|entry| !entry.is_empty())
-            .collect();
-        self
-    }
-
-    pub fn signup_policy(&self) -> (bool, Vec<String>) {
-        (
-            *self.signup_enabled.lock().expect("signup policy poisoned"),
-            self.signup_allowlist
-                .lock()
-                .expect("signup policy poisoned")
-                .clone(),
-        )
-    }
-
-    pub fn signup_allows(&self, email: &str) -> bool {
-        let (_enabled, allowlist) = self.signup_policy();
-        if allowlist.is_empty() {
-            return true;
+    pub fn with_signup_policy(mut self, enabled: bool, allowlist: Vec<String>) -> Self {
+        self.signup_policy = self.signup_policy.with_rules(enabled, allowlist);
+        if let Some(pg) = &mut self.pg {
+            Arc::make_mut(pg).set_signup_policy(self.signup_policy.clone());
         }
-        let normalized = email.trim().to_lowercase();
-        let domain = normalized.split('@').nth(1);
-        allowlist.iter().any(|entry| {
-            if let Some(domain_entry) = entry.strip_prefix('@') {
-                domain == Some(domain_entry)
-            } else {
-                normalized == *entry
-            }
-        })
+        self
     }
 
     /// Builder: serve the email/password + session hot paths from the
@@ -1011,10 +1074,11 @@ impl AuthStore {
     /// The OAuth-token sealing key is unified across both twins: an
     /// explicitly set key on either side wins and is synced into the
     /// other, so rows sealed by one twin open through the other.
-    pub fn with_pg_backend(self, pg: Arc<crate::auth_store_pg::PgAuthStore>) -> Self {
+    pub fn with_pg_backend(self, mut pg: Arc<crate::auth_store_pg::PgAuthStore>) -> Self {
         let key = self.oauth_token_key().or_else(|| pg.oauth_token_key());
         pg.set_oauth_token_key(key.clone());
         self.set_oauth_token_key(key);
+        Arc::make_mut(&mut pg).set_signup_policy(self.signup_policy.clone());
         Self {
             pg: Some(pg),
             ..self
@@ -1149,95 +1213,39 @@ impl AuthStore {
         self.inner.lock().expect("auth store poisoned")
     }
 
-    /// Create the user and its first session (open sign-up gets a session
-    /// at once, TS `emailVerification.sendOnSignUp` comment).
-    pub async fn sign_up(
-        &self,
-        email: &str,
-        password: &str,
-        name: Option<&str>,
-        now_unix: i64,
-    ) -> AuthResult<(UserRecord, String, SessionRecord)> {
-        if let Some(pg) = &self.pg {
-            return pg.sign_up(email, password, name, now_unix).await;
-        }
-        let email = normalize_email(email)?;
-        validate_password(password)?;
-        let password_hash =
-            hash_password(password).map_err(|e| AuthError::internal(e.to_string()))?;
-        let mut inner = self.lock();
-        if inner.users_by_email.contains_key(&email) {
-            return Err(AuthError::user_already_exists());
-        }
-        let user = UserRecord {
-            id: new_id("user"),
-            email: email.clone(),
-            name: name
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| email.split('@').next().unwrap_or("User"))
-                .to_owned(),
-            password_hash: Some(password_hash),
-            email_verified: false,
-            image: None,
-            deactivated_at_unix: None,
-            created_at_unix: now_unix,
-            updated_at_unix: now_unix,
-        };
-        inner.users_by_email.insert(email, user.clone());
-        inner
-            .users_by_id
-            .insert(user.id.clone(), user.email.clone());
-        let (token, session) = create_session(&mut inner, &user.id, now_unix)?;
-        Ok((user, token, session))
-    }
-
-    /// Verify credentials and open a session.
-    pub async fn sign_in(
-        &self,
-        email: &str,
-        password: &str,
-        now_unix: i64,
-    ) -> AuthResult<(UserRecord, String, SessionRecord)> {
-        if let Some(pg) = &self.pg {
-            return pg.sign_in(email, password, now_unix).await;
-        }
-        let email = normalize_email(email)?;
-        let user = {
-            let inner = self.lock();
-            inner.users_by_email.get(&email).cloned()
-        };
-        let Some(user) = user else {
-            return Err(AuthError::invalid_email_or_password());
-        };
-        let Some(stored) = user.password_hash.as_deref() else {
-            return Err(AuthError::invalid_email_or_password());
-        };
-        let ok =
-            verify_password(password, stored).map_err(|e| AuthError::internal(e.to_string()))?;
-        if !ok {
-            return Err(AuthError::invalid_email_or_password());
-        }
-        if user.is_deactivated() {
-            return Err(AuthError::account_deactivated());
-        }
-        let mut inner = self.lock();
-        let (token, session) = create_session(&mut inner, &user.id, now_unix)?;
-        Ok((user, token, session))
-    }
-
     /// Issue a fresh 6-digit sign-in code (replaces any outstanding one).
     /// Returns the raw code for email delivery; the store keeps only its
     /// hash (`storeOTP: "hashed"`). The handler delivers it via the mailer.
     pub async fn issue_otp(&self, email: &str, now_unix: i64) -> AuthResult<String> {
+        self.request_otp(email, now_unix, None)
+            .await?
+            .ok_or_else(AuthError::otp_invalid)
+    }
+
+    async fn request_otp(
+        &self,
+        email: &str,
+        now_unix: i64,
+        headers: Option<&HeaderMap>,
+    ) -> AuthResult<Option<String>> {
         if let Some(pg) = &self.pg {
-            return pg.issue_otp(email, now_unix).await;
+            return pg.request_otp(email, now_unix, headers).await;
         }
+        SignupPolicy::check_address(email)?;
         let email = normalize_email(email)?;
-        let code = generate_otp().map_err(|e| AuthError::internal(e.to_string()))?;
+        let mut inner = self.lock();
+        if !inner.users_by_email.contains_key(&email)
+            && self
+                .signup_policy
+                .admit_email_code(&email, headers)
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let code = generate_otp().map_err(|_| AuthError::internal("Could not issue email code"))?;
         let row = StoredOtp::new(&format!("{OTP_IDENTIFIER_PREFIX}{email}"), &code, now_unix);
-        self.lock().otps.insert(email, row);
-        Ok(code)
+        inner.otps.insert(email, row);
+        Ok(Some(code))
     }
 
     /// Verify a sign-in code: single-use, 3 wrong guesses kill it
@@ -1250,11 +1258,32 @@ impl AuthStore {
         name: Option<&str>,
         now_unix: i64,
     ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+        self.verify_otp_request(email, code, name, now_unix, None)
+            .await
+    }
+
+    async fn verify_otp_request(
+        &self,
+        email: &str,
+        code: &str,
+        name: Option<&str>,
+        now_unix: i64,
+        headers: Option<&HeaderMap>,
+    ) -> AuthResult<(UserRecord, String, SessionRecord)> {
         if let Some(pg) = &self.pg {
-            return pg.verify_otp(email, code, name, now_unix).await;
+            return pg
+                .verify_otp_request(email, code, name, now_unix, headers)
+                .await;
         }
+        SignupPolicy::check_address(email)?;
         let email = normalize_email(email)?;
         let mut inner = self.lock();
+        let existing = inner.users_by_email.get(&email).cloned();
+        let admitted = if existing.is_none() {
+            Some(self.signup_policy.admit_email_code(&email, headers)?)
+        } else {
+            None
+        };
         let Some(mut row) = inner.otps.get(&email).cloned() else {
             return Err(AuthError::otp_invalid());
         };
@@ -1276,34 +1305,20 @@ impl AuthStore {
                 Err(AuthError::otp_invalid())
             }
         } else {
-            inner.otps.remove(&email);
-            let user = match inner.users_by_email.get(&email).cloned() {
-                Some(user) => user,
-                None => {
-                    let user = UserRecord {
-                        id: new_id("user"),
-                        email: email.clone(),
-                        name: name
-                            .map(str::trim)
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| email.split('@').next().unwrap_or("User"))
-                            .to_owned(),
-                        password_hash: None,
-                        email_verified: true,
-                        image: None,
-                        deactivated_at_unix: None,
-                        created_at_unix: now_unix,
-                        updated_at_unix: now_unix,
-                    };
-                    inner.users_by_email.insert(email.clone(), user.clone());
-                    inner.users_by_id.insert(user.id.clone(), email);
-                    user
-                }
+            let (user, created) = if let Some(admitted) = admitted {
+                (otp_user(admitted, name, now_unix), true)
+            } else {
+                (existing.ok_or_else(AuthError::otp_invalid)?, false)
             };
             if user.is_deactivated() {
+                inner.otps.remove(&email);
                 return Err(AuthError::account_deactivated());
             }
             let (token, session) = create_session(&mut inner, &user.id, now_unix)?;
+            inner.otps.remove(&email);
+            if created {
+                inner.insert_user(&user);
+            }
             Ok((user, token, session))
         }
     }
@@ -1836,59 +1851,90 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Create a user plus its first OAuth account (social create-user
-    /// and SCIM create share the user-only insert; SCIM adds its own
-    /// rows afterwards).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_oauth_user(
+    async fn create_social_user(
         &self,
+        profile: &OAuthProfile,
         email: &str,
-        name: &str,
-        image: Option<&str>,
-        email_verified: bool,
-        oauth: Option<OauthAccountRecord>,
-        now_unix: i64,
-    ) -> AuthResult<UserRecord> {
-        let email = normalize_email(email)?;
-        if let Some(pg) = &self.pg {
-            return pg
-                .create_user_with_oauth(
-                    email,
-                    name,
-                    image,
-                    email_verified,
-                    oauth.as_ref(),
-                    now_unix,
-                )
-                .await;
-        }
+        headers: &HeaderMap,
+        now: i64,
+    ) -> Result<(UserRecord, String, SessionRecord), SocialCallbackError> {
+        let builtin = matches!(profile.provider_id.as_str(), "google" | "apple");
+        let bypass = profile.provider_id == "oidc"
+            && self
+                .oidc_config()
+                .is_some_and(|config| config.allow_signup_bypass);
+        let email = self
+            .signup_policy
+            .admit_social(
+                email,
+                Some(headers),
+                builtin,
+                bypass,
+                profile.email_verified,
+            )
+            .map_err(|error| SocialCallbackError(error.code))?;
+        let name = display_name(Some(&profile.name), "");
+        let user = external_user(
+            email,
+            name,
+            profile.image.clone(),
+            profile.email_verified,
+            now,
+        );
+        let record = Self::oauth_record(profile, &user.0.id, now);
+        let result = match &self.pg {
+            Some(pg) => pg.create_user_with_oauth(user, &record, now).await,
+            None => self.insert_social_user(user, record, now),
+        };
+        result.map_err(|_| SocialCallbackError("unable_to_get_user_info"))
+    }
+
+    fn insert_social_user(
+        &self,
+        user: ExternalUser,
+        oauth: OauthAccountRecord,
+        now: i64,
+    ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+        let user = user.into_record();
         let mut inner = self.lock();
-        if inner.users_by_email.contains_key(&email) {
+        let key = (oauth.provider_id.clone(), oauth.account_id.clone());
+        if inner.users_by_email.contains_key(&user.email) || inner.oauth_accounts.contains_key(&key)
+        {
             return Err(AuthError::user_already_exists());
         }
-        let user = UserRecord {
-            id: new_id("user"),
-            email: email.clone(),
-            name: name.to_owned(),
-            password_hash: None,
-            email_verified,
-            image: image.map(str::to_owned),
-            deactivated_at_unix: None,
-            created_at_unix: now_unix,
-            updated_at_unix: now_unix,
-        };
-        inner.users_by_id.insert(user.id.clone(), email.clone());
-        inner.users_by_email.insert(email, user.clone());
-        if let Some(mut oauth) = oauth {
-            oauth.user_id.clone_from(&user.id);
-            // Seal under the minted owner; the PG twin seals inside
-            // `create_user_with_oauth` once its own id exists.
-            let oauth = self.seal_oauth_record(&oauth);
-            inner
-                .oauth_accounts
-                .insert((oauth.provider_id.clone(), oauth.account_id.clone()), oauth);
+        let oauth = self.seal_oauth_record(&oauth);
+        let (token, session) = create_session(&mut inner, &user.id, now)?;
+        inner.insert_user(&user);
+        inner.oauth_accounts.insert(key, oauth);
+        Ok((user, token, session))
+    }
+
+    async fn create_directory_user(
+        &self,
+        access: &DirectoryAccess,
+        email: &str,
+        name: String,
+        now: i64,
+        make_record: impl FnOnce(&str) -> ScimUserRecord,
+    ) -> AuthResult<ScimUserRecord> {
+        let email = access.admit(email)?;
+        let user = external_user(email, name, None, false, now);
+        let record = make_record(&user.0.id);
+        if let Some(pg) = &self.pg {
+            pg.create_directory_user(user, &record, now).await?;
+        } else {
+            let mut user = user.into_record();
+            let mut inner = self.lock();
+            if inner.users_by_email.contains_key(&user.email) {
+                return Err(AuthError::user_already_exists());
+            }
+            if !record.active {
+                user.deactivated_at_unix = Some(now);
+            }
+            inner.insert_scim_user(record.clone())?;
+            inner.insert_user(&user);
         }
-        Ok(user)
+        Ok(record)
     }
 
     /// Update mutable user fields (social sign-in refresh, SCIM PUT).
@@ -2035,20 +2081,7 @@ impl AuthStore {
         if let Some(pg) = &self.pg {
             return pg.scim_insert_user(&record).await;
         }
-        let mut inner = self.lock();
-        if let Some(external_id) = &record.external_id {
-            inner
-                .scim_by_external
-                .insert(scim_external_key(external_id), record.id.clone());
-            inner
-                .scim_tombstones
-                .remove(&scim_external_key(external_id));
-        }
-        inner
-            .scim_subjects
-            .insert(record.user_id.clone(), Some(record.id.clone()));
-        inner.scim_users.insert(record.id.clone(), record);
-        Ok(())
+        self.lock().insert_scim_user(record)
     }
 
     pub async fn scim_replace_user(&self, record: ScimUserRecord) -> AuthResult<()> {
@@ -2234,6 +2267,7 @@ impl AuthStore {
         profile: &OAuthProfile,
         link_user_id: Option<&str>,
         now_unix: i64,
+        headers: &HeaderMap,
     ) -> Result<SocialOutcome, SocialCallbackError> {
         let builtin = matches!(profile.provider_id.as_str(), "google" | "apple");
         let email_lower = profile.email.as_ref().map(|e| e.trim().to_lowercase());
@@ -2323,47 +2357,9 @@ impl AuthStore {
             .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
         match matches.first() {
             None => {
-                // Create-user branch (index.ts:472-480).
-                let (enabled, allowlist) = self.signup_policy();
-                let bypass = profile.provider_id == "oidc"
-                    && self
-                        .oidc_config()
-                        .map(|config| config.allow_signup_bypass)
-                        .unwrap_or(false);
-                if !enabled && !bypass {
-                    return Err(SocialCallbackError("REGISTRATION_CLOSED"));
-                }
-                if !bypass && !self.signup_allows(&email) {
-                    return Err(SocialCallbackError("EMAIL_NOT_ALLOWED"));
-                }
-                let verified_required = builtin || (!bypass && !allowlist.is_empty());
-                if !profile.email_verified && verified_required {
-                    return Err(SocialCallbackError("EMAIL_VERIFICATION_REQUIRED"));
-                }
-                let name = {
-                    let displayed = display_name(Some(&profile.name), "");
-                    if displayed.is_empty() {
-                        email.split('@').next().unwrap_or("User").to_string()
-                    } else {
-                        displayed
-                    }
-                };
-                let record = Self::oauth_record(profile, "", now_unix);
-                let user = self
-                    .create_oauth_user(
-                        &email,
-                        &name,
-                        profile.image.as_deref(),
-                        profile.email_verified,
-                        Some(record),
-                        now_unix,
-                    )
-                    .await
-                    .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
-                let (raw_token, session) =
-                    self.create_session_for_user(&user.id, now_unix)
-                        .await
-                        .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                let (user, raw_token, session) = self
+                    .create_social_user(profile, &email, headers, now_unix)
+                    .await?;
                 Ok(SocialOutcome::SignedIn {
                     user,
                     raw_token,
@@ -2382,7 +2378,8 @@ impl AuthStore {
                 let hosted_link = profile.provider_hosted_verified
                     && existing.email_verified
                     && existing.email.to_lowercase() == email;
-                let directory_claim = !builtin
+                let directory_claim = profile.provider_id == "oidc"
+                    && profile.email_verified
                     && self
                         .scim_profile_source(&existing.id)
                         .await
@@ -2396,12 +2393,20 @@ impl AuthStore {
                 self.link_oauth_account(record)
                     .await
                     .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
-                let (raw_token, session) = self
-                    .create_session_for_user(&existing.id, now_unix)
-                    .await
-                    .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
+                let user = if directory_claim && !existing.email_verified {
+                    self.update_user_fields(&existing.id, None, Some(true), None, None, now_unix)
+                        .await
+                        .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?
+                        .ok_or(SocialCallbackError("unable_to_get_user_info"))?
+                } else {
+                    existing.clone()
+                };
+                let (raw_token, session) =
+                    self.create_session_for_user(&user.id, now_unix)
+                        .await
+                        .map_err(|_| SocialCallbackError("unable_to_get_user_info"))?;
                 Ok(SocialOutcome::SignedIn {
-                    user: existing.clone(),
+                    user,
                     raw_token,
                     session,
                     new_user: false,
@@ -2707,29 +2712,6 @@ fn base_url_from_env() -> String {
         .unwrap_or_else(|| "http://127.0.0.1:3100".to_string())
 }
 
-/// `SIGNUPS_ENABLED` (TS `signupsOpen`): unset/"true"/"1" open,
-/// "false"/"0" closed (trimmed, lowercased).
-fn signups_open_from_env() -> bool {
-    match std::env::var("SIGNUPS_ENABLED") {
-        Err(_) => true,
-        Ok(value) => {
-            let normalized = value.trim().to_lowercase();
-            normalized != "false" && normalized != "0"
-        }
-    }
-}
-
-/// `SIGNUP_ALLOWLIST` (TS `parseAllowlist`): comma-split, trimmed,
-/// lowercased, non-empty entries.
-fn signup_allowlist_from_env() -> Vec<String> {
-    std::env::var("SIGNUP_ALLOWLIST")
-        .unwrap_or_default()
-        .split(',')
-        .map(|item| item.trim().to_lowercase())
-        .filter(|item| !item.is_empty())
-        .collect()
-}
-
 fn iso_ms(ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ms)
         .map(|dt| dt.to_rfc3339())
@@ -2882,15 +2864,13 @@ fn password_reset_url(redirect_to: Option<&str>, token: &str) -> String {
 /// Deliver one message the TS way: failures are logged (a refused
 /// recipient at warn level, everything else at error — apps/api
 /// `emailErrorLogger`) and never change the HTTP answer, so OTP/reset
-/// responses stay generic. The send is awaited (the emulator and console
-/// sink are instant; live providers are deadline-bounded) where TS fires
-/// and forgets, which keeps delivery deterministic for tests.
+/// responses stay generic.
 async fn deliver_email(mailer: &SharedMailer, message: TransactionalEmail) {
     if let Err(error) = mailer.send(message).await {
         if error.is_recipient_rejected() {
-            tracing::warn!(error = %error, "email delivery failed");
+            tracing::warn!("email provider rejected a recipient");
         } else {
-            tracing::error!(error = %error, "email delivery failed");
+            tracing::error!("email delivery failed");
         }
     }
 }
@@ -3113,33 +3093,6 @@ async fn account_security(
     .into_response())
 }
 
-async fn sign_up(
-    State(state): State<AuthState>,
-    Json(body): Json<SignUpEmailRequest>,
-) -> Result<Response, AuthError> {
-    let (user, token, _session) = state
-        .store
-        .sign_up(
-            &body.email,
-            &body.password,
-            body.name.as_deref(),
-            now_unix(),
-        )
-        .await?;
-    Ok(signed_in_response(&state.store, user, token))
-}
-
-async fn sign_in(
-    State(state): State<AuthState>,
-    Json(body): Json<SignInEmailRequest>,
-) -> Result<Response, AuthError> {
-    let (user, token, _session) = state
-        .store
-        .sign_in(&body.email, &body.password, now_unix())
-        .await?;
-    Ok(signed_in_response(&state.store, user, token))
-}
-
 async fn sign_out(
     State(state): State<AuthState>,
     headers: HeaderMap,
@@ -3177,6 +3130,7 @@ async fn get_session(
 
 async fn send_verification_otp(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Json(body): Json<SendVerificationOtpRequest>,
 ) -> Result<Response, AuthError> {
     // Rakazo keeps only sign-in codes open (TS `isUnusedEmailCodePath`,
@@ -3188,21 +3142,34 @@ async fn send_verification_otp(
             return Err(AuthError::route_not_found());
         }
     }
-    // TS sends the raw code through `env.email` without awaiting
-    // delivery (`sendVerificationOTP`); failures only reach the log.
-    let code = state.store.issue_otp(&body.email, now_unix()).await?;
-    let email = body.email.trim().to_lowercase();
-    deliver_email(&state.mailer, sign_in_code_email(&email, &code)).await;
+    // Delivery latency must not distinguish admitted addresses.
+    if let Some(code) = state
+        .store
+        .request_otp(&body.email, now_unix(), Some(&headers))
+        .await?
+    {
+        let email = body.email.trim().to_lowercase();
+        tokio::spawn(async move {
+            deliver_email(&state.mailer, sign_in_code_email(&email, &code)).await;
+        });
+    }
     Ok(Json(SuccessResponse { success: true }).into_response())
 }
 
 async fn sign_in_email_otp(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Json(body): Json<SignInEmailOtpRequest>,
 ) -> Result<Response, AuthError> {
     let (user, token, _session) = state
         .store
-        .verify_otp(&body.email, &body.otp, body.name.as_deref(), now_unix())
+        .verify_otp_request(
+            &body.email,
+            &body.otp,
+            body.name.as_deref(),
+            now_unix(),
+            Some(&headers),
+        )
         .await?;
     Ok(signed_in_response(&state.store, user, token))
 }
@@ -4261,7 +4228,7 @@ async fn social_initiate(
     };
     // Direct OIDC id-token sign-in (google/apple blocked above).
     if let Some(id_token_body) = body.get("idToken") {
-        return social_id_token_sign_in(state, &resolved, id_token_body, body).await;
+        return social_id_token_sign_in(state, &resolved, id_token_body, headers).await;
     }
     // Callback allow-list (Better Auth origin check): untrusted
     // absolute callback URLs are refused.
@@ -4423,7 +4390,7 @@ async fn social_id_token_sign_in(
     state: &AuthState,
     resolved: &ResolvedProvider,
     id_token_body: &serde_json::Value,
-    body: &serde_json::Value,
+    headers: &HeaderMap,
 ) -> Result<Response, AuthError> {
     let token = id_token_body
         .get("token")
@@ -4472,8 +4439,11 @@ async fn social_id_token_sign_in(
     if profile.email.is_none() {
         return Err(AuthError::new("UNAUTHORIZED", "User email not found", 401));
     }
-    let _ = body;
-    match state.store.complete_oauth(&profile, None, now_unix()).await {
+    match state
+        .store
+        .complete_oauth(&profile, None, now_unix(), headers)
+        .await
+    {
         Ok(SocialOutcome::SignedIn {
             user, raw_token, ..
         }) => {
@@ -4946,7 +4916,7 @@ async fn oauth_callback(
     }
     match state
         .store
-        .complete_oauth(&profile, pending.link_user_id.as_deref(), now)
+        .complete_oauth(&profile, pending.link_user_id.as_deref(), now, &headers)
         .await
     {
         Ok(SocialOutcome::SignedIn {
@@ -5113,13 +5083,13 @@ async fn expo_authorization_proxy(
 /// `GET /capabilities` (apps/api `auth-capabilities.ts`): providers
 /// are the social surface; remaining fields mirror the TS defaults
 /// for this port's always-on email/password configuration.
-async fn auth_capabilities(State(state): State<AuthState>) -> Response {
+async fn auth_capabilities(State(state): State<AuthState>, headers: HeaderMap) -> Response {
     let oidc = state.store.oidc_config();
     let providers = public_sign_in_providers(
         state.store.social_config().as_ref(),
         oidc.as_ref().map(|config| config.name.as_str()),
     );
-    Json(serde_json::json!({
+    let mut capabilities = serde_json::json!({
         "sso": oidc.map(|config| serde_json::json!({ "name": config.name, "availability": "available" })),
         "providers": providers,
         "passwordAuth": true,
@@ -5131,8 +5101,12 @@ async fn auth_capabilities(State(state): State<AuthState>) -> Response {
         "passkeySignInUrl": serde_json::Value::Null,
         "crispWebsiteId": serde_json::Value::Null,
         "demoAccount": serde_json::Value::Null,
-    }))
-    .into_response()
+    });
+    if state.store.signup_policy.is_desktop() {
+        capabilities["registrationOpen"] =
+            state.store.signup_policy.enabled_for(Some(&headers)).into();
+    }
+    Json(capabilities).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -5360,40 +5334,27 @@ async fn scim_dispatch(
     headers: &HeaderMap,
 ) -> Response {
     let store = &state.store;
-    let Some(expected_token) = store.scim_token() else {
-        // Directory unmounted: the request falls through to the main
-        // auth handler's 404 (existing mount fallthrough shape).
-        return AuthError::new("NOT_FOUND", "Auth route not found", 404).into_response();
-    };
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let presented = authorization
-        .strip_prefix("Bearer ")
-        .or_else(|| authorization.strip_prefix("bearer "))
-        .unwrap_or("");
     let www_authenticate = [(
         header::WWW_AUTHENTICATE,
         axum::http::HeaderValue::from_static("Bearer realm=\"SCIM\""),
     )];
-    if presented.trim().is_empty() {
-        return scim_error_response(
-            401,
-            "SCIM bearer token is required",
-            None,
-            &www_authenticate,
-        );
-    }
-    // Constant-time-shaped comparison over digests.
-    let digest = |text: &str| {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(text.as_bytes())
+    let access = match DirectoryAccess::authenticate(store, headers) {
+        Ok(access) => access,
+        Err(DirectoryAuthError::Disabled) => {
+            return AuthError::new("NOT_FOUND", "Auth route not found", 404).into_response();
+        }
+        Err(DirectoryAuthError::MissingToken) => {
+            return scim_error_response(
+                401,
+                "SCIM bearer token is required",
+                None,
+                &www_authenticate,
+            );
+        }
+        Err(DirectoryAuthError::InvalidToken) => {
+            return scim_error_response(401, "Invalid SCIM bearer token", None, &www_authenticate);
+        }
     };
-    if digest(presented.trim()) != digest(&expected_token) {
-        return scim_error_response(401, "Invalid SCIM bearer token", None, &www_authenticate);
-    }
     let is_group = rest.contains("Groups");
     let write = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD);
     let required_scope = match (is_group, write) {
@@ -5540,7 +5501,7 @@ async fn scim_dispatch(
         }
         ("POST", "Users") => {
             let body = json_body.unwrap_or(serde_json::Value::Null);
-            scim_create_user(state, &body, now, now_ms).await
+            scim_create_user(state, &access, &body, now, now_ms).await
         }
         ("GET", "Users") => {
             let all = match store.scim_list_users().await {
@@ -5654,6 +5615,7 @@ fn percent_decode(value: &str) -> String {
 
 async fn scim_create_user(
     state: &AuthState,
+    access: &DirectoryAccess,
     body: &serde_json::Value,
     now: i64,
     now_ms: i64,
@@ -5735,6 +5697,19 @@ async fn scim_create_user(
         is_messaging_email(&primary_email),
         &verified_flags,
     );
+    let make_record = |user_id: &str| ScimUserRecord {
+        id: new_id("scimuser"),
+        user_id: user_id.to_owned(),
+        external_id: external_id.clone(),
+        user_name: user_name.clone(),
+        primary_email: primary_email.clone(),
+        display_name: display.clone(),
+        given_name: given.clone(),
+        family_name: family.clone(),
+        active,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
     let user = match outcome {
         ResolveUserOutcome::Create => {
             // User-data hook refuses messaging addresses on write.
@@ -5744,13 +5719,16 @@ async fn scim_create_user(
                 return scim_error_response(400, &error.to_string(), Some("invalidValue"), &[]);
             }
             let created_name = display_name(Some(&display), "");
-            match store
-                .create_oauth_user(&primary_email, &created_name, None, false, None, now)
+            return match store
+                .create_directory_user(access, &primary_email, created_name, now, make_record)
                 .await
             {
-                Ok(user) => user,
-                Err(error) => return error.into_response(),
-            }
+                Ok(record) => scim_created(store, &record),
+                Err(error) if error.status == 409 || error.status == 422 => {
+                    scim_error_response(409, &error.message, Some("uniqueness"), &[])
+                }
+                Err(error) => error.into_response(),
+            };
         }
         ResolveUserOutcome::Link { user_id, .. } => match store.get_user_by_id(&user_id).await {
             Ok(Some(user)) => user,
@@ -5763,19 +5741,7 @@ async fn scim_create_user(
             return scim_error_response(409, message, None, &[]);
         }
     };
-    let record = ScimUserRecord {
-        id: new_id("scimuser"),
-        user_id: user.id.clone(),
-        external_id: external_id.clone(),
-        user_name: user_name.clone(),
-        primary_email: primary_email.clone(),
-        display_name: display.clone(),
-        given_name: given.clone(),
-        family_name: family.clone(),
-        active,
-        created_at_ms: now_ms,
-        updated_at_ms: now_ms,
-    };
+    let record = make_record(&user.id);
     if let Err(error) = store.scim_insert_user(record.clone()).await {
         return error.into_response();
     }
@@ -6049,8 +6015,9 @@ pub fn auth_router(store: AuthStore) -> Router {
 /// [`auth_router`] with an explicit mailer (tests inject the emulator).
 pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router {
     Router::new()
-        .route("/sign-up/email", post(sign_up))
-        .route("/sign-in/email", post(sign_in))
+        .route("/sign-up/email", post(password_registration::sign_up))
+        .route("/sign-in/email", post(password_registration::sign_in))
+        .route("/verify-email", get(password_registration::verify_email))
         .route("/sign-out", post(sign_out))
         .route("/get-session", get(get_session))
         .route(
@@ -6123,6 +6090,10 @@ async fn scim_handler(
 }
 
 #[cfg(test)]
+#[path = "auth_registration_tests.rs"]
+mod registration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::{
@@ -6134,25 +6105,25 @@ mod tests {
 
     const NOW: i64 = 1_700_000_000;
 
-    fn app(store: AuthStore) -> Router {
+    pub(super) fn app(store: AuthStore) -> Router {
         Router::new().nest("/api/auth", auth_router(store))
     }
 
-    fn app_with_mailer(
+    pub(super) fn app_with_mailer(
         store: AuthStore,
         mailer: std::sync::Arc<dyn rakazo_adapters::EmailProvider>,
     ) -> Router {
         Router::new().nest("/api/auth", auth_router_with_mailer(store, mailer))
     }
 
-    async fn body_json(response: Response) -> Value {
+    pub(super) async fn body_json(response: Response) -> Value {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
         serde_json::from_slice(&bytes).expect("body is JSON")
     }
 
-    async fn post_json(router: &Router, path: &str, body: Value) -> Response {
+    pub(super) async fn post_json(router: &Router, path: &str, body: Value) -> Response {
         router
             .clone()
             .oneshot(
@@ -6167,7 +6138,12 @@ mod tests {
             .unwrap()
     }
 
-    async fn post_json_cookie(router: &Router, path: &str, body: Value, cookie: &str) -> Response {
+    pub(super) async fn post_json_cookie(
+        router: &Router,
+        path: &str,
+        body: Value,
+        cookie: &str,
+    ) -> Response {
         router
             .clone()
             .oneshot(
@@ -6183,7 +6159,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn get_cookie(router: &Router, path: &str, cookie: Option<&str>) -> Response {
+    pub(super) async fn get_cookie(router: &Router, path: &str, cookie: Option<&str>) -> Response {
         let mut builder = Request::builder().method("GET").uri(path);
         if let Some(cookie) = cookie {
             builder = builder.header("cookie", cookie);
@@ -6412,7 +6388,7 @@ mod tests {
                 .verify_otp("ada@example.test", wrong, None, NOW)
                 .await
                 .unwrap_err();
-            assert_eq!(err.code, "OTP_INVALID");
+            assert_eq!(err.code, "INVALID_OTP");
         }
         let err = store
             .verify_otp("ada@example.test", wrong, None, NOW)
@@ -6427,7 +6403,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            err.code, "OTP_INVALID",
+            err.code, "INVALID_OTP",
             "correct code is dead after the cap"
         );
     }
@@ -6458,7 +6434,7 @@ mod tests {
             json!({ "email": "new@example.test", "otp": code }),
         )
         .await;
-        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -6544,7 +6520,7 @@ FPbbh+n9Ccs62zOChZv/jMzQRq2WhEcSkI9dqTLpGzXVx3NbyS7eoQpViLWz+2NR
 AQamIY4FCjPCPIckwY66AA==
 -----END PRIVATE KEY-----
 ";
-    const TEST_JWKS_N: &str = "mXwv2yrSyvrSsA96_y_BnrjzlKwKRcQ6eEGpdpRPqWT_T-kJYgUCdpOLbIEHxUkahee_kQHo9jye1YHe3nYXyr6kg7UC_nrF_xKHuorRjndrkv9GACBb_ARU02_DIkbFq3bfvIkn6oRa1jjKe_2ZGsBuU1Kk_cDAeOQZqDHsP-KnbBL5CIMhjXStpVkT6lnhWoi5ODa4gQisDySFHY6URmu29oZV4o2YAsDauLvgjwVCYqUws6BzjfxrU4n1_DGRib3b04UagUxNVxA4MFDN2v_iVvb2FIUtGcyBfIyHJVreAhDmg9EaRYO_gztX6IwloSUbzXt86yLH3YqRcMU9mQ";
+    pub(super) const TEST_JWKS_N: &str = "mXwv2yrSyvrSsA96_y_BnrjzlKwKRcQ6eEGpdpRPqWT_T-kJYgUCdpOLbIEHxUkahee_kQHo9jye1YHe3nYXyr6kg7UC_nrF_xKHuorRjndrkv9GACBb_ARU02_DIkbFq3bfvIkn6oRa1jjKe_2ZGsBuU1Kk_cDAeOQZqDHsP-KnbBL5CIMhjXStpVkT6lnhWoi5ODa4gQisDySFHY6URmu29oZV4o2YAsDauLvgjwVCYqUws6BzjfxrU4n1_DGRib3b04UagUxNVxA4MFDN2v_iVvb2FIUtGcyBfIyHJVreAhDmg9EaRYO_gztX6IwloSUbzXt86yLH3YqRcMU9mQ";
 
     struct FakeProvider {
         base_url: String,
@@ -6552,7 +6528,7 @@ AQamIY4FCjPCPIckwY66AA==
         handle: tokio::task::AbortHandle,
     }
 
-    fn mint_fake_id_token(claims: &Value) -> String {
+    pub(super) fn mint_fake_id_token(claims: &Value) -> String {
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
         header.kid = Some("test-key-1".to_string());
         let key = jsonwebtoken::EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes())
@@ -7197,6 +7173,16 @@ AQamIY4FCjPCPIckwY66AA==
         "userName%20eq%20%22ada%40example.test%22".to_string()
     }
 
+    pub(super) async fn wait_for_sign_in_email(mailer: &rakazo_adapters::EmulatorEmail) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mailer.sent_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("sign-in email was delivered");
+    }
+
     #[tokio::test]
     async fn otp_flow_runs_through_emulator_mailer() {
         let emulator = rakazo_adapters::EmulatorEmail::new();
@@ -7214,6 +7200,7 @@ AQamIY4FCjPCPIckwY66AA==
         assert_eq!(send.status(), StatusCode::OK);
         assert_eq!(body_json(send).await, json!({ "success": true }));
 
+        wait_for_sign_in_email(&emulator).await;
         let sent = emulator.sent();
         assert_eq!(sent.len(), 1, "the OTP left through the mailer");
         assert_eq!(sent[0].to, vec!["new@example.test".to_string()]);

@@ -1,0 +1,243 @@
+use super::*;
+
+async fn with_registration_schema(exercise: impl AsyncFnOnce(sqlx::PgPool)) {
+    use futures_util::FutureExt;
+    use sqlx::postgres::PgPoolOptions;
+    use std::panic::{AssertUnwindSafe, resume_unwind};
+
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .expect("requires TEST_DATABASE_URL");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url.trim())
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    let nonce = rakazo_auth::generate_session_token().expect("registration test schema nonce");
+    let schema = format!(
+        "auth_registration_{}",
+        &rakazo_auth::hash_session_token(&nonce)[..16]
+    );
+    // The schema identifier consists of a fixed prefix and a generated hex nonce.
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .expect("create registration test schema");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect({
+            let schema = schema.clone();
+            move |conn, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                        .bind(schema)
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            }
+        })
+        .connect_lazy(url.trim())
+        .expect("parse TEST_DATABASE_URL");
+    let result = AssertUnwindSafe(async {
+        rakazo_db::migrate::migrate_all(&pool)
+            .await
+            .expect("migrate registration test schema");
+        exercise(pool.clone()).await;
+    })
+    .catch_unwind()
+    .await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .expect("drop registration test schema");
+    admin.close().await;
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+fn postgres_store(pool: &sqlx::PgPool) -> AuthStore {
+    AuthStore::new_in_memory().with_pg_backend(Arc::new(crate::auth_store_pg::PgAuthStore::new(
+        pool.clone(),
+    )))
+}
+
+async fn persisted_users(pool: &sqlx::PgPool, email: &str) -> i64 {
+    sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE "email" = $1"#)
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_password_and_code_registration() {
+    with_registration_schema(async |pool| {
+        let open = postgres_store(&pool).with_signup_policy(true, vec![]);
+        let stale_code = open.issue_otp(EMAIL, now_unix()).await.unwrap();
+        for (enabled, allowlist, expected_code) in [
+            (false, vec![], "REGISTRATION_CLOSED"),
+            (true, vec!["@approved.test".into()], "EMAIL_NOT_ALLOWED"),
+        ] {
+            let store = postgres_store(&pool).with_signup_policy(enabled, allowlist);
+            let pg = store.pg.as_ref().unwrap();
+            let result = pg.sign_up(EMAIL, PASSWORD, None, now_unix()).await;
+            let Err(error) = result else {
+                panic!("expected password registration refusal");
+            };
+            assert_eq!(error.code, expected_code);
+            let result = pg.verify_otp(EMAIL, &stale_code, None, now_unix()).await;
+            let Err(error) = result else {
+                panic!("expected email code registration refusal");
+            };
+            assert_eq!(error.code, "INVALID_OTP");
+
+            let mailer = EmulatorEmail::new();
+            let router = app_with_mailer(store.clone(), Arc::new(mailer.clone()));
+            let response = post_json(&router, PASSWORD_SIGNUP, signup_body(EMAIL)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(body_json(response).await["code"], expected_code);
+            let response = post_json(&router, OTP_ISSUE, otp_request(EMAIL)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await, json!({ "success": true }));
+            assert!(mailer.sent().is_empty());
+            let response = post_json(
+                &router,
+                OTP_SIGNIN,
+                json!({ "email": EMAIL, "otp": stale_code }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(body_json(response).await["code"], "INVALID_OTP");
+            assert_eq!(persisted_users(&pool, EMAIL).await, 0);
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(r#"SELECT count(*) FROM "session""#)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let existing_password = "password@example.test";
+        let signup = post_json(
+            &app(open.clone()),
+            PASSWORD_SIGNUP,
+            signup_body(existing_password),
+        )
+        .await;
+        assert_eq!(signup.status(), StatusCode::OK);
+        let closed = app(open.clone().with_signup_policy(false, vec![]));
+        assert_eq!(
+            post_json(&closed, PASSWORD_SIGNIN, signup_body(existing_password))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let code = open.issue_otp(EMAIL, now_unix()).await.unwrap();
+        let router = app(open.clone());
+        let sign_in = || post_json(&router, OTP_SIGNIN, json!({ "email": EMAIL, "otp": code }));
+        let (first, second) = tokio::join!(sign_in(), sign_in());
+        let mut statuses = [first.status(), second.status()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
+        assert_eq!(persisted_users(&pool, EMAIL).await, 1);
+        otp_signin_flow(open.clone().with_signup_policy(false, vec![]), EMAIL).await;
+
+        let restricted = open.with_signup_policy(true, vec!["@approved.test".into()]);
+        otp_signin_flow(restricted.clone(), "code@approved.test").await;
+        password_verification_flow(restricted, "password@approved.test").await;
+        assert_eq!(persisted_users(&pool, "password@approved.test").await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_social_and_directory_registration() {
+    with_registration_schema(async |pool| {
+        let gateway = Arc::new(FixtureProvider::default());
+        for (enabled, allowlist, bypass, expected, address) in [
+            (true, vec![], false, None, "open@example.test"),
+            (
+                false,
+                vec![],
+                true,
+                Some("REGISTRATION_CLOSED"),
+                "closed@example.test",
+            ),
+            (
+                true,
+                vec!["listed@example.test".into()],
+                false,
+                None,
+                "listed@example.test",
+            ),
+            (
+                true,
+                vec!["@approved.test".into()],
+                false,
+                Some("EMAIL_NOT_ALLOWED"),
+                "unlisted@example.test",
+            ),
+            (
+                true,
+                vec!["@approved.test".into()],
+                true,
+                None,
+                "bypass@example.test",
+            ),
+        ] {
+            let store = with_social(postgres_store(&pool), gateway.clone(), bypass)
+                .with_signup_policy(enabled, allowlist);
+            let response =
+                social_callback(&app(store), &gateway, "oidc", address, address, true).await;
+            assert_social_result(&response, expected);
+            assert_eq!(
+                persisted_users(&pool, address).await,
+                i64::from(expected.is_none())
+            );
+        }
+
+        let store = postgres_store(&pool)
+            .with_signup_policy(false, vec!["@approved.test".into()])
+            .with_scim_token(Some(SCIM_TOKEN.into()));
+        let router = app(store.clone());
+        assert_eq!(
+            directory_post(&router, EMAIL, "invalid", true)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(persisted_users(&pool, EMAIL).await, 0);
+        let created = directory_post(&router, EMAIL, SCIM_TOKEN, false).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert!(!created.headers().contains_key(header::SET_COOKIE));
+        let user = store
+            .users_by_email_matches(EMAIL)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(user.is_deactivated());
+        let sessions: i64 =
+            sqlx::query_scalar(r#"SELECT count(*) FROM "session" WHERE "userId" = $1"#)
+                .bind(&user.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(sessions, 0);
+        assert_eq!(persisted_users(&pool, EMAIL).await, 1);
+    })
+    .await;
+}

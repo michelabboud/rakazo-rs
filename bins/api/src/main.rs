@@ -106,6 +106,8 @@ async fn run() -> io::Result<()> {
     let signals = ShutdownSignals::install().inspect_err(|err| {
         tracing::error!(error = %err, "API shutdown signal registration failed");
     })?;
+    rakazo_api::auth_routes::validate_registration_config()
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let env = AppEnv::from_process();
     let addr = env.socket_addr();
     let state = app::AppState::new(env.database_url.clone());

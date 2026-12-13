@@ -375,7 +375,7 @@ async fn pg_ts_written_session_and_verification_rows_resolve_in_rust() {
             .verify_otp(&email_c, "000000", None, now)
             .await
             .expect_err("wrong TS OTP refused");
-        assert_eq!(err.code, "OTP_INVALID");
+        assert_eq!(err.code, "INVALID_OTP");
         let (_, value) = verification_row(&pool, &otp_c_id).await.expect("row kept");
         assert_eq!(
             value,
