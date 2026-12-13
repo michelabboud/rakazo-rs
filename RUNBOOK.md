@@ -53,6 +53,12 @@ DATABASE_URL=postgres://rakazo_app:...@127.0.0.1:5432/rakazo \
 | `API_HOST` | `127.0.0.1` | Bind address |
 | `API_PORT` | `3100` | Bind port |
 | `DATABASE_URL` | unset (degraded) | App database login (RLS-enforced role). Without it `/ready` answers 503 degraded instead of crashing |
+| `WEB_ORIGIN` | `RAKAZO_WEB_ORIGIN`, then `http://127.0.0.1:5173` | Primary web client origin for browser session requests. Blank selects the fallback. An invalid HTTP(S) URL stops startup. Using the development default logs a warning |
+| `RAKAZO_WEB_ORIGIN` | unset | Legacy alias used when `WEB_ORIGIN` is unset or blank. Blank uses the development default. An invalid HTTP(S) URL stops startup when this alias is selected |
+| `BETTER_AUTH_URL` | Effective web origin for browser checks. `http://127.0.0.1:3100` for OAuth callbacks | Configures the authentication service's base URL and adds its origin for browser session requests. Blank uses the defaults. An invalid HTTP(S) URL stops startup |
+| `API_URL` | `http://127.0.0.1:3100` when unset | Adds the API's origin for browser session requests. Blank adds no origin. A malformed or non-HTTP(S) URL is ignored with a warning |
+| `RAKAZO_EXTRA_AUTH_ORIGINS` | none | Extra browser origins separated by commas or whitespace. Use bare HTTPS origins or bare HTTP origins on loopback or private networks. Invalid entries are ignored with a warning |
+| `NODE_ENV` | unset | Exactly `production` omits the built-in Expo web development origins on loopback ports `8081` and `19006`. An unset or misspelled value keeps those origins enabled |
 | `RUST_LOG` | `info` | Log filter |
 | `SIGNUPS_ENABLED` | `true` | Set to `false` to close public registration. Existing accounts and accounts provisioned through the directory can still sign in. |
 | `SIGNUP_ALLOWLIST` | unset | Comma-separated exact email addresses and domains prefixed with `@`. A domain entry matches that domain only. A nonempty list requires verified addresses for sessions, subject to the configured OpenID Connect (OIDC) bypass. Password sign-up with an allowlist requires outbound mail. |
@@ -73,6 +79,8 @@ A new directory-created account can use a matching, verified OIDC
 address for its first sign-in. For a directory account provisioned before
 the API tracked first sign-ins, use an email code to sign in and link the
 provider from account settings.
+
+Non-Unicode values for `RAKAZO_EXTRA_AUTH_ORIGINS` or `NODE_ENV` stop startup.
 
 Health checks: `GET /health` is liveness (`{"ok":true}`, always 200).
 `GET /ready` probes Postgres with a 1500 ms deadline: 200 when the

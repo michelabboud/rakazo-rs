@@ -249,13 +249,14 @@ async fn enqueue_after_claim_replaces_an_expired_job_in_place(test: &Fixture) {
 }
 
 async fn expire_lease(test: &Fixture, id: i64) {
-    // Move the lease past its expiry without waiting for the clock.
+    // Move the lease past its expiry without waiting for the clock. A whole extra lease keeps it
+    // expired when the host steps its clock back; one second was not enough (2 s steps on WSL2).
     sqlx::query(
         "UPDATE public.rakazo_jobs SET locked_at = now() - make_interval(secs => $2)
          WHERE id = $1",
     )
     .bind(id)
-    .bind((LEASE_SECS + 1) as f64)
+    .bind((LEASE_SECS * 2) as f64)
     .execute(&test.pool)
     .await
     .expect("expire job lease");

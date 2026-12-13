@@ -24,12 +24,15 @@
 //! is not disturbed beyond this test's own row (unscoped claims would
 //! otherwise see unrelated due rows, as in `queue_pg_postgres.rs`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use rakazo_db::MemoryJobQueue;
 use rakazo_db::queue_pg::{Job, PgJobQueue};
 use sqlx::postgres::PgPoolOptions;
+
+const CLAIM_DEADLINE: Duration = Duration::from_secs(30);
+const CLAIM_POLL: Duration = Duration::from_millis(100);
 
 fn nonce() -> String {
     let nanos = SystemTime::now()
@@ -101,11 +104,22 @@ async fn queued_run_job_survives_worker_restart_and_dispatches() {
         .await
         .expect("reconnect after simulated worker restart");
     let restarted_queue = PgJobQueue::new(pool2.clone());
-    let claimed = restarted_queue
-        .claim("topology-worker-restart", Some(&qname))
-        .await
-        .expect("claim after restart")
-        .expect("queued run job claimed after restart");
+    // Poll, as a worker does: a job enqueued "now" is briefly not due when the host steps its
+    // clock back between the enqueue and the claim.
+    let claimed = tokio::time::timeout(CLAIM_DEADLINE, async {
+        loop {
+            let claim = restarted_queue
+                .claim("topology-worker-restart", Some(&qname))
+                .await
+                .expect("claim after restart");
+            if let Some(job) = claim {
+                break job;
+            }
+            tokio::time::sleep(CLAIM_POLL).await;
+        }
+    })
+    .await
+    .expect("queued run job claimed after restart");
     assert_eq!(claimed.name, RUN_CONTINUE_TASK);
     assert_eq!(claimed.payload["runId"], run_id);
     assert_eq!(claimed.replace_key.as_deref(), Some(replace_key.as_str()));

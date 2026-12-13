@@ -8337,7 +8337,7 @@ AQamIY4FCjPCPIckwY66AA==
         assert_eq!(body_json(replay).await["code"], "OTP_EXPIRED");
 
         // Expired and foreign-user codes refuse identically.
-        seed(seed_code(0, 0), now_ms() - 1_000).await;
+        seed(seed_code(0, 0), now_ms() - 60_000).await;
         let expired = post_json_cookie(
             &router,
             "/api/auth/confirm-identity",
@@ -8525,7 +8525,7 @@ AQamIY4FCjPCPIckwY66AA==
         );
         // Expired proof refuses identically.
         store
-            .record_oidc_proof(&session.id, &user_id, now_ms() - 1_000, now_ms())
+            .record_oidc_proof(&session.id, &user_id, now_ms() - 60_000, now_ms())
             .await
             .unwrap();
         let security = get_cookie(&router, "/api/auth/account-security", Some(&cookie)).await;

@@ -143,7 +143,11 @@ async fn run() -> io::Result<()> {
         }
     }
     let mail = AuthMailQueue::from_process();
-    let application = mail.build_router(|| app::live_router(state));
+    let application = mail
+        .build_router(|| app::try_live_router(state))
+        .inspect_err(|error| {
+            tracing::error!(%error, "invalid API startup configuration");
+        })?;
 
     let listener = TcpListener::bind(addr).await.inspect_err(|err| {
         tracing::error!(%addr, error = %err, "api bind failed");
