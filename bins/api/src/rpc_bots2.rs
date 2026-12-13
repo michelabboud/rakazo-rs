@@ -218,6 +218,11 @@ pub fn router_with_guard_pg(
     )
 }
 
+/// Keep identity confirmation on the same auth store as the app-wide guard.
+pub(crate) fn router_with_auth(store: Bots2Store, auth: AuthStore) -> Router {
+    build_router(Bots2State { store, auth }, None)
+}
+
 fn build_router(state: Bots2State, guard: Option<SignedInGuard>) -> Router {
     let mut router = Router::new();
     proc_route!(router, "/rpc/bots/archive", bots_archive);

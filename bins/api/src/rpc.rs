@@ -127,8 +127,7 @@ impl RpcError {
         Self::of(ClientErrorKind::BadRequest, message)
     }
 
-    /// Generic validation failure (see [`VALIDATION_FAILED_MESSAGE`]);
-    /// callers log the serde detail server-side instead of embedding it.
+    /// Generic validation failure (see [`VALIDATION_FAILED_MESSAGE`]).
     pub fn validation_failed() -> Self {
         Self::of(ClientErrorKind::BadRequest, VALIDATION_FAILED_MESSAGE)
     }
@@ -171,19 +170,15 @@ pub async fn handle_rpc(
     } else {
         match serde_json::from_slice::<Value>(&body) {
             Ok(value) => value.get("json").cloned().unwrap_or(value),
-            Err(err) => {
-                // Serde detail stays server-side (TS keeps validation
-                // issues in the log, never in the client message).
-                tracing::warn!(error = %err, "rpc request body is not valid JSON");
-                return error_response(RpcError::validation_failed());
-            }
+            Err(_) => return error_response(RpcError::validation_failed()),
         }
     };
-    let path = format!("{domain}/{procedure}");
     match dispatch(&domain, &procedure, &input) {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => {
-            tracing::warn!(rpc_procedure = %path, code = err.code, "rpc error");
+            if err.message != VALIDATION_FAILED_MESSAGE {
+                tracing::warn!(code = err.code, "RPC procedure failed");
+            }
             error_response(err)
         }
     }
@@ -229,10 +224,8 @@ fn dispatch(domain: &str, procedure: &str, input: &Value) -> Result<Value, RpcEr
 }
 
 fn runs_list(input: &Value) -> Result<Value, RpcError> {
-    let parsed: RunsListInput = serde_json::from_value(input.clone()).map_err(|err| {
-        tracing::warn!(error = %err, "runs.list input is invalid");
-        RpcError::validation_failed()
-    })?;
+    let parsed: RunsListInput =
+        serde_json::from_value(input.clone()).map_err(|_| RpcError::validation_failed())?;
     let runs: Vec<RunActivityRow> = fixture_runs()
         .into_iter()
         .filter(|run| match parsed.filter {

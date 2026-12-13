@@ -121,7 +121,9 @@ async fn run() -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
     }
-    let application = app::live_router(state);
+    let application = app::try_live_router(state).inspect_err(|error| {
+        tracing::error!(%error, "invalid API startup configuration");
+    })?;
 
     let listener = TcpListener::bind(addr).await.inspect_err(|err| {
         tracing::error!(%addr, error = %err, "api bind failed");

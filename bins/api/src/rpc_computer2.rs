@@ -3292,8 +3292,13 @@ fn procedure_route(
     procedure: &'static str,
 ) -> MethodRouter<Arc<ComputerStore>> {
     post(
-        move |State(store): State<Arc<ComputerStore>>, body: Bytes| async move {
-            handle_envelope(store, domain, procedure, body).await
+        move |State(store): State<Arc<ComputerStore>>,
+              actor: Option<Extension<crate::auth_guard::ActorContext>>,
+              body: Bytes| async move {
+            let viewer = actor
+                .as_ref()
+                .map_or(SEEDED_USER_ID, |ctx| ctx.actor.user_id.as_str());
+            handle_envelope(store, domain, procedure, body, viewer).await
         },
     )
 }
@@ -3303,6 +3308,7 @@ async fn handle_envelope(
     domain: &str,
     procedure: &str,
     body: Bytes,
+    viewer: &str,
 ) -> Response {
     let input: Value = if body.is_empty() {
         Value::Null
@@ -3316,7 +3322,7 @@ async fn handle_envelope(
             }
         }
     };
-    match store.dispatch(domain, procedure, &input).await {
+    match store.dispatch_as(domain, procedure, &input, viewer).await {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => error_response(err),
     }
