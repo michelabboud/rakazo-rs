@@ -1,66 +1,6 @@
 use super::*;
 
-async fn with_registration_schema(exercise: impl AsyncFnOnce(sqlx::PgPool)) {
-    use futures_util::FutureExt;
-    use sqlx::postgres::PgPoolOptions;
-    use std::panic::{AssertUnwindSafe, resume_unwind};
-
-    let url = std::env::var("TEST_DATABASE_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-        .expect("requires TEST_DATABASE_URL");
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(url.trim())
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    let nonce = rakazo_auth::generate_session_token().expect("registration test schema nonce");
-    let schema = format!(
-        "auth_registration_{}",
-        &rakazo_auth::hash_session_token(&nonce)[..16]
-    );
-    // The schema identifier consists of a fixed prefix and a generated hex nonce.
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-        .execute(&admin)
-        .await
-        .expect("create registration test schema");
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .after_connect({
-            let schema = schema.clone();
-            move |conn, _| {
-                let schema = schema.clone();
-                Box::pin(async move {
-                    sqlx::query("SELECT set_config('search_path', $1, false)")
-                        .bind(schema)
-                        .execute(conn)
-                        .await?;
-                    Ok(())
-                })
-            }
-        })
-        .connect_lazy(url.trim())
-        .expect("parse TEST_DATABASE_URL");
-    let result = AssertUnwindSafe(async {
-        rakazo_db::migrate::migrate_all(&pool)
-            .await
-            .expect("migrate registration test schema");
-        exercise(pool.clone()).await;
-    })
-    .catch_unwind()
-    .await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA \"{schema}\" CASCADE"
-    )))
-    .execute(&admin)
-    .await
-    .expect("drop registration test schema");
-    admin.close().await;
-    if let Err(panic) = result {
-        resume_unwind(panic);
-    }
-}
+use crate::pg_test_schema::with_schema as with_registration_schema;
 
 fn postgres_store(pool: &sqlx::PgPool) -> AuthStore {
     AuthStore::new_in_memory().with_pg_backend(Arc::new(crate::auth_store_pg::PgAuthStore::new(
@@ -172,6 +112,38 @@ async fn postgres_oidc_session_bypass() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_directory_claim_refuses_a_home_in_use() {
+    with_registration_schema(async |pool| {
+        let gateway = Arc::new(FixtureProvider::default());
+        let store = with_social(postgres_store(&pool), gateway.clone(), false)
+            .with_signup_policy(false, vec![])
+            .with_scim_token(Some(SCIM_TOKEN.into()));
+        let router = app(store.clone());
+        let created = directory_post(&router, EMAIL, SCIM_TOKEN, true).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let user = store.users_by_email_matches(EMAIL).await.unwrap().remove(0);
+        sqlx::query(r#"INSERT INTO "bots" ("id", "spaceId", "userId", "name", "color", "updatedAt")
+            VALUES ('fixture-bot', 'space_' || $1, $1, 'Fixture bot', '#2563eb', now())"#)
+            .bind(&user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let refused = social_callback(&router, &gateway, "oidc", "subject", EMAIL, true).await;
+        assert_social_result(&refused, Some("account_not_linked"));
+
+        sqlx::query(r#"DELETE FROM "bots" WHERE "userId" = $1"#)
+            .bind(&user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let accepted = social_callback(&router, &gateway, "oidc", "subject", EMAIL, true).await;
+        assert_social_result(&accepted, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn postgres_legacy_directory_account_can_sign_in_once() {
     with_registration_schema(async |pool| {
         let gateway = Arc::new(FixtureProvider::default());
@@ -233,6 +205,20 @@ async fn postgres_oidc_verification_downgrade() {
 
 async fn persisted_users(pool: &sqlx::PgPool, email: &str) -> i64 {
     sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE "email" = $1"#)
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+
+async fn persisted_homes(pool: &sqlx::PgPool, email: &str) -> i64 {
+    sqlx::query_scalar(r#"SELECT count(*) FROM "user" u
+        JOIN "spaces" s ON s."id" = 'space_' || u."id" AND s."createdByUserId" = u."id"
+        JOIN "organization" o ON o."id" = s."organizationId"
+        JOIN "member" m ON m."organizationId" = o."id" AND m."userId" = u."id"
+        JOIN "space_members" sm ON sm."spaceId" = s."id" AND sm."userId" = u."id"
+        WHERE u."email" = $1 AND s."isDefault" AND m."role" = 'owner' AND sm."role" = 'owner'"#)
         .bind(email)
         .fetch_one(pool)
         .await
@@ -315,6 +301,7 @@ async fn postgres_password_and_code_registration() {
         statuses.sort_unstable();
         assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
         assert_eq!(persisted_users(&pool, EMAIL).await, 1);
+        assert_eq!(persisted_homes(&pool, EMAIL).await, 1);
         otp_signin_flow(open.clone().with_signup_policy(false, vec![]), EMAIL).await;
 
         let restricted = open
@@ -373,6 +360,7 @@ async fn postgres_social_and_directory_registration() {
                 persisted_users(&pool, address).await,
                 i64::from(expected.is_none())
             );
+            assert_eq!(persisted_homes(&pool, address).await, i64::from(expected.is_none()));
         }
 
         let store = postgres_store(&pool)
@@ -404,6 +392,60 @@ async fn postgres_social_and_directory_registration() {
                 .unwrap();
         assert_eq!(sessions, 0);
         assert_eq!(persisted_users(&pool, EMAIL).await, 1);
+        assert_eq!(persisted_homes(&pool, EMAIL).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_home_write_failure_rolls_back_account_registration() {
+    with_registration_schema(async |pool| {
+        sqlx::query(r#"ALTER TABLE "space_members" ADD CONSTRAINT fixture_role CHECK ("role" <> 'owner')"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let open = postgres_store(&pool).with_signup_policy(true, vec![]);
+        let router = app(open.clone());
+        let email = "password@example.test";
+        let response = post_json(&router, PASSWORD_SIGNUP, signup_body(email)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(persisted_users(&pool, email).await, 0);
+
+        let email = "code@example.test";
+        let code = open.issue_otp(email, now_unix()).await.unwrap();
+        let otp_sign_in = || post_json(&router, OTP_SIGNIN, json!({ "email": email, "otp": code }));
+        assert_eq!(otp_sign_in().await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(persisted_users(&pool, email).await, 0);
+
+        let gateway = Arc::new(FixtureProvider::default());
+        let social = app(with_social(open.clone(), gateway.clone(), false));
+        let social_email = "social@example.test";
+        let response = social_callback(&social, &gateway, "oidc", "fixture", social_email, true).await;
+        assert_social_result(&response, Some("unable_to_get_user_info"));
+        assert_eq!(persisted_users(&pool, social_email).await, 0);
+
+        let directory = app(open.with_scim_token(Some(SCIM_TOKEN.into())));
+        let response = directory_post(&directory, EMAIL, SCIM_TOKEN, true).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(persisted_users(&pool, EMAIL).await, 0);
+
+        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(r#"SELECT
+            (SELECT count(*) FROM "organization"), (SELECT count(*) FROM "member"),
+            (SELECT count(*) FROM "spaces"), (SELECT count(*) FROM "account"),
+            (SELECT count(*) FROM "session")"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(counts, (0, 0, 0, 0, 0));
+
+        sqlx::query(r#"ALTER TABLE "space_members" DROP CONSTRAINT fixture_role"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(otp_sign_in().await.status(), StatusCode::OK);
+        assert_eq!(persisted_homes(&pool, email).await, 1);
     })
     .await;
 }

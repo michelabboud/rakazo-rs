@@ -4509,14 +4509,6 @@ mod tests {
         ));
         let (router, bot_id) = match pg {
             Some((store, _)) => {
-                let pool = store.pool();
-                let org = format!("org_{}", user.id);
-                sqlx::query(r#"INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES ($1, 'Test', $1, now())"#)
-                    .bind(&org).execute(pool).await.unwrap();
-                sqlx::query(r#"INSERT INTO "spaces" ("id", "organizationId", "name", "createdByUserId") VALUES ($1, $2, 'Test', $3)"#)
-                    .bind(&space).bind(&org).bind(&user.id).execute(pool).await.unwrap();
-                sqlx::query(r#"INSERT INTO "space_members" ("id", "spaceId", "organizationId", "userId", "role", "createdAt") VALUES ($1, $1, $2, $3, 'owner', now())"#)
-                    .bind(&space).bind(&org).bind(&user.id).execute(pool).await.unwrap();
                 let bot = store
                     .create_bot(
                         &actor(&user.id, &space),
@@ -4655,7 +4647,7 @@ mod tests {
         if let Some(pool) = &pool {
             // Non-creator space member: refused as Forbidden before the
             // identity-confirmation gate (this session never confirmed).
-            let org = format!("org_{}", user.id);
+            let org = &space;
             let stranger_email = format!(
                 "stranger-{}-{}@example.test",
                 std::process::id(),
@@ -4665,13 +4657,21 @@ mod tests {
                 .sign_up(&stranger_email, "stranger password", None, now.timestamp())
                 .await
                 .unwrap();
+            sqlx::query(r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
+                VALUES ($1, $2, $3, 'guest', now())"#)
+                .bind(format!("guest_{}", stranger.id))
+                .bind(org)
+                .bind(&stranger.id)
+                .execute(pool)
+                .await
+                .unwrap();
             sqlx::query(
                 r#"INSERT INTO "space_members" ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
                    VALUES ($1, $2, $3, $4, 'member', now())"#,
             )
             .bind(format!("member_{}", stranger.id))
             .bind(&space)
-            .bind(&org)
+            .bind(org)
             .bind(&stranger.id)
             .execute(pool)
             .await
@@ -4733,14 +4733,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
     async fn pg_webhook_reveal_requires_confirmation_and_records_audit() {
-        let url = std::env::var("TEST_DATABASE_URL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
-        let pool = PgPool::connect(&url).await.unwrap();
-        rakazo_db::migrate::migrate_all(&pool).await.unwrap();
-        exercise_webhook_confirmation(Some(pool)).await;
+        crate::pg_test_schema::with_schema(async |pool| exercise_webhook_confirmation(Some(pool)).await).await;
     }
 
     #[tokio::test]

@@ -628,35 +628,37 @@ fn actor_for(caller: &KeyCaller, space_id: &str) -> Option<rakazo_contracts::ids
     })
 }
 
-/// Bots of the caller's spaces in the shared store: every member space
-/// (memory `list_spaces`, whose `spaces` carry their bots) or the PG
-/// default space (`PgStore::list_bots` is per-space; the session guard
-/// derives the same default space for the user). PG rows carry no
-/// space name on `Bot`, so the space id stands in as its name there.
-async fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Vec<SeedBot> {
+/// Bots visible to the caller across their spaces.
+async fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Result<Vec<SeedBot>, PublicFailure> {
     if let Some(pg_store) = &shared.pg_store {
-        let space_id = format!("space_{}", caller.user_id);
-        let Some(actor) = actor_for(caller, &space_id) else {
-            return Vec::new();
-        };
-        return pg_store
-            .list_bots(&actor)
+        let memberships: Vec<(String, String)> = sqlx::query_as(r#"SELECT s."id", s."name"
+            FROM "space_members" m JOIN "spaces" s
+              ON s."id" = m."spaceId" AND s."organizationId" = m."organizationId"
+            WHERE m."userId" = $1 AND s."pausedAt" IS NULL AND s."deletingAt" IS NULL
+            ORDER BY s."isDefault" DESC, m."createdAt", m."id""#)
+            .bind(&caller.user_id)
+            .fetch_all(pg_store.pool())
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|bot| SeedBot {
-                id: bot.id.clone(),
-                name: bot.name.clone(),
-                space_id: bot.space_id.clone(),
-                space_name: bot.space_id.clone(),
-                space_paused: false,
-                owner_user_id: caller.user_id.clone(),
-            })
-            .collect();
+            .map_err(|_| workspace_lookup_failed())?;
+        let mut bots = Vec::new();
+        for (space_id, space_name) in memberships {
+            let actor = actor_for(caller, &space_id).ok_or_else(workspace_lookup_failed)?;
+            bots.extend(pg_store.list_bots(&actor).await.map_err(|_| workspace_lookup_failed())?
+                .into_iter()
+                .map(|bot| SeedBot {
+                    id: bot.id,
+                    name: bot.name,
+                    space_id: bot.space_id,
+                    space_name: space_name.clone(),
+                    space_paused: false,
+                    owner_user_id: caller.user_id.clone(),
+                }));
+        }
+        return Ok(bots);
     }
     let space_id = format!("space_{}", caller.user_id);
     let Some(actor) = actor_for(caller, &space_id) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let navigation = shared.store.list_spaces(&actor);
     let mut bots = Vec::new();
@@ -672,7 +674,12 @@ async fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Vec<SeedBot> 
             });
         }
     }
-    bots
+    Ok(bots)
+}
+
+fn workspace_lookup_failed() -> PublicFailure {
+    tracing::error!("public workspace lookup failed");
+    PublicFailure::new(500, "Could not read the workspace")
 }
 
 struct TaskInner {
@@ -1032,11 +1039,10 @@ impl PublicApiState {
             Some(_) => return Err(PublicFailure::unauthorized("Invalid API key")),
             None => {}
         }
-        // Live wiring: a user provisioned by sign-up (memory or PG auth
-        // store) authenticates by the same key check; the memory/PG
-        // user rows carry no deactivated flag, so existence is the gate.
+        // Live keys resolve the account from the same store as sign-in.
         if let Some(auth) = self.core.shared.as_ref().and_then(|s| s.auth.clone())
             && let Ok(Some(record)) = auth.get_user_by_id(&user_id).await
+            && !record.is_deactivated()
         {
             return Ok(KeyCaller {
                 user_id,
@@ -1047,14 +1053,8 @@ impl PublicApiState {
         Err(PublicFailure::unauthorized("Invalid API key"))
     }
 
-    /// The caller's bots in spaces that are not paused (`listBots`):
-    /// seeded core bots plus, on the live wiring, every bot in the
-    /// caller's spaces in the shared bots store (`bots.list` as the
-    /// caller, TS `spaceActors` + per-space `bots.list`). Shared-store
-    /// spaces carry no paused flag in memory, and the PG twin reads
-    /// the caller's default space (the space the session guard derives
-    /// for the user), so neither filters on paused.
-    async fn list_bots(&self, caller: &KeyCaller) -> Vec<SeedBot> {
+    /// The caller's bots in spaces that are not paused.
+    async fn list_bots(&self, caller: &KeyCaller) -> Result<Vec<SeedBot>, PublicFailure> {
         let mut bots: Vec<SeedBot> = self
             .core
             .bots
@@ -1065,13 +1065,13 @@ impl PublicApiState {
             .cloned()
             .collect();
         if let Some(shared) = self.core.shared.as_ref() {
-            for bot in shared_bots(shared, caller).await {
+            for bot in shared_bots(shared, caller).await? {
                 if !bots.iter().any(|existing| existing.id == bot.id) {
                     bots.push(bot);
                 }
             }
         }
-        bots
+        Ok(bots)
     }
 
     /// A bot by id, or by a name only one of the caller's bots has.
@@ -1080,7 +1080,7 @@ impl PublicApiState {
         caller: &KeyCaller,
         reference: &str,
     ) -> Result<SeedBot, PublicFailure> {
-        let bots = self.list_bots(caller).await;
+        let bots = self.list_bots(caller).await?;
         if let Some(bot) = bots.iter().find(|bot| bot.id == reference) {
             return Ok(bot.clone());
         }
@@ -1101,7 +1101,27 @@ impl PublicApiState {
                 && bot.space_paused
                 && (bot.id == reference || bot.name.eq_ignore_ascii_case(reference))
         });
-        if paused_match {
+        let pg_paused = if let Some(store) = self.core.shared.as_ref().and_then(|s| s.pg_store.as_ref()) {
+            let mut tx = self
+                .workspace_lookup_tx(store.pool(), "find a bot in a member's paused space")
+                .await?;
+            let paused = sqlx::query_scalar(r#"SELECT EXISTS (
+                SELECT 1 FROM "space_members" m
+                JOIN "spaces" s ON s."id" = m."spaceId" AND s."organizationId" = m."organizationId"
+                JOIN "bots" b ON b."spaceId" = s."id"
+                WHERE m."userId" = $1 AND s."pausedAt" IS NOT NULL AND s."deletingAt" IS NULL
+                    AND (b."id" = $2 OR lower(b."name") = lower($2)))"#)
+                .bind(&caller.user_id)
+                .bind(reference)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| workspace_lookup_failed())?;
+            tx.commit().await.map_err(|_| workspace_lookup_failed())?;
+            paused
+        } else {
+            false
+        };
+        if paused_match || pg_paused {
             return Err(PublicFailure::forbidden("This space is paused"));
         }
         Err(PublicFailure::not_found("No bot with that id or name"))
@@ -1120,81 +1140,88 @@ impl PublicApiState {
             .get(task_id)
             .filter(|cell| cell.owner_user_id == caller.user_id)
             .cloned();
-        match cell {
-            Some(cell) if cell.space_paused => {
-                Err(PublicFailure::forbidden("This space is paused"))
-            }
-            Some(cell) => Ok(cell),
-            None => {
-                // Review H6: in Postgres mode the durable row is the
-                // source of truth — a task created by another API
-                // process (or before a restart) must still resolve.
-                // Synthesize a cell from the row (ownership via the
-                // bot's space membership) and start mirroring it.
-                if let Some(pool) = self
-                    .core
-                    .shared
-                    .as_ref()
-                    .and_then(|shared| shared.pg_pool.clone())
-                    && let Some(cell) = self.task_cell_from_pg(&pool, caller, task_id).await
-                {
-                    let paused = cell.space_paused;
-                    self.core
-                        .tasks
-                        .lock()
-                        .await
-                        .insert(task_id.to_string(), Arc::clone(&cell));
-                    if !paused {
-                        spawn_pg_poller(pool, Arc::clone(&cell));
-                    }
-                    return if paused {
-                        Err(PublicFailure::forbidden("This space is paused"))
-                    } else {
-                        Ok(cell)
-                    };
+        let pg_pool = self.core.shared.as_ref().and_then(|shared| shared.pg_pool.clone());
+        match (cell, pg_pool) {
+            (Some(cell), Some(pool)) => {
+                let paused: Option<bool> = sqlx::query_scalar(r#"SELECT s."pausedAt" IS NOT NULL
+                    FROM "space_members" m JOIN "spaces" s
+                      ON s."id" = m."spaceId" AND s."organizationId" = m."organizationId"
+                    WHERE m."userId" = $1 AND m."spaceId" = $2 AND s."deletingAt" IS NULL"#)
+                    .bind(&caller.user_id)
+                    .bind(&cell.space_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|_| workspace_lookup_failed())?;
+                match paused {
+                    Some(false) => Ok(cell),
+                    Some(true) => Err(PublicFailure::forbidden("This space is paused")),
+                    None => Err(PublicFailure::not_found("No task with that id")),
                 }
-                Err(PublicFailure::not_found("No task with that id"))
             }
+            (Some(cell), None) if cell.space_paused => Err(PublicFailure::forbidden("This space is paused")),
+            (Some(cell), None) => Ok(cell),
+            (None, Some(pool)) => {
+                let Some(cell) = self.task_cell_from_pg(&pool, caller, task_id).await? else {
+                    return Err(PublicFailure::not_found("No task with that id"));
+                };
+                if cell.space_paused {
+                    return Err(PublicFailure::forbidden("This space is paused"));
+                }
+                self.core.tasks.lock().await.insert(task_id.to_string(), Arc::clone(&cell));
+                spawn_pg_poller(pool, Arc::clone(&cell));
+                Ok(cell)
+            }
+            (None, None) => Err(PublicFailure::not_found("No task with that id")),
         }
     }
 
-    /// Build a task cell from a `rakazo_runs` row when the caller
-    /// owns the bot (`bots.userId`, the PG twins' ownership column —
-    /// sign-up's default space has no `space_members` row) or is a
-    /// member of the bot's space (review H6). Returns None on any
-    /// miss (unknown run, not owner/member, unreadable row) so the
-    /// caller answers the same typed 404 as an unknown task.
+    async fn workspace_lookup_tx(
+        &self,
+        pool: &sqlx::PgPool,
+        reason: &str,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, PublicFailure> {
+        let auth = self.core.shared.as_ref()
+            .and_then(|shared| shared.auth.as_ref())
+            .and_then(crate::auth_routes::AuthStore::pg_backend)
+            .ok_or_else(workspace_lookup_failed)?;
+        let mut tx = pool.begin().await.map_err(|_| workspace_lookup_failed())?;
+        auth.set_workspace_lookup_context(&mut tx, reason, &["bots"])
+            .await
+            .map_err(|_| workspace_lookup_failed())?;
+        Ok(tx)
+    }
+
+    /// Rehydrate a durable task through a current space membership.
     async fn task_cell_from_pg(
         &self,
         pool: &sqlx::PgPool,
         caller: &KeyCaller,
         task_id: &str,
-    ) -> Option<Arc<TaskCell>> {
-        use sqlx::Row;
-        let row = sqlx::query(
-            "SELECT r.bot_id AS bot_id, r.status AS status, r.events AS events, \
-                    b.\"spaceId\" AS space_id, COALESCE(s.\"pausedAt\" IS NOT NULL, false) AS paused \
-             FROM public.rakazo_runs r \
-             JOIN \"bots\" b ON b.\"id\" = r.bot_id \
-             LEFT JOIN \"spaces\" s ON s.\"id\" = b.\"spaceId\" \
-             WHERE r.run_id = $1 \
-               AND (b.\"userId\" = $2 \
-                    OR EXISTS (SELECT 1 FROM \"space_members\" sm \
-                               WHERE sm.\"spaceId\" = b.\"spaceId\" AND sm.\"userId\" = $2))",
+    ) -> Result<Option<Arc<TaskCell>>, PublicFailure> {
+        type RunRow = (String, String, serde_json::Value, String, bool);
+        let mut tx = self
+            .workspace_lookup_tx(pool, "find the space of a member's durable task")
+            .await?;
+        let row: Option<RunRow> = sqlx::query_as(
+            r#"SELECT r.bot_id, r.status, r.events, s."id", s."pausedAt" IS NOT NULL
+               FROM public.rakazo_runs r
+               JOIN "bots" b ON b."id" = r.bot_id
+               JOIN "spaces" s ON s."id" = b."spaceId"
+               JOIN "space_members" m ON m."spaceId" = s."id" AND m."organizationId" = s."organizationId"
+               WHERE r.run_id = $1 AND m."userId" = $2 AND s."deletingAt" IS NULL"#,
         )
         .bind(task_id)
         .bind(&caller.user_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
-        .ok()??;
-        let bot_id: String = row.try_get("bot_id").ok()?;
-        let space_id: String = row.try_get("space_id").ok()?;
-        let paused: bool = row.try_get("paused").ok()?;
-        let status_text: String = row.try_get("status").ok()?;
-        let events: serde_json::Value = row.try_get("events").ok()?;
+        .map_err(|_| workspace_lookup_failed())?;
+        tx.commit().await.map_err(|_| workspace_lookup_failed())?;
+        let Some((bot_id, status_text, events, space_id, paused)) = row else {
+            return Ok(None);
+        };
         let (status, output, question, error) = pg_run_projection(&status_text, &events);
         let now = now_iso();
-        Some(Arc::new(TaskCell::new(
+        Ok(Some(Arc::new(TaskCell::new(
             caller.user_id.clone(),
             bot_id.clone(),
             space_id,
@@ -1211,7 +1238,7 @@ impl PublicApiState {
                 created_at: now.clone(),
                 updated_at: now,
             },
-        )))
+        ))))
     }
 
     async fn assert_can_follow(&self, caller: &KeyCaller) -> Result<(), PublicFailure> {
@@ -1904,12 +1931,11 @@ async fn models_handler(State(state): State<PublicApiState>, headers: HeaderMap)
         Ok(caller) => caller,
         Err(failure) => return failure.open_ai_response(),
     };
-    let bots: Vec<PublicBot> = state
-        .list_bots(&caller)
-        .await
-        .iter()
-        .map(SeedBot::public_bot)
-        .collect();
+    let bots = match state.list_bots(&caller).await {
+        Ok(bots) => bots,
+        Err(failure) => return failure.open_ai_response(),
+    };
+    let bots: Vec<PublicBot> = bots.iter().map(SeedBot::public_bot).collect();
     Json(model_list(&bots)).into_response()
 }
 
