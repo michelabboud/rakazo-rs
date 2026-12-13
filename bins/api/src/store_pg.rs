@@ -453,17 +453,18 @@ pub const BOT_FOR_REMOVAL_SQL: &str = concat!(
        WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3 FOR UPDATE OF b"#,
 );
 
-/// Every member of each group containing the bot, with the member's
-/// archived flag (the removal dissolve rule counts active members
-/// left behind, so the bot filter must scope the groups, not the
-/// member rows).
-pub const GROUP_MEMBERS_FOR_BOT_SQL: &str = r#"SELECT g."id" AS group_id, m."botId" AS bot_id, b."archivedAt" AS member_archived_at
-  FROM "chat_groups" g
-  JOIN "chat_group_members" m ON m."groupId" = g."id"
-  LEFT JOIN "bots" b ON b."id" = m."botId"
-  WHERE g."id" IN (SELECT "groupId" FROM "chat_group_members" WHERE "botId" = $1)
-    AND g."spaceId" = $2
-  ORDER BY g."id" ASC, m."botId" ASC"#;
+/// Group sends lock their group before its thread.
+const LOCK_GROUPS_FOR_BOT_SQL: &str = r#"SELECT g.id FROM chat_groups g
+    WHERE g."spaceId" = $2
+      AND g.id IN (SELECT "groupId" FROM "chat_group_members" WHERE "botId" = $1)
+    ORDER BY g.id FOR UPDATE OF g"#;
+
+const GROUPS_LEFT_TOO_SMALL_SQL: &str = r#"SELECT g.id FROM chat_groups g
+    WHERE g.id = ANY($1) AND g."spaceId" = $2
+      AND (SELECT count(*) FROM chat_group_members m JOIN bots b ON b.id = m."botId"
+           WHERE m."groupId" = g.id AND b."spaceId" = g."spaceId"
+             AND b.id <> $3 AND b."archivedAt" IS NULL) < $4
+    ORDER BY g.id"#;
 
 /// Hard-delete cascade for `bots.remove` (the base schema carries no
 /// FK cascades, so every row goes explicitly).
@@ -477,11 +478,9 @@ pub const DELETE_BOT_SQL: &str = r#"DELETE FROM "bots" WHERE "id" = $1 AND "spac
 pub const DELETE_GROUP_MEMBER_ROWS_SQL: &str =
     r#"DELETE FROM "chat_group_members" WHERE "groupId" = $1"#;
 
-/// Direct thread of a bot / group thread (removal cleanup targets).
-pub const BOT_THREAD_ID_SQL: &str = r#"SELECT id FROM threads
-    WHERE "spaceId" = $2 AND ("botId" = $1 OR "memberBotId" = $1) FOR UPDATE"#;
-pub const GROUP_THREAD_ID_SQL: &str = r#"SELECT id FROM threads
-    WHERE "groupId" = $1 AND "spaceId" = $2 FOR UPDATE"#;
+const LOCK_THREADS_FOR_REMOVAL_SQL: &str = r#"SELECT id FROM threads
+    WHERE "spaceId" = $2 AND ("botId" = $1 OR "memberBotId" = $1 OR "groupId" = ANY($3))
+    ORDER BY id FOR UPDATE"#;
 
 /// `bots.setComputer` switch lock (TS `lockBotForSettings`): the bot
 /// row inside the actor's space, non-archived, held for the switch.
@@ -1067,7 +1066,9 @@ impl PgStore {
             space_id,
             &location,
             value,
-        ).await?;
+        )
+        .await
+        .map_err(|error| PgStoreError::Db(error.to_string()))?;
         serde_json::to_string(&opened)
             .map_err(|_| PgStoreError::Db("stored content could not be encoded".into()))
     }
@@ -1078,12 +1079,11 @@ impl PgStore {
         space_id: &str,
         location: &rakazo_auth::content_crypto::ContentLocation,
         value: serde_json::Value,
-    ) -> PgStoreResult<serde_json::Value> {
+    ) -> Result<serde_json::Value, rakazo_db::content_read::ContentReadError> {
         rakazo_db::content_read::open_json(
             source, self.content_ring.as_deref(), space_id, location, value,
         )
         .await
-        .map_err(|error| PgStoreError::Db(error.to_string()))
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -2043,44 +2043,32 @@ impl PgStore {
             return Err(PgStoreError::Forbidden(SPACE_OWNER_REQUIRED));
         }
         let bot_name: String = bot_row.try_get("name")?;
-        let member_rows = sqlx::query(GROUP_MEMBERS_FOR_BOT_SQL)
+        let groups: Vec<String> = sqlx::query_scalar(LOCK_GROUPS_FOR_BOT_SQL)
             .bind(&input.bot_id)
             .bind(space_id)
             .fetch_all(&mut *tx)
             .await?;
-        let mut group_order: Vec<String> = Vec::new();
-        let mut active_after: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        for row in &member_rows {
-            let group_id: String = row.try_get("group_id").map_err(db_err)?;
-            let member_bot_id: String = row.try_get("bot_id").map_err(db_err)?;
-            let member_archived_at = optional_utc_timestamp(row, "member_archived_at").map_err(db_err)?;
-            let entry = active_after.entry(group_id.clone()).or_insert_with(|| {
-                group_order.push(group_id.clone());
-                0
-            });
-            if member_bot_id != input.bot_id && member_archived_at.is_none() {
-                *entry += 1;
-            }
+        let removed_group_ids: Vec<String> = sqlx::query_scalar(GROUPS_LEFT_TOO_SMALL_SQL)
+            .bind(&groups)
+            .bind(space_id)
+            .bind(&input.bot_id)
+            .bind(rakazo_contracts::spaces::GROUP_MEMBER_MIN as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+        let threads: Vec<String> = sqlx::query_scalar(LOCK_THREADS_FOR_REMOVAL_SQL)
+            .bind(&input.bot_id)
+            .bind(space_id)
+            .bind(&removed_group_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        for thread_id in &threads {
+            Self::delete_thread_rows(&mut tx, thread_id).await?;
         }
-        let removed_group_ids: Vec<String> = group_order
-            .into_iter()
-            .filter(|group_id| active_after.get(group_id).copied().unwrap_or(0) < 2)
-            .collect();
         sqlx::query(DELETE_GROUP_MEMBERSHIPS_SQL)
             .bind(&input.bot_id)
             .execute(&mut *tx)
             .await?;
         for group_id in &removed_group_ids {
-            let thread_row = sqlx::query(GROUP_THREAD_ID_SQL)
-                .bind(group_id)
-                .bind(space_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if let Some(thread_row) = thread_row {
-                let thread_id: String = thread_row.try_get(0).map_err(db_err)?;
-                Self::delete_thread_rows(&mut tx, &thread_id).await?;
-            }
             sqlx::query(DELETE_GROUP_MEMBER_ROWS_SQL)
                 .bind(group_id)
                 .execute(&mut *tx)
@@ -2089,15 +2077,6 @@ impl PgStore {
                 .bind(group_id)
                 .execute(&mut *tx)
                 .await?;
-        }
-        let thread_rows = sqlx::query(BOT_THREAD_ID_SQL)
-            .bind(&input.bot_id)
-            .bind(space_id)
-            .fetch_all(&mut *tx)
-            .await?;
-        for thread_row in thread_rows {
-            let thread_id: String = thread_row.try_get(0).map_err(db_err)?;
-            Self::delete_thread_rows(&mut tx, &thread_id).await?;
         }
         sqlx::query(INSERT_BOT_DELETION_SQL)
             .bind(&input.bot_id)
@@ -4122,8 +4101,8 @@ mod tests {
             "{BOT_FOR_REMOVAL_SQL}"
         );
         assert!(
-            GROUP_MEMBERS_FOR_BOT_SQL.contains("\"chat_group_members\""),
-            "{GROUP_MEMBERS_FOR_BOT_SQL}"
+            LOCK_GROUPS_FOR_BOT_SQL.contains("\"chat_group_members\""),
+            "{LOCK_GROUPS_FOR_BOT_SQL}"
         );
         assert!(
             INSERT_BOT_DELETION_SQL.contains("\"bot_deletions\""),

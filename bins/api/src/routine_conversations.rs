@@ -31,6 +31,9 @@ macro_rules! routine_visible_sql {
 }
 pub(crate) use routine_visible_sql;
 
+pub(crate) const INBOUND_ROUTINE_CREATOR_REQUIRED: &str =
+    "Only the bot's creator can add a webhook, GitHub, or email trigger to its routines.";
+
 pub(crate) async fn create(
     pool: &PgPool,
     actor: &Actor,
@@ -51,6 +54,17 @@ pub(crate) async fn create(
         || !lock_chat(&mut tx, actor, &chat.thread_id, false).await?
     {
         return Err(PgStoreError::NotFound);
+    }
+    if routine.webhook_enabled || routine.github_enabled || routine.email_senders.is_some() {
+        let creator: String =
+            sqlx::query_scalar(r#"SELECT "userId" FROM bots WHERE id = $1 AND "spaceId" = $2"#)
+                .bind(&routine.bot_id)
+                .bind(actor.space_id.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+        if creator != actor.user_id.as_str() {
+            return Err(PgStoreError::Forbidden(INBOUND_ROUTINE_CREATOR_REQUIRED));
+        }
     }
     let member = sqlx::query_scalar::<_, Option<String>>(concat!(
         r#"INSERT INTO routines (
@@ -393,37 +407,61 @@ pub(crate) async fn stop_run(
     actor: &Actor,
     input: &rakazo_contracts::routines::StopRunInput,
 ) -> PgStoreResult<()> {
-    store.get_bot(actor, input.bot_id.as_str()).await?;
     store.ensure_runs_schema().await?;
-    // Both a missing run and one outside the routine's audience are a no-op.
-    sqlx::query(concat!(
-        r#"WITH stopped AS (
-             UPDATE runs r SET status = 'cancelled', "completedAt" = now(), "updatedAt" = now()
-             FROM threads t, routines rt, bots b
-             WHERE r.id = $3 AND r."routineId" = $4 AND r."botId" = $5
-               AND t.id = r."threadId" AND t."spaceId" = r."spaceId"
-               AND rt.id = r."routineId" AND rt."spaceId" = r."spaceId" AND rt."botId" = r."botId"
-               AND b.id = r."botId" AND b."spaceId" = r."spaceId" AND b."archivedAt" IS NULL
-               AND r.status IN ('queued','leased','running','waiting_input','waiting_takeover')
-               AND "#,
+    use rakazo_db::run_cancellation::{
+        append_cancellation_event, cancel_locked_thread_run, notify_cancellation_event,
+    };
+
+    let pool = store.pool();
+    let space_id = actor.space_id.as_str();
+    let bot_id = input.bot_id.as_str();
+    let run_id = input.run_id.as_str();
+    let mut tx = pool.begin().await?;
+    if lock_membership(&mut tx, actor).await?.is_none() {
+        return Err(PgStoreError::NotFound);
+    }
+    let bot: Option<String> = sqlx::query_scalar(
+        r#"SELECT id FROM bots WHERE id = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL FOR SHARE"#,
+    )
+    .bind(bot_id)
+    .bind(space_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if bot.is_none() {
+        return Err(PgStoreError::NotFound);
+    }
+
+    // Lock the historical conversation before either run table, as the worker does.
+    let thread_id: Option<String> = sqlx::query_scalar(concat!(
+        r#"SELECT t.id
+           FROM runs r
+           JOIN threads t ON t.id = r."threadId" AND t."spaceId" = r."spaceId"
+           JOIN routines rt ON rt.id = r."routineId" AND rt."spaceId" = r."spaceId"
+                  AND rt."botId" = r."botId"
+           JOIN bots b ON b.id = r."botId" AND b."spaceId" = r."spaceId"
+           WHERE r.id = $3 AND r."routineId" = $4 AND r."botId" = $5 AND "#,
         thread_history_sql!("$1", "$2"),
         " AND ",
         routine_visible_sql!("$2"),
-        r#"
-             RETURNING r.id, r."botId", r."threadId", r."spaceId"
-           )
-           UPDATE public.rakazo_runs v SET status = 'cancelled',
-             status_history = v.status_history || '"cancelled"'::jsonb, updated_at = now()
-           FROM stopped s WHERE v.run_id = s.id AND v.bot_id = s."botId"
-             AND v.thread_id = s."threadId" AND v.space_id = s."spaceId"
-             AND v.status IN ('queued','leased','running','waiting_input','waiting_takeover')"#,
+        " FOR UPDATE OF t",
     ))
-    .bind(actor.space_id.as_str())
+    .bind(space_id)
     .bind(actor.user_id.as_str())
-    .bind(input.run_id.as_str())
+    .bind(run_id)
     .bind(input.routine_id.as_str())
-    .bind(input.bot_id.as_str())
-    .execute(store.pool())
+    .bind(bot_id)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(thread_id) = thread_id else {
+        return Ok(());
+    };
+
+    if !cancel_locked_thread_run(&mut tx, run_id, &thread_id, space_id, bot_id).await? {
+        return Ok(());
+    }
+    let seq = append_cancellation_event(&mut tx, &thread_id, bot_id, run_id, serde_json::json!({}))
+        .await?;
+    tx.commit().await?;
+    notify_cancellation_event(pool, &thread_id, run_id, seq).await;
     Ok(())
 }

@@ -1215,7 +1215,12 @@ impl Threads2Store {
         thread_id: &str,
         row: &PgPinRow,
     ) -> StoreResult<Option<PinnedMessage>> {
-        let opened = pg.open_json_value(
+        use rakazo_db::content_read::ContentReadError;
+        let unreadable = || {
+            tracing::warn!(message_id = %row.id, "skipping unreadable pinned message");
+            Ok(None)
+        };
+        let opened = match pg.open_json_value(
             source,
             space_id,
             &rakazo_auth::content_crypto::ContentLocation {
@@ -1225,9 +1230,19 @@ impl Threads2Store {
                 owner: thread_id.to_owned(),
             },
             row.blocks.clone(),
-        )
-        .await
-        .map_err(|_| pg_pin_storage_error())?;
+        ).await {
+            Ok(value) => value,
+            Err(ContentReadError::Unreadable | ContentReadError::MissingKeyRing) => {
+                return unreadable();
+            }
+            Err(ContentReadError::Storage) => return Err(pg_pin_storage_error()),
+        };
+        let Ok(blocks) = <Vec<MessageBlock> as serde::Deserialize>::deserialize(&opened) else {
+            return unreadable();
+        };
+        let Ok(role) = serde_json::from_value(Value::String(row.role.clone())) else {
+            return unreadable();
+        };
         let kinds = opened.as_array().into_iter().flatten()
             .filter_map(|block| block.get("kind").and_then(Value::as_str));
         if let Some(trigger) = row.trigger.as_deref() {
@@ -1243,9 +1258,6 @@ impl Threads2Store {
                 return Ok(None);
             }
         }
-        let blocks: Vec<MessageBlock> = serde_json::from_value(opened).map_err(|_| pg_pin_storage_error())?;
-        let role = serde_json::from_value(serde_json::Value::String(row.role.clone()))
-            .map_err(|_| pg_pin_storage_error())?;
         Ok(pin_preview_parts(&row.id, &role, &blocks))
     }
 

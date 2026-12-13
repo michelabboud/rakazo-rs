@@ -5,7 +5,7 @@ use rakazo_auth::content_rows::{ContentKeyRing, open_json_located};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum ContentReadError {
     #[error("stored content encryption is unavailable")]
     MissingKeyRing,
@@ -29,6 +29,44 @@ pub async fn open_json(
     space_id: &str,
     location: &ContentLocation,
     value: Value,
+) -> Result<Value, ContentReadError> {
+    open_json_with_key_error(
+        db,
+        ring,
+        space_id,
+        location,
+        value,
+        ContentReadError::Unreadable,
+    )
+    .await
+}
+
+/// An unavailable key is a storage failure for an event follower, which can retry the cursor.
+pub async fn open_event_payload(
+    db: ContentSource<'_>,
+    ring: Option<&ContentKeyRing>,
+    space_id: &str,
+    location: &ContentLocation,
+    value: Value,
+) -> Result<Value, ContentReadError> {
+    open_json_with_key_error(
+        db,
+        ring,
+        space_id,
+        location,
+        value,
+        ContentReadError::Storage,
+    )
+    .await
+}
+
+async fn open_json_with_key_error(
+    db: ContentSource<'_>,
+    ring: Option<&ContentKeyRing>,
+    space_id: &str,
+    location: &ContentLocation,
+    value: Value,
+    key_error: ContentReadError,
 ) -> Result<Value, ContentReadError> {
     let valid_envelope = |item: &Value| {
         item.get(SEALED_FIELD)
@@ -64,7 +102,7 @@ pub async fn open_json(
             }
         };
         for id in missing {
-            load_key(conn, ring, space_id, &id).await?;
+            load_key(conn, ring, space_id, &id, key_error).await?;
         }
     }
     open_json_located(ring, location, space_id, &value).map_err(|_| ContentReadError::Unreadable)
@@ -75,6 +113,7 @@ async fn load_key(
     ring: &ContentKeyRing,
     space_id: &str,
     id: &str,
+    key_error: ContentReadError,
 ) -> Result<(), ContentReadError> {
     let row = sqlx::query(
         r#"SELECT "version", "masterKeyId", "wrappedKey" FROM "space_keys"
@@ -85,7 +124,7 @@ async fn load_key(
     .fetch_optional(conn)
     .await
     .map_err(|_| ContentReadError::Storage)?
-    .ok_or(ContentReadError::Unreadable)?;
+    .ok_or(key_error)?;
     let version: i32 = row
         .try_get("version")
         .map_err(|_| ContentReadError::Storage)?;
@@ -97,7 +136,7 @@ async fn load_key(
         .map_err(|_| ContentReadError::Storage)?;
     ring.register_record(id, space_id, i64::from(version), master, wrapped)
         .map(|_| ())
-        .map_err(|_| ContentReadError::Unreadable)
+        .map_err(|_| key_error)
 }
 
 /// Open a text column sealed by the canonical content codec.
@@ -145,7 +184,7 @@ async fn load_text_ring<'a>(
     let space_id = space_id.ok_or(ContentReadError::Unreadable)?;
     let id = ciphertext_key_id(value).ok_or(ContentReadError::Unreadable)?;
     if ring.key_by_id(id).is_none() {
-        load_key(conn, ring, space_id, id).await?;
+        load_key(conn, ring, space_id, id, ContentReadError::Unreadable).await?;
     }
     if !ring.key_by_id(id).is_some_and(|key| key.space_id == space_id) {
         return Err(ContentReadError::Unreadable);

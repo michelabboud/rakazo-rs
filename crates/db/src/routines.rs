@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use sqlx::Row;
 
 use crate::error::{DbError, Result};
@@ -102,9 +102,11 @@ fn visible_where(actor_param: &str) -> String {
     OR (
       r."memberUserId" IS NULL
       AND (
-        EXISTS (SELECT 1 FROM bots b WHERE b.id = r."botId" AND b."conversationMode" = 'shared')
+        EXISTS (SELECT 1 FROM bots b WHERE b.id = r."botId" AND b."spaceId" = r."spaceId"
+                 AND b."conversationMode" = 'shared')
         OR r."userId" = {p}
-        OR EXISTS (SELECT 1 FROM threads t WHERE t.id = r."threadId" AND t."groupId" IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM threads t WHERE t.id = r."threadId" AND t."spaceId" = r."spaceId"
+                    AND t."groupId" IS NOT NULL AND t."externalConversationId" IS NULL)
       )
     )
   )"#,
@@ -426,23 +428,60 @@ impl RoutineRepository {
         Ok(routines)
     }
 
-    /// Apply `patch` to a visible routine and stamp `updatedAt`. The
-    /// read-merge-write keeps one UPDATE per edit; the visibility predicate
-    /// still gates the write itself.
-    pub async fn update_visible(
+    /// Lock the active parent before the routine so archive and edits serialize.
+    /// The caller keeps the actor's membership locked in this transaction.
+    pub async fn lock_for_update(
         &self,
+        conn: &mut PgConnection,
         space_id: &str,
         routine_id: &str,
+        actor_user_id: &str,
+    ) -> Result<Option<(RoutineRecord, String)>> {
+        let sql = format!(
+            r#"SELECT b.id, b."userId" FROM bots b
+               JOIN routines r ON r."botId" = b.id AND r."spaceId" = b."spaceId"
+               WHERE r."spaceId" = $1 AND r.id = $2 AND b."archivedAt" IS NULL AND {}
+               FOR SHARE OF b"#,
+            visible_where("$3")
+        );
+        let Some((bot_id, bot_creator)) =
+            sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(space_id)
+                .bind(routine_id)
+                .bind(actor_user_id)
+                .fetch_optional(&mut *conn)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let sql = format!(
+            r#"SELECT {ROUTINE_COLUMNS} FROM routines r
+               WHERE r."spaceId" = $1 AND r.id = $2 AND r."botId" = $4 AND {}
+               FOR UPDATE OF r"#,
+            visible_where("$3")
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(space_id)
+            .bind(routine_id)
+            .bind(actor_user_id)
+            .bind(bot_id)
+            .fetch_optional(conn)
+            .await?;
+        row.as_ref()
+            .map(|row| Ok((record_from_row(row)?, bot_creator)))
+            .transpose()
+    }
+
+    /// Edit a routine locked by `lock_for_update`. Only its owner can write
+    /// configuration. Members use `set_active_visible` for the scheduling toggle.
+    pub async fn update_visible(
+        &self,
+        conn: &mut PgConnection,
+        current: &RoutineRecord,
         actor_user_id: &str,
         patch: &RoutinePatch,
         now_ms: i64,
     ) -> Result<Option<RoutineRecord>> {
-        let Some(current) = self
-            .get_visible(space_id, routine_id, actor_user_id)
-            .await?
-        else {
-            return Ok(None);
-        };
         let mut next = current.clone();
         if let Some(v) = &patch.name {
             next.name = v.clone();
@@ -514,6 +553,7 @@ impl RoutineRepository {
             next.thread_id = v.clone();
         }
         next.updated_at_ms = now_ms;
+        // Legacy rows may store the same email sender as a JSON string.
         let sql = format!(
             r#"UPDATE routines r SET
               name = $4, prompt = $5, crons = $6, timezone = $7, active = $8,
@@ -522,15 +562,23 @@ impl RoutineRepository {
               "thinkingLevel" = $16, "webhookEnabled" = $17, "githubEnabled" = $18,
               watch = $19, "watchState" = $20, "memberUserId" = $21,
               "threadId" = $22, "updatedAt" = $23, "messageProvider" = $24,
-              "emailSenders" = $25, "eventFilters" = $26, "rememberItems" = $27
-              WHERE r."spaceId" = $1 AND r.id = $2 AND {vis}
+              "emailSenders" = $25, "eventFilters" = $26, "rememberItems" = $27,
+              "resumeOnRestore" = CASE WHEN $28 THEN false ELSE r."resumeOnRestore" END
+              FROM bots b
+              WHERE r."spaceId" = $1 AND r.id = $2 AND r."userId" = $3 AND {vis}
+                AND b.id = r."botId" AND b."spaceId" = r."spaceId" AND b."archivedAt" IS NULL
+                AND (b."userId" = $3 OR NOT (
+                    ($17 AND NOT r."webhookEnabled") OR ($18 AND NOT r."githubEnabled")
+                    OR ($25::text IS NOT NULL AND $25 IS DISTINCT FROM r."emailSenders"
+                        AND to_json($25::text)::text IS DISTINCT FROM r."emailSenders")
+                ))
               RETURNING {cols}"#,
             cols = ROUTINE_COLUMNS,
             vis = visible_where("$3")
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(space_id)
-            .bind(routine_id)
+            .bind(&current.space_id)
+            .bind(&current.id)
             .bind(actor_user_id)
             .bind(&next.name)
             .bind(&next.prompt)
@@ -556,15 +604,48 @@ impl RoutineRepository {
             .bind(&next.email_senders)
             .bind(&next.event_filters)
             .bind(next.remember_items)
-            .fetch_optional(&self.pool)
+            .bind(patch.active.is_some())
+            .fetch_optional(conn)
             .await
             .map_err(DbError::from)?;
+        row.as_ref().map(record_from_row).transpose()
+    }
+
+    /// A visible member can change whether a routine runs and its next scheduled time.
+    pub async fn set_active_visible(
+        &self,
+        conn: &mut PgConnection,
+        current: &RoutineRecord,
+        actor_user_id: &str,
+        active: bool,
+        next_run_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Option<RoutineRecord>> {
+        let sql = format!(
+            r#"UPDATE routines r SET active = $4, "nextRunAt" = $5, "updatedAt" = $6,
+                 "resumeOnRestore" = false
+               FROM bots b
+               WHERE r."spaceId" = $1 AND r.id = $2 AND {}
+                 AND b.id = r."botId" AND b."spaceId" = r."spaceId" AND b."archivedAt" IS NULL
+               RETURNING {ROUTINE_COLUMNS}"#,
+            visible_where("$3"),
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&current.space_id)
+            .bind(&current.id)
+            .bind(actor_user_id)
+            .bind(active)
+            .bind(next_run_at_ms.map(from_epoch_millis).transpose()?)
+            .bind(from_epoch_millis(now_ms)?)
+            .fetch_optional(conn)
+            .await?;
         row.as_ref().map(record_from_row).transpose()
     }
 
     /// Delete a visible routine. Returns whether a row went away.
     pub async fn delete_visible(
         &self,
+        conn: &mut PgConnection,
         space_id: &str,
         routine_id: &str,
         actor_user_id: &str,
@@ -577,7 +658,7 @@ impl RoutineRepository {
             .bind(space_id)
             .bind(routine_id)
             .bind(actor_user_id)
-            .execute(&self.pool)
+            .execute(conn)
             .await
             .map_err(DbError::from)?;
         Ok(done.rows_affected() > 0)

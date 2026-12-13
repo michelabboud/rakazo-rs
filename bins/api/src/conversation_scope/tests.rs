@@ -1,3 +1,4 @@
+mod regressions;
 mod related;
 
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
