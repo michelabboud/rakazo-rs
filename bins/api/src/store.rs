@@ -15,8 +15,6 @@
 //! Deliberate simplifications vs TS (documented, owned by the integrator):
 //! - No group/external-conversation rows beyond the minimal group record
 //!   needed for thread targets, space DTOs and bot-removal cleanup.
-//! - `Bot.unread`/`preview` are single-valued here, not per-viewer rows;
-//!   they mirror the acting user's read state after read/unread calls.
 //! - Avatar-set resolution against the owner's default set (bot-details /
 //!   create) is skipped: created bots carry `avatarSet: null`.
 
@@ -36,7 +34,7 @@ use rakazo_contracts::{
         validate_update_model_pair,
     },
     bots_avatar::{BotAvatarSet, validate_bot_avatar_value},
-    bots_email::{BOT_EMAIL_NAME_TAKEN, BotEmailAddresses, parse_bot_email_name},
+    bots_email::{BOT_EMAIL_NAME_TAKEN, BotEmailAddress, BotEmailAddresses, parse_bot_email_name},
     bots_rpc::{RemoveBotInput, RemoveBotOutput, RemovePreviewEntry, RestoreInstructionsInput},
     bots_template::{
         BotTemplate, BotTemplateContent, BotTemplateShare, BotTemplateShareStatus,
@@ -75,6 +73,10 @@ pub(crate) const BOT_MODE_FORBIDDEN: &str =
 pub(crate) const BOT_SETTINGS_FORBIDDEN: &str =
     "Only this bot's creator or a Space owner can change this bot's settings.";
 pub(crate) const SPACE_OWNER_REQUIRED: &str = "Only the space owner can do that";
+pub(crate) const BROWSER_ROUTING_FORBIDDEN: &str = "Only the bot owner can set browser routing.";
+pub(crate) const WEBHOOK_CREATE_FORBIDDEN: &str = "Only the bot's creator can set its webhook key.";
+pub(crate) const SHARE_ONLY_CREATOR: &str = "Only the person who made this bot can share it.";
+pub(crate) const TEMPLATE_CHANGED: &str = "This bot changed since you opened this. Send it again.";
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -868,6 +870,15 @@ impl InMemoryStore {
     /// `spawnKey` (or a reserved `id`) is idempotent within the space:
     /// a replay returns the bot it already created (bot-repository.ts).
     pub fn create_bot(&self, actor: &Actor, input: &CreateBotInput) -> StoreResult<Bot> {
+        self.ensure_actor_space(actor);
+        Self::create_bot_locked(&mut self.lock(), actor, input)
+    }
+
+    fn create_bot_locked(
+        inner: &mut Inner,
+        actor: &Actor,
+        input: &CreateBotInput,
+    ) -> StoreResult<Bot> {
         check_len("name", &input.name, 1, 80)?;
         check_len("description", &input.description, 0, 4000)?;
         check_len("instructions", &input.instructions, 0, 20000)?;
@@ -882,10 +893,8 @@ impl InMemoryStore {
         if let Some(key) = &input.spawn_key {
             check_len("spawnKey", key, 1, 120)?;
         }
-        self.ensure_actor_space(actor);
         let space_id = actor.space_id.as_str().to_owned();
         let spawn_key = input.spawn_key.clone().or_else(|| input.id.clone());
-        let mut inner = self.lock();
         if !inner.is_member(actor) {
             return not_found();
         }
@@ -896,7 +905,7 @@ impl InMemoryStore {
                 .find(|r| r.bot.space_id == space_id && r.bot.spawn_key.as_ref() == Some(key))
         {
             let id = existing.bot.id.clone();
-            return Self::bot_for_actor(&mut inner, actor, &id, true);
+            return Self::bot_for_actor(inner, actor, &id, true);
         }
         let bot_id = input.id.clone().unwrap_or_else(|| inner.next_id("bot"));
         if inner.bots.contains_key(&bot_id) {
@@ -978,7 +987,7 @@ impl InMemoryStore {
                 email_name: None,
             },
         );
-        Self::bot_for_actor(&mut inner, actor, &bot.id, false)
+        Self::bot_for_actor(inner, actor, &bot.id, false)
     }
 
     /// `bots.update`: optimistic-lock conflicts (`expectedInstructions`,
@@ -1930,25 +1939,155 @@ impl InMemoryStore {
 }
 
 // -- Wave 9 bots2 seams -----------------------------------------------------
-// Extensions for rpc_bots2 (archive/restore, duplicate, template shares,
-// imports, email, webhooks, browser egress). Forbidden checks live in the
-// handlers (they need typed 403s the shared StoreError has no variant for);
-// these methods expose the bot rows and state transitions they guard.
-// Simplifications vs TS, all behind these seams for the Postgres swap:
-// space-owner roles (creator-only checks), identity confirmation on
-// webhook reveal (no-op), published inbound origin (seeded, default off).
 
-/// Whether the actor may change this bot's settings (TS `assertCanChangeBot`):
-/// shared bots by any member; private bots only by their creator (the
-/// Space-owner half needs roles the memory store does not carry).
-pub fn can_change_bot(actor: &Actor, bot: &Bot) -> bool {
-    if bot.conversation_mode == ConversationMode::Shared {
-        return true;
-    }
+/// The memory store does not carry space-owner roles.
+fn can_change_bot(actor: &Actor, bot: &Bot) -> bool {
+    bot.conversation_mode == ConversationMode::Shared || is_bot_creator(actor, bot)
+}
+
+fn is_bot_creator(actor: &Actor, bot: &Bot) -> bool {
     bot.owner_id.as_deref() == Some(actor.user_id.as_str())
 }
 
+fn require_bot_creator(actor: &Actor, bot: &Bot, message: &'static str) -> StoreResult<()> {
+    if !is_bot_creator(actor, bot) {
+        return Err(StoreError::Forbidden(message));
+    }
+    Ok(())
+}
+
+fn require_bot_settings(
+    inner: &Inner,
+    actor: &Actor,
+    bot_id: &str,
+    archived: bool,
+) -> StoreResult<()> {
+    let bot = &member_bot_record(inner, actor, bot_id, archived)?.bot;
+    if !can_change_bot(actor, bot) {
+        return Err(StoreError::Forbidden(BOT_SETTINGS_FORBIDDEN));
+    }
+    Ok(())
+}
+
+fn member_bot_record<'a>(
+    inner: &'a Inner,
+    actor: &Actor,
+    bot_id: &str,
+    include_archived: bool,
+) -> StoreResult<&'a BotRecord> {
+    if !inner.is_member(actor) {
+        return not_found();
+    }
+    get_bot_record(inner, actor.space_id.as_str(), bot_id, include_archived)
+}
+
+pub(crate) fn duplicate_input(source: &Bot) -> CreateBotInput {
+    let name: String = source.name.trim().chars().take(75).collect();
+    CreateBotInput {
+        name: format!("{name} copy"),
+        description: source.description.clone(),
+        instructions: source.instructions.clone(),
+        notify_on_finish: source.notify_on_finish,
+        daily_check_ins: source.daily_check_ins,
+        fleet_management: Some(source.fleet_management),
+        color: Some(source.color.clone()),
+        computer_mode: Some(source.computer_mode),
+        conversation_mode: Some(source.conversation_mode),
+        ..CreateBotInput::default()
+    }
+}
+
+pub(crate) fn restore_instruction_version(
+    bot: &mut Bot,
+    input: &RestoreInstructionsInput,
+    new_version: impl FnOnce() -> InstructionVersion,
+) -> StoreResult<bool> {
+    let history = bot.instruction_history.as_deref().unwrap_or_default();
+    if bot.instructions != input.expected_instructions
+        || (input.undo == Some(true)
+            && history.last().map(|version| version.id.as_str()) != Some(input.version_id.as_str()))
+    {
+        return Err(StoreError::Conflict(
+            "Instructions changed; review the current instructions first.".into(),
+        ));
+    }
+    let restored = history
+        .iter()
+        .find(|version| version.id == input.version_id)
+        .map(|version| &version.instructions)
+        .filter(|text| text.chars().count() <= 20_000)
+        .ok_or_else(|| {
+            StoreError::Conflict("Instruction version is unavailable or too large.".into())
+        })?;
+    if *restored == bot.instructions {
+        return Ok(false);
+    }
+    bot.instructions = restored.clone();
+    let version = new_version();
+    bot.updated_at = version.created_at.clone();
+    let history = bot.instruction_history.get_or_insert_with(Vec::new);
+    history.push(version);
+    if history.len() > 20 {
+        history.drain(..history.len() - 20);
+    }
+    Ok(true)
+}
+
+pub(crate) fn validate_import_group<'a>(name: &'a str, bot_ids: &[String]) -> StoreResult<&'a str> {
+    let name = name.trim();
+    if !(1..=GROUP_NAME_MAX_LENGTH).contains(&name.chars().count()) {
+        return Err(StoreError::BadRequest(
+            "Group name must be 1 to 80 characters".into(),
+        ));
+    }
+    if validate_distinct_ids(bot_ids).is_err() {
+        return Err(StoreError::BadRequest(
+            "Group members must be distinct".into(),
+        ));
+    }
+    if bot_ids.len() < GROUP_MEMBER_MIN {
+        return Err(StoreError::BadRequest(
+            "A group needs at least 2 imported bots.".into(),
+        ));
+    }
+    if bot_ids.len() > GROUP_MEMBER_MAX {
+        return Err(StoreError::BadRequest(format!(
+            "A group can have at most {GROUP_MEMBER_MAX} bots."
+        )));
+    }
+    Ok(name)
+}
+
+pub(crate) fn template_profile(
+    name: String,
+    description: String,
+    instructions: String,
+) -> BotTemplateContent {
+    BotTemplateContent {
+        name,
+        summary: String::new(),
+        sample: None,
+        description,
+        instructions,
+        skills: Vec::new(),
+        routines: Vec::new(),
+        apps: Vec::new(),
+    }
+}
+
+pub(crate) fn template_fingerprint(draft: &BotTemplateContent) -> String {
+    fnv_hex(&serde_json::to_string(draft).expect("draft serializes"))
+}
+
 impl InMemoryStore {
+    pub(crate) fn require_membership(&self, actor: &Actor) -> StoreResult<()> {
+        self.ensure_actor_space(actor);
+        if !self.lock().is_member(actor) {
+            return not_found();
+        }
+        Ok(())
+    }
+
     // -- configuration seams ------------------------------------------------
 
     pub fn set_inbound_email_domain(&self, domain: Option<&str>) {
@@ -2039,11 +2178,8 @@ impl InMemoryStore {
     pub fn archive_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let found_id = get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?
-            .bot
-            .id
-            .clone();
-        let record = inner.bots.get_mut(&found_id).expect("bot present");
+        require_bot_settings(&inner, actor, bot_id, true)?;
+        let record = inner.bots.get_mut(bot_id).expect("bot present");
         if record.bot.archived_at.is_none() {
             let now = now_iso();
             record.bot.archived_at = Some(now.clone());
@@ -2052,67 +2188,32 @@ impl InMemoryStore {
         Ok(())
     }
 
-    /// `bots.restore` state change (TS `restoreBotAndRoutines`): clear
-    /// `archivedAt`. Restoring a live bot is a no-op.
     pub fn restore_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let found_id = get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?
-            .bot
-            .id
-            .clone();
-        let record = inner.bots.get_mut(&found_id).expect("bot present");
-        if record.bot.archived_at.is_some() {
-            record.bot.archived_at = None;
+        require_bot_settings(&inner, actor, bot_id, true)?;
+        let record = inner.bots.get_mut(bot_id).expect("bot present");
+        if record.bot.archived_at.take().is_some() {
             record.bot.updated_at = now_iso();
         }
         Ok(())
     }
 
-    // -- duplicate --------------------------------------------------------------
-
-    /// `bots.duplicate` (routes/bots.ts): a fresh bot carrying the
-    /// source's profile, named "<name> copy" (75-char label + " copy").
     pub fn duplicate_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<Bot> {
-        let source = self.get_bot(actor, bot_id)?;
-        let label = source.name.trim();
-        let name = if label.is_empty() {
-            String::new()
-        } else {
-            let cut: String = label.chars().take(75).collect();
-            format!("{cut} copy")
-        };
-        self.create_bot(
-            actor,
-            &CreateBotInput {
-                name,
-                description: source.description.clone(),
-                instructions: source.instructions.clone(),
-                notify_on_finish: source.notify_on_finish,
-                daily_check_ins: source.daily_check_ins,
-                fleet_management: Some(source.fleet_management),
-                color: Some(source.color.clone()),
-                computer_mode: Some(source.computer_mode),
-                conversation_mode: Some(source.conversation_mode),
-                ..CreateBotInput::default()
-            },
-        )
-        .map(|mut dup| {
-            // create_bot applies the defaults; carry the source's pins the
-            // create input cannot express, then re-read via update path.
-            let mut inner = self.lock();
-            if let Some(record) = inner.bots.get_mut(&dup.id) {
-                record.bot.model_provider = source.model_provider.clone();
-                record.bot.model_id = source.model_id.clone();
-                record.bot.model_credential_id = source.model_credential_id.clone();
-                record.bot.disabled_builtin_tools = source.disabled_builtin_tools.clone();
-                record.bot.reply_mode = source.reply_mode;
-                record.bot.avatar_set = source.avatar_set;
-                record.bot.avatar_set_pinned = source.avatar_set_pinned;
-                dup = record.bot.clone();
-            }
-            dup
-        })
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        let source = Self::bot_for_actor(&mut inner, actor, bot_id, false)?;
+        let mut duplicate = Self::create_bot_locked(&mut inner, actor, &duplicate_input(&source))?;
+        duplicate.disabled_builtin_tools = source.disabled_builtin_tools;
+        duplicate.reply_mode = source.reply_mode;
+        duplicate.avatar_set = source.avatar_set;
+        duplicate.avatar_set_pinned = source.avatar_set_pinned;
+        let record = inner.bots.get_mut(&duplicate.id).expect("created bot");
+        record.bot.disabled_builtin_tools = duplicate.disabled_builtin_tools.clone();
+        record.bot.reply_mode = duplicate.reply_mode;
+        record.bot.avatar_set = duplicate.avatar_set;
+        record.bot.avatar_set_pinned = duplicate.avatar_set_pinned;
+        Ok(duplicate)
     }
 
     // -- remove preview -----------------------------------------------------------
@@ -2126,8 +2227,8 @@ impl InMemoryStore {
     ) -> StoreResult<Vec<RemovePreviewEntry>> {
         self.ensure_actor_space(actor);
         let inner = self.lock();
-        // loadBotForRemoval reads the bot first (archived included).
-        get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?;
+        let record = member_bot_record(&inner, actor, bot_id, true)?;
+        require_bot_creator(actor, &record.bot, SPACE_OWNER_REQUIRED)?;
         let mut groups: Vec<&GroupRecord> = inner
             .groups
             .values()
@@ -2144,10 +2245,9 @@ impl InMemoryStore {
                 .iter()
                 .filter(|member_id| {
                     *member_id != bot_id
-                        && inner
-                            .bots
-                            .get(member_id.as_str())
-                            .is_some_and(|r| r.bot.archived_at.is_none())
+                        && inner.bots.get(member_id.as_str()).is_some_and(|r| {
+                            r.bot.space_id == group.space_id && r.bot.archived_at.is_none()
+                        })
                 })
                 .count();
             if active_after < GROUP_MEMBER_MIN {
@@ -2174,57 +2274,18 @@ impl InMemoryStore {
     ) -> StoreResult<Bot> {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
+        require_bot_settings(&inner, actor, &input.bot_id, false)?;
         let version_id = inner.next_id("instr");
-        let record = inner
-            .bots
-            .get_mut(&input.bot_id)
-            .filter(|r| r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none())
-            .ok_or(StoreError::NotFound)?;
-        let bot = &mut record.bot;
-        if bot.instructions != input.expected_instructions {
-            return Err(StoreError::Conflict(
-                "Instructions changed; review the current instructions first.".into(),
-            ));
-        }
-        let history = bot.instruction_history.clone().unwrap_or_default();
-        if input.undo == Some(true)
-            && history.last().map(|v| v.id.as_str()) != Some(input.version_id.as_str())
-        {
-            return Err(StoreError::Conflict(
-                "Instructions changed; review the current instructions first.".into(),
-            ));
-        }
-        let restored = history
-            .iter()
-            .find(|v| v.id == input.version_id)
-            .map(|v| v.instructions.clone())
-            .filter(|text| text.chars().count() <= 20_000)
-            .ok_or_else(|| {
-                StoreError::Conflict("Instruction version is unavailable or too large.".into())
-            })?;
-        if restored == bot.instructions {
-            return Ok(bot.clone());
-        }
-        let version = InstructionVersion {
+        let record = inner.bots.get_mut(&input.bot_id).expect("bot present");
+        restore_instruction_version(&mut record.bot, input, || InstructionVersion {
             id: version_id,
-            instructions: bot.instructions.clone(),
+            instructions: input.expected_instructions.clone(),
             reason: "Restore".into(),
             created_at: now_iso(),
-        };
-        let history_mut = bot.instruction_history.get_or_insert_with(Vec::new);
-        history_mut.push(version);
-        while history_mut.len() > 20 {
-            history_mut.remove(0);
-        }
-        bot.instructions = restored;
-        bot.updated_at = now_iso();
-        Ok(bot.clone())
+        })?;
+        Self::bot_for_actor(&mut inner, actor, &input.bot_id, false)
     }
 
-    // -- computer -------------------------------------------------------------------
-
-    /// `bots.setComputer` (TS `switchBotComputer`, idle path): set the
-    /// mode and return the bot. Same-mode switches are no-ops.
     pub fn set_computer(
         &self,
         actor: &Actor,
@@ -2233,14 +2294,13 @@ impl InMemoryStore {
     ) -> StoreResult<Bot> {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let record = inner
-            .bots
-            .get_mut(bot_id)
-            .filter(|r| r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none())
-            .ok_or(StoreError::NotFound)?;
-        record.bot.computer_mode = mode;
-        record.bot.updated_at = now_iso();
-        Ok(record.bot.clone())
+        require_bot_settings(&inner, actor, bot_id, false)?;
+        let record = inner.bots.get_mut(bot_id).expect("bot present");
+        if record.bot.computer_mode != mode {
+            record.bot.computer_mode = mode;
+            record.bot.updated_at = now_iso();
+        }
+        Self::bot_for_actor(&mut inner, actor, bot_id, false)
     }
 
     // -- browser egress ---------------------------------------------------------------
@@ -2255,7 +2315,10 @@ impl InMemoryStore {
     ) -> StoreResult<(bool, Option<BrowserEgressSettings>)> {
         self.ensure_actor_space(actor);
         let inner = self.lock();
-        let record = get_bot_record(&inner, actor.space_id.as_str(), bot_id, false)?;
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        if !is_bot_creator(actor, &record.bot) {
+            return Ok((false, None));
+        }
         let Some(setting) = &record.browser_egress else {
             return Ok((false, None));
         };
@@ -2270,11 +2333,9 @@ impl InMemoryStore {
     pub fn clear_browser_egress(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let record = inner
-            .bots
-            .get_mut(bot_id)
-            .filter(|r| r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none())
-            .ok_or(StoreError::NotFound)?;
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        require_bot_creator(actor, &record.bot, BROWSER_ROUTING_FORBIDDEN)?;
+        let record = inner.bots.get_mut(bot_id).expect("bot present");
         record.browser_egress = None;
         record.bot.updated_at = now_iso();
         Ok(())
@@ -2282,23 +2343,40 @@ impl InMemoryStore {
 
     // -- email ------------------------------------------------------------------------
 
-    /// The bot's claimed email local-part, if any.
-    pub fn bot_email_name(&self, bot_id: &str) -> Option<String> {
-        self.lock()
-            .bots
-            .get(bot_id)
-            .and_then(|r| r.email_name.clone())
+    pub(crate) fn email_address(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+    ) -> StoreResult<Option<BotEmailAddress>> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        if !is_bot_creator(actor, &record.bot) {
+            return Ok(None);
+        }
+        Ok(inner
+            .inbound_email_domain
+            .as_ref()
+            .map(|domain| BotEmailAddress {
+                domain: domain.clone(),
+                address: record
+                    .email_name
+                    .as_ref()
+                    .map(|name| format!("{name}@{domain}")),
+            }))
     }
 
     /// `bots.emailAddresses`: the owner's non-archived bots' addresses in
     /// this space, name order; `None` when the server receives no mail.
-    pub fn email_addresses_for(
-        &self,
-        actor: &Actor,
-    ) -> Option<rakazo_contracts::bots_email::BotEmailAddresses> {
-        let domain = self.inbound_email_domain()?;
+    pub fn email_addresses_for(&self, actor: &Actor) -> StoreResult<Option<BotEmailAddresses>> {
         self.ensure_actor_space(actor);
         let inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
+        let Some(domain) = inner.inbound_email_domain.as_ref() else {
+            return Ok(None);
+        };
         let mut rows: Vec<&BotRecord> = inner
             .bots
             .values()
@@ -2310,7 +2388,7 @@ impl InMemoryStore {
             })
             .collect();
         rows.sort_by(|a, b| a.email_name.cmp(&b.email_name));
-        Some(BotEmailAddresses {
+        Ok(Some(BotEmailAddresses {
             domain: domain.clone(),
             addresses: rows
                 .iter()
@@ -2320,7 +2398,7 @@ impl InMemoryStore {
                     address: format!("{}@{domain}", r.email_name.clone().expect("checked")),
                 })
                 .collect(),
-        })
+        }))
     }
 
     /// `bots.claimEmailAddress` (TS `claimBotEmailName`): global name
@@ -2335,90 +2413,95 @@ impl InMemoryStore {
         let name = parse_bot_email_name(raw_name)
             .map_err(|_| StoreError::BadRequest("That address isn't available".into()))?;
         self.ensure_actor_space(actor);
-        let no_domain = || StoreError::BadRequest("This server doesn't receive email.".into());
-        let (existing_name, domain, taken) = {
-            let inner = self.lock();
-            let record = inner
-                .bots
-                .get(bot_id)
-                .filter(|r| {
-                    r.bot.space_id == actor.space_id.as_str() && r.bot.archived_at.is_none()
-                })
-                .ok_or(StoreError::NotFound)?;
-            (
-                record.email_name.clone(),
-                inner.inbound_email_domain.clone(),
-                inner.email_names.contains_key(&name),
-            )
-        };
-        if let Some(existing) = &existing_name {
-            if *existing == name {
-                let domain = domain.ok_or_else(no_domain)?;
-                return Ok(format!("{name}@{domain}"));
-            }
-            return Err(StoreError::Conflict(
-                "This bot already has an address.".into(),
-            ));
-        }
-        if taken {
-            return Err(StoreError::Conflict(BOT_EMAIL_NAME_TAKEN.into()));
-        }
-        let domain = domain.ok_or_else(no_domain)?;
         let mut inner = self.lock();
-        inner.email_names.insert(name.clone(), bot_id.to_owned());
-        let record = inner.bots.get_mut(bot_id).ok_or(StoreError::NotFound)?;
-        record.email_name = Some(name.clone());
-        record.bot.updated_at = now_iso();
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        require_bot_creator(actor, &record.bot, "Forbidden")?;
+        let domain = inner
+            .inbound_email_domain
+            .clone()
+            .ok_or_else(|| StoreError::BadRequest("This server doesn't receive email.".into()))?;
+        if let Some(existing) = &record.email_name {
+            if existing != &name {
+                return Err(StoreError::Conflict(
+                    "This bot already has an address.".into(),
+                ));
+            }
+        } else {
+            if inner.email_names.contains_key(&name) {
+                return Err(StoreError::Conflict(BOT_EMAIL_NAME_TAKEN.into()));
+            }
+            inner.email_names.insert(name.clone(), bot_id.to_owned());
+            let record = inner.bots.get_mut(bot_id).expect("bot present");
+            record.email_name = Some(name.clone());
+            record.bot.updated_at = now_iso();
+        }
         Ok(format!("{name}@{domain}"))
     }
 
-    // -- webhook secrets ---------------------------------------------------------------
-
-    fn next_webhook_secret(inner: &mut Inner, bot_id: &str) -> String {
-        inner.counter += 1;
-        let seed = format!("{bot_id}:{}:{}", inner.counter, now_iso());
-        format!("whsec_{}", fnv_hex(&seed))
+    pub(crate) fn authorize_webhook_reveal(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        require_bot_creator(actor, &record.bot, "Forbidden")
     }
 
-    /// The bot's current webhook secret (handler gates the creator).
-    pub fn webhook_secret_of(&self, bot_id: &str) -> Option<String> {
-        self.lock()
-            .bots
-            .get(bot_id)
-            .and_then(|r| r.webhook_secret.clone())
+    pub(crate) fn webhook_secret_of(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+    ) -> StoreResult<Option<String>> {
+        self.ensure_actor_space(actor);
+        let inner = self.lock();
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        require_bot_creator(actor, &record.bot, "Forbidden")?;
+        Ok(record.webhook_secret.clone())
     }
 
-    /// `bots.ensureWebhookSecret` write half: makes a key only when the
-    /// bot has none. Returns the created secret (`None` = kept existing).
-    pub fn ensure_webhook_secret(&self, bot_id: &str) -> StoreResult<Option<String>> {
+    pub(crate) fn ensure_webhook_secret(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        secret: String,
+    ) -> StoreResult<Option<String>> {
+        self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let secret = Self::next_webhook_secret(&mut inner, bot_id);
-        let record = inner.bots.get_mut(bot_id).ok_or(StoreError::NotFound)?;
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
         if record.webhook_secret.is_some() {
             return Ok(None);
         }
-        record.webhook_secret = Some(secret.clone());
-        record.bot.webhook_configured = true;
-        record.bot.updated_at = now_iso();
+        require_bot_creator(actor, &record.bot, WEBHOOK_CREATE_FORBIDDEN)?;
+        Self::save_webhook_secret(&mut inner, bot_id, &secret);
         Ok(Some(secret))
     }
 
-    /// `bots.rotateWebhookSecret` write half: always replaces the key.
-    pub fn rotate_webhook_secret(&self, bot_id: &str) -> StoreResult<String> {
+    pub(crate) fn rotate_webhook_secret(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        secret: String,
+    ) -> StoreResult<String> {
+        self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let secret = Self::next_webhook_secret(&mut inner, bot_id);
-        let record = inner.bots.get_mut(bot_id).ok_or(StoreError::NotFound)?;
-        record.webhook_secret = Some(secret.clone());
+        let record = member_bot_record(&inner, actor, bot_id, false)?;
+        require_bot_creator(actor, &record.bot, "Forbidden")?;
+        Self::save_webhook_secret(&mut inner, bot_id, &secret);
+        Ok(secret)
+    }
+
+    fn save_webhook_secret(inner: &mut Inner, bot_id: &str, secret: &str) {
+        let record = inner.bots.get_mut(bot_id).expect("bot present");
+        record.webhook_secret = Some(secret.to_owned());
         record.bot.webhook_configured = true;
         record.bot.updated_at = now_iso();
-        Ok(secret)
     }
 
     // -- agent imports -------------------------------------------------------------------
 
-    /// The import record for (space, user, key): (digest, bot id).
     pub fn import_record(&self, actor: &Actor, key: &str) -> Option<(String, String)> {
         let inner = self.lock();
+        if !inner.is_member(actor) {
+            return None;
+        }
         inner
             .imports
             .get(&(
@@ -2426,12 +2509,9 @@ impl InMemoryStore {
                 actor.user_id.to_string(),
                 key.to_owned(),
             ))
-            .map(|r| (r.digest.clone(), r.bot_id.clone()))
+            .map(|record| (record.digest.clone(), record.bot_id.clone()))
     }
 
-    /// Idempotent imported-bot create (`importCreate`/`importMany`):
-    /// a replayed key with the same digest returns its bot; a different
-    /// digest conflicts with [`IMPORT_REUSED_MESSAGE`].
     pub fn import_bot(
         &self,
         actor: &Actor,
@@ -2439,31 +2519,54 @@ impl InMemoryStore {
         digest: &str,
         input: &CreateBotInput,
     ) -> StoreResult<Bot> {
-        if let Some(key) = key
-            && let Some((existing_digest, bot_id)) = self.import_record(actor, key)
+        self.create_imported_bot(actor, key, digest, input, true)
+            .map(|(bot, _)| bot)
+    }
+
+    fn create_imported_bot(
+        &self,
+        actor: &Actor,
+        key: Option<&str>,
+        digest: &str,
+        input: &CreateBotInput,
+        include_archived: bool,
+    ) -> StoreResult<(Bot, bool)> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
+        let key = key.map(|key| {
+            (
+                actor.space_id.to_string(),
+                actor.user_id.to_string(),
+                key.to_owned(),
+            )
+        });
+        if let Some(key) = &key
+            && let Some(existing) = inner.imports.get(key)
         {
-            if existing_digest != digest {
+            if include_archived && existing.digest != digest {
                 return Err(StoreError::Conflict(IMPORT_REUSED_MESSAGE.into()));
             }
-            if let Ok(bot) = self.get_bot_including_archived(actor, &bot_id) {
-                return Ok(bot);
+            let bot_id = existing.bot_id.clone();
+            match Self::bot_for_actor(&mut inner, actor, &bot_id, include_archived) {
+                Ok(bot) => return Ok((bot, false)),
+                Err(StoreError::NotFound) => {}
+                Err(other) => return Err(other),
             }
         }
-        let bot = self.create_bot(actor, input)?;
+        let bot = Self::create_bot_locked(&mut inner, actor, input)?;
         if let Some(key) = key {
-            self.lock().imports.insert(
-                (
-                    actor.space_id.to_string(),
-                    actor.user_id.to_string(),
-                    key.to_owned(),
-                ),
+            inner.imports.insert(
+                key,
                 ImportRecord {
                     digest: digest.to_owned(),
                     bot_id: bot.id.clone(),
                 },
             );
         }
-        Ok(bot)
+        Ok((bot, true))
     }
 
     /// Validated group create for `importGroups`: 2..=10 distinct active
@@ -2474,40 +2577,18 @@ impl InMemoryStore {
         name: &str,
         bot_ids: &[String],
     ) -> StoreResult<Group> {
-        let trimmed = name.trim();
-        let len = trimmed.chars().count();
-        if len == 0 || len > GROUP_NAME_MAX_LENGTH {
-            return Err(StoreError::BadRequest(
-                "Group name must be 1 to 80 characters".into(),
-            ));
-        }
-        let unique: BTreeSet<&str> = bot_ids.iter().map(String::as_str).collect();
-        if unique.len() != bot_ids.len() {
-            return Err(StoreError::BadRequest(
-                "Group members must be distinct".into(),
-            ));
-        }
-        if bot_ids.len() < GROUP_MEMBER_MIN {
-            return Err(StoreError::BadRequest(
-                "A group needs at least 2 imported bots.".into(),
-            ));
-        }
-        if bot_ids.len() > GROUP_MEMBER_MAX {
-            return Err(StoreError::BadRequest(format!(
-                "A group can have at most {GROUP_MEMBER_MAX} bots."
-            )));
-        }
+        let name = validate_import_group(name, bot_ids)?;
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
         for bot_id in bot_ids {
-            get_bot_record(&inner, actor.space_id.as_str(), bot_id, false)?;
+            member_bot_record(&inner, actor, bot_id, false)?;
         }
         let thread_id = inner.next_id("thread");
         let now = now_iso();
         let group = GroupRecord {
             id: inner.next_id("group"),
             space_id: actor.space_id.as_str().to_owned(),
-            name: trimmed.to_owned(),
+            name: name.to_owned(),
             pinned: false,
             section_id: None,
             archived_at: None,
@@ -2518,7 +2599,7 @@ impl InMemoryStore {
             created_at: now.clone(),
             updated_at: now,
         };
-        let dto = inner.full_group_dto(&group);
+        let dto = inner.active_group_view(&group, actor.user_id.as_str());
         inner.threads.insert(
             thread_id,
             ThreadRecord {
@@ -2534,13 +2615,19 @@ impl InMemoryStore {
     pub fn list_groups_active(&self, actor: &Actor) -> Vec<Group> {
         self.ensure_actor_space(actor);
         let inner = self.lock();
+        if !inner.is_member(actor) {
+            return Vec::new();
+        }
         let mut groups: Vec<&GroupRecord> = inner
             .groups
             .values()
-            .filter(|g| g.space_id == actor.space_id.as_str() && g.archived_at.is_none())
+            .filter(|g| g.space_id == actor.space_id.as_str() && inner.group_chat_open(g))
             .collect();
         groups.sort_by(|a, b| a.id.cmp(&b.id));
-        groups.iter().map(|g| inner.full_group_dto(g)).collect()
+        groups
+            .iter()
+            .map(|g| inner.active_group_view(g, actor.user_id.as_str()))
+            .collect()
     }
 
     // -- templates ------------------------------------------------------------------------
@@ -2622,44 +2709,20 @@ impl InMemoryStore {
         name: &str,
     ) -> StoreResult<(Bot, bool)> {
         let key = format!("template:{}", template.id);
-        if let Some((_, bot_id)) = self.import_record(actor, &key) {
-            let existing = self
-                .lock()
-                .bots
-                .get(&bot_id)
-                .filter(|r| r.bot.archived_at.is_none())
-                .map(|r| r.bot.clone());
-            if let Some(bot) = existing {
-                return Ok((bot, false));
-            }
-            self.lock().imports.remove(&(
-                actor.space_id.to_string(),
-                actor.user_id.to_string(),
-                key.clone(),
-            ));
-        }
-        let bot = self.create_bot(
+        self.create_imported_bot(
             actor,
+            Some(&key),
+            &key,
             &CreateBotInput {
                 name: name.to_owned(),
                 description: template.description.clone(),
                 instructions: template.instructions.clone(),
                 ..CreateBotInput::default()
             },
-        )?;
-        self.lock().imports.insert(
-            (actor.space_id.to_string(), actor.user_id.to_string(), key),
-            ImportRecord {
-                digest: format!("template:{}", template.id),
-                bot_id: bot.id.clone(),
-            },
-        );
-        Ok((bot, true))
+            false,
+        )
     }
 
-    /// What sharing this bot would list (TS `botTemplateDraft`): profile
-    /// text only — skills/routines live outside this store, so they list
-    /// empty here. Archived bots allowed when `include_archived`.
     pub fn template_draft(
         &self,
         actor: &Actor,
@@ -2667,32 +2730,33 @@ impl InMemoryStore {
         include_archived: bool,
     ) -> StoreResult<BotTemplateContent> {
         self.ensure_actor_space(actor);
-        let inner = self.lock();
-        let record = get_bot_record(&inner, actor.space_id.as_str(), bot_id, include_archived)?;
-        Ok(BotTemplateContent {
-            name: record.bot.name.clone(),
-            summary: String::new(),
-            sample: None,
-            description: record.bot.description.clone(),
-            instructions: record.bot.instructions.clone(),
-            skills: Vec::new(),
-            routines: Vec::new(),
-            apps: Vec::new(),
-        })
+        Self::template_draft_locked(&self.lock(), actor, bot_id, include_archived)
     }
 
-    /// Fingerprint naming the draft (TS `draftFingerprint`, FNV here).
-    pub fn template_fingerprint(&self, draft: &BotTemplateContent) -> String {
-        fnv_hex(&serde_json::to_string(draft).expect("draft serializes"))
+    fn template_draft_locked(
+        inner: &Inner,
+        actor: &Actor,
+        bot_id: &str,
+        include_archived: bool,
+    ) -> StoreResult<BotTemplateContent> {
+        let record = member_bot_record(inner, actor, bot_id, include_archived)?;
+        let bot = &record.bot;
+        require_bot_creator(actor, bot, SHARE_ONLY_CREATOR)?;
+        Ok(template_profile(
+            bot.name.clone(),
+            bot.description.clone(),
+            bot.instructions.clone(),
+        ))
     }
 
     /// `bots.templateSharing` read (handler gates ownership): fingerprint,
     /// the latest visible request (pending first, then newest decision),
     /// and whether any version is listed.
     pub fn template_sharing(&self, actor: &Actor, bot_id: &str) -> StoreResult<BotTemplateSharing> {
-        let draft = self.template_draft(actor, bot_id, true)?;
-        let fingerprint = self.template_fingerprint(&draft);
+        self.ensure_actor_space(actor);
         let inner = self.lock();
+        let draft = Self::template_draft_locked(&inner, actor, bot_id, true)?;
+        let fingerprint = template_fingerprint(&draft);
         let mut rows: Vec<&TemplateShareRecord> = inner
             .template_shares
             .iter()
@@ -2733,8 +2797,32 @@ impl InMemoryStore {
         bot_id: &str,
         summary: &str,
     ) -> StoreResult<BotTemplateShare> {
-        let draft = self.template_draft(actor, bot_id, false)?;
+        self.save_template_share(actor, bot_id, summary, None)
+    }
+
+    pub(crate) fn share_confirmed_template(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        summary: &str,
+        fingerprint: &str,
+    ) -> StoreResult<BotTemplateShare> {
+        self.save_template_share(actor, bot_id, summary, Some(fingerprint))
+    }
+
+    fn save_template_share(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        summary: &str,
+        fingerprint: Option<&str>,
+    ) -> StoreResult<BotTemplateShare> {
+        self.ensure_actor_space(actor);
         let mut inner = self.lock();
+        let draft = Self::template_draft_locked(&inner, actor, bot_id, false)?;
+        if fingerprint.is_some_and(|expected| template_fingerprint(&draft) != expected) {
+            return Err(StoreError::Conflict(TEMPLATE_CHANGED.into()));
+        }
         inner.template_shares.retain(|s| {
             !(s.bot_id == bot_id
                 && matches!(
@@ -2774,21 +2862,26 @@ impl InMemoryStore {
 
     /// `bots.unshareTemplate` write half: withdraw every request/listing.
     pub fn unshare_template(&self, actor: &Actor, bot_id: &str) -> StoreResult<()> {
-        // Archived bots allowed (TS ownBot with archived) — existence only.
         self.ensure_actor_space(actor);
-        {
-            let inner = self.lock();
-            get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?;
-        }
         let mut inner = self.lock();
+        let record = member_bot_record(&inner, actor, bot_id, true)?;
+        require_bot_creator(actor, &record.bot, SHARE_ONLY_CREATOR)?;
         inner.template_shares.retain(|s| s.bot_id != bot_id);
         Ok(())
     }
 
     /// `bots.templateShares` read (handler gates admins): pending oldest
     /// first; reviewed newest decision first; capped at 200 (TS).
-    pub fn list_template_shares(&self, status: BotTemplateShareStatus) -> Vec<BotTemplateShare> {
+    pub fn list_template_shares(
+        &self,
+        actor: &Actor,
+        status: BotTemplateShareStatus,
+    ) -> StoreResult<Vec<BotTemplateShare>> {
+        self.ensure_actor_space(actor);
         let inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
         let mut rows: Vec<&TemplateShareRecord> = inner
             .template_shares
             .iter()
@@ -2807,7 +2900,7 @@ impl InMemoryStore {
             }
         }
         rows.truncate(200);
-        rows.iter().map(|s| template_share_dto(s)).collect()
+        Ok(rows.into_iter().map(template_share_dto).collect())
     }
 
     /// `bots.reviewTemplateShare` write half (handler gates admins):
@@ -2817,13 +2910,32 @@ impl InMemoryStore {
         &self,
         input: &ReviewBotTemplateShareInput,
     ) -> StoreResult<BotTemplateShare> {
+        Self::review_template_share_locked(&mut self.lock(), input)
+    }
+
+    pub(crate) fn review_template_share_as(
+        &self,
+        actor: &Actor,
+        input: &ReviewBotTemplateShareInput,
+    ) -> StoreResult<BotTemplateShare> {
+        self.ensure_actor_space(actor);
+        let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
+        Self::review_template_share_locked(&mut inner, input)
+    }
+
+    fn review_template_share_locked(
+        inner: &mut Inner,
+        input: &ReviewBotTemplateShareInput,
+    ) -> StoreResult<BotTemplateShare> {
         let (share_id, decision, reason) = match input {
             ReviewBotTemplateShareInput::Approve { id } => (id.clone(), true, None),
             ReviewBotTemplateShareInput::Reject { id, reason } => {
                 (id.clone(), false, Some(reason.clone()))
             }
         };
-        let mut inner = self.lock();
         let Some(index) = inner.template_shares.iter().position(|s| s.id == share_id) else {
             return not_found();
         };

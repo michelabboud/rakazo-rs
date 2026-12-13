@@ -98,7 +98,7 @@ use tokio::sync::OnceCell;
 
 use crate::public_api::{PublicFailure, SeedBot};
 
-use crate::pg_timestamp::optional_utc_timestamp;
+use crate::pg_timestamp::{optional_utc_timestamp, utc_timestamp};
 use crate::store::{
     BOT_MODE_FORBIDDEN, BOT_SETTINGS_FORBIDDEN, ReadAdvance, ReadState, SPACE_OWNER_REQUIRED,
     THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance,
@@ -147,7 +147,7 @@ impl From<sqlx::Error> for PgStoreError {
 pub type PgStoreResult<T> = Result<T, PgStoreError>;
 
 /// Keep the class of a failure for the log. The server's text can quote stored values.
-fn db_err(err: sqlx::Error) -> PgStoreError {
+pub(crate) fn db_err(err: sqlx::Error) -> PgStoreError {
     PgStoreError::Db(match &err {
         sqlx::Error::Database(error) => error
             .code()
@@ -157,13 +157,27 @@ fn db_err(err: sqlx::Error) -> PgStoreError {
         sqlx::Error::PoolTimedOut => "no connection became free in time".into(),
         sqlx::Error::PoolClosed => "connection pool is closed".into(),
         sqlx::Error::Io(error) => format!("connection failed: {:?}", error.kind()),
+        sqlx::Error::Configuration(_) => "database configuration".into(),
+        sqlx::Error::InvalidArgument(_) => "invalid database argument".into(),
+        sqlx::Error::Tls(_) => "database TLS".into(),
+        sqlx::Error::Protocol(_) => "database protocol".into(),
+        sqlx::Error::RowNotFound => "expected database row missing".into(),
+        sqlx::Error::TypeNotFound { .. } => "database type missing".into(),
+        sqlx::Error::ColumnIndexOutOfBounds { .. } => "database column index out of bounds".into(),
+        sqlx::Error::Encode(_) => "database encode".into(),
+        sqlx::Error::Decode(_) => "database decode".into(),
+        sqlx::Error::AnyDriverError(_) => "database driver".into(),
+        sqlx::Error::WorkerCrashed => "database worker crashed".into(),
+        sqlx::Error::BeginFailed | sqlx::Error::InvalidSavePointStatement => {
+            "database transaction start".into()
+        }
         _ => "database operation failed".into(),
     })
 }
 
 /// Everyone in the space changes a shared bot. The mode, and a private bot, belong to its
 /// creator or a space owner.
-fn assert_can_change_bot(
+pub(crate) fn assert_can_change_bot(
     row: &sqlx::postgres::PgRow,
     requested_mode: Option<&str>,
 ) -> PgStoreResult<()> {
@@ -303,7 +317,9 @@ pub fn new_computer_kind(
 /// list query passes `TRUE` via the `GET_BOT_SQL` split instead — see
 /// [`get_bot_sql`]). Thread id, preview blocks, unread and snooze ride
 /// along as aliases decoded by `row_to_bot`.
-pub const BOT_SELECT: &str = concat!(
+macro_rules! bot_select {
+    ($extra:literal) => {
+        concat!(
     r#"SELECT b."id" AS id, b."spaceId" AS space_id, b."userId" AS owner_id,
   b."name" AS name, b."description" AS description, b."instructions" AS instructions,
   b."instructionHistory"::text AS instruction_history_text,
@@ -319,20 +335,26 @@ pub const BOT_SELECT: &str = concat!(
   b."crossSpaceCommunication" AS cross_space_communication,
   b."dailyCheckIns" AS daily_check_ins, b."fleetManagement" AS fleet_management,
   b."replyMode" AS reply_mode, b."conversationMode" AS conversation_mode,
-  b."disabledBuiltinTools" AS disabled_builtin_tools,
-  t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text, lm."id" AS latest_message_id,
+  b."disabledBuiltinTools" AS disabled_builtin_tools, "#,
+            $extra,
+            r#"t."id" AS thread_id, lm."blocks" AS latest_blocks, lm."id" AS latest_message_id,
   COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
   FROM "bots" b
   LEFT JOIN "threads" t ON COALESCE(t."botId", t."memberBotId") = b.id
     AND "#,
-    bot_chat_sql!("$2"),
+    $crate::conversation_scope::bot_chat_sql!("$2"),
     r#"
-  LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
+  LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."spaceId" = t."spaceId" AND tr."userId" = $2
   LEFT JOIN LATERAL (
     SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
   ) lm ON TRUE"#
-);
+        )
+    };
+}
+pub(crate) use bot_select;
+
+pub const BOT_SELECT: &str = bot_select!("");
 
 /// `bots.list` (+ get with the id clause): tenant wall on `spaceId`,
 /// archived hidden unless $3, TS order pinned/position/createdAt/id.
@@ -389,17 +411,21 @@ macro_rules! space_owner_role_sql {
     };
 }
 
+pub(crate) use space_owner_role_sql;
+
 macro_rules! bot_manager_sql {
     ($user:literal) => {
         concat!(
             "(b.\"userId\" = ",
             $user,
             " OR ",
-            space_owner_role_sql!(),
+            $crate::store_pg::space_owner_role_sql!(),
             ") AS may_manage"
         )
     };
 }
+
+pub(crate) use bot_manager_sql;
 
 /// Row-lock one bot inside its space (update/remove transactions).
 pub const LOCK_BOT_SQL: &str = concat!(
@@ -528,9 +554,11 @@ pub const ACTIVE_COMPUTER_RUN_SQL: &str = r#"SELECT EXISTS(
 
 /// Space owner the team computer is kept for (TS
 /// `teamComputerUserId`: role containing `owner`, oldest first).
-pub const TEAM_COMPUTER_OWNER_SQL: &str = r#"SELECT "userId" AS user_id
-  FROM "space_members" WHERE "spaceId" = $1 AND "role" LIKE '%owner%'
-  ORDER BY "createdAt" ASC, "id" ASC LIMIT 1"#;
+pub const TEAM_COMPUTER_OWNER_SQL: &str = concat!(
+    r#"SELECT sm."userId" FROM space_members sm WHERE sm."spaceId" = $1 AND "#,
+    space_owner_role_sql!(),
+    r#" ORDER BY sm."createdAt" ASC, sm.id ASC LIMIT 1"#,
+);
 
 /// Deployment host for `new_computer_kind` when no computer is linked.
 pub const DEPLOYMENT_COMPUTER_HOST_SQL: &str =
@@ -620,31 +648,31 @@ pub const SPACE_GROUPS_SQL: &str = concat!(
     r#"SELECT g."id" AS id, g."name" AS name,
   g."pinned" AS pinned, g."sectionId" AS section_id,
   g."createdAt" AS created_at, g."updatedAt" AS updated_at,
-  g."spaceId" AS space_id, t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text,
+  g."spaceId" AS space_id, t."id" AS thread_id, lm."blocks" AS latest_blocks,
   lm."id" AS latest_message_id,
+  COALESCE((
+    SELECT jsonb_agg(jsonb_build_object(
+      'botId', b.id, 'name', b.name, 'color', b.color, 'avatarSet', b."avatarSet", 'status', 'idle'
+    ) ORDER BY m."createdAt", m."botId")
+    FROM "chat_group_members" m JOIN "bots" b
+      ON b."id" = m."botId" AND b."spaceId" = g."spaceId" AND b."archivedAt" IS NULL
+    WHERE m."groupId" = g.id
+  ), '[]'::jsonb) AS members,
   COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
   FROM "chat_groups" g
   JOIN "threads" t ON "#,
     group_chat_sql!(),
     r#"
-  LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
+  LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."spaceId" = t."spaceId" AND tr."userId" = $2
   LEFT JOIN LATERAL (
     SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
   ) lm ON TRUE
-  WHERE g."spaceId" = $1 AND "#,
+  WHERE g."spaceId" = $1 AND ($3::text IS NULL OR g.id = $3) AND "#,
     space_member_sql!("$1", "$2"),
     r#"
   ORDER BY g."id" ASC"#
 );
-
-/// Members of one group with their bot's display fields.
-pub const GROUP_MEMBERS_SQL: &str = r#"SELECT m."botId" AS bot_id,
-  b."name" AS name, b."color" AS color, b."avatarSet" AS avatar_set
-  FROM "chat_group_members" m
-  JOIN "bots" b ON b."id" = m."botId"
-  WHERE m."groupId" = $1
-  ORDER BY m."createdAt" ASC, m."botId" ASC"#;
 
 /// Bot sections of one space (position order).
 pub const SPACE_SECTIONS_SQL: &str = r#"SELECT "id" AS id, "name" AS name,
@@ -1090,8 +1118,49 @@ impl PgStore {
         &self.pool
     }
 
+    async fn preview_from_row(
+        &self,
+        row: &sqlx::postgres::PgRow,
+        source: rakazo_db::content_read::ContentSource<'_>,
+    ) -> PgStoreResult<String> {
+        let Some(blocks) = row.try_get::<Option<serde_json::Value>, _>("latest_blocks")? else {
+            return Ok(String::new());
+        };
+        let location = rakazo_auth::content_crypto::ContentLocation {
+            table: "messages".into(),
+            column: "blocks".into(),
+            row_id: row.try_get("latest_message_id")?,
+            owner: row.try_get("thread_id")?,
+        };
+        let space_id: &str = row.try_get("space_id")?;
+        let blocks = self
+            .open_json_value(source, space_id, &location, blocks)
+            .await?;
+        let blocks: Vec<MessageBlock> = serde_json::from_value(blocks)
+            .map_err(|_| PgStoreError::Db("stored preview blocks are invalid".into()))?;
+        Ok(blocks
+            .into_iter()
+            .find_map(|block| match block {
+                MessageBlock::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap_or_default())
+    }
+
     /// Decode one bot row selected by [`BOT_SELECT`].
     async fn row_to_bot(&self, row: &sqlx::postgres::PgRow) -> PgStoreResult<Bot> {
+        self.row_to_bot_with_source(
+            row,
+            rakazo_db::content_read::ContentSource::Pool(&self.pool),
+        )
+        .await
+    }
+
+    pub(crate) async fn row_to_bot_with_source(
+        &self,
+        row: &sqlx::postgres::PgRow,
+        source: rakazo_db::content_read::ContentSource<'_>,
+    ) -> PgStoreResult<Bot> {
         let get_str = |name: &str| row.try_get::<String, _>(name).map_err(db_err);
         let get_opt = |name: &str| row.try_get::<Option<String>, _>(name).map_err(db_err);
         let get_ts = |name: &str| optional_utc_timestamp(row, name).map_err(db_err);
@@ -1100,44 +1169,11 @@ impl PgStore {
             None
         } else {
             serde_json::from_str(&history_text)
-                .map_err(|e| PgStoreError::Db(format!("instructionHistory: {e}")))?
+                .map_err(|_| PgStoreError::Db("stored instruction history is invalid".into()))?
         };
         let avatar_text: String = row.try_get("avatar_set").map_err(db_err)?;
         let tools: Vec<String> = row.try_get("disabled_builtin_tools").map_err(db_err)?;
-        let latest_blocks: Option<String> = row.try_get("latest_blocks_text").map_err(db_err)?;
-        let latest_blocks = match &latest_blocks {
-            Some(text) => {
-                let thread: Option<String> = row.try_get("thread_id").ok().flatten();
-                let message_id: Option<String> =
-                    row.try_get("latest_message_id").ok().flatten();
-                let space_id: String = row.try_get("space_id").map_err(db_err)?;
-                match (thread, message_id) {
-                    (Some(thread_id), Some(message_id)) => Some(
-                        self.open_json_column(
-                            &space_id,
-                            "messages",
-                            "blocks",
-                            &message_id,
-                            &thread_id,
-                            text,
-                        )
-                        .await?,
-                    ),
-                    _ => None,
-                }
-            }
-            None => None,
-        };
-        let preview = latest_blocks
-            .as_deref()
-            .and_then(|t| serde_json::from_str::<Vec<MessageBlock>>(t).ok())
-            .and_then(|blocks| {
-                blocks.into_iter().find_map(|b| match b {
-                    MessageBlock::Text { text, .. } => Some(text),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default();
+        let preview = self.preview_from_row(row, source).await?;
         let thinking_text: Option<String> = row.try_get("thinking_level").map_err(db_err)?;
         let memory_text: Option<String> = row.try_get("memory_scope").map_err(db_err)?;
         Ok(Bot {
@@ -1420,6 +1456,41 @@ impl PgStore {
     /// `bots.create`: same validation and spawn-key idempotency as the
     /// in-memory store; inserts the thread + bot rows in one transaction.
     pub async fn create_bot(&self, actor: &Actor, input: &CreateBotInput) -> PgStoreResult<Bot> {
+        let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none() {
+            return not_found();
+        }
+        crate::auth_home_pg::set_workspace_tenant(
+            &mut tx,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+        )
+        .await?;
+        let id = self.create_bot_on(&mut tx, actor, input).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
+            .bind(actor.space_id.as_str())
+            .bind(actor.user_id.as_str())
+            .bind(true)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let bot = self
+            .row_to_bot_with_source(
+                &row,
+                rakazo_db::content_read::ContentSource::Transaction(&mut tx),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(bot)
+    }
+
+    /// Insert inside a transaction that already holds the actor's membership.
+    pub(crate) async fn create_bot_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        actor: &Actor,
+        input: &CreateBotInput,
+    ) -> PgStoreResult<String> {
         check_len("name", &input.name, 1, 80)?;
         check_len("description", &input.description, 0, 4000)?;
         check_len("instructions", &input.instructions, 0, 20000)?;
@@ -1436,40 +1507,23 @@ impl PgStore {
         }
         let space_id = actor.space_id.as_str();
         let spawn_key = input.spawn_key.clone().or_else(|| input.id.clone());
-        let mut tx = self.pool.begin().await?;
-        if lock_membership(&mut tx, actor).await?.is_none() {
-            return not_found();
-        }
-        crate::auth_home_pg::set_workspace_tenant(&mut tx, space_id, actor.user_id.as_str())
-            .await?;
         if let Some(key) = &spawn_key {
             let existing = sqlx::query(BOT_BY_SPAWN_KEY_SQL)
                 .bind(space_id)
                 .bind(key)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
             if let Some(row) = existing {
                 let existing_id: String = row.try_get("id").map_err(db_err)?;
                 ensure_member_threads(
-                    &mut *tx,
+                    &mut *conn,
                     space_id,
                     actor.user_id.as_str(),
                     Some(&existing_id),
                     true,
                 )
                 .await?;
-                let bot_row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
-                    .bind(space_id)
-                    .bind(actor.user_id.as_str())
-                    .bind(true)
-                    .bind(&existing_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                return match bot_row.as_ref() {
-                    Some(row) => self.row_to_bot(row).await,
-                    None => not_found(),
-                };
+                return Ok(existing_id);
             }
         }
         let bot_id = input.id.clone().unwrap_or_else(|| new_id("bot"));
@@ -1477,7 +1531,7 @@ impl PgStore {
         let now = Utc::now();
         let max_pos: i32 = sqlx::query(BOT_MAX_POSITION_SQL)
             .bind(space_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?
             .try_get(0)
             .map_err(db_err)?;
@@ -1518,13 +1572,13 @@ impl PgStore {
             .bind(input.fleet_management.unwrap_or(true))
             .bind("chat")
             .bind(&conversation_mode)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(|e| match e {
                 sqlx::Error::Database(ref db) if db.code().as_deref() == Some("23505") => {
                     PgStoreError::Conflict("Bot id already exists".into())
                 }
-                other => PgStoreError::Db(other.to_string()),
+                other => db_err(other),
             })?;
         sqlx::query(INSERT_THREAD_SQL)
             .bind(&thread_id)
@@ -1532,18 +1586,17 @@ impl PgStore {
             .bind(&bot_id)
             .bind(actor.user_id.as_str())
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         ensure_member_threads(
-            &mut *tx,
+            &mut *conn,
             space_id,
             actor.user_id.as_str(),
             Some(&bot_id),
             false,
         )
         .await?;
-        tx.commit().await?;
-        self.get_bot(actor, &bot_id).await
+        Ok(bot_id)
     }
 
     /// `bots.update`: mirrors `InMemoryStore::update_bot` exactly —
@@ -1797,17 +1850,31 @@ impl PgStore {
         bot_id: &str,
         mode: ComputerMode,
     ) -> PgStoreResult<()> {
-        let space_id = actor.space_id.as_str();
-        let now = Utc::now();
         let mut tx = self.pool.begin().await?;
         if lock_membership(&mut tx, actor).await?.is_none() {
             return not_found();
         }
+        self.set_bot_computer_on(&mut tx, actor, bot_id, mode)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Switch inside a transaction that already holds the actor's membership.
+    pub(crate) async fn set_bot_computer_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        actor: &Actor,
+        bot_id: &str,
+        mode: ComputerMode,
+    ) -> PgStoreResult<()> {
+        let space_id = actor.space_id.as_str();
+        let now = Utc::now();
         let bot_row = sqlx::query(BOT_FOR_SWITCH_SQL)
             .bind(bot_id)
             .bind(space_id)
             .bind(actor.user_id.as_str())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?
             .ok_or(PgStoreError::NotFound)?;
         assert_can_change_bot(&bot_row, None)?;
@@ -1821,7 +1888,7 @@ impl PgStore {
         if let Some(computer_id) = current_computer_id.as_deref() {
             let row = sqlx::query(CURRENT_COMPUTER_SQL)
                 .bind(computer_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
             if let Some(row) = row {
                 current_kind = row.try_get::<Option<String>, _>("kind").map_err(db_err)?;
@@ -1840,7 +1907,7 @@ impl PgStore {
         let claimed = sqlx::query(CLAIM_BOT_COMPUTER_SWITCH_SQL)
             .bind(bot_id)
             .bind(space_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         if claimed.rows_affected() != 1 {
             return Err(PgStoreError::Conflict(
@@ -1859,7 +1926,7 @@ impl PgStore {
             .bind(bot_id)
             .bind(&statuses)
             .bind(now)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?
             .try_get("active")
             .map_err(db_err)?;
@@ -1873,27 +1940,21 @@ impl PgStore {
         }
 
         let target_user_id = match mode {
-            ComputerMode::Team => {
-                let row = sqlx::query(TEAM_COMPUTER_OWNER_SQL)
-                    .bind(space_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                row.and_then(|r| r.try_get::<String, _>("user_id").ok())
-                    .unwrap_or_else(|| owner_id.clone())
-            }
+            ComputerMode::Team => sqlx::query_scalar(TEAM_COMPUTER_OWNER_SQL)
+                .bind(space_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .unwrap_or_else(|| owner_id.clone()),
             ComputerMode::Dedicated => owner_id.clone(),
         };
         let kind = if current_kind.is_some() {
             new_computer_kind(current_kind.as_deref(), None, None)
         } else {
-            let host = sqlx::query(DEPLOYMENT_COMPUTER_HOST_SQL)
-                .fetch_optional(&mut *tx)
-                .await?
-                .and_then(|r| {
-                    r.try_get::<Option<String>, _>("computer_host")
-                        .ok()
-                        .flatten()
-                });
+            let host: Option<String> =
+                sqlx::query_scalar::<_, Option<String>>(DEPLOYMENT_COMPUTER_HOST_SQL)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .flatten();
             new_computer_kind(
                 None,
                 host.as_deref(),
@@ -1917,7 +1978,7 @@ impl PgStore {
                 .bind(&home_key)
                 .bind(&kind)
                 .bind(now)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
             if let Some(row) = inserted {
                 computer_id = Some(row.try_get::<String, _>("id").map_err(db_err)?);
@@ -1925,7 +1986,7 @@ impl PgStore {
             }
             let existing = sqlx::query(COMPUTER_BY_SCOPE_KEY_SQL)
                 .bind(&scope_key)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
             if let Some(row) = existing {
                 computer_id = Some(row.try_get::<String, _>("id").map_err(db_err)?);
@@ -1935,7 +1996,7 @@ impl PgStore {
             // this one a fresh home (team) — mirror with a new digest.
             let holder = sqlx::query(COMPUTER_HOME_HOLDER_SQL)
                 .bind(&home_key)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
             if holder.is_none() {
                 break;
@@ -1955,12 +2016,11 @@ impl PgStore {
             .bind(space_id)
             .bind(&computer_id)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         if linked.rows_affected() == 0 {
             return not_found();
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -3625,89 +3685,71 @@ impl PgStore {
     /// Group drafts of one space (non-archived, id order like the
     /// in-memory map iteration), preview/unread derived like bots.
     async fn space_groups(&self, actor: &Actor, space_id: &str) -> PgStoreResult<Vec<GroupDraft>> {
+        let mut conn = self.pool.acquire().await?;
+        self.space_groups_on(&mut conn, actor, space_id, None).await
+    }
+
+    pub(crate) async fn active_groups_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        actor: &Actor,
+        group_id: Option<&str>,
+    ) -> PgStoreResult<Vec<Group>> {
+        let drafts = self
+            .space_groups_on(conn, actor, actor.space_id.as_str(), group_id)
+            .await?;
+        Ok(drafts.iter().map(GroupDraft::to_group).collect())
+    }
+
+    async fn space_groups_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        actor: &Actor,
+        space_id: &str,
+        group_id: Option<&str>,
+    ) -> PgStoreResult<Vec<GroupDraft>> {
         let rows = sqlx::query(SPACE_GROUPS_SQL)
             .bind(space_id)
             .bind(actor.user_id.as_str())
-            .fetch_all(&self.pool)
+            .bind(group_id)
+            .fetch_all(&mut *conn)
             .await?;
         let mut drafts: Vec<GroupDraft> = Vec::with_capacity(rows.len());
         for row in &rows {
-            let group_id: String = row.try_get("id").map_err(db_err)?;
-            let latest_blocks: Option<String> =
-                row.try_get("latest_blocks_text").map_err(db_err)?;
-            let latest_blocks = match &latest_blocks {
-                Some(text) => {
-                    let thread: Option<String> =
-                        row.try_get("thread_id").ok().flatten();
-                    let message_id: Option<String> =
-                        row.try_get("latest_message_id").ok().flatten();
-                    let space_id: String =
-                        row.try_get("space_id").map_err(db_err)?;
-                    match (thread, message_id) {
-                        (Some(thread_id), Some(message_id)) => Some(
-                            self.open_json_column(
-                                &space_id,
-                                "messages",
-                                "blocks",
-                                &message_id,
-                                &thread_id,
-                                text,
-                            )
-                            .await?,
-                        ),
-                        _ => None,
-                    }
-                }
-                None => None,
+            let stored_id = |id: String| {
+                Id::new(id)
+                    .map_err(|_| PgStoreError::Db("stored group identifier is invalid".into()))
             };
-            let preview = latest_blocks
-                .as_deref()
-                .and_then(|t| serde_json::from_str::<Vec<MessageBlock>>(t).ok())
-                .and_then(|blocks| {
-                    blocks.into_iter().find_map(|b| match b {
-                        MessageBlock::Text { text, .. } => Some(text),
-                        _ => None,
-                    })
-                })
-                .unwrap_or_default();
-            let snoozed = optional_utc_timestamp(row, "read_snoozed_until").map_err(db_err)?;
-            let member_rows = sqlx::query(GROUP_MEMBERS_SQL)
-                .bind(&group_id)
-                .fetch_all(&self.pool)
+            let preview = self
+                .preview_from_row(
+                    row,
+                    rakazo_db::content_read::ContentSource::Transaction(&mut *conn),
+                )
                 .await?;
-            let mut members: Vec<GroupMember> = Vec::with_capacity(member_rows.len());
-            for member in &member_rows {
-                let avatar_text: String = member.try_get("avatar_set").map_err(db_err)?;
-                members.push(GroupMember {
-                    bot_id: pg_id(&member.try_get::<String, _>("bot_id").map_err(db_err)?),
-                    name: member.try_get("name").map_err(db_err)?,
-                    color: member.try_get("color").map_err(db_err)?,
-                    avatar_set: Some(
-                        enum_to_text(&resolve_bot_avatar_set(Some(&avatar_text)))
-                            .unwrap_or_else(|| "organic".into()),
-                    ),
-                    status: Some("idle".into()),
-                });
+            let snoozed = optional_utc_timestamp(row, "read_snoozed_until").map_err(db_err)?;
+            let sqlx::types::Json(mut members) =
+                row.try_get::<sqlx::types::Json<Vec<GroupMember>>, _>("members")?;
+            for member in &mut members {
+                member.avatar_set =
+                    enum_to_text(&resolve_bot_avatar_set(member.avatar_set.as_deref()));
             }
-            let created = optional_utc_timestamp(row, "created_at").map_err(db_err)?;
-            let updated = optional_utc_timestamp(row, "updated_at").map_err(db_err)?;
+            let created = utc_timestamp(row, "created_at").map_err(db_err)?;
+            let updated = utc_timestamp(row, "updated_at").map_err(db_err)?;
             drafts.push(GroupDraft {
-                id: group_id,
-                space_id: space_id.to_owned(),
+                id: stored_id(row.try_get("id")?)?,
+                space_id: stored_id(row.try_get("space_id")?)?,
                 name: row.try_get("name").map_err(db_err)?,
                 pinned: row.try_get::<bool, _>("pinned").map_err(db_err)?,
                 section_id: row
-                    .try_get::<Option<String>, _>("section_id")
-                    .map_err(db_err)?,
-                thread_id: row
-                    .try_get::<Option<String>, _>("thread_id")
-                    .map_err(db_err)?
-                    .unwrap_or_default(),
+                    .try_get::<Option<String>, _>("section_id")?
+                    .map(stored_id)
+                    .transpose()?,
+                thread_id: stored_id(row.try_get("thread_id")?)?,
                 preview,
                 unread: row.try_get::<bool, _>("read_unread").map_err(db_err)?,
                 snoozed_until: snoozed.map(|ts| Some(iso_of(ts))),
-                updated_at: updated.map(iso_of).unwrap_or_default(),
-                created_at: created.map(iso_of).unwrap_or_default(),
+                updated_at: iso_of(updated),
+                created_at: iso_of(created),
                 members,
             });
         }
@@ -3837,12 +3879,12 @@ impl SpaceParts {
 /// `Space`, full `Group` inside navigation `current`).
 #[derive(Clone)]
 struct GroupDraft {
-    id: String,
-    space_id: String,
+    id: Id,
+    space_id: Id,
     name: String,
     pinned: bool,
-    section_id: Option<String>,
-    thread_id: String,
+    section_id: Option<Id>,
+    thread_id: Id,
     preview: String,
     unread: bool,
     snoozed_until: Option<Option<String>>,
@@ -3854,11 +3896,11 @@ struct GroupDraft {
 impl GroupDraft {
     fn to_space_group(&self) -> SpaceGroup {
         SpaceGroup {
-            id: pg_id(&self.id),
-            space_id: pg_id(&self.space_id),
+            id: self.id.clone(),
+            space_id: self.space_id.clone(),
             name: self.name.clone(),
             pinned: self.pinned,
-            section_id: self.section_id.as_deref().map(pg_id),
+            section_id: self.section_id.clone(),
             members: self.members.clone(),
             preview: self.preview.clone(),
             unread: self.unread,
@@ -3869,14 +3911,14 @@ impl GroupDraft {
 
     fn to_group(&self) -> Group {
         Group {
-            id: pg_id(&self.id),
-            space_id: pg_id(&self.space_id),
+            id: self.id.clone(),
+            space_id: self.space_id.clone(),
             name: self.name.clone(),
             pinned: self.pinned,
-            section_id: self.section_id.as_deref().map(pg_id),
+            section_id: self.section_id.clone(),
             archived_at: None,
             members: self.members.clone(),
-            thread_id: pg_id(&self.thread_id),
+            thread_id: self.thread_id.clone(),
             preview: self.preview.clone(),
             unread: self.unread,
             snoozed_until: self.snoozed_until.clone(),
@@ -4043,7 +4085,7 @@ mod tests {
             "{ACTIVE_COMPUTER_RUN_SQL}"
         );
         assert!(
-            TEAM_COMPUTER_OWNER_SQL.contains("\"role\" LIKE '%owner%'"),
+            TEAM_COMPUTER_OWNER_SQL.contains(space_owner_role_sql!()),
             "{TEAM_COMPUTER_OWNER_SQL}"
         );
         assert!(
@@ -4187,8 +4229,8 @@ mod tests {
         );
         assert!(SPACE_GROUPS_SQL.contains("LATERAL"), "{SPACE_GROUPS_SQL}");
         assert!(
-            GROUP_MEMBERS_SQL.contains("\"chat_group_members\""),
-            "{GROUP_MEMBERS_SQL}"
+            SPACE_GROUPS_SQL.contains("\"chat_group_members\""),
+            "{SPACE_GROUPS_SQL}"
         );
         assert!(
             SPACE_SECTIONS_SQL.contains("\"position\""),
