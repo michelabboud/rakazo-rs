@@ -160,6 +160,9 @@ impl ClientIpResolver {
         } else {
             entries
         };
+        if entries.len() > 1 && entries.contains(&"none") {
+            return Err(invalid("TRUSTED_PROXIES must list none on its own"));
+        }
         let mut networks = Vec::new();
         let mut names = Vec::new();
         if entries.contains(&LOCAL_NETWORKS) {

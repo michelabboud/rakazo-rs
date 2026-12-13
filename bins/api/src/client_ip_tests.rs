@@ -105,6 +105,18 @@ fn invalid_proxy_configuration_is_rejected_without_echoing_values() {
     }
 }
 
+#[test]
+fn none_must_be_the_only_trusted_proxy_entry() {
+    for value in ["none, 127.0.0.1", "gateway none", "local-networks, none"] {
+        let error = ClientIpResolver::from_vars(
+            |name| if name == "TRUSTED_PROXIES" { Ok(value.into()) } else { Err(VarError::NotPresent) },
+            false,
+            || panic!("contradictory settings must fail before interface lookup"),
+        ).err().expect("none cannot be combined with other proxy entries");
+        assert_eq!(error.to_string(), "TRUSTED_PROXIES must list none on its own");
+    }
+}
+
 #[tokio::test]
 async fn hostname_refresh_replaces_answers_and_keeps_the_last_answer_on_error() {
     let (resolver, refresh) = ClientIpResolver::from_vars(

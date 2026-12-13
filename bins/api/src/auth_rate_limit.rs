@@ -1,7 +1,7 @@
 //! Auth route and mailbox quotas. PostgreSQL shares the same counters across API instances.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map},
     env::{self, VarError},
     io,
     net::{IpAddr, Ipv6Addr},
@@ -21,8 +21,6 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::{
-    app::set_database_retry_after,
-    auth_guard::AuthGuardError,
     auth_routes::{AuthError, AuthState, AuthStore},
     client_ip::ClientIp,
 };
@@ -169,11 +167,7 @@ impl IntoResponse for LimitError {
                 response.headers_mut().insert(X_RETRY_AFTER, seconds);
                 response
             }
-            Self::Unavailable => {
-                let mut response = unavailable_error().into_response();
-                set_database_retry_after(response.headers_mut());
-                response
-            }
+            Self::Unavailable => AuthError::unavailable().into_response(),
         }
     }
 }
@@ -199,15 +193,10 @@ impl AuthRouteError {
     pub(crate) fn into_auth_error(self) -> AuthError {
         match self {
             Self::Auth(error) => error,
-            Self::Limit(LimitError::Unavailable) => unavailable_error(),
+            Self::Limit(LimitError::Unavailable) => AuthError::unavailable(),
             Self::Limit(LimitError::RetryAfter(_)) => rate_limited_error(),
         }
     }
-}
-
-fn unavailable_error() -> AuthError {
-    let error = AuthGuardError::StorageUnavailable;
-    AuthError::new(error.code(), error.message(), error.status().as_u16())
 }
 
 fn rate_limited_error() -> AuthError {
@@ -403,7 +392,7 @@ impl AuthRateLimits {
                 let generation = addresses
                     .lock()
                     .map_err(|_| LimitError::Unavailable)?
-                    .reserve_password(&key, limits.clock.memory_ms())?;
+                    .reserve_password(&key, limits.clock.memory_ms(), random_id)?;
                 PasswordAttempt::new(limits, key, generation)
             }
             Backend::Postgres(_) => {
@@ -538,9 +527,9 @@ impl Limits {
     fn browser_counter_key(&self, scope: &str, email: &str, headers: &HeaderMap) -> String {
         let mut key = self.email_key(scope, email);
         let digest = self.address_digest(browser::ADDRESS_SCOPE, email);
-        if let Some(device) = self.browser.device(headers, &digest, crate::auth_routes::now_unix()) {
+        if let Some(slot) = self.browser.slot(headers, &digest, crate::auth_routes::now_unix()) {
             key.push(':');
-            key.push_str(&device);
+            key.push_str(&slot.to_string());
         }
         key
     }
@@ -598,7 +587,13 @@ impl Memory {
         }
     }
 
-    fn entry(&mut self, key: &str, rule: Rule, now: i64) -> Result<&mut Entry, LimitError> {
+    fn entry(
+        &mut self,
+        key: &str,
+        rule: Rule,
+        now: i64,
+        generate: impl FnOnce() -> Result<String, LimitError>,
+    ) -> Result<&mut Entry, LimitError> {
         if now >= self.sweep_at || self.sweep_at.saturating_sub(now) > MEMORY_SWEEP_MS {
             self.entries.retain(|_, row| !expired(row.last_ms, row.rule, now));
             self.sweep_at = now.saturating_add(MEMORY_SWEEP_MS);
@@ -607,24 +602,23 @@ impl Memory {
             // Active counters retain their quota until expiry even at capacity.
             return Err(LimitError::Unavailable);
         }
-        let row = self.entries.entry(key.to_owned()).or_insert_with(|| Entry {
+        let entry = match self.entries.entry(key.to_owned()) {
+            hash_map::Entry::Occupied(row) if !expired(row.get().last_ms, rule, now) => {
+                return Ok(row.into_mut());
+            }
+            entry => entry,
+        };
+        Ok(entry.insert_entry(Entry {
             last_ms: now,
             rule,
             count: 0,
             pending: 0,
-            generation: String::new(),
-        });
-        if expired(row.last_ms, rule, now) {
-            row.last_ms = now;
-            row.count = 0;
-            row.pending = 0;
-            row.generation.clear();
-        }
-        Ok(row)
+            generation: generate()?,
+        }).into_mut())
     }
 
     fn check(&mut self, key: &str, rule: Rule, now: i64) -> Result<(), LimitError> {
-        let row = self.entry(key, rule, now)?;
+        let row = self.entry(key, rule, now, || Ok(String::new()))?;
         if row.count >= rule.max {
             return Err(retry(row.last_ms, rule, now));
         }
@@ -633,13 +627,15 @@ impl Memory {
         Ok(())
     }
 
-    fn reserve_password(&mut self, key: &str, now: i64) -> Result<String, LimitError> {
-        let row = self.entry(key, PASSWORD_LIMIT, now)?;
+    fn reserve_password(
+        &mut self,
+        key: &str,
+        now: i64,
+        generate: impl FnOnce() -> Result<String, LimitError>,
+    ) -> Result<String, LimitError> {
+        let row = self.entry(key, PASSWORD_LIMIT, now, generate)?;
         if row.count + row.pending >= PASSWORD_LIMIT.max {
             return Err(retry(row.last_ms, PASSWORD_LIMIT, now));
-        }
-        if row.generation.is_empty() {
-            row.generation = random_id()?;
         }
         row.pending += 1;
         row.last_ms = row.last_ms.max(now);

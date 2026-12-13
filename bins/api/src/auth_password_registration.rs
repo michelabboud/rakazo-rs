@@ -1,3 +1,9 @@
+use std::{
+    sync::{Arc, LazyLock},
+    thread::available_parallelism,
+    time::Duration,
+};
+
 use axum::{
     Json,
     extract::{Query, State},
@@ -12,6 +18,7 @@ use rakazo_auth::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::auth_rate_limit::{AuthRouteError, MailKind, PasswordOutcome};
@@ -29,6 +36,17 @@ const SIGNUP_COOKIE: &str = "rakazo.signup";
 const SECURE_SIGNUP_COOKIE: &str = "__Host-rakazo.signup";
 const SIGNUP_COOKIE_PURPOSE: &[u8] = b"rakazo:signup-browser-proof:v1";
 const SIGNUP_COOKIE_KEY_BYTES: usize = 32;
+const PASSWORD_WORK_TIMEOUT: Duration = Duration::from_secs(3);
+
+static PASSWORD_WORKERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let workers = available_parallelism().map(|parallelism| parallelism.get()).unwrap_or_else(|_| {
+        tracing::warn!("available parallelism unknown, using one password worker");
+        1
+    });
+    Arc::new(Semaphore::new(workers))
+});
+
+pub(super) struct PasswordWorkPermit(OwnedSemaphorePermit);
 
 pub(crate) struct PasswordRegistration {
     pub(crate) user: UserRecord,
@@ -57,10 +75,33 @@ impl PasswordSignIn {
     }
 }
 
+pub(super) async fn acquire_password_worker() -> AuthResult<PasswordWorkPermit> {
+    #[cfg(test)]
+    let test_workers = tests::TEST_PASSWORD_WORKERS.try_with(Arc::clone).ok();
+    #[cfg(test)]
+    let workers = test_workers.unwrap_or_else(|| PASSWORD_WORKERS.clone());
+    #[cfg(not(test))]
+    let workers = PASSWORD_WORKERS.clone();
+
+    let permit = tokio::time::timeout(PASSWORD_WORK_TIMEOUT, workers.acquire_owned())
+        .await
+        .map_err(|_| AuthError::unavailable())?
+        .map_err(|_| {
+            tracing::error!("password worker semaphore closed");
+            AuthError::unavailable()
+        })?;
+    Ok(PasswordWorkPermit(permit))
+}
+
 pub(super) async fn password_work<T: Send + 'static>(
+    permit: PasswordWorkPermit,
     work: impl FnOnce() -> AuthResult<T> + Send + 'static,
 ) -> AuthResult<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| {
+    tokio::task::spawn_blocking(move || {
+        // The worker owns the permit even if its caller is dropped.
+        let _permit = permit.0;
+        work()
+    }).await.map_err(|_| {
         tracing::error!("password worker failed");
         AuthError::internal("Password worker failed")
     })?
@@ -68,7 +109,8 @@ pub(super) async fn password_work<T: Send + 'static>(
 
 pub(crate) async fn new_password_hash(password: &str) -> AuthResult<String> {
     let password = password.to_owned();
-    password_work(move || {
+    let permit = acquire_password_worker().await?;
+    password_work(permit, move || {
         hash_password(&password).map_err(|_| AuthError::internal("Could not hash the password"))
     }).await
 }
@@ -100,7 +142,8 @@ pub(crate) async fn password_user(
 
 pub(crate) async fn check_password(user: Option<UserRecord>, password: &str) -> AuthResult<UserRecord> {
     let password = password.to_owned();
-    password_work(move || {
+    let permit = acquire_password_worker().await?;
+    password_work(permit, move || {
         let Some(user) = user.filter(|user| user.password_hash.is_some()) else {
             // Apply the configured hashing work even when no credential row exists.
             hash_password(&password).map_err(|_| AuthError::internal("Could not hash the password"))?;
@@ -475,7 +518,7 @@ pub(super) async fn sign_up(
         mail.submit(message);
     }
     let mut response = match registration.session {
-        Some((token, _)) => signed_in_response(&state.store, registration.user, token),
+        Some((token, _)) => signed_in_response(&state.store, &registration.user, token),
         None => {
             Json(json!({ "token": null, "user": user_dto(&registration.user) })).into_response()
         }
@@ -517,8 +560,8 @@ pub(super) async fn sign_in(
     }
     match sign_in? {
         PasswordSignIn::SignedIn(user, token, _) => {
-            let response = signed_in_response(&state.store, user, token);
-            Ok(state.limits.with_browser_cookie(response, &email, &headers, now_unix()))
+            let response = signed_in_response(&state.store, &user, token);
+            Ok(state.limits.with_browser_cookie(response, &user, &headers, now_unix()))
         }
         PasswordSignIn::VerificationRequired(user) => {
             let cookie = state.store.signup_cookie(&user.id, now, true)?;
@@ -625,3 +668,7 @@ pub(super) async fn verify_email(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
+
+#[cfg(test)]
+#[path = "auth_password_registration_tests.rs"]
+mod tests;

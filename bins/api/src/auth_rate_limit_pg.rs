@@ -13,7 +13,8 @@ use super::{
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const PRUNE_TIMEOUT: Duration = Duration::from_secs(2);
-const PRUNE_BATCH: i64 = 512;
+const PRUNE_BATCH: u32 = 512;
+const REFUSAL_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_CACHED_REFUSALS: usize = 4096;
 
 const CHECK_SQL: &str = r#"
@@ -158,12 +159,14 @@ impl PgLimits {
         now: Option<i64>,
         password: bool,
     ) -> Result<String, LimitError> {
-        self.schedule_prune(now);
+        drop(self.schedule_prune(now));
         loop {
             let revision = {
                 let mut cache = self.refusals.lock().map_err(|_| LimitError::Unavailable)?;
                 if let Some(refusal) = cache.entries.get(key) {
-                    if let Some(error) = refusal.retry(now) {
+                    if refusal.at.elapsed() < REFUSAL_CACHE_TTL
+                        && let Some(error) = refusal.retry(now)
+                    {
                         return Err(error);
                     }
                     cache.entries.remove(key);
@@ -171,9 +174,10 @@ impl PgLimits {
                 cache.revision
             };
             let sql = if password { RESERVE_PASSWORD_SQL } else { CHECK_SQL };
+            let id = random_id()?;
             let query = sqlx::query_scalar(sql)
                 .bind(key)
-                .bind(random_id()?)
+                .bind(id)
                 .bind(now)
                 .bind(rule.window_ms)
                 .bind(rule.max);
@@ -237,7 +241,6 @@ impl PgLimits {
     }
 
     pub(super) fn forget_refusal(&self, key: &str) {
-        // Other instances keep their cached refusal until its retry time.
         let Ok(mut cache) = self.refusals.lock() else {
             tracing::warn!("could not clear authentication limit refusal");
             return;
@@ -246,21 +249,26 @@ impl PgLimits {
         cache.revision = cache.revision.wrapping_add(1);
     }
 
-    fn schedule_prune(&self, now: Option<i64>) {
+    #[cfg(test)]
+    pub(super) fn age_refusal(&self, key: &str, elapsed: Duration) {
+        self.refusals.lock().unwrap().entries.get_mut(key).unwrap().at -= elapsed;
+    }
+
+    fn schedule_prune(&self, now: Option<i64>) -> Option<tokio::task::JoinHandle<()>> {
         let Ok(mut last) = self.last_prune.lock() else {
             tracing::warn!("authentication rate limit cleanup unavailable");
-            return;
+            return None;
         };
         if last.elapsed() < PRUNE_INTERVAL {
-            return;
+            return None;
         }
         *last = Instant::now();
         let pool = self.pool.clone();
-        tokio::spawn(async move {
-            if !matches!(tokio::time::timeout(PRUNE_TIMEOUT, prune(&pool, now)).await, Ok(Ok(_))) {
+        Some(tokio::spawn(async move {
+            if !matches!(tokio::time::timeout(PRUNE_TIMEOUT, prune(&pool, now)).await, Ok(Ok(()))) {
                 tracing::warn!("authentication rate limit cleanup failed");
             }
-        });
+        }))
     }
 }
 
@@ -275,21 +283,51 @@ pub(super) async fn clear_password(
     Ok(())
 }
 
-pub(super) async fn prune(pool: &PgPool, now: Option<i64>) -> Result<u64, sqlx::Error> {
-    sqlx::query(PRUNE_SQL)
-        .bind(KEY_NAMESPACE)
-        .bind(KEY_NAMESPACE_END)
-        .bind(now)
-        .bind(SIGN_IN_WINDOW_MS)
-        .bind(PRUNE_BATCH)
-        .execute(pool)
-        .await
-        .map(|done| done.rows_affected())
+async fn prune(pool: &PgPool, now: Option<i64>) -> Result<(), sqlx::Error> {
+    loop {
+        let done = sqlx::query(PRUNE_SQL)
+            .bind(KEY_NAMESPACE)
+            .bind(KEY_NAMESPACE_END)
+            .bind(now)
+            .bind(SIGN_IN_WINDOW_MS)
+            .bind(i64::from(PRUNE_BATCH))
+            .execute(pool)
+            .await?;
+        if done.rows_affected() < u64::from(PRUNE_BATCH) {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_refusal_uses_the_real_retry_and_rechecks_after_ten_seconds() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/rate_limit_test")
+            .unwrap();
+        pool.close().await;
+        let limits = PgLimits::new(pool);
+        let rule = PASSWORD_LIMIT;
+        let now = SIGN_IN_WINDOW_MS;
+        let key = "fixture";
+        limits.refusals.lock().unwrap().entries.insert(key.to_owned(), Refusal {
+            database_ms: now,
+            last_ms: now,
+            wall_ms: 0,
+            at: Instant::now(),
+            rule,
+        });
+        assert_eq!(
+            limits.check(key, rule, Some(now)).await,
+            Err(LimitError::RetryAfter(SIGN_IN_WINDOW_MS)),
+        );
+
+        limits.age_refusal(key, Duration::from_secs(10));
+        assert_eq!(limits.check(key, rule, Some(now)).await, Err(LimitError::Unavailable));
+    }
 
     #[tokio::test]
     async fn pruning_waits_for_the_time_interval_during_a_burst() {
@@ -300,17 +338,50 @@ mod tests {
         let limits = PgLimits::new(pool);
         let initial = *limits.last_prune.lock().unwrap();
         for _ in 0..1024 {
-            limits.schedule_prune(None);
+            assert!(limits.schedule_prune(None).is_none());
         }
         assert_eq!(*limits.last_prune.lock().unwrap(), initial);
 
         *limits.last_prune.lock().unwrap() = initial - PRUNE_INTERVAL;
-        limits.schedule_prune(None);
+        limits.schedule_prune(None).unwrap().await.unwrap();
         let refreshed = *limits.last_prune.lock().unwrap();
         assert!(refreshed >= initial);
         for _ in 0..1024 {
-            limits.schedule_prune(None);
+            assert!(limits.schedule_prune(None).is_none());
         }
         assert_eq!(*limits.last_prune.lock().unwrap(), refreshed);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn postgres_scheduled_pruning_drains_multiple_batches_and_keeps_live_foreign_and_locked_counters() {
+        use crate::auth_rate_limit::tests::{CLOCK_START_MS, with_test_schema};
+
+        with_test_schema(async |first_pool, second_pool| {
+            let counter_key = |id| format!("{KEY_NAMESPACE}fixture:{id}");
+            let cutoff = CLOCK_START_MS + SIGN_IN_WINDOW_MS;
+            let old = r#"INSERT INTO "rateLimit" (id, "key", count, "lastRequest")
+                         SELECT id::text, $1 || id::text, 1, $2
+                         FROM generate_series(1, $3) AS counter(id)"#;
+            sqlx::query(old).bind(counter_key("")).bind(CLOCK_START_MS).bind(i64::from(PRUNE_BATCH) * 2 + 8)
+                .execute(&first_pool).await.unwrap();
+            let insert = r#"INSERT INTO "rateLimit" (id, "key", count, "lastRequest") VALUES ($1,$2,1,$3)"#;
+            sqlx::query(insert).bind("live").bind(counter_key("live")).bind(cutoff)
+                .execute(&first_pool).await.unwrap();
+            sqlx::query(insert).bind("foreign").bind("mcp:fixture").bind(CLOCK_START_MS)
+                .execute(&first_pool).await.unwrap();
+
+            let mut locked = first_pool.begin().await.unwrap();
+            sqlx::query(r#"SELECT "key" FROM "rateLimit" WHERE id = '1' FOR UPDATE"#)
+                .execute(&mut *locked).await.unwrap();
+            let limits = PgLimits::new(second_pool.clone());
+            let initial = *limits.last_prune.lock().unwrap();
+            *limits.last_prune.lock().unwrap() = initial - PRUNE_INTERVAL;
+            limits.schedule_prune(Some(cutoff)).unwrap().await.unwrap();
+            let keys: Vec<String> = sqlx::query_scalar(r#"SELECT "key" FROM "rateLimit" ORDER BY id"#)
+                .fetch_all(&second_pool).await.unwrap();
+            assert_eq!(keys, [counter_key("1"), "mcp:fixture".to_owned(), counter_key("live")]);
+            locked.commit().await.unwrap();
+        }).await;
     }
 }

@@ -97,11 +97,20 @@ When publishing the API port directly from a container, set
 and ignores forwarding headers supplied by clients.
 
 Authentication limits return 429 with a retry delay in seconds in both
-`Retry-After` and `X-Retry-After`. An unavailable limit store returns 503.
+`Retry-After` and `X-Retry-After`. A cached refusal still returns 429 while
+the counter store is down. Refusals are cached for at most 10 seconds.
+A check that needs an unavailable counter store returns 503.
+
 In PostgreSQL mode, every API instance checks the same `"rateLimit"`
-table. After every 256 checks or on the first check at least 60 seconds
-after the last cleanup began, each active instance can remove up to 512
-expired auth counter rows. Cleanup skips rows locked by other requests.
+table. The first check at least 60 seconds after startup or the start of
+the last cleanup starts another cleanup. It removes expired rows in batches of
+512 for up to two seconds and skips rows locked by other requests.
+
+Each API process runs at most one password hash or check per available
+logical CPU, with a minimum of one worker. A request that waits three
+seconds for a worker returns 503 with `Retry-After`. Only invalid
+credentials add a sign-in failure. A worker stays busy until its hash
+or check ends, even if the request goes away.
 
 Set `WEB_ORIGIN` (or its legacy alias `RAKAZO_WEB_ORIGIN`) to the public
 web origin in production. It supplies the origin for default password

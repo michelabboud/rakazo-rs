@@ -285,19 +285,18 @@ async fn password_signup_and_resend_share_the_verification_mail_quota() {
 }
 
 #[tokio::test]
-async fn returning_browsers_have_independent_password_and_mail_allowances() {
+async fn verified_returning_browser_keeps_its_password_and_mail_allowance() {
     let queue = AuthMailQueue::new(Arc::new(EmulatorEmail::new()));
     let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]);
-    store.sign_up(KNOWN, PASSWORD, None, chrono::Utc::now().timestamp()).await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+    store.sign_up(KNOWN, PASSWORD, None, now).await.unwrap();
+    let reset = store.request_password_reset(KNOWN, now).await.unwrap().unwrap();
+    store.reset_password(&reset, PASSWORD, now).await.unwrap();
     let app = queue.build_router(|| Router::new().nest("/api/auth", auth_router(store)));
     let credentials = json!({"email": KNOWN, "password": PASSWORD});
     let first = auth_fixture_post(&app, PASSWORD_SIGN_IN, credentials.clone(), 1).await;
-    let second = auth_fixture_post(&app, PASSWORD_SIGN_IN, credentials.clone(), 2).await;
     assert_eq!(first.status(), StatusCode::OK);
-    assert_eq!(second.status(), StatusCode::OK);
     let first = browser_cookie(&first).unwrap();
-    let second = browser_cookie(&second).unwrap();
-    assert_ne!(first, second);
 
     for client in 1..=20 {
         let wrong = json!({"email": KNOWN, "password": WRONG_PASSWORD});
@@ -308,10 +307,9 @@ async fn returning_browsers_have_independent_password_and_mail_allowances() {
     }
     let changed = format!("{first}x");
     limited(browser_post(&app, PASSWORD_SIGN_IN, credentials.clone(), 21, Some(&changed)).await).await;
-    assert_eq!(
-        browser_post(&app, PASSWORD_SIGN_IN, credentials, 22, Some(first)).await.status(),
-        StatusCode::OK,
-    );
+    let refreshed = browser_post(&app, PASSWORD_SIGN_IN, credentials, 22, Some(first)).await;
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let refreshed = browser_cookie(&refreshed).unwrap();
 
     let body = json!({"email": KNOWN});
     for cookie in [None, Some(first)] {
@@ -320,13 +318,13 @@ async fn returning_browsers_have_independent_password_and_mail_allowances() {
         }
         limited(browser_post(&app, RESET, body.clone(), 6, cookie).await).await;
     }
-    assert_eq!(browser_post(&app, RESET, body, 7, Some(second)).await.status(), StatusCode::OK);
+    limited(browser_post(&app, RESET, body, 7, Some(refreshed)).await).await;
 
     for client in 1..=5 {
         let foreign = json!({"email": UNKNOWN});
         assert_eq!(auth_fixture_post(&app, RESET, foreign, client).await.status(), StatusCode::OK);
     }
-    limited(browser_post(&app, RESET, json!({"email": UNKNOWN}), 8, Some(second)).await).await;
+    limited(browser_post(&app, RESET, json!({"email": UNKNOWN}), 8, Some(refreshed)).await).await;
 
     let session = app.oneshot(Request::get("/api/auth/get-session")
         .header(header::COOKIE, first).body(Body::empty()).unwrap()).await.unwrap();
@@ -389,6 +387,7 @@ async fn postgres_startup_requires_the_shared_auth_secret_when_limits_are_enable
 async fn invalid_limit_configuration_stops_startup_before_binding() {
     for (setting, value) in [
         ("TRUSTED_PROXIES", "10.0.0.0/33"),
+        ("TRUSTED_PROXIES", "none, 127.0.0.1"),
         ("CLIENT_IP_HEADER", "invalid name"),
         ("AUTH_RATE_LIMIT_ENABLED", "enabled"),
     ] {

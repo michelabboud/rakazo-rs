@@ -14,7 +14,7 @@ use crate::auth_routes::{AuthStore, auth_router_with_limits};
 const FIXTURE_SECRET: &str = "test-only-shared-mailbox-limit-key";
 const EMAIL: &str = "person@example.test";
 const RESET: &str = "/api/auth/request-password-reset";
-const CLOCK_START_MS: i64 = 1_000_000;
+pub(super) const CLOCK_START_MS: i64 = 1_000_000;
 
 fn with_clock(
     pool: Option<PgPool>,
@@ -166,6 +166,20 @@ fn full_memory_store_keeps_active_keys_and_reclaims_expired_ones() {
     assert_eq!(store.entries.len(), 2);
 }
 
+#[test]
+fn password_identifier_failure_never_uses_counter_capacity() {
+    let mut store = Memory::new(1);
+    let now = CLOCK_START_MS;
+    assert_eq!(
+        store.reserve_password("first", now, || Err(LimitError::Unavailable)),
+        Err(LimitError::Unavailable),
+    );
+    assert_eq!(
+        store.reserve_password("second", now, || Ok("generation".to_owned())),
+        Ok("generation".to_owned()),
+    );
+}
+
 #[tokio::test]
 async fn full_client_and_address_stores_keep_separate_capacity() {
     let mut limits = with_clock(None, Arc::new(AtomicI64::new(CLOCK_START_MS)));
@@ -189,21 +203,73 @@ async fn full_client_and_address_stores_keep_separate_capacity() {
 }
 
 #[tokio::test]
-async fn each_browser_keeps_its_own_password_and_mail_counters() {
+async fn unverified_password_sign_in_has_no_browser_allowance() {
     let limits = with_clock(None, Arc::new(AtomicI64::new(CLOCK_START_MS)));
-    let anonymous = HeaderMap::new();
+    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]);
+    store.sign_up(EMAIL, "test-password", None, crate::auth_routes::now_unix()).await.unwrap();
+    let router = axum::Router::new().nest("/api/auth", auth_router_with_limits(store.clone(), limits));
     let sign_in = || {
-        let response = limits.with_browser_cookie(
-            Response::new(Body::empty()), EMAIL, &anonymous, crate::auth_routes::now_unix(),
-        );
-        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, cookie.parse().unwrap());
-        headers
+        Request::post("/api/auth/sign-in/email")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({"email": EMAIL, "password": "test-password"}).to_string()))
+            .unwrap()
     };
-    let first = sign_in();
-    let second = sign_in();
-    assert_ne!(first[header::COOKIE], second[header::COOKIE]);
+    let response = router.clone().oneshot(sign_in()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(browser_cookie(&response).is_none());
+
+    let now = crate::auth_routes::now_unix();
+    let token = store.request_password_reset(EMAIL, now).await.unwrap().unwrap();
+    store.reset_password(&token, "test-password", now).await.unwrap();
+    let response = router.oneshot(sign_in()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(browser_cookie(&response).is_some());
+}
+
+fn browser_cookie(response: &Response) -> Option<&str> {
+    response.headers().get_all(header::SET_COOKIE).iter()
+        .filter_map(|cookie| cookie.to_str().ok()?.split(';').next())
+        .find(|pair| pair.starts_with("rakazo.auth-browser="))
+}
+
+#[tokio::test]
+async fn cookie_free_sign_ins_have_at_most_eight_browser_counter_keys() {
+    let limits = with_clock(None, Arc::new(AtomicI64::new(CLOCK_START_MS)));
+    let inner = limits.0.as_ref().unwrap();
+    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]).with_email_enabled(true);
+    let now = crate::auth_routes::now_unix();
+    let otp = store.issue_otp(EMAIL, now).await.unwrap();
+    store.verify_otp(EMAIL, &otp, None, now).await.unwrap();
+    let router = axum::Router::new().nest("/api/auth", auth_router_with_limits(store.clone(), limits.clone()));
+    let anonymous = inner.browser_counter_key(PASSWORD_SCOPE, EMAIL, &HeaderMap::new());
+    let mut keys = std::collections::HashSet::new();
+    for client in 0..=u8::MAX {
+        let otp = store.issue_otp(EMAIL, crate::auth_routes::now_unix()).await.unwrap();
+        let request = Request::post("/api/auth/sign-in/email-otp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ClientIp(Some(std::net::Ipv4Addr::new(192, 0, 2, client).into())))
+            .body(Body::from(serde_json::json!({"email": EMAIL, "otp": otp}).to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, browser_cookie(&response).unwrap().parse().unwrap());
+        let key = inner.browser_counter_key(PASSWORD_SCOPE, EMAIL, &headers);
+        assert!(key != anonymous, "sign-in should give a browser allowance");
+        keys.insert(key);
+    }
+    assert!(keys.len() <= 8, "issued {} browser counter keys for one address", keys.len());
+}
+
+#[tokio::test]
+async fn distinct_browser_slots_have_separate_password_and_mail_counters() {
+    let limits = with_clock(None, Arc::new(AtomicI64::new(CLOCK_START_MS)));
+    let inner = limits.0.as_ref().unwrap();
+    let anonymous = HeaderMap::new();
+    let address = inner.address_digest(browser::ADDRESS_SCOPE, EMAIL);
+    let expiry = crate::auth_routes::now_unix() + chrono::TimeDelta::days(1).num_seconds();
+    let first = inner.browser.signed_claim_headers(&format!("{address}:0:{expiry}"));
+    let second = inner.browser.signed_claim_headers(&format!("{address}:1:{expiry}"));
     for _ in 0..PASSWORD_LIMIT.max {
         let attempt = limits.reserve_password(EMAIL, &first).await.unwrap();
         limits.finish_password(attempt, PasswordOutcome::Failure).await.unwrap();
@@ -423,36 +489,6 @@ async fn postgres_two_stores_share_atomic_route_and_password_counters() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn postgres_pruning_keeps_live_foreign_and_locked_counters() {
-    with_test_schema(async |first_pool, second_pool| {
-        let counter_key = |id| format!("{KEY_NAMESPACE}fixture:{id}");
-        let cutoff = CLOCK_START_MS + SIGN_IN_WINDOW_MS;
-        let old = r#"INSERT INTO "rateLimit" (id, "key", count, "lastRequest")
-                     SELECT id::text, $1 || id::text, 1, $2
-                     FROM generate_series(1, 520) AS counter(id)"#;
-        sqlx::query(old).bind(counter_key("")).bind(CLOCK_START_MS)
-            .execute(&first_pool).await.unwrap();
-        let insert = r#"INSERT INTO "rateLimit" (id, "key", count, "lastRequest") VALUES ($1,$2,1,$3)"#;
-        sqlx::query(insert).bind("live").bind(counter_key("live")).bind(cutoff)
-            .execute(&first_pool).await.unwrap();
-        sqlx::query(insert).bind("foreign").bind("mcp:fixture").bind(CLOCK_START_MS)
-            .execute(&first_pool).await.unwrap();
-
-        let mut locked = first_pool.begin().await.unwrap();
-        sqlx::query(r#"SELECT "key" FROM "rateLimit" WHERE id = '1' FOR UPDATE"#)
-            .execute(&mut *locked).await.unwrap();
-        assert_eq!(pg::prune(&second_pool, Some(cutoff)).await.unwrap(), 512);
-        assert_eq!(pg::prune(&second_pool, Some(cutoff)).await.unwrap(), 7);
-        locked.commit().await.unwrap();
-        assert_eq!(pg::prune(&second_pool, Some(cutoff)).await.unwrap(), 1);
-        let keys: Vec<String> = sqlx::query_scalar(r#"SELECT "key" FROM "rateLimit" ORDER BY id"#)
-            .fetch_all(&second_pool).await.unwrap();
-        assert_eq!(keys, ["mcp:fixture".to_owned(), counter_key("live")]);
-    }).await;
-}
-
-#[tokio::test]
-#[ignore = "requires TEST_DATABASE_URL"]
 async fn postgres_ignores_stale_settlement_and_releases_unchecked_reservations() {
     with_test_schema(async |pool, _| {
         let now = Arc::new(AtomicI64::new(CLOCK_START_MS));
@@ -545,7 +581,7 @@ async fn postgres_clock_rollback_expires_old_windows_and_cached_refusals() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn postgres_password_reset_clears_the_local_anonymous_refusal() {
+async fn postgres_password_reset_clears_local_refusal_and_remote_refusal_expires() {
     with_test_schema(async |pool, other| {
         let quota_time = Arc::new(AtomicI64::new(CLOCK_START_MS));
         let limits = with_clock(Some(pool.clone()), quota_time.clone());
@@ -575,13 +611,15 @@ async fn postgres_password_reset_clears_the_local_anonymous_refusal() {
         let allowed = limits.reserve_password(EMAIL, &headers).await.unwrap();
         limits.finish_password(allowed, PasswordOutcome::Verified).await.unwrap();
         assert!(matches!(remote.reserve_password(EMAIL, &headers).await, Err(LimitError::RetryAfter(_))));
-        advance(&quota_time, SIGN_IN_WINDOW_MS);
+        let remote_limits = remote.0.as_ref().unwrap();
+        let Backend::Postgres(remote_store) = &remote_limits.backend else { unreachable!() };
+        remote_store.age_refusal(&remote_limits.anonymous_password_key(EMAIL), std::time::Duration::from_secs(10));
         let reopened = remote.reserve_password(EMAIL, &headers).await.unwrap();
         remote.finish_password(reopened, PasswordOutcome::Unchecked).await.unwrap();
     }).await;
 }
 
-async fn with_test_schema(exercise: impl AsyncFnOnce(PgPool, PgPool)) {
+pub(super) async fn with_test_schema(exercise: impl AsyncFnOnce(PgPool, PgPool)) {
     use futures_util::FutureExt;
     use sqlx::postgres::PgPoolOptions;
     use std::panic::{AssertUnwindSafe, resume_unwind};

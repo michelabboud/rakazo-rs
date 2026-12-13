@@ -126,7 +126,8 @@ use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth_guard::{RequestAuthShape, SESSION_COOKIE_NAMES},
+    app::set_database_retry_after,
+    auth_guard::{AuthGuardError, RequestAuthShape, SESSION_COOKIE_NAMES},
     auth_rate_limit::{AuthRateLimits, AuthRouteError, MailKind},
 };
 
@@ -320,6 +321,11 @@ impl AuthError {
             message: message.into(),
             status,
         }
+    }
+
+    pub(crate) fn unavailable() -> Self {
+        let error = AuthGuardError::StorageUnavailable;
+        Self::new(error.code(), error.message(), error.status().as_u16())
     }
 
     /// Generic credential failure: unknown email and wrong password answer
@@ -539,7 +545,11 @@ impl IntoResponse for AuthError {
             message: &self.message,
             status: self.status,
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            set_database_retry_after(response.headers_mut());
+        }
+        response
     }
 }
 
@@ -2911,13 +2921,13 @@ fn clear_cookie_value(store: &AuthStore) -> String {
     )
 }
 
-fn signed_in_response(store: &AuthStore, user: UserRecord, token: String) -> Response {
+fn signed_in_response(store: &AuthStore, user: &UserRecord, token: String) -> Response {
     // TS `withSignedSessionToken`: the body carries the signed value
     // from the session cookie so native clients store a working bearer.
     let signed = store.sign_token(&token);
     let mut response = Json(SignInResponse {
         token: signed.clone(),
-        user: user_dto(&user),
+        user: user_dto(user),
     })
     .into_response();
     if let Ok(value) = axum::http::HeaderValue::from_str(&session_cookie_value(store, &signed)) {
@@ -2981,13 +2991,15 @@ async fn confirm_identity(
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .ok_or_else(AuthError::invalid_password)?;
+        // A capacity timeout must leave the password lockout untouched.
+        let permit = password_registration::acquire_password_worker().await?;
         if !reserve_password_attempt(&state.store, &user.id, now).await? {
             return Err(AuthError::identity_too_many_requests());
         }
         // A wrong password keeps its reserved attempt until lockout.
         let password = password.to_owned();
         let hash = hash.clone();
-        let ok = password_registration::password_work(move || {
+        let ok = password_registration::password_work(permit, move || {
             verify_password(&password, &hash)
                 .map_err(|_| AuthError::internal("Could not verify the password"))
         }).await?;
@@ -3201,10 +3213,9 @@ async fn sign_in_email_otp(
             Some(&headers),
         )
         .await?;
-    let email = user.email.clone();
-    let response = signed_in_response(&state.store, user, token);
+    let response = signed_in_response(&state.store, &user, token);
     if existing_account {
-        return Ok(state.limits.with_browser_cookie(response, &email, &headers, now_unix()));
+        return Ok(state.limits.with_browser_cookie(response, &user, &headers, now_unix()));
     }
     Ok(response)
 }
@@ -3704,7 +3715,7 @@ async fn verify_authentication(
         "user": user_dto(&user),
     });
     let response = session_cookie_and_bearer(Json(payload).into_response(), &state.store, &raw_token);
-    let mut response = state.limits.with_browser_cookie(response, &user.email, &headers, now_unix());
+    let mut response = state.limits.with_browser_cookie(response, &user, &headers, now_unix());
     // mobile-passkey.ts after-hook on /passkey/verify-authentication.
     if let Some(challenge) = headers
         .get(MOBILE_CHALLENGE_HEADER)
@@ -4481,7 +4492,7 @@ async fn social_id_token_sign_in(
             .into_response();
             response = session_cookie_and_bearer(response, &state.store, &raw_token);
             if !new_user {
-                response = state.limits.with_browser_cookie(response, &user.email, headers, now_unix());
+                response = state.limits.with_browser_cookie(response, &user, headers, now_unix());
             }
             Ok(response)
         }
@@ -4970,7 +4981,7 @@ async fn oauth_callback(
             if new_user {
                 response
             } else {
-                state.limits.with_browser_cookie(response, &user.email, &headers, now_unix())
+                state.limits.with_browser_cookie(response, &user, &headers, now_unix())
             }
         }
         Ok(SocialOutcome::Linked { .. }) => redirect_response(&pending.callback_url),
