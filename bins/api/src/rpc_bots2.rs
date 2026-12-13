@@ -4547,7 +4547,7 @@ mod tests {
                 (router_with_guard(in_memory.clone(), guard, auth.clone()), bot_id)
             }
         };
-        let router = router.nest("/api/auth", auth_router_with_limits(auth.clone(, limits)));
+        let router = router.nest("/api/auth", auth_router_with_limits(auth.clone(), limits));
         let body = json!({"json": {"botId": bot_id}});
         let (status, created) = call(
             &router,
