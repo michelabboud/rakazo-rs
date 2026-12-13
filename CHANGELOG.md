@@ -9,6 +9,7 @@
 - **Verified gates:** `cargo test --workspace --locked`: 1,329 passed, 0 failed, 38 ignored. Clippy with `-D warnings`: clean. PostgreSQL 18, each test on its own fresh database: 36 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure is `real_binaries_pg_api_worker_cli_fake_model_lifecycle`, which uses a seeded bot that has no thread row; it does not involve this change and is listed in `BACKLOG.md`.
 - **Not tested:** refusal of an untrusted certificate in `safe_http`; a fixture needs a new test dependency.
 - **Review:** one independent deep review (Claude Opus 5.5) of `68b048f`; its one required fix and two of its test gaps are in `c52f84a`.
+- **Correction (2026-12-13):** that test run reused compiled crates from another worktree, so it did not run the 10 unit tests of `safe_http` and `task_callback`. They passed in the full builds of `68b048f` (same source for both files) and of the sign-up lane, and `main` was tested again from a clean build for 0.2.50.
 
 ## checkpoint/0.2.48 — Batch B: H2 remainder (PostgreSQL artifacts + sealed local object storage)
 
