@@ -657,8 +657,9 @@ impl PgArtifactsStore {
         if let Some(bot_id) = scope_bot.as_ref() {
             self.artifact_chat(actor, Some(bot_id), None, None).await?;
         }
-        let mut as_of_dt = Utc::now();
-        let mut as_of = iso_of(as_of_dt);
+        // The first page has no upper bound: a row can carry a time just ahead
+        // of this clock. Later pages keep the bound of the first one.
+        let mut as_of_dt: Option<DateTime<Utc>> = None;
         let mut cursor_pos: Option<(String, String)> = None;
         if let Some(cursor) = &parsed.cursor {
             let decoded = decode_artifact_cursor(cursor)?;
@@ -666,10 +667,11 @@ impl PgArtifactsStore {
             if cursor_bot != scope_bot || decoded.made_by_bots != made_by_bots {
                 return Err(bad_request("Invalid artifact cursor"));
             }
-            as_of_dt = DateTime::parse_from_rfc3339(&decoded.as_of)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|_| bad_request("Invalid artifact cursor"))?;
-            as_of = decoded.as_of;
+            as_of_dt = Some(
+                DateTime::parse_from_rfc3339(&decoded.as_of)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|_| bad_request("Invalid artifact cursor"))?,
+            );
             cursor_pos = Some((decoded.created_at, decoded.id));
         }
 
@@ -677,7 +679,7 @@ impl PgArtifactsStore {
             r#"SELECT {ARTIFACT_COLS} FROM "artifacts"
                WHERE "spaceId" = $1
                  AND ("memberUserId" IS NULL OR "memberUserId" = $2)
-                 AND "createdAt" <= $3
+                 AND ($3::timestamptz IS NULL OR "createdAt" <= $3)
                  AND ($4::text IS NULL OR "botId" = $4) AND {membership}"#,
             membership = space_member_sql!("$1", "$2"),
         );
@@ -697,6 +699,10 @@ impl PgArtifactsStore {
                 scoped.push(r);
             }
         }
+        let as_of = iso_of(as_of_dt.unwrap_or_else(|| {
+            let newest = scoped.iter().map(|row| row.created_at).max();
+            newest.map_or_else(Utc::now, |newest| newest.max(Utc::now()))
+        }));
         let mut families: BTreeMap<String, (usize, i64)> = BTreeMap::new();
         for (idx, row) in scoped.iter().enumerate() {
             let entry = families
