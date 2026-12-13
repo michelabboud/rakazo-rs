@@ -31,7 +31,9 @@ pub(crate) async fn with_schema(exercise: impl AsyncFnOnce(sqlx::PgPool)) {
             move |conn, _| {
                 let schema = schema.clone();
                 Box::pin(async move {
-                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                    sqlx::query(
+                        "SELECT set_config('search_path', $1, false), set_config('TimeZone', 'UTC', false)",
+                    )
                         .bind(schema)
                         .execute(conn)
                         .await?;

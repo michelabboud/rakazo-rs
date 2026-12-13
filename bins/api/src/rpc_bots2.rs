@@ -52,7 +52,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use rakazo_contracts::{
     account::IDENTITY_CONFIRMATION_REQUIRED,
     bots::{Bot, CreateBotInput, InstructionVersion},
@@ -89,6 +89,7 @@ use sqlx::{PgPool, Row};
 use crate::{
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
     auth_routes::AuthStore,
+    pg_timestamp::{optional_utc_timestamp, utc_timestamp},
     rpc::RpcError,
     store::{IMPORT_REUSED_MESSAGE, InMemoryStore, StoreError, can_change_bot, fnv_hex},
     store_pg::{PgStore, PgStoreError, iso_of},
@@ -2147,7 +2148,7 @@ impl PgBots2Store {
                 .map_err(|e| bot2_db_err(&e))
         };
         let get_ts = |name: &str| {
-            row.try_get::<Option<DateTime<Utc>>, _>(name)
+            optional_utc_timestamp(row, name)
                 .map_err(|e| bot2_db_err(&e))
         };
         let history_text: String = row
@@ -3032,10 +3033,9 @@ impl PgBots2Store {
                 status: Some("idle".into()),
             });
         }
-        let archived_at: Option<DateTime<Utc>> =
-            row.try_get("archived_at").map_err(|e| bot2_db_err(&e))?;
-        let created: DateTime<Utc> = row.try_get("created_at").map_err(|e| bot2_db_err(&e))?;
-        let updated: DateTime<Utc> = row.try_get("updated_at").map_err(|e| bot2_db_err(&e))?;
+        let archived_at = optional_utc_timestamp(&row, "archived_at").map_err(|e| bot2_db_err(&e))?;
+        let created = utc_timestamp(&row, "created_at").map_err(|e| bot2_db_err(&e))?;
+        let updated = utc_timestamp(&row, "updated_at").map_err(|e| bot2_db_err(&e))?;
         Ok(Group {
             id: pg_id_of(
                 &row.try_get::<String, _>("id")
@@ -3286,7 +3286,7 @@ fn share_row_to_dto(row: &sqlx::postgres::PgRow) -> Result<BotTemplateShare, Bot
     let template_text: String = row.try_get("template_text").map_err(|e| bot2_db_err(&e))?;
     let template: BotTemplateContent =
         serde_json::from_str(&template_text).map_err(|e| Bots2Err::Db(format!("template: {e}")))?;
-    let created: DateTime<Utc> = row.try_get("created_at").map_err(|e| bot2_db_err(&e))?;
+    let created = utc_timestamp(row, "created_at").map_err(|e| bot2_db_err(&e))?;
     Ok(BotTemplateShare {
         id: row.try_get("id").map_err(|e| bot2_db_err(&e))?,
         status,

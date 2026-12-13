@@ -1,9 +1,11 @@
 //! Personal workspace provisioning. TS reference: packages/db/src/account/bootstrap-user.ts.
 
+use std::{ffi::OsString, time::Duration};
+
 use chrono::{DateTime, Utc};
 use rakazo_auth::{
     content_crypto::{ContentLocation, DataKey, seal_text},
-    content_rows::{ContentKeyRing, master_keys_from_env},
+    content_rows::{ContentKeyRing, MasterKey, master_keys_from_env},
 };
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
@@ -17,6 +19,31 @@ const HOME_MEMORY: &str =
 
 const BACKFILL_PAGE_SIZE: i64 = 128;
 const BACKFILL_TIMEOUTS_SQL: &str = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'";
+const ACCOUNT_TRIES: usize = 3;
+const DATABASE_TRIES: usize = 3;
+const ACCOUNT_RETRY_DELAYS: [Duration; ACCOUNT_TRIES - 1] =
+    [Duration::from_millis(100), Duration::from_millis(250)];
+const DATABASE_RETRY_DELAYS: [Duration; DATABASE_TRIES - 1] =
+    [Duration::from_millis(250), Duration::from_secs(1)];
+
+#[derive(Debug, thiserror::Error)]
+enum HomeError {
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    #[error("personal organization slugs are already in use")]
+    SlugConflict,
+    #[error("could not open the existing personal space key")]
+    InvalidSpaceKey,
+}
+
+impl From<HomeError> for sqlx::Error {
+    fn from(error: HomeError) -> Self {
+        match error {
+            HomeError::Database(error) => error,
+            other => configuration_error(&other.to_string()),
+        }
+    }
+}
 
 pub(crate) fn home_space_id(user_id: &str) -> String {
     format!("space_{user_id}")
@@ -67,6 +94,17 @@ pub(crate) async fn create_home(
     user_id: &str,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
+    let masters = home_master_keys(|name| std::env::var_os(name))?;
+    create_home_with_keys(tx, user_id, now, masters.as_deref()).await?;
+    Ok(())
+}
+
+async fn create_home_with_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    now: DateTime<Utc>,
+    masters: Option<&[MasterKey]>,
+) -> Result<(), HomeError> {
     let space_id = home_space_id(user_id);
     let organization = r#"INSERT INTO "organization" ("id", "name", "slug", "createdAt")
         VALUES ($1, $2, $3, $4) ON CONFLICT ("slug") DO NOTHING"#;
@@ -80,12 +118,10 @@ pub(crate) async fn create_home(
             .await?;
         if inserted.rows_affected() == 1 {
             // The TypeScript member trigger only joins existing default spaces.
-            return create_home_rows(tx, user_id, &space_id, now).await;
+            return create_home_rows(tx, user_id, &space_id, now, masters).await;
         }
     }
-    Err(configuration_error(
-        "personal organization slugs are already in use",
-    ))
+    Err(HomeError::SlugConflict)
 }
 
 async fn create_home_rows(
@@ -93,7 +129,8 @@ async fn create_home_rows(
     user_id: &str,
     space_id: &str,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+    masters: Option<&[MasterKey]>,
+) -> Result<(), HomeError> {
     sqlx::query(r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
         VALUES ($1, $2, $3, $4, $5)"#)
         .bind(new_row_id()?)
@@ -124,7 +161,7 @@ async fn create_home_rows(
         .await?;
 
     set_workspace_tenant(tx, space_id, user_id).await?;
-    create_home_memory(tx, space_id, user_id, now).await?;
+    create_home_memory(tx, space_id, user_id, now, masters).await?;
     sqlx::query(r#"INSERT INTO "notification_preferences" ("id", "spaceId", "userId")
         VALUES ($1, $2, $3) ON CONFLICT ("spaceId", "userId") DO NOTHING"#)
         .bind(new_row_id()?)
@@ -145,7 +182,8 @@ async fn create_home_memory(
     space_id: &str,
     user_id: &str,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+    masters: Option<&[MasterKey]>,
+) -> Result<(), HomeError> {
     let exists: bool = sqlx::query_scalar(r#"SELECT EXISTS (
         SELECT 1 FROM "memory_documents" WHERE "spaceId" = $1 AND "userId" = $2
             AND "scope" = 'user' AND "botId" IS NULL AND "path" = $3)"#)
@@ -158,8 +196,9 @@ async fn create_home_memory(
         return Ok(());
     }
     let id = new_row_id()?;
-    let content = match home_keyring()? {
-        Some(ring) => {
+    let content = match masters {
+        Some(masters) => {
+            let ring = ContentKeyRing::new(masters.to_vec());
             let key = home_memory_key(tx, &ring, space_id).await?;
             let location = ContentLocation {
                 table: "memory_documents".into(),
@@ -185,30 +224,41 @@ async fn create_home_memory(
     Ok(())
 }
 
-fn home_keyring() -> Result<Option<ContentKeyRing>, sqlx::Error> {
-    let configured = ["ENCRYPTION_KEY", "ENCRYPTION_MASTER_KEYS"].into_iter().any(|name| {
-        std::env::var_os(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
-    });
-    if !configured {
+fn home_master_keys(
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<Vec<MasterKey>>, sqlx::Error> {
+    let invalid = || configuration_error("invalid personal workspace encryption configuration");
+    let read = |name| {
+        env(name)
+            .map(|value| value.into_string().map_err(|_| invalid()))
+            .transpose()
+            .map(|value| value.filter(|value| !value.trim().is_empty()))
+    };
+    let key = read("ENCRYPTION_KEY")?;
+    let masters = read("ENCRYPTION_MASTER_KEYS")?;
+    if key.is_none() && masters.is_none() {
         return Ok(None);
     }
-    master_keys_from_env(&|name| std::env::var(name).ok())
-        .map(ContentKeyRing::new)
-        .map(Some)
-        .map_err(|_| configuration_error("invalid personal workspace encryption configuration"))
+    master_keys_from_env(&|name| match name {
+        "ENCRYPTION_KEY" => key.clone(),
+        "ENCRYPTION_MASTER_KEYS" => masters.clone(),
+        _ => None,
+    })
+    .map(Some)
+    .map_err(|_| invalid())
 }
 
 async fn home_memory_key(
     conn: &mut PgConnection,
     ring: &ContentKeyRing,
     space_id: &str,
-) -> Result<DataKey, sqlx::Error> {
+) -> Result<DataKey, HomeError> {
     const LATEST_KEY_SQL: &str = r#"SELECT "id", "version", "masterKeyId", "wrappedKey"
         FROM "space_keys" WHERE "spaceId" = $1 ORDER BY "version" DESC LIMIT 1"#;
     type KeyRow = (String, i32, String, String);
     let open = |(id, version, master, wrapped): KeyRow| {
         ring.register_record(&id, space_id, i64::from(version), &master, &wrapped)
-            .map_err(|_| configuration_error("could not open the existing personal space key"))
+            .map_err(|_| HomeError::InvalidSpaceKey)
     };
     if let Some(row) = sqlx::query_as(LATEST_KEY_SQL)
         .bind(space_id)
@@ -236,8 +286,9 @@ async fn home_memory_key(
     }
     let row = sqlx::query_as(LATEST_KEY_SQL)
         .bind(space_id)
-        .fetch_one(conn)
-        .await?;
+        .fetch_optional(conn)
+        .await?
+        .ok_or(HomeError::InvalidSpaceKey)?;
     open(row)
 }
 
@@ -264,63 +315,154 @@ async fn backfill_transaction(pool: &PgPool) -> Result<Transaction<'_, Postgres>
     Ok(tx)
 }
 
-/// Walk the user index, releasing each user's locks before starting the next.
-pub(crate) async fn backfill_homes(pool: &PgPool) -> Result<usize, sqlx::Error> {
-    let mut tx = backfill_transaction(pool).await?;
-    let last: Option<String> = sqlx::query_scalar(r#"SELECT max("id") FROM "user""#)
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    let Some(last) = last else {
-        return Ok(0);
-    };
+fn account_retryable(code: &str) -> bool {
+    matches!(code, "55P03" | "57014" | "40001" | "40P01")
+}
 
-    let mut page_start = String::new();
-    let mut created = 0;
+fn skipped_account_class(error: &HomeError) -> Option<std::borrow::Cow<'_, str>> {
+    match error {
+        HomeError::SlugConflict => Some("slug_conflict".into()),
+        HomeError::InvalidSpaceKey => Some("invalid_space_key".into()),
+        HomeError::Database(error) => error.as_database_error()?.code().filter(|code| {
+            account_retryable(code) || code.starts_with("22") || code.starts_with("23")
+        }),
+    }
+}
+
+async fn retry_startup<T>(
+    retry_account_timeouts: bool,
+    mut attempt: impl AsyncFnMut() -> Result<T, HomeError>,
+) -> Result<T, HomeError> {
+    let mut database_delays = DATABASE_RETRY_DELAYS.into_iter();
+    let mut account_delays = ACCOUNT_RETRY_DELAYS.into_iter();
     loop {
-        let mut tx = backfill_transaction(pool).await?;
-        let mut ids: Vec<String> = sqlx::query_scalar(
-            r#"SELECT "id" FROM "user" WHERE "id" >= $1 AND "id" <= $2 ORDER BY "id" LIMIT $3"#,
-        )
-        .bind(&page_start)
-        .bind(&last)
-        .bind(BACKFILL_PAGE_SIZE + 1)
-        .fetch_all(&mut *tx)
-        .await?;
-        let next = if ids.len() as i64 > BACKFILL_PAGE_SIZE {
-            ids.pop()
+        let result = attempt().await;
+        let Err(HomeError::Database(error)) = &result else {
+            return result;
+        };
+        let code = error.as_database_error().and_then(|error| error.code());
+        let delay = if crate::app::database_unavailable(error)
+            || code.as_deref().is_some_and(|code| code.starts_with("08"))
+        {
+            database_delays.next()
+        } else if retry_account_timeouts && code.as_deref().is_some_and(account_retryable) {
+            account_delays.next()
         } else {
             None
         };
-        let missing = accounts_without_home(&mut *tx, &ids).await?;
+        let Some(delay) = delay else {
+            return result;
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn backfill_account(
+    pool: &PgPool,
+    user_id: &str,
+    masters: Option<&[MasterKey]>,
+) -> Result<bool, HomeError> {
+    let mut tx = backfill_transaction(pool).await?;
+    let locked: Option<String> = sqlx::query_scalar(
+        r#"SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE"#,
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // Another instance may have provisioned this user while the lock waited.
+    let mut created = false;
+    if let Some(id) = locked
+        && !accounts_without_home(&mut *tx, std::slice::from_ref(&id)).await?.is_empty()
+    {
+        create_home_with_keys(&mut tx, &id, Utc::now(), masters).await?;
+        created = true;
+    }
+    tx.commit().await?;
+    Ok(created)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BackfillReport {
+    pub(crate) created: usize,
+    pub(crate) skipped: usize,
+}
+
+/// Walk the user index, releasing each user's locks before starting the next.
+pub(crate) async fn backfill_homes(pool: &PgPool) -> Result<BackfillReport, sqlx::Error> {
+    backfill_homes_with_env(pool, |name| std::env::var_os(name)).await
+}
+
+async fn backfill_homes_with_env(
+    pool: &PgPool,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<BackfillReport, sqlx::Error> {
+    // Validate deployment-wide configuration before any account transaction.
+    let masters = home_master_keys(env)?;
+    let mut report = BackfillReport::default();
+    let last: Option<String> = retry_startup(false, async || {
+        let mut tx = backfill_transaction(pool).await?;
+        let last = sqlx::query_scalar(r#"SELECT max("id") FROM "user""#)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
+        Ok(last)
+    }).await?;
+    let Some(last) = last else {
+        return Ok(report);
+    };
+
+    let mut page_start = String::new();
+    loop {
+        let (missing, next) = retry_startup(false, async || {
+            let mut tx = backfill_transaction(pool).await?;
+            let mut ids: Vec<String> = sqlx::query_scalar(
+                r#"SELECT "id" FROM "user" WHERE "id" >= $1 AND "id" <= $2 ORDER BY "id" LIMIT $3"#,
+            )
+            .bind(&page_start)
+            .bind(&last)
+            .bind(BACKFILL_PAGE_SIZE + 1)
+            .fetch_all(&mut *tx)
+            .await?;
+            let next = if ids.len() as i64 > BACKFILL_PAGE_SIZE { ids.pop() } else { None };
+            let missing = accounts_without_home(&mut *tx, &ids).await?;
+            tx.commit().await?;
+            Ok((missing, next))
+        }).await?;
 
         for user_id in missing {
-            let mut tx = backfill_transaction(pool).await?;
-            let locked: Option<String> = sqlx::query_scalar(
-                r#"SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE"#,
-            )
-            .bind(&user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            // The lock may have waited for another API process to provision this user.
-            if let Some(id) = locked
-                && !accounts_without_home(&mut *tx, std::slice::from_ref(&id)).await?.is_empty()
-            {
-                create_home(&mut tx, &id, Utc::now()).await?;
-                created += 1;
+            match retry_startup(true, || backfill_account(pool, &user_id, masters.as_deref())).await {
+                Ok(created) => report.created += usize::from(created),
+                Err(error) => {
+                    let Some(error_class) = skipped_account_class(&error) else {
+                        return Err(error.into());
+                    };
+                    tracing::warn!(%user_id, %error_class, "skipped personal space backfill");
+                    report.skipped += 1;
+                }
             }
-            tx.commit().await?;
         }
         match next {
             Some(next) => page_start = next,
-            None => return Ok(created),
+            None => return Ok(report),
         }
     }
 }
 
 /// Seed the development identity and its starter bot in the same transaction.
 pub(crate) async fn seed_development_identity(
+    pool: &PgPool,
+    user_id: &str,
+    email: &str,
+    bot_name: &str,
+) -> Result<(), sqlx::Error> {
+    retry_startup(false, async || {
+        seed_development_identity_once(pool, user_id, email, bot_name).await?;
+        Ok(())
+    }).await?;
+    Ok(())
+}
+
+async fn seed_development_identity_once(
     pool: &PgPool,
     user_id: &str,
     email: &str,

@@ -1287,17 +1287,17 @@ impl Threads2Store {
             .fetch_all(pg.pool())
             .await
             .map_err(|e| StoreError::Storage(e.to_string()))?;
-        Ok(rows
-            .iter()
-            .map(|r| PgPinRow {
-                id: r.try_get("id").unwrap_or_default(),
-                seq: r.try_get("seq").unwrap_or_default(),
-                role: r.try_get("role").unwrap_or_default(),
-                blocks_text: r.try_get("blocks_text").unwrap_or_default(),
-                run_id: r.try_get("runId").ok().flatten(),
-                pinned_at: r.try_get("pinnedAt").ok().flatten(),
+        rows.iter().map(|row| {
+            Ok(PgPinRow {
+                id: row.try_get("id").unwrap_or_default(),
+                seq: row.try_get("seq").unwrap_or_default(),
+                role: row.try_get("role").unwrap_or_default(),
+                blocks_text: row.try_get("blocks_text").unwrap_or_default(),
+                run_id: row.try_get("runId").ok().flatten(),
+                pinned_at: crate::pg_timestamp::optional_utc_timestamp(row, "pinnedAt")
+                    .map_err(|e| StoreError::Storage(e.to_string()))?,
             })
-            .collect())
+        }).collect()
     }
 
     fn pg_pin_preview(
@@ -1383,7 +1383,7 @@ impl Threads2Store {
             role: row.try_get("role").unwrap_or_default(),
             blocks_text: row.try_get("blocks_text").unwrap_or_default(),
             run_id: row.try_get("runId").ok().flatten(),
-            pinned_at: row.try_get("pinnedAt").ok().flatten(),
+            pinned_at: crate::pg_timestamp::optional_utc_timestamp(&row, "pinnedAt").map_err(storage)?,
         };
         let Some(blocks) = Self::pg_pin_blocks(&pg, &space_id, &thread_id, &pin_row).await else {
             tx.rollback().await.map_err(storage)?;

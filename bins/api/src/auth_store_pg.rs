@@ -290,10 +290,12 @@ pub const OAUTH_TOKEN_SWEEP_UPDATE_SQL: &str = r#"UPDATE "account"
   AND "refreshToken" IS NOT DISTINCT FROM $3
   AND "idToken" IS NOT DISTINCT FROM $4"#;
 
-/// Atomic consume of every row for one identifier (proof/code rows are
-/// singletons by construction; the caller picks the latest `createdAt`
-/// row, like TS `consumeVerificationValue`).
-pub const CONSUME_VERIFICATION_SQL: &str = r#"DELETE FROM "verification" WHERE "identifier" = $1 RETURNING "value", "expiresAt", "createdAt""#;
+/// Consume every row for one identifier and return the newest one, like TS
+/// `consumeVerificationValue`. Commit after decoding the returned row.
+pub const CONSUME_VERIFICATION_SQL: &str = r#"WITH consumed AS (
+  DELETE FROM "verification" WHERE "identifier" = $1
+  RETURNING "id", "value", "expiresAt", "createdAt"
+) SELECT "value", "expiresAt" FROM consumed ORDER BY "createdAt" DESC NULLS LAST, "id" DESC LIMIT 1"#;
 
 pub const UPDATE_USER_FIELDS_SQL: &str = r#"UPDATE "user"
   SET "email" = $1, "emailVerified" = $2, "name" = $3, "image" = $4,
@@ -521,12 +523,8 @@ fn ms_to_dt(ms: i64) -> DateTime<Utc> {
 }
 
 fn oauth_row_to_record(row: &sqlx::postgres::PgRow) -> PgAuthResult<OauthAccountRecord> {
-    let created: DateTime<Utc> = row
-        .try_get("created_at")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
-    let updated: DateTime<Utc> = row
-        .try_get("updated_at")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
+    let created = utc_timestamp(row, "created_at").map_err(registration_db_error)?;
+    let updated = utc_timestamp(row, "updated_at").map_err(registration_db_error)?;
     Ok(OauthAccountRecord {
         provider_id: row
             .try_get("provider_id")
@@ -555,12 +553,8 @@ fn oauth_row_to_record(row: &sqlx::postgres::PgRow) -> PgAuthResult<OauthAccount
 }
 
 fn scim_row_to_record(row: &sqlx::postgres::PgRow) -> PgAuthResult<ScimUserRecord> {
-    let created: DateTime<Utc> = row
-        .try_get("created_at")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
-    let updated: DateTime<Utc> = row
-        .try_get("updated_at")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
+    let created = utc_timestamp(row, "created_at").map_err(registration_db_error)?;
+    let updated = utc_timestamp(row, "updated_at").map_err(registration_db_error)?;
     Ok(ScimUserRecord {
         id: row
             .try_get("id")
@@ -1329,9 +1323,7 @@ impl PgAuthStore {
             .map_err(|e| AuthError::internal(e.to_string()))?;
         match row {
             Some(r) => {
-                let expires: DateTime<Utc> = r
-                    .try_get("expires_at")
-                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                let expires = utc_timestamp(&r, "expires_at").map_err(registration_db_error)?;
                 Ok(Some((
                     r.try_get("id")
                         .map_err(|e| AuthError::internal(e.to_string()))?,
@@ -1374,9 +1366,7 @@ impl PgAuthStore {
             .map_err(|e| AuthError::internal(e.to_string()))?;
         match row {
             Some(r) => {
-                let expires: DateTime<Utc> = r
-                    .try_get("expires_at")
-                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                let expires = utc_timestamp(&r, "expires_at").map_err(registration_db_error)?;
                 Ok(Some((
                     r.try_get("value")
                         .map_err(|e| AuthError::internal(e.to_string()))?,
@@ -1459,29 +1449,22 @@ impl PgAuthStore {
         if stored != identifier {
             candidates.push(identifier.to_string());
         }
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         for candidate in &candidates {
-            let rows = sqlx::query(CONSUME_VERIFICATION_SQL)
+            let row = sqlx::query(CONSUME_VERIFICATION_SQL)
                 .bind(candidate)
-                .fetch_all(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(registration_db_error)?;
-            if rows.is_empty() {
-                continue;
-            }
-            let latest = rows.iter().max_by_key(|r| {
-                r.try_get::<Option<DateTime<Utc>>, _>("createdAt")
-                    .ok()
-                    .flatten()
-            });
-            let Some(r) = latest else {
+            let Some(row) = row else {
                 continue;
             };
-            let expires: DateTime<Utc> = r.try_get("expiresAt").map_err(registration_db_error)?;
-            return Ok(Some((
-                r.try_get("value").map_err(registration_db_error)?,
-                expires.timestamp_millis(),
-            )));
+            let expires = utc_timestamp(&row, "expiresAt").map_err(registration_db_error)?;
+            let value = row.try_get("value").map_err(registration_db_error)?;
+            tx.commit().await.map_err(registration_db_error)?;
+            return Ok(Some((value, expires.timestamp_millis())));
         }
+        tx.commit().await.map_err(registration_db_error)?;
         Ok(None)
     }
 
@@ -1897,9 +1880,8 @@ fn transports_column_form(transports: &str) -> Option<String> {
 fn row_to_passkey(row: &sqlx::postgres::PgRow) -> PgAuthResult<CredentialRecord> {
     // `passkey.createdAt` is nullable in the Prisma schema; a NULL reads
     // as the epoch instead of failing the whole credential list.
-    let created: DateTime<Utc> = row
-        .try_get::<Option<DateTime<Utc>>, _>("created_at")
-        .map_err(|e| AuthError::internal(e.to_string()))?
+    let created = optional_utc_timestamp(row, "created_at")
+        .map_err(registration_db_error)?
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     let public_key_text: String = row
         .try_get("public_key")

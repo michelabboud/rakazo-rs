@@ -361,9 +361,11 @@ pub async fn prepare_postgres(pool: &PgPool) -> io::Result<()> {
     let homes = crate::auth_home_pg::backfill_homes(pool)
         .await
         .map_err(|error| postgres_startup_error("personal space backfill", error))?;
-    if homes > 0 {
-        tracing::info!(homes_created = homes, "backfilled PostgreSQL personal spaces");
-    }
+    tracing::info!(
+        homes_created = homes.created,
+        accounts_skipped = homes.skipped,
+        "backfilled PostgreSQL personal spaces"
+    );
     if let Some(seed) = development_identity() {
         let email = crate::auth_routes::normalize_email(&seed.email)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid development user email"))?;
@@ -547,7 +549,7 @@ async fn session_storage_unavailable(pool: &PgPool) -> bool {
     }
 }
 
-fn database_unavailable(error: &sqlx::Error) -> bool {
+pub(crate) fn database_unavailable(error: &sqlx::Error) -> bool {
     // PostgreSQL codes from the TypeScript outage classifier.
     matches!(
         error,
