@@ -20,3 +20,5 @@
 - 2026-12-13 · worker review · at the upgrade to the version that commits routine wakes with their run, occurrences committed just before without a wake are failed by the sweep after about five minutes; say so in the release notes. · at that release
 - 2026-12-13 · registration review · the web sign-in page does not explain `verification=email-code`; only the mail does. · with the web client work
 - 2026-12-13 · registration review · a directory-created account whose owner sets a password before the first single sign-on cannot use that first sign-on; on a server with passwords turned off this locks the person out. TypeScript allows it. Decide with the directory work. · open
+- 2026-12-13 · worker review · the signed-in send path picks a bot's shared thread without checking `conversationMode`, so a message to a bot since made private is accepted and its run then fails. · with the data-separation work
+- 2026-12-13 · worker review · stored model limits are read only from the chosen connection: another `openai-compatible` connection that enables the model, and provider aliases, are not considered as in TypeScript. · with the model catalog
