@@ -1,76 +1,23 @@
 use chrono::{DateTime, Utc};
 use rakazo_db::queue::{Job, LEASE_SECS, PgJobQueue};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+
+#[path = "pg_named_queues/fixture.rs"]
+mod fixture;
+
+use fixture::Fixture;
 
 const CLAIM_RACE_TRIALS: usize = 12;
-
-struct Fixture {
-    pool: PgPool,
-    queue: PgJobQueue,
-    task: String,
-}
-
-impl Fixture {
-    async fn new() -> Self {
-        let url = std::env::var("TEST_DATABASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await
-            .unwrap_or_else(|_| panic!("connect TEST_DATABASE_URL"));
-        let queue = PgJobQueue::new(pool.clone());
-        queue.migrate().await.expect("install queue schema");
-        let id: String = sqlx::query_scalar("SELECT gen_random_uuid()::text")
-            .fetch_one(&pool)
-            .await
-            .expect("allocate fixture id");
-        Self {
-            pool,
-            queue,
-            task: format!("pg-named-queues-{id}"),
-        }
-    }
-
-    fn job(&self, queue: &str, key: &str) -> Job {
-        Job {
-            name: self.task.clone(),
-            payload: serde_json::json!({}),
-            queue_name: Some(format!("{}-{queue}", self.task)),
-            available_at: None,
-            max_attempts: None,
-            replace_key: Some(format!("{}-{key}", self.task)),
-        }
-    }
-
-    async fn clean_up(self) {
-        sqlx::query("DELETE FROM public.rakazo_jobs WHERE task = $1")
-            .bind(&self.task)
-            .execute(&self.pool)
-            .await
-            .expect("remove only this fixture's jobs");
-        self.pool.close().await;
-    }
-}
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn named_queue_claims_and_successors() {
-    let fixture = Fixture::new().await;
-    let scenario = Fixture {
-        pool: fixture.pool.clone(),
-        queue: PgJobQueue::new(fixture.pool.clone()),
-        task: fixture.task.clone(),
-    };
-    let result = tokio::spawn(async move {
+    Fixture::run(|scenario| async move {
         two_workers_claim_different_names(&scenario).await;
         concurrent_enqueue_preserves_successor(&scenario).await;
+        detached_job_cannot_retry_after_nack(&scenario).await;
+        enqueue_after_claim_replaces_an_expired_job_in_place(&scenario).await;
     })
     .await;
-    fixture.clean_up().await;
-    result.expect("named queue scenarios");
 }
 
 async fn two_workers_claim_different_names(test: &Fixture) {
@@ -119,15 +66,7 @@ async fn two_workers_claim_different_names(test: &Fixture) {
                 .is_none()
         );
 
-        sqlx::query(
-            "UPDATE public.rakazo_jobs SET locked_at = now() - make_interval(secs => $2)
-             WHERE id = $1",
-        )
-        .bind(serial.id)
-        .bind((LEASE_SECS + 1) as f64)
-        .execute(&test.pool)
-        .await
-        .expect("expire the exhausted job's lease");
+        expire_lease(test, serial.id).await;
         let successor = test
             .queue
             .claim_supported("third", None, &tasks)
@@ -226,4 +165,98 @@ async fn concurrent_enqueue_preserves_successor(test: &Fixture) {
     assert_eq!(successor.id, rows[0].0);
     assert_eq!(successor.replace_key, job.replace_key);
     assert!(test.queue.ack(&successor).await.expect("ack successor"));
+}
+
+async fn detached_job_cannot_retry_after_nack(test: &Fixture) {
+    let mut job = test.job("retry", "retry");
+    let tasks = [test.task.clone()];
+    test.queue.enqueue(&job).await.expect("enqueue current job");
+    let current = test
+        .queue
+        .claim_supported("handler", None, &tasks)
+        .await
+        .expect("claim current job")
+        .expect("current job");
+
+    job.max_attempts = Some(2);
+    test.queue
+        .enqueue_after_claim(&job)
+        .await
+        .expect("enqueue successor");
+    assert!(
+        test.queue
+            .renew(&current)
+            .await
+            .expect("renew detached lease")
+    );
+    assert!(
+        test.queue
+            .nack(&current, 0)
+            .await
+            .expect("nack detached job")
+    );
+
+    let successor = test
+        .queue
+        .claim_supported("other", None, &tasks)
+        .await
+        .expect("claim successor")
+        .expect("successor");
+    assert_ne!(successor.id, current.id);
+    assert_eq!(successor.replace_key, job.replace_key);
+    assert!(test.queue.ack(&successor).await.expect("ack successor"));
+    assert!(
+        test.queue
+            .claim_supported("other", None, &tasks)
+            .await
+            .expect("check for detached retry")
+            .is_none()
+    );
+}
+
+async fn enqueue_after_claim_replaces_an_expired_job_in_place(test: &Fixture) {
+    let mut job = test.job("expired", "expired");
+    let tasks = [test.task.clone()];
+    test.queue.enqueue(&job).await.expect("enqueue current job");
+    let current = test
+        .queue
+        .claim_supported("handler", None, &tasks)
+        .await
+        .expect("claim current job")
+        .expect("current job");
+    expire_lease(test, current.id).await;
+
+    job.payload = serde_json::json!({"revision": 2});
+    job.max_attempts = Some(1);
+    test.queue
+        .enqueue_after_claim(&job)
+        .await
+        .expect("replace expired job");
+    assert!(!test.queue.ack(&current).await.expect("reject stale ack"));
+
+    let updated = test
+        .queue
+        .claim_supported("other", None, &tasks)
+        .await
+        .expect("claim replacement")
+        .expect("replacement");
+    assert_eq!(updated.id, current.id);
+    assert_eq!(updated.replace_key, job.replace_key);
+    assert_eq!(updated.payload, job.payload);
+    assert_eq!(updated.attempts, 1);
+    assert_eq!(updated.max_attempts, 1);
+    assert!(test.queue.ack(&updated).await.expect("ack replacement"));
+}
+
+async fn expire_lease(test: &Fixture, id: i64) {
+    // Move the lease past its expiry without waiting for the clock.
+    sqlx::query(
+        "UPDATE public.rakazo_jobs SET locked_at = now() - make_interval(secs => $2)
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind((LEASE_SECS + 1) as f64)
+    .execute(&test.pool)
+    .await
+    .expect("expire job lease");
 }

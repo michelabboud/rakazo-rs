@@ -73,7 +73,9 @@ impl MemoryJobQueue {
                 return id;
             }
             if live_since.is_some_and(|cutoff| row.locked_at.is_some_and(|t| t > cutoff)) {
+                // Reserve retries for the successor while preserving the current lease.
                 row.job.replace_key = None;
+                row.attempts = row.job.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
             } else {
                 row.job = job;
                 row.attempts = 0;
@@ -441,6 +443,30 @@ mod tests {
         assert_eq!(successor.replace_key, current.replace_key);
         assert!(q.ack(&successor));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn detached_job_cannot_retry_after_nack() {
+        for max_attempts in [None, Some(DEFAULT_MAX_ATTEMPTS + 1)] {
+            let q = MemoryJobQueue::new();
+            let mut current = job("callback");
+            current.replace_key = Some("recheck".into());
+            current.queue_name = Some("serial".into());
+            current.max_attempts = max_attempts;
+            q.enqueue(current.clone());
+            let claimed = q.claim("handler", None, t0()).unwrap();
+
+            current.max_attempts = Some(2);
+            let successor_id = q.enqueue_after_claim(current, t0());
+            assert_ne!(successor_id, claimed.id);
+            assert!(q.renew(&claimed, t0()));
+            assert!(q.nack(&claimed, 0, t0()));
+
+            let successor = q.claim("other", None, t0()).unwrap();
+            assert_eq!(successor.id, successor_id);
+            assert!(q.ack(&successor));
+            assert!(q.claim("other", None, t0()).is_none());
+        }
     }
 
     #[test]

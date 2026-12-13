@@ -116,7 +116,9 @@ WHERE public.rakazo_jobs.locked_at IS NULL \
    OR public.rakazo_jobs.locked_at <= clock_timestamp() - ($8 || ' seconds')::interval \
 RETURNING id";
 
-const DETACH_JOB_KEY_SQL: &str = "UPDATE public.rakazo_jobs SET key = NULL WHERE key = $1";
+// Let the current claim finish, with retries reserved for its keyed successor.
+const DETACH_JOB_KEY_SQL: &str =
+    "UPDATE public.rakazo_jobs SET key = NULL, attempts = max_attempts WHERE key = $1";
 
 /// Ack: delete only when the claimant still owns the lease (owner fence).
 pub const ACK_JOB_SQL: &str = "DELETE FROM public.rakazo_jobs WHERE id = $1 AND locked_by = $2";
@@ -392,6 +394,10 @@ impl PgJobQueue {
         Ok(done.rows_affected() > 0)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/pg_named_queues/claim_recheck.rs"]
+mod claim_recheck;
 
 #[cfg(test)]
 mod tests {
