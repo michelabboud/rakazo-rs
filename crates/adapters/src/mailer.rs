@@ -1473,8 +1473,8 @@ pub fn email_emulator_from_env<F: Fn(&str) -> Option<String>>(
             "EMAIL_EMULATOR requires API_HOST to be a loopback host".to_string(),
         ));
     }
-    Ok(Some(EmulatorEmail::with_on_send(|message| {
-        tracing::info!(subject = %message.subject, "email emulator captured message");
+    Ok(Some(EmulatorEmail::with_on_send(|_| {
+        tracing::info!("email emulator captured message");
     })))
 }
 
@@ -1482,8 +1482,7 @@ pub fn email_emulator_from_env<F: Fn(&str) -> Option<String>>(
 // Dev console sink (auth-routes default when no provider is configured)
 // ---------------------------------------------------------------------------
 
-/// Dev default sink: accepts mail and logs subject plus recipients only.
-/// Body content (OTP codes, reset tokens) never reaches the log.
+/// Dev default sink: counts accepted messages without logging their contents.
 pub struct ConsoleEmailProvider {
     accepted: AtomicUsize,
 }
@@ -1511,14 +1510,10 @@ impl EmailProvider for ConsoleEmailProvider {
         email_descriptor("console")
     }
 
-    fn send<'a>(&'a self, message: TransactionalEmail) -> BoxFuture<'a, Result<(), EmailError>> {
+    fn send<'a>(&'a self, _message: TransactionalEmail) -> BoxFuture<'a, Result<(), EmailError>> {
         Box::pin(async move {
             self.accepted.fetch_add(1, Ordering::SeqCst);
-            tracing::info!(
-                subject = %message.subject,
-                to = ?message.to,
-                "dev console email sink captured message"
-            );
+            tracing::info!("dev console email sink captured message");
             Ok(())
         })
     }

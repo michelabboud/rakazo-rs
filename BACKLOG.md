@@ -19,3 +19,4 @@
 - 2026-12-13 · worker review · a routine reply posted after a queued message is missing from that message's run. · open
 - 2026-12-13 · worker review · at the upgrade to the version that commits routine wakes with their run, occurrences committed just before without a wake are failed by the sweep after about five minutes; say so in the release notes. · at that release
 - 2026-12-13 · registration review · the web sign-in page does not explain `verification=email-code`; only the mail does. · with the web client work
+- 2026-12-13 · registration review · a directory-created account whose owner sets a password before the first single sign-on cannot use that first sign-on; on a server with passwords turned off this locks the person out. TypeScript allows it. Decide with the directory work. · open

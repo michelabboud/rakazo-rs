@@ -1,4 +1,4 @@
-# Batch C progress, 2026-12-13 13:50
+# Batch C progress, 2026-12-13 16:40
 
 Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's instructions there still apply: Ari codes through hexe (`ari-sol-deep`), the Claude session orchestrates, reviews run on Claude Opus 5.5, lanes run in parallel when load and disk allow.
 
@@ -6,22 +6,23 @@ Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's i
 
 - C1 (named queues, successor enqueue, safe outbound HTTP, callback signing): 0.2.49.
 - G (sign-in on every product route, browser origins, outage answers): 0.2.50.
+- A (sign-up policy on every path, mailbox proof): 0.2.51.
 
 ## In flight
 
 | Lane | Branch | State |
 |---|---|---|
-| A, registration policy on every sign-up path | `hexe/run-eccb03cd` | reviewed at `106c1e8`; Ari on the second round |
-| C2, durable public tasks | `hexe/run-5e756580` | fixes reviewed at `dbfca8b`; Ari on the last four items |
+| H, home space created with the account | starts from `main` at 0.2.51 | next |
+| C2, durable public tasks | `hexe/run-5e756580` | ready at `22491b7`; merges right after H, with a new gate |
+| W, conversation and instructions for the worker | `hexe/run-a750c8a1`, on top of C2 | fix round done, in test; review next |
 
 ## Order from here
 
-1. Merge A after review and a full gate; then an own lane for limits on sign-in attempts.
-2. Home space: create organization, home space and memberships with the account, backfill existing ones; repairs the two stale PostgreSQL tests in `BACKLOG.md`. Touches the same file as A.
-3. Merge C2 after step 2, because its strict membership checks need those rows. Its own PostgreSQL test must set `user.updatedAt` in its fixture.
+1. Home space (H): create organization, home space and memberships with the account, backfill existing ones; repairs the two stale PostgreSQL tests in `BACKLOG.md`.
+2. Limits on sign-in attempts, own lane.
+3. Merge C2 after step 1, because its strict membership checks need those rows; then W.
 4. Security follow-ups: `docs/security/backlog.local.md` on the owner's machine only (git-ignored; this repository is public).
-5. Conversation history and bot instructions for the worker (`BACKLOG.md`).
-6. C3 callbacks, then H12.
+5. C3 callbacks, then H12.
 
 ## Gate
 

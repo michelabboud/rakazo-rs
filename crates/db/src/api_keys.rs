@@ -81,6 +81,14 @@ impl ApiKeyRepository {
 
     /// Insert one key row (hash only — plaintext never reaches here).
     pub async fn create(&self, rec: &StoredApiKey) -> Result<StoredApiKey> {
+        Self::create_on(&self.pool, rec).await
+    }
+
+    /// Insert on the caller's connection so account checks and issuance can be atomic.
+    pub async fn create_on(
+        conn: impl sqlx::PgExecutor<'_>,
+        rec: &StoredApiKey,
+    ) -> Result<StoredApiKey> {
         let sql = format!(
             r#"INSERT INTO api_keys (
               id, name, start, "referenceId", prefix, key, enabled,
@@ -104,7 +112,7 @@ impl ApiKeyRepository {
             .bind(rec.expires_at_ms.map(ts_to_dt))
             .bind(ts_to_dt(rec.created_at_ms))
             .bind(ts_to_dt(rec.updated_at_ms))
-            .fetch_one(&self.pool)
+            .fetch_one(conn)
             .await
             .map_err(DbError::from)?;
         Ok(record_from_row(&row))

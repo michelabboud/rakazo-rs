@@ -38,7 +38,7 @@ use serde_json::json;
 use crate::app::set_database_retry_after;
 
 mod origins;
-pub(crate) use origins::TrustedOrigins;
+pub(crate) use origins::{DEFAULT_WEB_ORIGIN, NATIVE_ORIGIN_PREFIX, TrustedOrigins};
 
 /// Header naming the space the actor acts in (web client sets it from the
 /// selected space; TS `request-session.ts:63`, `rpc.ts` `withSpaceHeaders`).
