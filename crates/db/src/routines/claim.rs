@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, postgres::PgRow};
 
 use super::{
-    DueFire, RoutineClaimOutcome, RoutineRecord, RoutineRepository, next_run_at_ms,
-    record_from_row, timer_nonce,
+    DueFire, RoutineClaimOutcome, RoutineRecord, RoutineRepository, log_unreadable_routine,
+    next_run_at_ms, record_from_row, timer_nonce,
 };
 use crate::error::{DbError, Result};
 use crate::pg_row::column;
@@ -49,7 +49,7 @@ async fn read_due_routines(
             let id: String = column(&row, "id")?;
             match DueRoutine::decode(&row) {
                 Ok(due) => selected.push(due),
-                Err(_) => tracing::warn!(class = "unreadable_routine", routine_id = %id),
+                Err(_) => log_unreadable_routine(&id),
             }
             seen.push(id);
         }

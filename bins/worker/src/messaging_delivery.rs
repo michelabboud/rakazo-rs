@@ -350,6 +350,9 @@ async fn execute_spec(
                 .body
                 .get("error")
                 .and_then(Value::as_str)
+                .filter(|code| {
+                    code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
                 .unwrap_or("provider_error")
                 .to_owned();
             if code == "rate_limited" {
@@ -362,7 +365,7 @@ async fn execute_spec(
             return Err(SendOutcome::Error {
                 permanent: true,
                 retry_after_ms: None,
-                message: "provider refused send".to_owned(),
+                message: format!("provider refused send: {code}"),
             });
         }
         let transport_name = if spec.provider == "sendblue" {

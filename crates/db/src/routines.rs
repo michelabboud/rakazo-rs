@@ -123,6 +123,10 @@ const ROUTINE_COLUMNS: &str = r#"
   r."updatedAt"
 "#;
 
+pub fn log_unreadable_routine(id: &str) {
+    tracing::warn!(class = "unreadable_routine", routine_id = %id);
+}
+
 fn record_from_row(row: &sqlx::postgres::PgRow) -> Result<RoutineRecord> {
     Ok(RoutineRecord {
         id: column(row, "id")?,
@@ -411,7 +415,15 @@ impl RoutineRepository {
             .fetch_all(&self.pool)
             .await
             .map_err(DbError::from)?;
-        rows.iter().map(record_from_row).collect()
+        let mut routines = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match record_from_row(row) {
+                Ok(routine) => routines.push(routine),
+                // One unreadable routine must not hide the others.
+                Err(_) => log_unreadable_routine(&column::<String>(row, "id")?),
+            }
+        }
+        Ok(routines)
     }
 
     /// Apply `patch` to a visible routine and stamp `updatedAt`. The

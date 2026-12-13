@@ -1423,6 +1423,17 @@ fn routine_from_record(rec: &RoutineRecord, procedure: &str) -> Result<Routine, 
     })
 }
 
+/// A list keeps its readable routines; opening an unreadable one still fails.
+fn readable_routines(rows: &[RoutineRecord], procedure: &str) -> Vec<Routine> {
+    rows.iter()
+        .filter_map(|row| {
+            routine_from_record(row, procedure)
+                .inspect_err(|_| rakazo_db::routines::log_unreadable_routine(&row.id))
+                .ok()
+        })
+        .collect()
+}
+
 /// Strict next-fire computation (TS `nextRoutineDate`): every recurring cron
 /// must parse, or the caller's expressions are rejected. `ends_at_ms` clamps
 /// a fire at or past the routine's end (TS `runBeforeEnd` on update paths).
@@ -1517,9 +1528,7 @@ impl RrsmStore {
             .list_visible(space_id, user_id, Some(parsed.bot_id.as_str()))
             .await
             .map_err(|e| storage_error("routines.list", &e))?;
-        let mut routines = rows.iter()
-            .map(|row| routine_from_record(row, "routines.list"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut routines = readable_routines(&rows, "routines.list");
         if parsed.include_active_runs == Some(true) && !routines.is_empty() {
             self.pg_attach_active_runs(repo, space_id, &mut routines)
                 .await?;
@@ -1583,8 +1592,7 @@ impl RrsmStore {
                 .map_err(|e| storage_error("routines.listForMentions", &e))?;
             out.push(ListForMentionsOutput {
                 bot_id: bot_id.clone(),
-                routines: rows.iter().map(|row| routine_from_record(row, "routines.listForMentions"))
-                    .collect::<Result<Vec<_>, _>>()?,
+                routines: readable_routines(&rows, "routines.listForMentions"),
             });
         }
         Ok(to_value(&out))
@@ -2305,6 +2313,55 @@ mod tests {
 
     fn store() -> RrsmStore {
         RrsmStore::new_seeded()
+    }
+
+    #[test]
+    fn a_routine_list_keeps_its_readable_rows() {
+        let readable = RoutineRecord {
+            id: "readable".into(),
+            space_id: "space".into(),
+            bot_id: "bot".into(),
+            user_id: "owner".into(),
+            thread_id: None,
+            name: "Routine".into(),
+            prompt: "Run routine".into(),
+            crons: vec!["@once".into()],
+            timezone: "UTC".into(),
+            active: true,
+            notify: true,
+            in_chat: false,
+            remember_items: false,
+            computer_prompt_hash: None,
+            webhook_enabled: false,
+            github_enabled: false,
+            message_provider: None,
+            email_senders: Some("owner".into()),
+            event_filters: json!({}),
+            model_provider: None,
+            model_id: None,
+            thinking_level: None,
+            watch: None,
+            watch_state: None,
+            last_run_at_ms: None,
+            next_run_at_ms: None,
+            ends_at_ms: None,
+            account_failures: 0,
+            failure_paused_at_ms: None,
+            failure_paused: false,
+            resume_on_restore: false,
+            member_user_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let unreadable = RoutineRecord {
+            id: "unreadable".into(),
+            email_senders: Some("unknown".into()),
+            ..readable.clone()
+        };
+        assert!(routine_from_record(&unreadable, "routines.list").is_err());
+        let listed = readable_routines(&[unreadable, readable], "routines.list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), "readable");
     }
 
     #[test]

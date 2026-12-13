@@ -186,7 +186,7 @@ async fn pg_content_migration_stops_at_an_unreadable_row_and_resumes() {
                        ('b', 'space', 'thread', 'bot', 2, 'test', '{"text":"second event"}'),
                        ('c', 'space', 'thread', 'bot', 3, 'test', '{"text":"third event"}');
                 INSERT INTO tasks (id, "spaceId", "threadId", "botId", "userId", status, prompt, "updatedAt")
-                VALUES ('a', 'space', 'thread', 'bot', 'owner', 'queued', 'first task', now()),
+                VALUES ('a', 'space', 'thread', 'bot', 'owner', 'queued', 'rkz1: first task', now()),
                        ('b', 'space', 'thread', 'bot', 'owner', 'queued', 'second task', now()),
                        ('c', 'space', 'thread', 'bot', 'owner', 'queued', 'third task', now());
             "#).await;
@@ -304,7 +304,8 @@ async fn pg_routines_read_both_timestamp_types_and_skip_an_unreadable_due_row() 
             sql(&pool, r#"ALTER TABLE routines ALTER "name" DROP NOT NULL"#).await;
             sqlx::query("UPDATE routines SET name = NULL WHERE id = $1").bind(&bad).execute(&pool).await.unwrap();
             assert!(reader.get_visible("space", &bad, "owner").await.is_err());
-            assert!(reader.list_visible("space", "owner", None).await.is_err());
+            let readable = reader.list_visible("space", "owner", None).await.unwrap();
+            assert!(readable.len() == 2 && readable.iter().all(|routine| routine.id != bad));
 
             let repo = RoutineRepository::new(pool.clone());
             let outcome = repo.claim_due(now.timestamp_millis(), 1).await.unwrap();

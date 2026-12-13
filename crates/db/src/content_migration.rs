@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use rakazo_auth::content_crypto::{
-    CIPHERTEXT_PREFIX, ContentLocation, SEALED_FIELD, ciphertext_key_id, is_ciphertext,
+    ContentLocation, SEALED_FIELD, ciphertext_key_id, is_ciphertext,
     json_key_ids, json_needs_sealing, seal_text,
 };
 use rakazo_auth::content_rows::{
@@ -96,7 +96,10 @@ impl ContentRow {
     }
 
     fn decode(row: &PgRow, table: &'static str, id: String) -> Result<Self> {
-        let space_id = column(row, "space_id").map_err(|_| row_error(table, &id, "spaceId"))?;
+        // A message takes its space from its thread. One whose thread is gone has no key
+        // to use, so an operator must delete it or restore the thread before resuming.
+        let space_field = if table == "messages" { "its thread or the thread's spaceId is missing" } else { "spaceId" };
+        let space_id = column(row, "space_id").map_err(|_| row_error(table, &id, space_field))?;
         let owner = column(row, "owner").map_err(|_| row_error(table, &id, "threadId"))?;
         Ok(Self {
             table,
@@ -230,7 +233,7 @@ async fn migrate_messages(
             r#"SELECT m.id, m.id::text AS row_label, m.blocks, m."replyQuotes", m."searchTokens",
                  t."spaceId" AS space_id, m."threadId" AS owner
                FROM messages m LEFT JOIN threads t ON t.id = m."threadId"
-               WHERE ($1::text IS NULL OR m.id::text > $1) ORDER BY m.id::text NULLS FIRST LIMIT $2"#,
+               WHERE ($1::text IS NULL OR m.id > $1) ORDER BY m.id LIMIT $2"#,
         )
         .bind(&cursor)
         .bind(batch_size)
@@ -396,7 +399,7 @@ async fn migrate_events(
     loop {
         let rows = sqlx::query(
             r#"SELECT id, id::text AS row_label, payload, "spaceId" AS space_id, "threadId" AS owner
-               FROM events WHERE ($1::text IS NULL OR id::text > $1) ORDER BY id::text NULLS FIRST LIMIT $2"#,
+               FROM events WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"#,
         )
         .bind(&cursor)
         .bind(batch_size)
@@ -506,7 +509,7 @@ async fn migrate_tasks(
     loop {
         let rows = sqlx::query(
             r#"SELECT id, id::text AS row_label, prompt, "spaceId" AS space_id, "threadId" AS owner
-               FROM tasks WHERE ($1::text IS NULL OR id::text > $1) ORDER BY id::text NULLS FIRST LIMIT $2"#,
+               FROM tasks WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"#,
         )
         .bind(&cursor)
         .bind(batch_size)
@@ -517,9 +520,6 @@ async fn migrate_tasks(
             let meta = ContentRow::decode_scan(row, progress.table)?;
             let prompt: String = meta.get(row, "prompt")?;
             let encrypted = is_ciphertext(&prompt);
-            if prompt.starts_with(CIPHERTEXT_PREFIX) && !encrypted {
-                return Err(meta.error("prompt"));
-            }
             if encrypted {
                 let mut conn = pool
                     .acquire()
@@ -591,14 +591,16 @@ async fn rewrite_task(
         meta.check_space(key)?;
     }
     let prompt: String = meta.get(&row, "prompt")?;
-    if prompt.starts_with(CIPHERTEXT_PREFIX) && !is_ciphertext(&prompt) {
-        return Err(meta.error("prompt"));
-    }
 
     let loc = meta.location("prompt");
-    let plain = open_text(&mut tx, Some(ring), &meta.space_id, &loc, &prompt)
-        .await
-        .map_err(|_| meta.error("prompt"))?;
+    // Typed text may start with the marker; without a key id it is still plaintext.
+    let plain = if is_ciphertext(&prompt) {
+        open_text(&mut tx, Some(ring), &meta.space_id, &loc, &prompt)
+            .await
+            .map_err(|_| meta.error("prompt"))?
+    } else {
+        prompt
+    };
     let written = match key {
         Some(key) => seal_text(key, &loc, &plain),
         None => plain,

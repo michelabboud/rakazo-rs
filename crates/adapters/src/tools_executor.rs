@@ -665,7 +665,7 @@ pub fn approval_effect_key(run_id: &str, tool_name: &str, args: &Value) -> Strin
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("stored effect receipt could not be read")]
+#[error("the record of this action could not be read; it may already have run, so do not repeat it")]
 pub struct EffectReceiptUnavailable;
 
 /// Durable record of effects already performed for a run (TS approved-effect

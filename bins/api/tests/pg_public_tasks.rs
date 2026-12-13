@@ -490,12 +490,7 @@ async fn read_and_continue(f: &Fixture, url: &str, ring: &Arc<ContentKeyRing>) {
     );
     assert_eq!(failed.created_at, created.created_at);
     // The host clock may step back between two updates; the task keeps the latest.
-    let final_update = rakazo_api::store_pg::iso_of(final_update);
-    let latest = if after_outage.updated_at.to_chrono() > final_update.to_chrono() {
-        after_outage.updated_at
-    } else {
-        final_update
-    };
+    let latest = after_outage.updated_at.max(rakazo_api::store_pg::iso_of(final_update));
     assert_eq!(failed.updated_at, latest);
     assert!(
         failed.output == format!("{FIRST_REPLY}\n\n{NEXT_REPLY}"),
