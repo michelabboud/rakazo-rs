@@ -10,3 +10,4 @@
 - 2026-12-13 · C1 gate · `bins/cli/tests/live_api.rs` (PostgreSQL lifecycle) uses a seeded bot without a thread row and never finishes on a fresh database; give it a real identity. · with the home-space task
 - 2026-12-13 · C1 gate · `pg_sign_up_sign_in_session_lifecycle` creates its own reduced tables without `user.image` and passes only when another test has loaded the base schema. · with the home-space task
 - 2026-12-13 · C1 review · no test proves that `safe_http` refuses an untrusted certificate. · decide in C3
+- 2026-12-13 · sign-in review · the session store drops the database error class, so the guard probes the database to classify an outage and can answer 500 for a short one; carry the class in the auth store error and remove the probe. · after the registration-policy lane (same file)
