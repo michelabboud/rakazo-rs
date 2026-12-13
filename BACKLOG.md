@@ -22,3 +22,10 @@
 - 2026-12-13 · registration review · a directory-created account whose owner sets a password before the first single sign-on cannot use that first sign-on; on a server with passwords turned off this locks the person out. TypeScript allows it. Decide with the directory work. · open
 - 2026-12-13 · worker review · the signed-in send path picks a bot's shared thread without checking `conversationMode`, so a message to a bot since made private is accepted and its run then fails. · with the data-separation work
 - 2026-12-13 · worker review · stored model limits are read only from the chosen connection: another `openai-compatible` connection that enables the model, and provider aliases, are not considered as in TypeScript. · with the model catalog
+- 2026-12-13 · worker review · a member's main model pinned to a connection whose secret row is gone falls back to the operator key; TypeScript fails the run (`requireStoredSecret`). · when runs use saved keys
+- 2026-12-13 · worker review · an invalid per-model limit hides a valid connection-level one (`models.X.maxTokens: 0` beside `maxTokens: 400`); TypeScript drops the invalid entry and uses the outer value. · with the model catalog
+- 2026-12-13 · sign-in limits review · `"rateLimit"` has no index on `"lastRequest"`, so pruning scans every live counter; add one with the next migration. · open
+- 2026-12-13 · sign-in limits review · limits per client count IPv6 per /64; consider a second, higher limit per /48. · before any deployment
+- 2026-12-13 · home-space lane · `crates/db` (routines, messaging, API keys) decodes timestamps only as `timestamptz`; on a database created by the TypeScript app they carry no zone. Share the decoder of `bins/api/src/pg_timestamp.rs` and stop swallowing decode errors. · next lane after the worker conversation
+- 2026-12-13 · home-space lane · renewing a verification reservation reads an expired row and deletes it in two steps; make it one statement. · open
+- 2026-12-13 · home-space lane · some sign-in and artifact error paths still forward raw database error text. · open
