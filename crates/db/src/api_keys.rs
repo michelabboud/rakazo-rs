@@ -8,23 +8,13 @@
 //! issuance (`apiKeys.create` in rpc_account) writes rows here, and the
 //! public API verifies presented keys against the same rows.
 
-use chrono::{DateTime, TimeZone, Utc};
 use rakazo_auth::api_keys::StoredApiKey;
 use sqlx::PgPool;
-use sqlx::Row;
 
 use crate::error::{DbError, Result};
 
-fn ts_to_dt(ms: i64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(ms).single().unwrap_or_default()
-}
-
-fn opt_ts(row: &sqlx::postgres::PgRow, col: &str) -> Option<i64> {
-    row.try_get::<Option<DateTime<Utc>>, _>(col)
-        .ok()
-        .flatten()
-        .map(|dt| dt.timestamp_millis())
-}
+use crate::pg_row::column;
+use crate::pg_timestamp::{from_epoch_millis, optional_utc_timestamp, utc_timestamp};
 
 const COLUMNS: &str = r#"
   id, name, start, "referenceId", prefix, key, enabled,
@@ -32,36 +22,49 @@ const COLUMNS: &str = r#"
   "requestCount", "lastRequest", "expiresAt", "createdAt", "updatedAt"
 "#;
 
-fn record_from_row(row: &sqlx::postgres::PgRow) -> StoredApiKey {
-    StoredApiKey {
-        id: row.try_get("id").unwrap_or_default(),
-        name: row.try_get("name").ok().flatten().unwrap_or_default(),
-        start: row.try_get("start").ok().flatten(),
-        reference_id: row.try_get("referenceId").unwrap_or_default(),
-        prefix: row.try_get("prefix").ok().flatten(),
-        key: row.try_get("key").unwrap_or_default(),
-        enabled: row.try_get("enabled").ok().flatten(),
-        rate_limit_enabled: row.try_get("rateLimitEnabled").ok().flatten(),
-        rate_limit_time_window: row
-            .try_get::<Option<i32>, _>("rateLimitTimeWindow")
-            .ok()
-            .flatten()
-            .map(|v| v.max(0) as u64),
-        rate_limit_max: row
-            .try_get::<Option<i32>, _>("rateLimitMax")
-            .ok()
-            .flatten()
-            .map(|v| v.max(0) as u32),
-        request_count: row
-            .try_get::<Option<i32>, _>("requestCount")
-            .ok()
-            .flatten()
-            .map(|v| v.max(0) as u64),
-        expires_at_ms: opt_ts(row, "expiresAt"),
-        created_at_ms: opt_ts(row, "createdAt").unwrap_or_default(),
-        updated_at_ms: opt_ts(row, "updatedAt").unwrap_or_default(),
-        last_request_ms: opt_ts(row, "lastRequest"),
+fn unsigned_column<T: TryFrom<i32>>(row: &sqlx::postgres::PgRow, name: &str) -> Result<Option<T>> {
+    column::<Option<i32>>(row, name)?
+        .map(|number| {
+            T::try_from(number).map_err(|_| sqlx::Error::ColumnDecode {
+                index: name.to_owned(),
+                source: "expected a nonnegative API key counter or limit".into(),
+            })
+        })
+        .transpose()
+        .map_err(DbError::from)
+}
+
+fn key_counter<T: TryInto<i32>>(value: T) -> Result<i32> {
+    let value = value.try_into().map_err(|_| {
+        sqlx::Error::Protocol("API key counter or limit is out of range".to_owned())
+    })?;
+    if value < 0 {
+        return Err(
+            sqlx::Error::Protocol("API key counter or limit is negative".to_owned()).into(),
+        );
     }
+    Ok(value)
+}
+
+fn record_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredApiKey> {
+    Ok(StoredApiKey {
+        id: column(row, "id")?,
+        name: column(row, "name")?,
+        start: column(row, "start")?,
+        reference_id: column(row, "referenceId")?,
+        prefix: column(row, "prefix")?,
+        key: column(row, "key")?,
+        enabled: column(row, "enabled")?,
+        rate_limit_enabled: column(row, "rateLimitEnabled")?,
+        rate_limit_time_window: unsigned_column(row, "rateLimitTimeWindow")?,
+        rate_limit_max: unsigned_column(row, "rateLimitMax")?,
+        request_count: unsigned_column(row, "requestCount")?,
+        expires_at_ms: optional_utc_timestamp(row, "expiresAt")?.map(|dt| dt.timestamp_millis()),
+        created_at_ms: utc_timestamp(row, "createdAt")?.timestamp_millis(),
+        updated_at_ms: utc_timestamp(row, "updatedAt")?.timestamp_millis(),
+        last_request_ms: optional_utc_timestamp(row, "lastRequest")?
+            .map(|dt| dt.timestamp_millis()),
+    })
 }
 
 /// Postgres-backed `api_keys` rows.
@@ -81,7 +84,10 @@ impl ApiKeyRepository {
 
     /// Insert one key row (hash only — plaintext never reaches here).
     pub async fn create(&self, rec: &StoredApiKey) -> Result<StoredApiKey> {
-        Self::create_on(&self.pool, rec).await
+        let mut tx = self.pool.begin().await?;
+        let inserted = Self::create_on(&mut *tx, rec).await?;
+        tx.commit().await?;
+        Ok(inserted)
     }
 
     /// Insert on the caller's connection so account checks and issuance can be atomic.
@@ -95,7 +101,9 @@ impl ApiKeyRepository {
               "rateLimitEnabled", "rateLimitTimeWindow", "rateLimitMax",
               "requestCount", "lastRequest", "expiresAt", "createdAt", "updatedAt"
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-            RETURNING {cols}"#, cols = COLUMNS);
+            RETURNING {cols}"#,
+            cols = COLUMNS
+        );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&rec.id)
             .bind(&rec.name)
@@ -105,42 +113,42 @@ impl ApiKeyRepository {
             .bind(&rec.key)
             .bind(rec.enabled)
             .bind(rec.rate_limit_enabled)
-            .bind(rec.rate_limit_time_window.map(|v| v as i32))
-            .bind(rec.rate_limit_max.map(|v| v as i32))
-            .bind(rec.request_count.unwrap_or(0) as i32)
-            .bind(rec.last_request_ms.map(ts_to_dt))
-            .bind(rec.expires_at_ms.map(ts_to_dt))
-            .bind(ts_to_dt(rec.created_at_ms))
-            .bind(ts_to_dt(rec.updated_at_ms))
+            .bind(rec.rate_limit_time_window.map(key_counter).transpose()?)
+            .bind(rec.rate_limit_max.map(key_counter).transpose()?)
+            .bind(rec.request_count.map(key_counter).transpose()?)
+            .bind(rec.last_request_ms.map(from_epoch_millis).transpose()?)
+            .bind(rec.expires_at_ms.map(from_epoch_millis).transpose()?)
+            .bind(from_epoch_millis(rec.created_at_ms)?)
+            .bind(from_epoch_millis(rec.updated_at_ms)?)
             .fetch_one(conn)
             .await
             .map_err(DbError::from)?;
-        Ok(record_from_row(&row))
+        record_from_row(&row)
     }
 
     /// One user's keys, newest first (the settings list order).
     pub async fn list_for_reference(&self, reference_id: &str) -> Result<Vec<StoredApiKey>> {
         let sql = format!(
             r#"SELECT {cols} FROM api_keys WHERE "referenceId" = $1
-               ORDER BY "createdAt" DESC, id DESC"#, cols = COLUMNS);
+               ORDER BY "createdAt" DESC, id DESC"#,
+            cols = COLUMNS
+        );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(reference_id)
             .fetch_all(&self.pool)
             .await
             .map_err(DbError::from)?;
-        Ok(rows.iter().map(record_from_row).collect())
+        rows.iter().map(record_from_row).collect()
     }
 
     /// Delete one of the user's keys. Returns whether a row went away.
     pub async fn delete(&self, id: &str, reference_id: &str) -> Result<bool> {
-        let done = sqlx::query(
-            r#"DELETE FROM api_keys WHERE id = $1 AND "referenceId" = $2"#,
-        )
-        .bind(id)
-        .bind(reference_id)
-        .execute(&self.pool)
-        .await
-        .map_err(DbError::from)?;
+        let done = sqlx::query(r#"DELETE FROM api_keys WHERE id = $1 AND "referenceId" = $2"#)
+            .bind(id)
+            .bind(reference_id)
+            .execute(&self.pool)
+            .await
+            .map_err(DbError::from)?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -151,13 +159,15 @@ impl ApiKeyRepository {
             return Ok(None);
         }
         let sql = format!(
-            r#"SELECT {cols} FROM api_keys WHERE key = ANY($1) ORDER BY "createdAt" DESC LIMIT 1"#, cols = COLUMNS);
+            r#"SELECT {cols} FROM api_keys WHERE key = ANY($1) ORDER BY "createdAt" DESC, id DESC LIMIT 1"#,
+            cols = COLUMNS
+        );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(hashes)
             .fetch_optional(&self.pool)
             .await
             .map_err(DbError::from)?;
-        Ok(row.map(|r| record_from_row(&r)))
+        row.as_ref().map(record_from_row).transpose()
     }
 
     /// Record a verified presentation: bump the request counter and
@@ -175,9 +185,9 @@ impl ApiKeyRepository {
                WHERE id = $1"#,
         )
         .bind(id)
-        .bind(request_count as i32)
-        .bind(ts_to_dt(last_request_ms))
-        .bind(ts_to_dt(updated_at_ms))
+        .bind(key_counter(request_count)?)
+        .bind(from_epoch_millis(last_request_ms)?)
+        .bind(from_epoch_millis(updated_at_ms)?)
         .execute(&self.pool)
         .await
         .map_err(DbError::from)?;

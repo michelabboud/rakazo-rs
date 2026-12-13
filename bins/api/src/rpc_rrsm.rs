@@ -44,7 +44,7 @@ use rakazo_contracts::{
     ids::{Id, IsoDate, RunStatus},
     models::{ForRoleInput, ModelCatalogEntry, ModelCredential},
     routines::{
-        CreateRoutineInput, ListForMentionsInput, ListForMentionsOutput, OkOutput,
+        RoutineEmailSenders, CreateRoutineInput, ListForMentionsInput, ListForMentionsOutput, OkOutput,
         ROUTINE_MENTION_BATCH_MAX, ROUTINE_TRIGGER_REQUIRED, Routine, RoutineHistory,
         RoutineHistoryInput, RoutineRun, RoutineRunCursor, RoutinesListInput, StopRunInput,
         TestRunInput, TestRunOutput, UpdateRoutineInput,
@@ -1271,7 +1271,11 @@ fn unauthorized() -> RpcError {
 }
 
 fn storage_error(procedure: &str, err: &rakazo_db::DbError) -> RpcError {
-    tracing::warn!(rpc_procedure = procedure, error = %err, "routine storage failed");
+    let class = match err {
+        rakazo_db::DbError::Sqlx(sqlx::Error::ColumnDecode { .. } | sqlx::Error::ColumnNotFound(_)) => "row_decode",
+        _ => "storage",
+    };
+    tracing::warn!(rpc_procedure = procedure, class, "routine storage failed");
     RpcError {
         code: "INTERNAL_SERVER_ERROR",
         message: "Routine storage failed".into(),
@@ -1343,9 +1347,7 @@ fn iso_ms(ms: i64) -> String {
 }
 
 fn ms_of_iso(date: &IsoDate) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(date.as_str())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or_default()
+    date.to_chrono().timestamp_millis()
 }
 
 fn thinking_str(level: &rakazo_contracts::ids::ThinkingLevel) -> String {
@@ -1355,10 +1357,37 @@ fn thinking_str(level: &rakazo_contracts::ids::ThinkingLevel) -> String {
         .unwrap_or_default()
 }
 
-fn routine_from_record(rec: &RoutineRecord) -> Routine {
-    Routine {
-        id: id(&rec.id),
-        bot_id: id(&rec.bot_id),
+fn routine_email_senders(value: RoutineEmailSenders) -> String {
+    match value {
+        RoutineEmailSenders::Owner => "owner",
+        RoutineEmailSenders::Domain => "domain",
+    }.to_owned()
+}
+
+fn malformed_routine(procedure: &str) -> RpcError {
+    storage_error(procedure, &sqlx::Error::Protocol("invalid routine data".to_owned()).into())
+}
+
+fn optional_routine_json<T: serde::de::DeserializeOwned>(
+    value: Option<&Value>,
+    procedure: &str,
+) -> Result<Option<T>, RpcError> {
+    value.filter(|value| !value.is_null())
+        .map(T::deserialize)
+        .transpose()
+        .map_err(|_| malformed_routine(procedure))
+}
+
+fn routine_from_record(rec: &RoutineRecord, procedure: &str) -> Result<Routine, RpcError> {
+    let email_senders = match rec.email_senders.as_deref() {
+        Some("owner" | "\"owner\"") => Some(RoutineEmailSenders::Owner),
+        Some("domain" | "\"domain\"") => Some(RoutineEmailSenders::Domain),
+        None => None,
+        Some(_) => return Err(malformed_routine(procedure)),
+    };
+    Ok(Routine {
+        id: Id::try_from(rec.id.as_str()).map_err(|_| malformed_routine(procedure))?,
+        bot_id: Id::try_from(rec.bot_id.as_str()).map_err(|_| malformed_routine(procedure))?,
         name: rec.name.clone(),
         prompt: rec.prompt.clone(),
         crons: rec.crons.clone(),
@@ -1371,24 +1400,17 @@ fn routine_from_record(rec: &RoutineRecord) -> Routine {
         webhook_enabled: rec.webhook_enabled,
         github_enabled: rec.github_enabled,
         message_provider: rec.message_provider.clone(),
-        email_senders: rec
-            .email_senders
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok()),
-        event_filters: serde_json::from_value(rec.event_filters.clone()).unwrap_or_default(),
+        email_senders,
+        event_filters: serde_json::from_value(rec.event_filters.clone())
+            .map_err(|_| malformed_routine(procedure))?,
         model_provider: rec.model_provider.clone(),
         model_id: rec.model_id.clone(),
-        thinking_level: rec.thinking_level.as_ref().and_then(|text| {
-            serde_json::from_value::<rakazo_contracts::ids::ThinkingLevel>(json!(text)).ok()
-        }),
-        watch: rec
-            .watch
-            .clone()
-            .and_then(|value| serde_json::from_value(value).ok()),
-        watch_state: rec
-            .watch_state
-            .clone()
-            .and_then(|value| serde_json::from_value(value).ok()),
+        thinking_level: rec.thinking_level.as_ref().map(|text| {
+            serde_json::from_value::<rakazo_contracts::ids::ThinkingLevel>(json!(text))
+                .map_err(|_| malformed_routine(procedure))
+        }).transpose()?,
+        watch: optional_routine_json(rec.watch.as_ref(), procedure)?,
+        watch_state: optional_routine_json(rec.watch_state.as_ref(), procedure)?,
         last_run_at: rec.last_run_at_ms.map(iso_ms),
         next_run_at: rec.next_run_at_ms.map(iso_ms),
         ends_at: rec.ends_at_ms.map(iso_ms),
@@ -1398,7 +1420,7 @@ fn routine_from_record(rec: &RoutineRecord) -> Routine {
         can_use_inbound_triggers: None,
         runs_as: None,
         use_computer: None,
-    }
+    })
 }
 
 /// Strict next-fire computation (TS `nextRoutineDate`): every recurring cron
@@ -1495,7 +1517,9 @@ impl RrsmStore {
             .list_visible(space_id, user_id, Some(parsed.bot_id.as_str()))
             .await
             .map_err(|e| storage_error("routines.list", &e))?;
-        let mut routines: Vec<Routine> = rows.iter().map(routine_from_record).collect();
+        let mut routines = rows.iter()
+            .map(|row| routine_from_record(row, "routines.list"))
+            .collect::<Result<Vec<_>, _>>()?;
         if parsed.include_active_runs == Some(true) && !routines.is_empty() {
             self.pg_attach_active_runs(repo, space_id, &mut routines)
                 .await?;
@@ -1524,16 +1548,16 @@ impl RrsmStore {
         .await
         .map_err(|e| storage_error("routines.list", &rakazo_db::DbError::from(e)))?;
         let mut active: HashMap<String, String> = HashMap::new();
+        let invalid_row = |error| storage_error("routines.list", &rakazo_db::DbError::from(error));
         for row in &found {
-            let routine_id: String = row.try_get("routineId").unwrap_or_default();
-            active
-                .entry(routine_id)
-                .or_insert_with(|| row.try_get("id").unwrap_or_default());
+            let routine_id: String = row.try_get("routineId").map_err(invalid_row)?;
+            let run_id: String = row.try_get("id").map_err(invalid_row)?;
+            active.entry(routine_id).or_insert(run_id);
         }
         for routine in routines.iter_mut() {
-            if let Some(run_id) = active.get(routine.id.as_str()) {
-                routine.active_run_id = Id::new(run_id.clone()).ok();
-            }
+            routine.active_run_id = active.get(routine.id.as_str())
+                .map(|id| Id::try_from(id.as_str()).map_err(|_| malformed_routine("routines.list")))
+                .transpose()?;
         }
         Ok(())
     }
@@ -1559,7 +1583,8 @@ impl RrsmStore {
                 .map_err(|e| storage_error("routines.listForMentions", &e))?;
             out.push(ListForMentionsOutput {
                 bot_id: bot_id.clone(),
-                routines: rows.iter().map(routine_from_record).collect(),
+                routines: rows.iter().map(|row| routine_from_record(row, "routines.listForMentions"))
+                    .collect::<Result<Vec<_>, _>>()?,
             });
         }
         Ok(to_value(&out))
@@ -1651,10 +1676,7 @@ impl RrsmStore {
             webhook_enabled: parsed.webhook_enabled,
             github_enabled: parsed.github_enabled,
             message_provider: parsed.message_provider,
-            email_senders: parsed
-                .email_senders
-                .as_ref()
-                .map(|senders| serde_json::to_string(senders).unwrap_or_default()),
+            email_senders: parsed.email_senders.map(routine_email_senders),
             event_filters: serde_json::to_value(&parsed.event_filters)
                 .unwrap_or(Value::Object(Default::default())),
             model_provider: parsed.model_provider,
@@ -1680,7 +1702,7 @@ impl RrsmStore {
             .create(&rec)
             .await
             .map_err(|e| storage_error("routines.create", &e))?;
-        Ok(to_value(&routine_from_record(&created)))
+        Ok(to_value(&routine_from_record(&created, "routines.create")?))
     }
 
     async fn pg_routines_update(
@@ -1720,7 +1742,7 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
-        let current = routine_from_record(&current_rec);
+        let current = routine_from_record(&current_rec, "routines.update")?;
         // Same merged-view validations as the memory handler.
         let eff_provider = merged_nullable(&current.model_provider, &parsed.model_provider);
         let eff_model = merged_nullable(&current.model_id, &parsed.model_id);
@@ -1834,9 +1856,7 @@ impl RrsmStore {
             webhook_enabled: parsed.webhook_enabled,
             github_enabled: parsed.github_enabled,
             message_provider: parsed.message_provider.clone(),
-            email_senders: parsed.email_senders.map(|senders| {
-                senders.map(|value| serde_json::to_string(&value).unwrap_or_default())
-            }),
+            email_senders: parsed.email_senders.map(|senders| senders.map(routine_email_senders)),
             event_filters: parsed
                 .event_filters
                 .as_ref()
@@ -1881,7 +1901,7 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
-        Ok(to_value(&routine_from_record(&updated)))
+        Ok(to_value(&routine_from_record(&updated, "routines.update")?))
     }
 
     async fn pg_routines_remove(
@@ -1956,7 +1976,7 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
-        Ok(to_value(&routine_from_record(&updated)))
+        Ok(to_value(&routine_from_record(&updated, procedure)?))
     }
 
     async fn pg_routine_history(
@@ -1973,7 +1993,7 @@ impl RrsmStore {
                 "routines.history: limit must be between 1 and {ROUTINE_HISTORY_PAGE_SIZE}"
             )));
         }
-        let Some(_routine) = repo
+        let Some(routine) = repo
             .get_visible(space_id, parsed.routine_id.as_str(), user_id)
             .await
             .map_err(|e| storage_error("routines.history", &e))?
@@ -1984,44 +2004,42 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
+        let before = parsed.before.as_ref().map(|cursor| {
+            (cursor.created_at.to_chrono().with_timezone(&chrono::Utc), cursor.id.as_str())
+        });
         let rows = repo
-            .list_routine_runs(space_id, parsed.routine_id.as_str(), limit + 1)
+            .list_routine_runs_before(space_id, parsed.routine_id.as_str(), before, limit + 1)
             .await
             .map_err(|e| storage_error("routines.history", &e))?;
-        let before_ms = parsed.before.as_ref().map(|c| ms_of_iso(&c.created_at));
-        let filtered: Vec<_> = rows
-            .into_iter()
-            .filter(|row| match (&parsed.before, before_ms) {
-                (Some(cursor), Some(at)) => {
-                    row.created_at_ms < at
-                        || (row.created_at_ms == at && row.id.as_str() < cursor.id.as_str())
-                }
-                _ => true,
+        let malformed = || malformed_routine("routines.history");
+        let optional_date = |ms: Option<i64>| ms.map(|ms| {
+            IsoDate::new(iso_ms(ms)).map_err(|_| malformed())
+        }).transpose();
+        let optional_id = |value: Option<&str>| value
+            .map(|id| Id::try_from(id).map_err(|_| malformed()))
+            .transpose();
+        let bot_id = Id::try_from(routine.bot_id.as_str()).map_err(|_| malformed())?;
+        let has_more = rows.len() > limit as usize;
+        let page: Vec<_> = rows.into_iter().take(limit as usize).map(|row| {
+            let precision = if row.created_at.timestamp_subsec_micros().is_multiple_of(1_000) {
+                chrono::SecondsFormat::Millis
+            } else {
+                chrono::SecondsFormat::Micros
+            };
+            Ok(RoutineRun {
+                id: Id::try_from(row.id).map_err(|_| malformed())?,
+                bot_id: bot_id.clone(),
+                group_id: optional_id(row.group_id.as_deref())?,
+                status: serde_json::from_value(json!(row.status)).map_err(|_| malformed())?,
+                error: row.error,
+                created_at: IsoDate::new(row.created_at.to_rfc3339_opts(precision, true))
+                    .map_err(|_| malformed())?,
+                started_at: optional_date(row.started_at_ms)?,
+                late_since: optional_date(row.late_since_ms)?,
+                completed_at: optional_date(row.completed_at_ms)?,
+                message_id: optional_id(row.message_id.as_deref())?,
             })
-            .collect();
-        let has_more = filtered.len() > limit as usize;
-        let page: Vec<RoutineRun> = filtered
-            .iter()
-            .take(limit as usize)
-            .map(|row| RoutineRun {
-                id: id(&row.id),
-                bot_id: id(&_routine.bot_id),
-                group_id: row
-                    .group_id
-                    .as_deref()
-                    .and_then(|g| Id::new(g.to_owned()).ok()),
-                status: serde_json::from_value(json!(row.status)).unwrap_or(RunStatus::Queued),
-                error: row.error.clone(),
-                created_at: iso(&iso_ms(row.created_at_ms)),
-                started_at: row.started_at_ms.map(|ms| iso(&iso_ms(ms))),
-                late_since: row.late_since_ms.map(|ms| iso(&iso_ms(ms))),
-                completed_at: row.completed_at_ms.map(|ms| iso(&iso_ms(ms))),
-                message_id: row
-                    .message_id
-                    .as_deref()
-                    .and_then(|m| Id::new(m.to_owned()).ok()),
-            })
-            .collect();
+        }).collect::<Result<_, RpcError>>()?;
         let next_cursor = if has_more {
             page.last().map(|run| RoutineRunCursor {
                 id: run.id.clone(),

@@ -2868,7 +2868,7 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| SendFailure::Denied(PublicFailure::task_not_found()))?;
-            let newest_status = PublicTaskStatus::from_run_status(newest.try_get("status")?);
+            let newest_status = PublicTaskStatus::from_run_status(newest.try_get("status")?)?;
             let task_status = if !newest_status.accepts_follow_up()
                 && prior.status == PublicTaskStatus::Working
             {

@@ -444,12 +444,16 @@ impl PgEventSource {
             }
             let exhausted = (rows.len() as i64) < PG_EVENT_BATCH;
             for row in &rows {
-                after = i64::from(row.try_get::<i32, _>("seq").unwrap_or_default());
+                let Ok(seq) = row.try_get::<i32, _>("seq") else {
+                    tracing::warn!(thread_id, "stopping event replay at an unreadable sequence");
+                    return out;
+                };
+                after = i64::from(seq);
                 let type_name: String = row.try_get("type").unwrap_or_default();
                 let Some(type_) =
                     serde_json::from_value::<ProductEventType>(serde_json::json!(type_name)).ok()
                 else {
-                    tracing::warn!(type_name, "skipping event with unknown type");
+                    tracing::warn!(seq, "skipping event with unknown type");
                     continue;
                 };
                 let id: String = row.try_get("id").unwrap_or_default();
@@ -474,7 +478,7 @@ impl PgEventSource {
                 let created_at = match crate::pg_timestamp::utc_timestamp(row, "createdAt") {
                     Ok(timestamp) => crate::store_pg::iso_of(timestamp),
                     Err(_) => {
-                        tracing::warn!("skipping event with unreadable creation timestamp");
+                        tracing::warn!(seq, "skipping event with unreadable creation timestamp");
                         continue;
                     }
                 };

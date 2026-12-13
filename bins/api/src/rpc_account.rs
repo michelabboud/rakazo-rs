@@ -1276,7 +1276,7 @@ impl AccountStore {
     fn api_key_dto(record: &rakazo_auth::api_keys::StoredApiKey) -> ApiKeyDto {
         ApiKeyDto {
             id: id_of(&record.id),
-            name: record.name.clone(),
+            name: record.name.clone().unwrap_or_default(),
             start: record.start.clone(),
             created_at: iso_of_ms(record.created_at_ms),
             last_used_at: record.last_request_ms.map(iso_of_ms),

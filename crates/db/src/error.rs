@@ -16,6 +16,10 @@ pub enum DbError {
     Sqlx(#[from] sqlx::Error),
     #[error("content key error: {0}")]
     KeyError(String),
+    #[error("content migration could not complete {operation} for {table}")]
+    ContentMigrationScan { table: &'static str, operation: &'static str },
+    #[error("content migration could not read or process {table} row '{row_id}' ({field})")]
+    ContentMigrationRow { table: &'static str, row_id: String, field: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;

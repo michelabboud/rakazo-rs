@@ -301,7 +301,7 @@ pub fn approval_expire_handler(
             if record.answered || record.run_id != payload.run_id {
                 return Ok(HandlerOutcome::Ack);
             }
-            if runs.status(&payload.run_id).await.ok().flatten() != Some(RunStatus::WaitingInput) {
+            if runs.status(&payload.run_id).await.map_err(err_string)? != Some(RunStatus::WaitingInput) {
                 return Ok(HandlerOutcome::Ack);
             }
             if !approvals.mark_answered(&payload.effect_id) {

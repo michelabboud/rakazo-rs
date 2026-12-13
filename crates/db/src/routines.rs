@@ -9,16 +9,16 @@
 //! the assigned member, or an unassigned routine on a shared-mode bot, owned
 //! by the actor, or posted into a group chat.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use sqlx::Row;
 
 use crate::error::{DbError, Result};
+use crate::pg_row::column;
+use crate::pg_timestamp::{from_epoch_millis, optional_utc_timestamp, utc_timestamp};
 
-fn ts_to_dt(ms: i64) -> DateTime<Utc> {
-    Utc.timestamp_millis_opt(ms).single().unwrap_or_default()
-}
+mod claim;
 
 fn dt_to_ts(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_millis()
@@ -123,52 +123,43 @@ const ROUTINE_COLUMNS: &str = r#"
   r."updatedAt"
 "#;
 
-fn opt_ts(row: &sqlx::postgres::PgRow, col: &str) -> Option<i64> {
-    row.try_get::<Option<DateTime<Utc>>, _>(col)
-        .ok()
-        .flatten()
-        .map(dt_to_ts)
-}
-
-fn record_from_row(row: &sqlx::postgres::PgRow) -> RoutineRecord {
-    RoutineRecord {
-        id: row.try_get("id").unwrap_or_default(),
-        space_id: row.try_get("spaceId").unwrap_or_default(),
-        bot_id: row.try_get("botId").unwrap_or_default(),
-        user_id: row.try_get("userId").unwrap_or_default(),
-        thread_id: row.try_get("threadId").ok().flatten(),
-        name: row.try_get("name").unwrap_or_default(),
-        prompt: row.try_get("prompt").unwrap_or_default(),
-        crons: row.try_get("crons").unwrap_or_default(),
-        timezone: row.try_get("timezone").unwrap_or_default(),
-        active: row.try_get("active").unwrap_or_default(),
-        notify: row.try_get("notify").unwrap_or_default(),
-        in_chat: row.try_get("inChat").unwrap_or_default(),
-        remember_items: row.try_get("rememberItems").unwrap_or_default(),
-        computer_prompt_hash: row.try_get("computerPromptHash").ok().flatten(),
-        webhook_enabled: row.try_get("webhookEnabled").unwrap_or_default(),
-        github_enabled: row.try_get("githubEnabled").unwrap_or_default(),
-        message_provider: row.try_get("messageProvider").ok().flatten(),
-        email_senders: row.try_get("emailSenders").ok().flatten(),
-        event_filters: row
-            .try_get("eventFilters")
-            .unwrap_or(JsonValue::Object(Default::default())),
-        model_provider: row.try_get("modelProvider").ok().flatten(),
-        model_id: row.try_get("modelId").ok().flatten(),
-        thinking_level: row.try_get("thinkingLevel").ok().flatten(),
-        watch: row.try_get("watch").ok().flatten(),
-        watch_state: row.try_get("watchState").ok().flatten(),
-        last_run_at_ms: opt_ts(row, "lastRunAt"),
-        next_run_at_ms: opt_ts(row, "nextRunAt"),
-        ends_at_ms: opt_ts(row, "endsAt"),
-        account_failures: row.try_get("accountFailures").unwrap_or_default(),
-        failure_paused_at_ms: opt_ts(row, "failurePausedAt"),
-        failure_paused: row.try_get("failurePaused").unwrap_or_default(),
-        resume_on_restore: row.try_get("resumeOnRestore").unwrap_or_default(),
-        member_user_id: row.try_get("memberUserId").ok().flatten(),
-        created_at_ms: opt_ts(row, "createdAt").unwrap_or_default(),
-        updated_at_ms: opt_ts(row, "updatedAt").unwrap_or_default(),
-    }
+fn record_from_row(row: &sqlx::postgres::PgRow) -> Result<RoutineRecord> {
+    Ok(RoutineRecord {
+        id: column(row, "id")?,
+        space_id: column(row, "spaceId")?,
+        bot_id: column(row, "botId")?,
+        user_id: column(row, "userId")?,
+        thread_id: column(row, "threadId")?,
+        name: column(row, "name")?,
+        prompt: column(row, "prompt")?,
+        crons: column(row, "crons")?,
+        timezone: column(row, "timezone")?,
+        active: column(row, "active")?,
+        notify: column(row, "notify")?,
+        in_chat: column(row, "inChat")?,
+        remember_items: column(row, "rememberItems")?,
+        computer_prompt_hash: column(row, "computerPromptHash")?,
+        webhook_enabled: column(row, "webhookEnabled")?,
+        github_enabled: column(row, "githubEnabled")?,
+        message_provider: column(row, "messageProvider")?,
+        email_senders: column(row, "emailSenders")?,
+        event_filters: column(row, "eventFilters")?,
+        model_provider: column(row, "modelProvider")?,
+        model_id: column(row, "modelId")?,
+        thinking_level: column(row, "thinkingLevel")?,
+        watch: column(row, "watch")?,
+        watch_state: column(row, "watchState")?,
+        last_run_at_ms: optional_utc_timestamp(row, "lastRunAt")?.map(dt_to_ts),
+        next_run_at_ms: optional_utc_timestamp(row, "nextRunAt")?.map(dt_to_ts),
+        ends_at_ms: optional_utc_timestamp(row, "endsAt")?.map(dt_to_ts),
+        account_failures: column(row, "accountFailures")?,
+        failure_paused_at_ms: optional_utc_timestamp(row, "failurePausedAt")?.map(dt_to_ts),
+        failure_paused: column(row, "failurePaused")?,
+        resume_on_restore: column(row, "resumeOnRestore")?,
+        member_user_id: column(row, "memberUserId")?,
+        created_at_ms: utc_timestamp(row, "createdAt")?.timestamp_millis(),
+        updated_at_ms: utc_timestamp(row, "updatedAt")?.timestamp_millis(),
+    })
 }
 
 /// The zone offset (milliseconds) `timezone` shows at `instant_ms`, via jiff.
@@ -332,6 +323,7 @@ impl RoutineRepository {
             ) RETURNING {cols}"#,
             cols = ROUTINE_COLUMNS.replace("r.", "")
         );
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&rec.id)
             .bind(&rec.space_id)
@@ -357,20 +349,22 @@ impl RoutineRepository {
             .bind(&rec.thinking_level)
             .bind(&rec.watch)
             .bind(&rec.watch_state)
-            .bind(rec.last_run_at_ms.map(ts_to_dt))
-            .bind(rec.next_run_at_ms.map(ts_to_dt))
-            .bind(rec.ends_at_ms.map(ts_to_dt))
+            .bind(rec.last_run_at_ms.map(from_epoch_millis).transpose()?)
+            .bind(rec.next_run_at_ms.map(from_epoch_millis).transpose()?)
+            .bind(rec.ends_at_ms.map(from_epoch_millis).transpose()?)
             .bind(rec.account_failures)
-            .bind(rec.failure_paused_at_ms.map(ts_to_dt))
+            .bind(rec.failure_paused_at_ms.map(from_epoch_millis).transpose()?)
             .bind(rec.failure_paused)
             .bind(rec.resume_on_restore)
             .bind(&rec.member_user_id)
-            .bind(ts_to_dt(rec.created_at_ms))
-            .bind(ts_to_dt(rec.updated_at_ms))
-            .fetch_one(&self.pool)
+            .bind(from_epoch_millis(rec.created_at_ms)?)
+            .bind(from_epoch_millis(rec.updated_at_ms)?)
+            .fetch_one(&mut *tx)
             .await
             .map_err(DbError::from)?;
-        Ok(record_from_row(&row))
+        let record = record_from_row(&row)?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// The routine when it exists in this space and is visible to `actor`.
@@ -392,7 +386,7 @@ impl RoutineRepository {
             .fetch_optional(&self.pool)
             .await
             .map_err(DbError::from)?;
-        Ok(row.map(|r| record_from_row(&r)))
+        row.as_ref().map(record_from_row).transpose()
     }
 
     /// Every routine visible to `actor` in the space, optionally one bot's,
@@ -417,7 +411,7 @@ impl RoutineRepository {
             .fetch_all(&self.pool)
             .await
             .map_err(DbError::from)?;
-        Ok(rows.iter().map(record_from_row).collect())
+        rows.iter().map(record_from_row).collect()
     }
 
     /// Apply `patch` to a visible routine and stamp `updatedAt`. The
@@ -533,9 +527,9 @@ impl RoutineRepository {
             .bind(next.active)
             .bind(next.notify)
             .bind(next.in_chat)
-            .bind(next.ends_at_ms.map(ts_to_dt))
-            .bind(next.last_run_at_ms.map(ts_to_dt))
-            .bind(next.next_run_at_ms.map(ts_to_dt))
+            .bind(next.ends_at_ms.map(from_epoch_millis).transpose()?)
+            .bind(next.last_run_at_ms.map(from_epoch_millis).transpose()?)
+            .bind(next.next_run_at_ms.map(from_epoch_millis).transpose()?)
             .bind(&next.model_provider)
             .bind(&next.model_id)
             .bind(&next.thinking_level)
@@ -545,7 +539,7 @@ impl RoutineRepository {
             .bind(&next.watch_state)
             .bind(&next.member_user_id)
             .bind(&next.thread_id)
-            .bind(ts_to_dt(now_ms))
+            .bind(from_epoch_millis(now_ms)?)
             .bind(&next.message_provider)
             .bind(&next.email_senders)
             .bind(&next.event_filters)
@@ -553,7 +547,7 @@ impl RoutineRepository {
             .fetch_optional(&self.pool)
             .await
             .map_err(DbError::from)?;
-        Ok(row.map(|r| record_from_row(&r)))
+        row.as_ref().map(record_from_row).transpose()
     }
 
     /// Delete a visible routine. Returns whether a row went away.
@@ -601,12 +595,8 @@ impl RoutineRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(DbError::from)?;
-        Ok(row.map(|r| {
-            (
-                r.try_get("run_id").unwrap_or_default(),
-                r.try_get("group_id").ok().flatten(),
-            )
-        }))
+        row.map(|r| Ok((column(&r, "run_id")?, column(&r, "group_id")?)))
+            .transpose()
     }
 
     /// Create the task + run of a manual test run in one transaction, so a
@@ -653,12 +643,12 @@ impl RoutineRepository {
         .bind(thread_id)
         .bind(user_id)
         .bind(&sealed_prompt)
-        .bind(ts_to_dt(now_ms))
-        .bind(ts_to_dt(now_ms))
+        .bind(from_epoch_millis(now_ms)?)
+        .bind(from_epoch_millis(now_ms)?)
         .execute(&mut *tx)
         .await
         .map_err(DbError::from)?;
-        let inserted = sqlx::query(
+        let inserted: Option<String> = sqlx::query_scalar(
             r#"INSERT INTO runs (id, "spaceId", "botId", "threadId", "taskId", "userId", status, trigger,
                  "modelProvider", "modelId", "thinkingLevel", "clientNonce", "routineId", "createdAt", "updatedAt")
                VALUES ($1,$2,$3,$4,$5,$6,'queued','routine',$7,$8,$9,$10,$11,$12,$13)
@@ -676,8 +666,8 @@ impl RoutineRepository {
         .bind(thinking_level)
         .bind(nonce_key)
         .bind(routine_id)
-        .bind(ts_to_dt(now_ms))
-        .bind(ts_to_dt(now_ms))
+        .bind(from_epoch_millis(now_ms)?)
+        .bind(from_epoch_millis(now_ms)?)
         .fetch_optional(&mut *tx)
         .await
         .map_err(DbError::from)?;
@@ -694,184 +684,15 @@ impl RoutineRepository {
             return Err(DbError::from(sqlx::Error::RowNotFound));
         }
         self.insert_run_mirror(&mut tx, run_id, prompt).await?;
-        tx.commit().await.map_err(DbError::from)?;
         let group = sqlx::query(r#"SELECT "groupId" FROM threads WHERE id = $1"#)
             .bind(thread_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(DbError::from)?
-            .and_then(|r| r.try_get::<Option<String>, _>("groupId").ok().flatten());
-        Ok((run_id.to_string(), group, true))
-    }
-
-    /// Claim every due routine once (H7 slice 2; TS `wakeRoutine` fenced
-    /// claim in `run-routines.ts`): in one transaction, lock due active rows
-    /// `FOR UPDATE SKIP LOCKED` (due first, then id), advance each schedule
-    /// to its successor occurrence, stamp `lastRunAt`, and commit the
-    /// occurrence's task + run (timer nonce `routine-timer:<id>:<slot>`)
-    /// plus the worker's `rakazo_runs` mirror and queue wake. The
-    /// row lock is the fence TS gets from its `updateMany` predicate
-    /// (active + `nextRunAt` still naming the slot + ends unchanged),
-    /// extended with its bot-not-archived and space-not-paused guards.
-    /// A slot past `endsAt` deactivates without firing; a successor past
-    /// `endsAt` (`runBeforeEnd`) leaves a recurring routine active with no
-    /// next fire (TS `routineEnded` terminal shape), while a spent
-    /// one-shot deactivates. Rows without any thread are skipped in place.
-    pub async fn claim_due(&self, now_ms: i64, limit: i64) -> Result<RoutineClaimOutcome> {
-        self.ensure_runs_schema().await?;
-        let mut tx = self.pool.begin().await.map_err(DbError::from)?;
-        let rows = sqlx::query(include_str!("routine_claim.sql"))
-        .bind(ts_to_dt(now_ms))
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(DbError::from)?;
-        let mut outcome = RoutineClaimOutcome::default();
-        let now_dt = ts_to_dt(now_ms);
-        for row in &rows {
-            let routine_id: String = row.try_get("id").unwrap_or_default();
-            let space_id: String = row.try_get("spaceId").unwrap_or_default();
-            let bot_id: String = row.try_get("botId").unwrap_or_default();
-            let scheduled_ms = opt_ts(row, "nextRunAt").unwrap_or_default();
-            let ends_ms = opt_ts(row, "endsAt");
-            if ends_ms.is_some_and(|ends| scheduled_ms > ends) {
-                sqlx::query(
-                    r#"UPDATE routines SET active = false, "nextRunAt" = NULL, "updatedAt" = $2 WHERE id = $1"#,
-                )
-                .bind(&routine_id)
-                .bind(now_dt)
-                .execute(&mut *tx)
-                .await
-                .map_err(DbError::from)?;
-                outcome.skipped_past_end += 1;
-                continue;
-            }
-            let user_id: String = row.try_get("userId").map_err(DbError::from)?;
-            let mut thread_id: Option<String> = row.try_get("thread_id").map_err(DbError::from)?;
-            if thread_id.is_none() && row.try_get::<bool, _>("member_home").map_err(DbError::from)? {
-                thread_id = ensure_routine_member_thread(&mut tx, &space_id, &bot_id, &user_id).await?;
-            }
-            let Some(thread_id) = thread_id else {
-                outcome.skipped_no_thread += 1;
-                continue;
-            };
-            let crons: Vec<String> = row.try_get("crons").unwrap_or_default();
-            let timezone: String = row.try_get("timezone").unwrap_or_default();
-            let cron_refs: Vec<&str> = crons.iter().map(String::as_str).collect();
-            let one_shot_only = rakazo_core::routines::is_one_shot_routine_crons(&cron_refs);
-            let raw_next = next_run_at_ms(&crons, &timezone, scheduled_ms, now_ms);
-            let successor = raw_next.filter(|next| ends_ms.is_none_or(|ends| *next <= ends));
-            let last_run_before_end =
-                ends_ms.is_some() && raw_next.is_some() && successor.is_none() && !one_shot_only;
-            let active_next = successor.is_some() || last_run_before_end;
-            sqlx::query(
-                r#"UPDATE routines
-                   SET "lastRunAt" = $2, "nextRunAt" = $3, active = $4, "updatedAt" = $5
-                   WHERE id = $1 AND "nextRunAt" = $6"#,
-            )
-            .bind(&routine_id)
-            .bind(now_dt)
-            .bind(successor.map(ts_to_dt))
-            .bind(active_next)
-            .bind(now_dt)
-            .bind(ts_to_dt(scheduled_ms))
-            .execute(&mut *tx)
-            .await
-            .map_err(DbError::from)?;
-            let has_watch = row.try_get::<Option<JsonValue>, _>("watch").ok().flatten().is_some();
-            let nonce = if !has_watch && !one_shot_only {
-                Some(timer_nonce(&routine_id, scheduled_ms))
-            } else {
-                None
-            };
-            let run_id = format!("run-routine-{routine_id}-{scheduled_ms}");
-            let task_id = format!("task-{run_id}");
-            let prompt: String = row.try_get("prompt").unwrap_or_default();
-            let sealed_task_prompt = self
-                .seal_task_prompt(&space_id, &task_id, &thread_id, &prompt)
-                .await?;
-            let model_provider: Option<String> = row.try_get("modelProvider").ok().flatten();
-            let model_id: Option<String> = row.try_get("modelId").ok().flatten();
-            let thinking_level: Option<String> = row.try_get("thinkingLevel").ok().flatten();
-            sqlx::query(
-                r#"INSERT INTO tasks (id, "spaceId", "botId", "threadId", "userId", prompt, status, "createdAt", "updatedAt")
-                   VALUES ($1,$2,$3,$4,$5,$6,'queued',$7,$8)
-                   ON CONFLICT (id) DO NOTHING"#,
-            )
-            .bind(&task_id)
-            .bind(&space_id)
-            .bind(&bot_id)
-            .bind(&thread_id)
-            .bind(&user_id)
-            .bind(&sealed_task_prompt)
-            .bind(now_dt)
-            .bind(now_dt)
-            .execute(&mut *tx)
-            .await
-            .map_err(DbError::from)?;
-            let inserted = sqlx::query(
-                r#"INSERT INTO runs (id, "spaceId", "botId", "threadId", "taskId", "userId", status, trigger,
-                     "modelProvider", "modelId", "thinkingLevel", "clientNonce", "routineId", "createdAt", "updatedAt")
-                   VALUES ($1,$2,$3,$4,$5,$6,'queued','routine',$7,$8,$9,$10,$11,$12,$13)
-                   ON CONFLICT ("spaceId", "clientNonce") DO NOTHING
-                   RETURNING id"#,
-            )
-            .bind(&run_id)
-            .bind(&space_id)
-            .bind(&bot_id)
-            .bind(&thread_id)
-            .bind(&task_id)
-            .bind(&user_id)
-            .bind(&model_provider)
-            .bind(&model_id)
-            .bind(&thinking_level)
-            .bind(&nonce)
-            .bind(&routine_id)
-            .bind(now_dt)
-            .bind(now_dt)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(DbError::from)?;
-            // Nonce replay (a racing claim already fired this slot):
-            // resolve the winner so the caller wakes that run.
-            let fired_run_id = if inserted.is_some() {
-                run_id.clone()
-            } else {
-                sqlx::query(r#"SELECT id FROM runs WHERE "spaceId" = $1 AND "clientNonce" = $2"#)
-                    .bind(&space_id)
-                    .bind(&nonce)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(DbError::from)?
-                    .and_then(|r| r.try_get::<String, _>("id").ok())
-                    .unwrap_or(run_id.clone())
-            };
-            self.insert_run_mirror(&mut tx, &fired_run_id, &prompt)
-                .await?;
-            crate::PgJobQueue::enqueue_in(
-                &mut tx,
-                &crate::Job {
-                    name: "run.continue".to_owned(),
-                    payload: serde_json::json!({"runId": fired_run_id}),
-                    queue_name: None,
-                    available_at: None,
-                    max_attempts: None,
-                    replace_key: Some(format!("run:{fired_run_id}")),
-                },
-            )
-            .await?;
-            outcome.fires.push(DueFire {
-                routine_id,
-                run_id: fired_run_id,
-                scheduled_for_ms: scheduled_ms,
-                next_run_at_ms: successor,
-            });
-        }
-        outcome.fires.sort_by(|a, b| {
-            (a.scheduled_for_ms, &a.routine_id).cmp(&(b.scheduled_for_ms, &b.routine_id))
-        });
-        tx.commit().await.map_err(DbError::from)?;
-        Ok(outcome)
+            .await?
+            .map(|row| column::<Option<String>>(&row, "groupId"))
+            .transpose()?
+            .flatten();
+        tx.commit().await?;
+        Ok((run_id.to_string(), group, true))
     }
 
     /// Recent runs of one routine, newest first (the history view).
@@ -881,62 +702,47 @@ impl RoutineRepository {
         routine_id: &str,
         limit: i64,
     ) -> Result<Vec<RoutineRunRecord>> {
+        self.list_routine_runs_before(space_id, routine_id, None, limit).await
+    }
+
+    /// Page by the stored timestamp and id so rows with equal times stay ordered.
+    pub async fn list_routine_runs_before(
+        &self,
+        space_id: &str,
+        routine_id: &str,
+        before: Option<(DateTime<Utc>, &str)>,
+        limit: i64,
+    ) -> Result<Vec<RoutineRunRecord>> {
         let rows = sqlx::query(
             r#"SELECT r.id, r.status, r."threadId", r.error, r."createdAt", r."startedAt",
                  r."completedAt", r."lateSince", r."sourceMessageId", t."groupId"
                FROM runs r LEFT JOIN threads t ON t.id = r."threadId"
                WHERE r."spaceId" = $1 AND r."routineId" = $2
+                 AND ($4::timestamptz IS NULL OR (r."createdAt", r.id) < ($4, $5::text))
                ORDER BY r."createdAt" DESC, r.id DESC LIMIT $3"#,
         )
         .bind(space_id)
         .bind(routine_id)
         .bind(limit)
+        .bind(before.map(|(at, _)| at))
+        .bind(before.map(|(_, id)| id))
         .fetch_all(&self.pool)
-        .await
-        .map_err(DbError::from)?;
-        Ok(rows
-            .iter()
-            .map(|r| RoutineRunRecord {
-                id: r.try_get("id").unwrap_or_default(),
-                status: r.try_get("status").unwrap_or_default(),
-                thread_id: r.try_get("threadId").unwrap_or_default(),
-                error: r.try_get("error").ok().flatten(),
-                created_at_ms: opt_ts(r, "createdAt").unwrap_or_default(),
-                started_at_ms: opt_ts(r, "startedAt"),
-                completed_at_ms: opt_ts(r, "completedAt"),
-                late_since_ms: opt_ts(r, "lateSince"),
-                message_id: r.try_get("sourceMessageId").ok().flatten(),
-                group_id: r.try_get("groupId").ok().flatten(),
-            })
-            .collect())
+        .await?;
+        rows.iter()
+            .map(|r| Ok(RoutineRunRecord {
+                id: column(r, "id")?,
+                status: column(r, "status")?,
+                thread_id: column(r, "threadId")?,
+                error: column(r, "error")?,
+                created_at: utc_timestamp(r, "createdAt")?,
+                started_at_ms: optional_utc_timestamp(r, "startedAt")?.map(dt_to_ts),
+                completed_at_ms: optional_utc_timestamp(r, "completedAt")?.map(dt_to_ts),
+                late_since_ms: optional_utc_timestamp(r, "lateSince")?.map(dt_to_ts),
+                message_id: column(r, "sourceMessageId")?,
+                group_id: column(r, "groupId")?,
+            }))
+            .collect()
     }
-}
-
-async fn ensure_routine_member_thread(
-    conn: &mut sqlx::PgConnection,
-    space_id: &str,
-    bot_id: &str,
-    user_id: &str,
-) -> Result<Option<String>> {
-    sqlx::query(
-        r#"INSERT INTO threads (id, "spaceId", "memberBotId", "memberUserId", "userId")
-           SELECT 'thread-' || gen_random_uuid(), $1, $2, $3, $3
-           WHERE EXISTS (
-               SELECT FROM space_members m JOIN "user" u ON u.id = m."userId"
-               WHERE m."spaceId" = $1 AND u.id = $3 AND u."deactivatedAt" IS NULL
-           )
-           ON CONFLICT ("memberBotId", "memberUserId") DO NOTHING"#,
-    )
-    .bind(space_id).bind(bot_id).bind(user_id)
-    .execute(&mut *conn).await.map_err(DbError::from)?;
-    // A send or another routine may have created the chat first.
-    sqlx::query_scalar(
-        r#"SELECT id FROM threads WHERE "spaceId" = $1 AND "memberBotId" = $2
-             AND "memberUserId" = $3 AND "botId" IS NULL AND "groupId" IS NULL
-             AND "externalConversationId" IS NULL"#,
-    )
-    .bind(space_id).bind(bot_id).bind(user_id)
-    .fetch_optional(conn).await.map_err(DbError::from)
 }
 
 /// TS `routineTestRunNonce`: the caller's id keeps another member from ever
@@ -947,11 +753,11 @@ pub fn test_run_nonce(user_id: &str, client_nonce: &str) -> String {
 
 /// TS `routineTimerNonce`: one scheduled occurrence, one run, however often
 /// the wakeup fires. `scheduled_for_ms` renders as the slot's ISO instant.
-pub fn timer_nonce(routine_id: &str, scheduled_for_ms: i64) -> String {
-    let iso = ts_to_dt(scheduled_for_ms)
+pub fn timer_nonce(routine_id: &str, scheduled_for_ms: i64) -> Result<String> {
+    let iso = from_epoch_millis(scheduled_for_ms)?
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
-    format!("routine-timer:{routine_id}:{iso}")
+    Ok(format!("routine-timer:{routine_id}:{iso}"))
 }
 
 /// One fired occurrence from [`RoutineRepository::claim_due`].
@@ -978,7 +784,7 @@ pub struct RoutineRunRecord {
     pub status: String,
     pub thread_id: String,
     pub error: Option<String>,
-    pub created_at_ms: i64,
+    pub created_at: DateTime<Utc>,
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
     pub late_since_ms: Option<i64>,
