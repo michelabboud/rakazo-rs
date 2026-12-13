@@ -12,6 +12,8 @@ const CANCELLABLE_STATUSES: &[&str] = &[
     "waiting_takeover",
 ];
 
+const FINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled"];
+
 macro_rules! cancel_mirror_fields {
     () => {
         r#"SET status = 'cancelled', fence = fence + 1, updated_at = statement_timestamp(),
@@ -44,7 +46,9 @@ macro_rules! settle_stopped_runs {
     };
 }
 
-/// The caller has already authorized the run and locked its thread.
+/// The caller has already authorized the run and locked its thread. A run the worker
+/// already finished keeps that result, and `false` means there is nothing to announce.
+/// Commit in both cases.
 pub async fn cancel_locked_thread_run(
     conn: &mut PgConnection,
     run_id: &str,
@@ -57,7 +61,7 @@ pub async fn cancel_locked_thread_run(
         .bind(run_id)
         .fetch_optional(&mut *conn)
         .await?;
-    sqlx::query_scalar(concat!(
+    let cancelled: bool = sqlx::query_scalar(concat!(
         r#"WITH candidate AS (
                SELECT r.id AS run_id, r."threadId" AS thread_id, r."botId" AS bot_id,
                       r."userId" AS user_id, r."spaceId" AS space_id
@@ -78,7 +82,7 @@ pub async fn cancel_locked_thread_run(
                SELECT run_id, thread_id, bot_id, user_id, space_id FROM mirror
                UNION ALL
                SELECT run_id, thread_id, bot_id, user_id, space_id FROM candidate
-               WHERE NOT EXISTS (SELECT FROM mirror)
+               WHERE NOT EXISTS (SELECT FROM public.rakazo_runs w WHERE w.run_id = $1)
            )"#,
         settle_stopped_runs!(),
         " SELECT EXISTS (SELECT FROM canonical)",
@@ -89,8 +93,32 @@ pub async fn cancel_locked_thread_run(
     .bind(CANCELLABLE_STATUSES)
     .bind(space_id)
     .bind(bot_id)
-    .fetch_one(conn)
-    .await
+    .fetch_one(&mut *conn)
+    .await?;
+    if !cancelled {
+        sqlx::query(
+            r#"WITH finished AS (
+                   UPDATE runs r
+                   SET status = w.status, "completedAt" = w.updated_at,
+                       "updatedAt" = statement_timestamp(),
+                       "leaseOwner" = NULL, "leaseExpiresAt" = NULL
+                   FROM public.rakazo_runs w
+                   WHERE r.id = $1 AND w.run_id = r.id AND w.thread_id = r."threadId"
+                     AND w.bot_id = r."botId" AND r."spaceId" = $4
+                     AND w.status = ANY($2) AND r.status = ANY($3)
+                   RETURNING r.status, r."taskId"
+               )
+               UPDATE tasks t SET status = f.status, "updatedAt" = statement_timestamp()
+               FROM finished f WHERE t.id = f."taskId""#,
+        )
+        .bind(run_id)
+        .bind(FINAL_STATUSES)
+        .bind(CANCELLABLE_STATUSES)
+        .bind(space_id)
+        .execute(conn)
+        .await?;
+    }
+    Ok(cancelled)
 }
 
 /// Cancel only the worker attempt whose fence and ineligibility still hold.

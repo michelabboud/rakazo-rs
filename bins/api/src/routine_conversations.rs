@@ -457,6 +457,7 @@ pub(crate) async fn stop_run(
     };
 
     if !cancel_locked_thread_run(&mut tx, run_id, &thread_id, space_id, bot_id).await? {
+        tx.commit().await?;
         return Ok(());
     }
     let seq = append_cancellation_event(&mut tx, &thread_id, bot_id, run_id, serde_json::json!({}))

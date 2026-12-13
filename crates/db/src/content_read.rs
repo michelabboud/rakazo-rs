@@ -7,8 +7,10 @@ use sqlx::{PgConnection, PgPool, Row};
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum ContentReadError {
+    /// No keyring, or its master keys cannot unwrap this key. Configuration can restore it.
     #[error("stored content encryption is unavailable")]
     MissingKeyRing,
+    /// The content is damaged, or the key it names no longer exists.
     #[error("stored content could not be opened")]
     Unreadable,
     #[error("stored content key lookup failed")]
@@ -29,44 +31,6 @@ pub async fn open_json(
     space_id: &str,
     location: &ContentLocation,
     value: Value,
-) -> Result<Value, ContentReadError> {
-    open_json_with_key_error(
-        db,
-        ring,
-        space_id,
-        location,
-        value,
-        ContentReadError::Unreadable,
-    )
-    .await
-}
-
-/// An unavailable key is a storage failure for an event follower, which can retry the cursor.
-pub async fn open_event_payload(
-    db: ContentSource<'_>,
-    ring: Option<&ContentKeyRing>,
-    space_id: &str,
-    location: &ContentLocation,
-    value: Value,
-) -> Result<Value, ContentReadError> {
-    open_json_with_key_error(
-        db,
-        ring,
-        space_id,
-        location,
-        value,
-        ContentReadError::Storage,
-    )
-    .await
-}
-
-async fn open_json_with_key_error(
-    db: ContentSource<'_>,
-    ring: Option<&ContentKeyRing>,
-    space_id: &str,
-    location: &ContentLocation,
-    value: Value,
-    key_error: ContentReadError,
 ) -> Result<Value, ContentReadError> {
     let valid_envelope = |item: &Value| {
         item.get(SEALED_FIELD)
@@ -102,7 +66,7 @@ async fn open_json_with_key_error(
             }
         };
         for id in missing {
-            load_key(conn, ring, space_id, &id, key_error).await?;
+            load_key(conn, ring, space_id, &id).await?;
         }
     }
     open_json_located(ring, location, space_id, &value).map_err(|_| ContentReadError::Unreadable)
@@ -113,7 +77,6 @@ async fn load_key(
     ring: &ContentKeyRing,
     space_id: &str,
     id: &str,
-    key_error: ContentReadError,
 ) -> Result<(), ContentReadError> {
     let row = sqlx::query(
         r#"SELECT "version", "masterKeyId", "wrappedKey" FROM "space_keys"
@@ -124,7 +87,7 @@ async fn load_key(
     .fetch_optional(conn)
     .await
     .map_err(|_| ContentReadError::Storage)?
-    .ok_or(key_error)?;
+    .ok_or(ContentReadError::Unreadable)?;
     let version: i32 = row
         .try_get("version")
         .map_err(|_| ContentReadError::Storage)?;
@@ -136,7 +99,7 @@ async fn load_key(
         .map_err(|_| ContentReadError::Storage)?;
     ring.register_record(id, space_id, i64::from(version), master, wrapped)
         .map(|_| ())
-        .map_err(|_| key_error)
+        .map_err(|_| ContentReadError::MissingKeyRing)
 }
 
 /// Open a text column sealed by the canonical content codec.
@@ -184,7 +147,7 @@ async fn load_text_ring<'a>(
     let space_id = space_id.ok_or(ContentReadError::Unreadable)?;
     let id = ciphertext_key_id(value).ok_or(ContentReadError::Unreadable)?;
     if ring.key_by_id(id).is_none() {
-        load_key(conn, ring, space_id, id, ContentReadError::Unreadable).await?;
+        load_key(conn, ring, space_id, id).await?;
     }
     if !ring.key_by_id(id).is_some_and(|key| key.space_id == space_id) {
         return Err(ContentReadError::Unreadable);

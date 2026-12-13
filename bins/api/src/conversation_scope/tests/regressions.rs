@@ -313,11 +313,13 @@ async fn pg_routine_stop_settles_runs_tasks_attempts_and_delivery() {
         listener.listen("rakazo_events").await.unwrap();
 
         for (status, mirror, cancelled) in [
-            ("running", true, true),
-            ("queued", true, true),
-            ("waiting_input", true, true),
-            ("waiting_takeover", false, true),
-            ("completed", true, false),
+            ("running", Some("running"), true),
+            ("queued", Some("queued"), true),
+            ("waiting_input", Some("waiting_input"), true),
+            ("waiting_takeover", None, true),
+            ("completed", Some("completed"), false),
+            // The worker finishes its own copy first.
+            ("leased", Some("failed"), false),
         ] {
             let run = routines.dispatch_routines_pg(&viewer, "testRun", &json!({
                 "routineId": routine_id, "clientNonce": status,
@@ -332,9 +334,9 @@ async fn pg_routine_stop_settles_runs_tasks_attempts_and_delivery() {
                 .bind(&task_id).bind(status).execute(&f.pool).await.unwrap();
             sqlx::query(r#"INSERT INTO attempts (id, "runId", fence, status) VALUES ($1, $1, $2, $3)"#)
                 .bind(run_id).bind(fence as i32).bind(status).execute(&f.pool).await.unwrap();
-            if mirror {
+            if let Some(mirror) = mirror {
                 sqlx::query("UPDATE public.rakazo_runs SET status = $2, fence = $3, status_history = jsonb_build_array($2::text) WHERE run_id = $1")
-                    .bind(run_id).bind(status).bind(fence).execute(&f.pool).await.unwrap();
+                    .bind(run_id).bind(mirror).bind(fence).execute(&f.pool).await.unwrap();
             } else {
                 sqlx::query("DELETE FROM public.rakazo_jobs WHERE key = $1")
                     .bind(format!("run:{run_id}")).execute(&f.pool).await.unwrap();
@@ -352,11 +354,12 @@ async fn pg_routine_stop_settles_runs_tasks_attempts_and_delivery() {
                    FROM runs r JOIN tasks t ON t.id = r."taskId" JOIN attempts a ON a."runId" = r.id
                    WHERE r.id = $1"#)
                 .bind(run_id).fetch_one(&f.pool).await.unwrap();
-            let expected = if cancelled { "cancelled" } else { status };
+            let expected = if cancelled { "cancelled" } else { mirror.unwrap() };
+            let settled = cancelled || expected != status;
             let attempt_cancelled = cancelled && status == "running";
             assert_eq!(outcome.0, expected);
-            assert_eq!(outcome.1, cancelled);
-            assert_eq!(outcome.2, cancelled);
+            assert_eq!(outcome.1, settled);
+            assert_eq!(outcome.2, settled);
             assert_eq!(outcome.3, expected);
             assert_eq!(outcome.4, if attempt_cancelled { "cancelled" } else { status });
             assert_eq!(outcome.5, attempt_cancelled);
@@ -382,7 +385,7 @@ async fn pg_routine_stop_settles_runs_tasks_attempts_and_delivery() {
             } else {
                 assert!(product.is_empty());
             }
-            if mirror {
+            if mirror.is_some() {
                 let row: (String, i64, Value, Value) = sqlx::query_as(
                     "SELECT status, fence, status_history, events FROM public.rakazo_runs WHERE run_id = $1")
                     .bind(run_id).fetch_one(&f.pool).await.unwrap();
@@ -396,7 +399,7 @@ async fn pg_routine_stop_settles_runs_tasks_attempts_and_delivery() {
                         .bind(run_id).bind(fence).execute(&f.pool).await.unwrap();
                     assert_eq!(stale.rows_affected(), 0);
                 } else {
-                    assert_eq!(row.2, json!([status]));
+                    assert_eq!(row.2, json!([expected]));
                     assert_eq!(row.3, json!([]));
                 }
             }
@@ -512,6 +515,20 @@ async fn pg_pins_list_and_count_readable_messages() {
             }
         }
         assert_eq!(store.pg_thread_pins(&f.alice, &target).await.unwrap().len() as i64, PIN_LIMIT);
+
+        // This server has no key for the message now. Its pin is not a free slot.
+        let locked = format!("{}{}", bot.thread_id, PIN_LIMIT);
+        sqlx::query("UPDATE messages SET blocks = $2 WHERE id = $1")
+            .bind(&locked).bind(json!([{"$sealed": "rkz1:missing:invalid"}]))
+            .execute(&f.pool).await.unwrap();
+        let pin = input(json!({
+            "botId": bot.id, "messageId": format!("{}{}", bot.thread_id, PIN_LIMIT + 3), "pinned": true,
+        }));
+        assert!(matches!(store.pg_thread_set_pin(&f.alice, &pin).await, Err(StoreError::Conflict(_))));
+        assert_eq!(store.pg_thread_pins(&f.alice, &target).await.unwrap().len() as i64, PIN_LIMIT - 1);
+        let pinned: bool = sqlx::query_scalar(r#"SELECT "pinnedAt" IS NOT NULL FROM messages WHERE id = $1"#)
+            .bind(&locked).fetch_one(&f.pool).await.unwrap();
+        assert!(pinned);
     }).await;
 }
 
@@ -546,18 +563,27 @@ async fn pg_event_replay_advances_past_unreadable_payloads() {
 
         let ring = Arc::new(ContentKeyRing::from_env(&|name|
             (name == "ENCRYPTION_KEY").then(|| "51".repeat(32))).unwrap());
-        let (key, _, _) = ring.mint_space_key(&unique_id("key"), f.alice.space_id.as_str(), 1);
+        let space = f.alice.space_id.as_str();
+        let (key, master, wrapped) = ring.mint_space_key(&unique_id("key"), space, 1);
         let sealed = seal_event_payload(&key, &ContentLocation {
             table: "events".into(), column: "payload".into(), row_id: corrupt_id.clone(),
             owner: first.thread_id.clone(),
         }, &json!({"text": "Fixture payload"}));
         sqlx::query("UPDATE events SET payload = $2 WHERE id = $1")
             .bind(corrupt_id).bind(sealed).execute(&f.pool).await.unwrap();
-        let reader = Arc::new(ContentKeyRing::from_env(&|name|
-            (name == "ENCRYPTION_KEY").then(|| "51".repeat(32))).unwrap());
-        let missing_key = PgEventSource::new(f.pool.clone(), f.pool.clone(), Some(reader));
+        let source_with = |digits: &str| {
+            let reader = ContentKeyRing::from_env(&|name|
+                (name == "ENCRYPTION_KEY").then(|| digits.repeat(32))).unwrap();
+            PgEventSource::new(f.pool.clone(), f.pool.clone(), Some(Arc::new(reader)))
+        };
+        // A key that no longer exists will not come back.
+        let batch = source_with("51").events_after(Some(&f.alice), &first.thread_id, -1).await.unwrap();
+        assert_eq!(batch.events.len(), 2);
+        sqlx::query(r#"INSERT INTO space_keys (id, "spaceId", version, "masterKeyId", "wrappedKey")
+                       VALUES ($1, $2, 1, $3, $4)"#)
+            .bind(&key.id).bind(space).bind(master).bind(wrapped).execute(&f.pool).await.unwrap();
         assert!(matches!(
-            missing_key.events_after(Some(&f.alice), &first.thread_id, -1).await,
+            source_with("52").events_after(Some(&f.alice), &first.thread_id, -1).await,
             Err(SubscribeError::StorageUnavailable)
         ));
         assert!(matches!(

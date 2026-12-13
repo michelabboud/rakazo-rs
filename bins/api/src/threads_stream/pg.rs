@@ -93,7 +93,7 @@ impl PgEventSource {
         thread_id: &str,
         cursor: i64,
     ) -> Result<EventBatch, SubscribeError> {
-        use rakazo_db::content_read::{ContentReadError, ContentSource, open_event_payload};
+        use rakazo_db::content_read::{ContentReadError, ContentSource, open_json};
         use sqlx::Row;
         let actor = actor.ok_or(SubscribeError::ThreadNotFound)?;
         let mut out = Vec::new();
@@ -130,7 +130,7 @@ impl PgEventSource {
                     continue;
                 };
                 let id: String = row.try_get("id").map_err(subscribe_target_lookup_failure)?;
-                let payload = match open_event_payload(
+                let payload = match open_json(
                     ContentSource::Pool(&self.pool),
                     self.ring.as_deref(),
                     actor.space_id.as_str(),
