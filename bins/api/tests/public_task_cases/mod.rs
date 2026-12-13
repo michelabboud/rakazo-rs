@@ -103,6 +103,33 @@ pub(super) async fn concurrent_creates_and_queued_followup(
     assert!(worker_prompt(f, ring, &later_run).await == "synthetic later input");
     assert_eq!(status(&f.pool, &two.id).await, "queued");
     assert_eq!(status(&f.pool, &later_run).await, "queued");
+
+    // An older deployment could have finished the successor first.
+    let path = format!("/api/v1/tasks/{}", two.id);
+    set_run(&f.pool, &two.id, "running", json!([])).await;
+    set_run(
+        &f.pool,
+        &later_run,
+        "completed",
+        json!([
+            {"kind": "done", "payload": {"text": NEXT_REPLY}},
+        ]),
+    )
+    .await;
+    let task = read_task(call(&b, "GET", &path, &f.key, None).await, StatusCode::OK).await;
+    assert_eq!(task.status, TaskStatus::Working);
+    set_run(
+        &f.pool,
+        &two.id,
+        "completed",
+        json!([
+            {"kind": "done", "payload": {"text": FIRST_REPLY}},
+        ]),
+    )
+    .await;
+    let task = read_task(call(&b, "GET", &path, &f.key, None).await, StatusCode::OK).await;
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert!(task.output == format!("{FIRST_REPLY}\n\n{NEXT_REPLY}"));
 }
 
 async fn worker_prompt(f: &Fixture, ring: &ContentKeyRing, run_id: &str) -> String {
@@ -243,10 +270,141 @@ fn chat_input(stream: bool) -> Value {
     })
 }
 
+pub(super) async fn chat_stream_survives_healthy_wait_and_bounds_outage(
+    f: &Fixture,
+    url: &str,
+    ring: &Arc<ContentKeyRing>,
+) {
+    const WAIT: Duration = Duration::from_millis(700);
+    const PAST_WAIT: Duration = Duration::from_millis(900);
+    let stream_pool = PgPool::connect(url).await.unwrap();
+    let app = router_with_wait(&stream_pool, ring, WAIT);
+    let open = || {
+        call(
+            &app,
+            "POST",
+            "/api/v1/chat/completions",
+            &f.key,
+            Some(chat_input(true)),
+        )
+    };
+
+    let stream = open().await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let run_id = stream.headers()["x-rakazo-task-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(stream.headers().get(header::RETRY_AFTER).is_none());
+    let mut live = stream.into_body().into_data_stream();
+    assert!(frame(&mut live).await.contains("\"role\":\"assistant\""));
+    assert!(tokio::time::timeout(PAST_WAIT, live.next()).await.is_err());
+    set_run(
+        &f.pool,
+        &run_id,
+        "completed",
+        json!([
+            {"kind": "done", "payload": {"text": NEXT_REPLY}},
+        ]),
+    )
+    .await;
+    let finished = frame(&mut live).await;
+    assert!(finished.contains(NEXT_REPLY) && finished.contains("\"finish_reason\":\"stop\""));
+    assert!(frame(&mut live).await.contains("[DONE]"));
+
+    let stream = open().await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert!(stream.headers().get(header::RETRY_AFTER).is_none());
+    let mut live = stream.into_body().into_data_stream();
+    assert!(frame(&mut live).await.contains("\"role\":\"assistant\""));
+    stream_pool.close().await;
+    let bytes = tokio::time::timeout(PAST_WAIT, live.next())
+        .await
+        .expect("outage must finish within the wait budget plus scheduling margin")
+        .unwrap()
+        .unwrap();
+    let finished = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(finished.contains("\"finish_reason\":\"length\""));
+    assert!(!finished.to_ascii_lowercase().contains("retry"));
+    assert!(frame(&mut live).await.contains("[DONE]"));
+}
+
+pub(super) async fn public_send_bot_lock_modes(f: &Fixture, ring: &Arc<ContentKeyRing>) {
+    let app = router(&f.pool, ring);
+    let send = || {
+        call(
+            &app,
+            "POST",
+            "/api/v1/tasks",
+            &f.key,
+            Some(json!({"bot": f.bot, "input": "synthetic lock test"})),
+        )
+    };
+    let mut key_share = f.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM bots WHERE id = $1 FOR KEY SHARE")
+        .bind(&f.bot)
+        .fetch_one(&mut *key_share)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(STREAM_TIMEOUT, send()).await;
+    key_share.rollback().await.unwrap();
+    assert_eq!(
+        response.expect("send must coexist with key share").status(),
+        StatusCode::CREATED
+    );
+
+    for change in [
+        r#"UPDATE bots SET "archivedAt" = now() WHERE id = $1"#,
+        r#"UPDATE bots SET "conversationMode" = 'private' WHERE id = $1"#,
+    ] {
+        let before = task_row_counts(f).await;
+        let mut writer = f.pool.begin().await.unwrap();
+        let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(change))
+            .bind(&f.bot)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let send = send();
+        tokio::pin!(send);
+        let reader_blocked = tokio::time::timeout(STREAM_TIMEOUT, async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                ).bind(writer_pid).fetch_one(&f.pool).await.unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::select! {
+            _ = &mut send => panic!("send completed before the bot change committed"),
+            blocked = reader_blocked => blocked.expect("send must wait for the bot writer"),
+        }
+        writer.commit().await.unwrap();
+        let response = tokio::time::timeout(STREAM_TIMEOUT, send).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(task_row_counts(f).await, before);
+        sqlx::query(
+            r#"UPDATE bots SET "archivedAt" = NULL, "conversationMode" = 'shared' WHERE id = $1"#,
+        )
+        .bind(&f.bot)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+}
+
 pub(super) async fn wait_and_stream_recover_after_dispatch(
     f: &Fixture,
     ring: &Arc<ContentKeyRing>,
 ) {
+    const STREAM_WAIT: Duration = Duration::from_secs(2);
+    const FIRST_FAILURE: Duration = Duration::from_millis(650);
     let app = router(&f.pool, ring);
     let existing: Vec<String> =
         sqlx::query_scalar("SELECT run_id FROM public.rakazo_runs WHERE thread_id = $1")
@@ -287,8 +445,9 @@ pub(super) async fn wait_and_stream_recover_after_dispatch(
     .await
     .expect("wait dispatched a task");
 
+    let stream_app = router_with_wait(&f.pool, ring, STREAM_WAIT);
     let stream = call(
-        &app,
+        &stream_app,
         "POST",
         "/api/v1/chat/completions",
         &f.key,
@@ -309,13 +468,16 @@ pub(super) async fn wait_and_stream_recover_after_dispatch(
     }
     let mut live = stream.into_body().into_data_stream();
     assert!(frame(&mut live).await.contains("\"role\":\"assistant\""));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(650), live.next())
-            .await
-            .is_err()
+    let (live_pending, wait_pending) = tokio::join!(
+        tokio::time::timeout(FIRST_FAILURE, live.next()),
+        tokio::time::timeout(FIRST_FAILURE, &mut wait),
     );
+    assert!(live_pending.is_err() && wait_pending.is_err());
+
+    // The first healthy poll has the same public snapshot as the committed one.
+    set_run(&f.pool, &stream_id, "running", json!([])).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(650), &mut wait)
+        tokio::time::timeout(STREAM_WAIT, live.next())
             .await
             .is_err()
     );

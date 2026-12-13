@@ -2223,7 +2223,8 @@ struct ChatFollowState {
     last: Arc<PublicTask>,
     sent_answer: String,
     phase: ChatPhase,
-    deadline: Option<tokio::time::Instant>,
+    outage_deadline: Option<tokio::time::Instant>,
+    outage_timeout: Duration,
     ping_interval: Duration,
     ping_due: tokio::time::Instant,
     _guard: FollowGuard,
@@ -2321,8 +2322,6 @@ async fn chat_completions_handler(
 
     let updates = TaskUpdates::new(&state.core, started.source);
     let last = updates.starting_snapshot(&Arc::new(started.task)).await;
-    let deadline = matches!(updates, TaskUpdates::Postgres(_))
-        .then(|| tokio::time::Instant::now() + state.wait_timeout());
     let follow = ChatFollowState {
         updates,
         model: request.model.clone(),
@@ -2331,7 +2330,8 @@ async fn chat_completions_handler(
         last,
         sent_answer: String::new(),
         phase: ChatPhase::Role,
-        deadline,
+        outage_deadline: None,
+        outage_timeout: state.wait_timeout(),
         ping_interval: state.core.ping_interval,
         ping_due: tokio::time::Instant::now() + state.core.ping_interval,
         _guard: guard,
@@ -2356,15 +2356,19 @@ async fn chat_completions_handler(
                 loop {
                     tokio::select! {
                         next = follow.updates.next() => match next {
-                            Ok(task) if task_changed(&follow.last, &task) => {
-                                follow.last = task;
-                                follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
-                                if let Some(event) = follow.next_content() {
-                                    return Some((Ok(event), follow));
+                            Ok(task) => {
+                                follow.outage_deadline = None;
+                                if task_changed(&follow.last, &task) {
+                                    follow.last = task;
+                                    follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
+                                    if let Some(event) = follow.next_content() {
+                                        return Some((Ok(event), follow));
+                                    }
                                 }
                             }
-                            Ok(_) => {}
-                            Err(failure) if failure.status == StatusCode::SERVICE_UNAVAILABLE.as_u16() => {}
+                            Err(failure) if failure.status == StatusCode::SERVICE_UNAVAILABLE.as_u16() => {
+                                follow.outage_deadline.get_or_insert_with(|| tokio::time::Instant::now() + follow.outage_timeout);
+                            }
                             Err(failure) => {
                                 follow.phase = ChatPhase::Done;
                                 let body = open_ai_error(failure.status, &failure.message);
@@ -2373,7 +2377,7 @@ async fn chat_completions_handler(
                             }
                         },
                         _ = async {
-                            match follow.deadline {
+                            match follow.outage_deadline {
                                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                                 None => std::future::pending().await,
                             }

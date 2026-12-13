@@ -2831,7 +2831,7 @@ impl PgStore {
                 return Err(SendFailure::Denied(PublicFailure::bot_not_found()));
             }
             let locked: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "{PUBLIC_SEND_THREAD_SCOPE_SQL} FOR UPDATE OF b"
+                "{PUBLIC_SEND_THREAD_SCOPE_SQL} FOR NO KEY UPDATE OF b"
             )))
             .bind(input.target.bot_id.as_deref())
             .bind(actor.space_id.as_str())
@@ -2885,7 +2885,20 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| SendFailure::Denied(PublicFailure::task_not_found()))?;
-            if PublicTaskStatus::from_run_status(newest.try_get("status")?).accepts_follow_up() {
+            let newest_status = PublicTaskStatus::from_run_status(newest.try_get("status")?);
+            let task_status = if !newest_status.accepts_follow_up()
+                && prior.status == PublicTaskStatus::Working
+            {
+                PublicFailure::scoped_task(
+                    read_public_task(&mut *tx, source_id, actor.user_id.as_str(), dispatch.key_id)
+                        .await?,
+                )
+                .map_err(SendFailure::Denied)?
+                .status
+            } else {
+                newest_status
+            };
+            if task_status.accepts_follow_up() {
                 if prior.thread_id != thread_id {
                     return Err(SendFailure::Denied(PublicFailure::new(
                         409,

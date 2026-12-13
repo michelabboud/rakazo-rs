@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{Executor, PgPool, Postgres, Row};
 
+use crate::ClaimedJob;
+
 /// Shared by both binaries so either can upgrade an existing run table.
 pub const CREATE_RUNS_TABLE_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS rakazo_runs (\
@@ -93,6 +95,46 @@ pub const TASK_FAILURE_MESSAGE: &str = "The bot could not finish this task";
 
 /// Separates reclaimed execution attempts in a run's durable event log.
 pub const RUN_ATTEMPT_RESET_EVENT: &str = "attempt_reset";
+
+const FOLLOW_UP_DELAY_SECONDS: i32 = 1;
+
+/// Send order survives an earlier job's lease expiry or retry delay. A worker
+/// that finds a predecessor still working releases its claim without an attempt.
+pub async fn defer_public_follow_up(
+    pool: &PgPool,
+    job: &ClaimedJob,
+    run_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"WITH blocked AS (
+               SELECT 1 FROM public.rakazo_runs r
+               JOIN public.rakazo_runs p
+                 ON (p.task_id = r.task_id OR (p.run_id = r.task_id AND p.task_id IS NULL))
+                AND p.bot_id = r.bot_id AND p.thread_id = r.thread_id
+                AND p.user_id IS NOT DISTINCT FROM r.user_id
+                AND (p.space_id = r.space_id OR (p.run_id = r.task_id AND p.space_id IS NULL))
+               WHERE r.run_id = $3 AND (r.trigger = 'api' OR r.trigger IS NULL)
+                 AND r.task_id <> r.run_id
+                 AND r.status IN ('queued', 'leased', 'running')
+                 AND (COALESCE(p.created_at, p.updated_at), p.run_id)
+                      < (COALESCE(r.created_at, r.updated_at), r.run_id)
+                 AND p.status NOT IN ('waiting_input', 'waiting_takeover', 'completed', 'failed', 'cancelled')
+           ), released AS (
+               UPDATE public.rakazo_jobs j
+               SET locked_at = NULL, locked_by = NULL, attempts = j.attempts - 1,
+                   run_at = statement_timestamp() + make_interval(secs => $4::int),
+                   updated_at = statement_timestamp()
+               WHERE j.id = $1 AND j.locked_by = $2 AND EXISTS (SELECT FROM blocked)
+           )
+           SELECT EXISTS (SELECT FROM blocked)"#,
+    )
+    .bind(job.id)
+    .bind(&job.locked_by)
+    .bind(run_id)
+    .bind(FOLLOW_UP_DELAY_SECONDS)
+    .fetch_one(pool)
+    .await
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublicTaskStatus {
@@ -190,8 +232,10 @@ const READ_TASK_SQL: &str = r#"
         JOIN task_runs r ON r.bot_id = a.bot_id AND r.thread_id = a.thread_id
             AND r.user_id IS NOT DISTINCT FROM a.user_id
             AND (r.space_id = a.scoped_space_id OR r.run_id = a.run_id AND r.space_id IS NULL)
-    ), latest AS (
-        SELECT status FROM scoped_runs ORDER BY created_at DESC, run_id DESC LIMIT 1
+    ), task_state AS (
+        SELECT status FROM scoped_runs
+        ORDER BY (status NOT IN ('waiting_input', 'waiting_takeover', 'completed', 'failed', 'cancelled')) DESC,
+                 created_at DESC, run_id DESC LIMIT 1
     ), stamp AS (
         SELECT jsonb_agg(jsonb_build_array(run_id, status, updated_at, created_at)
                          ORDER BY created_at, run_id) AS version
@@ -219,12 +263,13 @@ const READ_TASK_SQL: &str = r#"
         ) AS access
         FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS v(user_id, key_id, ordinal)
         LEFT JOIN scope a ON true
-        LEFT JOIN latest l ON true
+        LEFT JOIN task_state l ON true
         LEFT JOIN "user" u ON u.id = v.user_id
         LEFT JOIN space_members m ON m."spaceId" = a.scoped_space_id AND m."userId" = v.user_id
     )
-    SELECT g.access, s.version, d.*
+    SELECT g.access, s.version, l.status AS task_status, d.*
     FROM grants g CROSS JOIN stamp s
+    LEFT JOIN task_state l ON true
     LEFT JOIN LATERAL (
         SELECT r.run_id, r.bot_id, r.thread_id, r.scoped_space_id,
                r.status, r.created_at, r.updated_at, e.events
@@ -306,7 +351,7 @@ fn project_task(
 ) -> Result<TaskSnapshot, sqlx::Error> {
     let first = &rows[0];
     let latest = &rows[rows.len() - 1];
-    let status = PublicTaskStatus::from_run_status(latest.try_get("status")?);
+    let status = PublicTaskStatus::from_run_status(first.try_get("task_status")?);
     let mut output = Vec::with_capacity(rows.len());
     let mut question = None;
     let mut updated_at = first.try_get("updated_at")?;
@@ -338,9 +383,10 @@ fn project_task(
 }
 
 fn project_events(events: &[Value], status: PublicTaskStatus) -> (String, Option<String>) {
-    let attempt_start = events.iter().rposition(|event| {
+    let attempt_start = events.iter().enumerate().rposition(|(index, event)| {
         matches!(event["kind"].as_str(), Some(RUN_ATTEMPT_RESET_EVENT))
-            || (event["kind"].as_str() == Some("done")
+            || ((index + 1 != events.len() || status != PublicTaskStatus::Completed)
+                && event["kind"].as_str() == Some("done")
                 && event["payload"]["text"].as_str().map(str::trim) == Some("stopped"))
     });
     let events = &events[attempt_start.map_or(0, |marker| marker + 1)..];
@@ -418,6 +464,16 @@ mod tests {
         assert_eq!(output, "final reply");
         let (output, _) = project_events(&events, PublicTaskStatus::Working);
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn stopped_can_be_the_final_reply() {
+        let events = [
+            json!({"kind":"text", "payload":{"text":"discarded draft"}}),
+            json!({"kind":"done", "payload":{"text":"stopped"}}),
+        ];
+        let (output, _) = project_events(&events, PublicTaskStatus::Completed);
+        assert!(output == "stopped");
     }
 
     #[test]

@@ -195,6 +195,10 @@ fn ring() -> Arc<ContentKeyRing> {
 }
 
 fn router(pool: &PgPool, ring: &Arc<ContentKeyRing>) -> Router {
+    router_with_wait(pool, ring, STREAM_TIMEOUT)
+}
+
+fn router_with_wait(pool: &PgPool, ring: &Arc<ContentKeyRing>, wait: Duration) -> Router {
     let auth = AuthStore::new_in_memory().with_pg_backend(Arc::new(PgAuthStore::new(pool.clone())));
     let pg = PgStore::new(pool.clone()).with_content_ring(Some(Arc::clone(ring)));
     public_api_router(
@@ -204,7 +208,7 @@ fn router(pool: &PgPool, ring: &Arc<ContentKeyRing>) -> Router {
             Some(Arc::new(pg)),
             Some(pool.clone()),
         )
-        .with_wait_timeout(STREAM_TIMEOUT),
+        .with_wait_timeout(wait),
     )
 }
 
@@ -853,6 +857,8 @@ async fn pg_public_tasks_durable_scoped_and_atomic() {
         review_cases::concurrent_creates_and_queued_followup(&f, &ring).await;
         review_cases::superseding_is_scoped(&f, &ring).await;
         review_cases::wait_and_stream_recover_after_dispatch(&f, &ring).await;
+        review_cases::chat_stream_survives_healthy_wait_and_bounds_outage(&f, &url, &ring).await;
+        review_cases::public_send_bot_lock_modes(&f, &ring).await;
         review_cases::unchanged_poll_checks_each_grant(&f, &ring).await;
         review_cases::unavailable_bot_or_thread(&f, &ring).await;
     })

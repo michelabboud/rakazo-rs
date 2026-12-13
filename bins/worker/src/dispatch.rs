@@ -68,6 +68,8 @@ pub enum HandlerOutcome {
     Ack,
     /// Hand the job back for redelivery after a delay: nack it.
     Retry { delay_secs: i64 },
+    /// Earlier work is still pending and this claim needs no further settlement.
+    Deferred,
 }
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<HandlerOutcome, String>> + Send>>;
@@ -485,6 +487,14 @@ async fn handle_run_continue(
         tracing::warn!(%run_id, "run.continue for unknown run; dropping job");
         return Ok(HandlerOutcome::Ack);
     };
+    if store.is_pg()
+        && let Some(pool) = ctx.queue.pool()
+        && rakazo_db::public_tasks::defer_public_follow_up(&pool, job, &run_id)
+            .await
+            .map_err(|_| "could not check public run order".to_owned())?
+    {
+        return Ok(HandlerOutcome::Deferred);
+    }
     let run_started_unix_nano = crate::telemetry::unix_nano_now();
 
     // Claim the run: queued -> leased -> running (exact core table). A
@@ -1002,6 +1012,7 @@ pub async fn run_dispatch_loop(
             queue: Arc::clone(&queue),
         };
         match handler(ctx, job.clone()).await {
+            Ok(HandlerOutcome::Deferred) => {}
             Ok(HandlerOutcome::Ack) => match queue.ack(&job).await {
                 Ok(true) => {}
                 Ok(false) => {
