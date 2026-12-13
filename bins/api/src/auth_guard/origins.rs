@@ -21,12 +21,18 @@ const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
 const SHARED_NETWORK_METADATA_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const AWS_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
+// Static text, so a warning can never carry a configured value.
+const INVALID_API_URL: &str = "ignoring invalid API_URL";
+const INVALID_EXTRA_ORIGIN: &str = "ignoring invalid RAKAZO_EXTRA_AUTH_ORIGINS entry";
+const DEVELOPMENT_WEB_ORIGIN: &str = "WEB_ORIGIN and RAKAZO_WEB_ORIGIN are unset or blank. Using the development web origin. \
+     Browsers on any other origin will be refused when using session cookies unless that origin is separately trusted";
+
 #[derive(Clone)]
 pub(crate) struct TrustedOrigins(Arc<HashSet<String>>);
 
 impl TrustedOrigins {
     pub(crate) fn from_process() -> io::Result<Self> {
-        Self::from_vars(|key| match env::var(key) {
+        let (origins, warnings) = Self::load(|key| match env::var(key) {
             Ok(value) => Ok(Some(value)),
             Err(env::VarError::NotPresent) => Ok(None),
             Err(env::VarError::NotUnicode(_)) => Err(()),
@@ -40,12 +46,25 @@ impl TrustedOrigins {
                 io::ErrorKind::InvalidInput,
                 format!("{setting} must be {expected}"),
             )
-        })
+        })?;
+        for warning in warnings {
+            tracing::warn!("{warning}");
+        }
+        Ok(origins)
     }
 
+    #[cfg(test)]
     fn from_vars(
         get: impl Fn(&'static str) -> Result<Option<String>, ()>,
     ) -> Result<Self, &'static str> {
+        Self::load(get).map(|(origins, _)| origins)
+    }
+
+    /// Returns the origins with the warnings to log, or the name of the setting that is invalid.
+    fn load(
+        get: impl Fn(&'static str) -> Result<Option<String>, ()>,
+    ) -> Result<(Self, Vec<&'static str>), &'static str> {
+        let mut warnings = Vec::new();
         let read = |key| get(key).map_err(|()| key);
         let (web_setting, web) = match nonblank(read("WEB_ORIGIN")?) {
             Some(web) => ("WEB_ORIGIN", Some(web)),
@@ -73,7 +92,7 @@ impl TrustedOrigins {
             Err(()) => false,
         };
         if !api_valid {
-            tracing::warn!("ignoring invalid API_URL");
+            warnings.push(INVALID_API_URL);
         }
 
         if read("NODE_ENV")?.as_deref() != Some("production") {
@@ -92,17 +111,14 @@ impl TrustedOrigins {
                 if let Some(origin) = extra_origin(entry) {
                     origins.insert(origin);
                 } else {
-                    tracing::warn!("ignoring invalid RAKAZO_EXTRA_AUTH_ORIGINS entry");
+                    warnings.push(INVALID_EXTRA_ORIGIN);
                 }
             }
         }
         if web.is_none() {
-            tracing::warn!(
-                "WEB_ORIGIN and RAKAZO_WEB_ORIGIN are unset or blank. Using the development web origin. \
-                 Browsers on any other origin will be refused when using session cookies unless that origin is separately trusted"
-            );
+            warnings.push(DEVELOPMENT_WEB_ORIGIN);
         }
-        Ok(Self(Arc::new(origins)))
+        Ok((Self(Arc::new(origins)), warnings))
     }
 
     pub(super) fn refuses_cookie_request(&self, headers: &HeaderMap) -> bool {
@@ -289,30 +305,24 @@ mod tests {
     }
 
     #[test]
-    fn origin_config_warnings_name_settings_and_omit_values() {
-        use std::sync::Mutex;
-        use tracing_subscriber::fmt::MakeWriter;
-
-        static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(|| LOG.make_writer())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            for api in [" \t", "https://fixture@invalid.example.test:invalid"] {
-                TrustedOrigins::from_vars(|key| Ok((key == "API_URL").then(|| api.to_owned())))
-                    .unwrap();
-            }
-        });
-        let log = LOG.lock().unwrap();
-        let log = String::from_utf8_lossy(&log);
+    fn warnings_name_the_ignored_or_missing_setting() {
+        let warnings = |vars: &[(&str, &str)]| {
+            TrustedOrigins::load(|key| {
+                Ok(vars.iter().find(|(name, _)| *name == key).map(|(_, value)| (*value).to_owned()))
+            })
+            .unwrap()
+            .1
+        };
+        let web = ("WEB_ORIGIN", "https://app.example.test");
+        assert!(warnings(&[web]).is_empty());
+        assert!(warnings(&[web, ("API_URL", " \t")]).is_empty());
+        assert_eq!(warnings(&[web, ("API_URL", "not a URL")]), [INVALID_API_URL]);
         assert_eq!(
-            log.matches("Browsers on any other origin will be refused")
-                .count(),
-            2
+            warnings(&[web, ("RAKAZO_EXTRA_AUTH_ORIGINS", "https://ok.example.test, nonsense")]),
+            [INVALID_EXTRA_ORIGIN]
         );
-        assert_eq!(log.matches("ignoring invalid API_URL").count(), 1);
-        assert!(!log.contains("fixture") && !log.contains("invalid.example.test"));
+        assert_eq!(warnings(&[]), [DEVELOPMENT_WEB_ORIGIN]);
+        assert_eq!(warnings(&[("WEB_ORIGIN", " ")]), [DEVELOPMENT_WEB_ORIGIN]);
     }
 
     #[test]
