@@ -28,8 +28,6 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
-    future::Future,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -51,39 +49,26 @@ use rakazo_auth::{
     API_KEY_RATE_LIMIT, SlidingWindowRateLimiter, StoredApiKey, VerifiedApiKey, create_api_key,
     hash_api_key, verify_api_key_record,
 };
-use rakazo_contracts::threads::THREAD_MESSAGE_TEXT_MAX_LENGTH;
+use rakazo_contracts::threads::{THREAD_MESSAGE_TEXT_MAX_LENGTH, ThreadSendInput, ThreadTarget};
+use rakazo_db::public_tasks::{PublicTaskStatus, TASK_FAILURE_MESSAGE, TaskRead, TaskSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Digest as _;
 use tokio::sync::{Mutex, broadcast};
 
+use crate::store_pg::{PgStore, PublicDispatch};
+
 /// TS `MAX_PUBLIC_API_BODY_BYTES`: 1 MiB, applied to chat/task writes.
 pub const MAX_PUBLIC_API_BODY_BYTES: usize = 1024 * 1024;
-/// `rakazo_runs` DDL, identical to `CREATE_RUNS_TABLE_SQL` in
-/// bins/worker run_store.rs (both binaries agree on the table; the
-/// worker owns its lifecycle, this side only ensures + writes rows).
-pub const CREATE_RUNS_TABLE_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
-  run_id text PRIMARY KEY, \
-  bot_id text NOT NULL, \
-  thread_id text NOT NULL, \
-  prompt text NOT NULL, \
-  model_provider text, \
-  model_id text, \
-  script jsonb, \
-  status text NOT NULL, \
-  status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
-  fence bigint NOT NULL DEFAULT 0, \
-  events jsonb NOT NULL DEFAULT '[]'::jsonb, \
-  messaging_mirrored_at timestamptz, \
-  updated_at timestamptz NOT NULL DEFAULT now()\
-)";
+pub use rakazo_db::public_tasks::CREATE_RUNS_TABLE_SQL;
 /// TS `NON_STREAMING_WAIT_MS`: a non-streaming chat waits 15 minutes.
 pub const NON_STREAMING_WAIT_MS: u64 = 15 * 60_000;
 /// TS `MAX_OPEN_FOLLOWS_PER_KEY`: live task streams one key may hold.
 pub const MAX_OPEN_FOLLOWS_PER_KEY: usize = 20;
 /// How often a task stream with nothing new says so (TS heartbeat ping).
 const FOLLOW_PING_INTERVAL: Duration = Duration::from_secs(15);
+const DURABLE_TASK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const TASK_STORAGE_RETRY_AFTER_SECONDS: u64 = 1;
 
 const SSE_HEADERS: [(&str, &str); 3] = [
     ("cache-control", "no-store"),
@@ -121,6 +106,29 @@ pub struct PublicTask {
     pub error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl From<TaskSnapshot> for PublicTask {
+    fn from(snapshot: TaskSnapshot) -> Self {
+        let status = match snapshot.status {
+            PublicTaskStatus::Working => TaskStatus::Working,
+            PublicTaskStatus::NeedsInput => TaskStatus::NeedsInput,
+            PublicTaskStatus::Completed => TaskStatus::Completed,
+            PublicTaskStatus::Failed => TaskStatus::Failed,
+            PublicTaskStatus::Cancelled => TaskStatus::Cancelled,
+        };
+        Self {
+            id: snapshot.id,
+            object: "task".to_owned(),
+            bot_id: snapshot.bot_id,
+            status,
+            output: snapshot.output,
+            question: snapshot.question,
+            error: (status == TaskStatus::Failed).then(|| TASK_FAILURE_MESSAGE.to_owned()),
+            created_at: crate::store_pg::iso_of(snapshot.created_at),
+            updated_at: crate::store_pg::iso_of(snapshot.updated_at),
+        }
+    }
 }
 
 /// `PublicBotSchema`.
@@ -507,14 +515,39 @@ impl PublicFailure {
         self
     }
 
-    fn task_response(&self) -> Response {
-        let body = TaskErrorBody {
+    pub(crate) fn storage_unavailable() -> Self {
+        Self::new(503, "Task storage is temporarily unavailable. Try again.")
+            .with_retry_after(TASK_STORAGE_RETRY_AFTER_SECONDS)
+    }
+
+    pub(crate) fn task_not_found() -> Self {
+        Self::not_found("No task with that id")
+    }
+
+    pub(crate) fn space_paused() -> Self {
+        Self::forbidden("This space is paused")
+    }
+
+    pub(crate) fn scoped_task(read: TaskRead) -> Result<TaskSnapshot, Self> {
+        match read {
+            TaskRead::Found(task) => Ok(task),
+            TaskRead::Missing => Err(Self::task_not_found()),
+            TaskRead::Paused => Err(Self::space_paused()),
+            TaskRead::Revoked => Err(Self::unauthorized("Access has expired")),
+        }
+    }
+
+    fn task_body(&self) -> TaskErrorBody {
+        TaskErrorBody {
             error: TaskErrorInner {
                 message: self.message.clone(),
                 status: self.status,
             },
-        };
-        self.respond(Json(body))
+        }
+    }
+
+    fn task_response(&self) -> Response {
+        self.respond(Json(self.task_body()))
     }
 
     fn open_ai_response(&self) -> Response {
@@ -548,6 +581,13 @@ pub struct KeyCaller {
     pub user_id: String,
     pub email: String,
     pub key_id: String,
+    persisted_key: bool,
+}
+
+impl KeyCaller {
+    fn persisted_key_id(&self) -> Option<&str> {
+        self.persisted_key.then_some(self.key_id.as_str())
+    }
 }
 
 /// `Authorization: Bearer <key>`, else `x-api-key` (as OpenAI clients send).
@@ -628,32 +668,8 @@ fn actor_for(caller: &KeyCaller, space_id: &str) -> Option<rakazo_contracts::ids
     })
 }
 
-/// Bots of the caller's spaces in the shared store: every member space
-/// (memory `list_spaces`, whose `spaces` carry their bots) or the PG
-/// default space (`PgStore::list_bots` is per-space; the session guard
-/// derives the same default space for the user). PG rows carry no
-/// space name on `Bot`, so the space id stands in as its name there.
-async fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Vec<SeedBot> {
-    if let Some(pg_store) = &shared.pg_store {
-        let space_id = format!("space_{}", caller.user_id);
-        let Some(actor) = actor_for(caller, &space_id) else {
-            return Vec::new();
-        };
-        return pg_store
-            .list_bots(&actor)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|bot| SeedBot {
-                id: bot.id.clone(),
-                name: bot.name.clone(),
-                space_id: bot.space_id.clone(),
-                space_name: bot.space_id.clone(),
-                space_paused: false,
-                owner_user_id: caller.user_id.clone(),
-            })
-            .collect();
-    }
+/// Bots visible through the app's in-memory stores.
+fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Vec<SeedBot> {
     let space_id = format!("space_{}", caller.user_id);
     let Some(actor) = actor_for(caller, &space_id) else {
         return Vec::new();
@@ -748,7 +764,7 @@ impl TaskCell {
 struct SharedStores {
     store: Arc<crate::store::InMemoryStore>,
     auth: Option<crate::auth_routes::AuthStore>,
-    pg_store: Option<Arc<crate::store_pg::PgStore>>,
+    pg_store: Option<Arc<PgStore>>,
     pg_pool: Option<sqlx::PgPool>,
 }
 
@@ -788,7 +804,7 @@ impl PublicApiState {
     pub fn live(
         store: Arc<crate::store::InMemoryStore>,
         auth: crate::auth_routes::AuthStore,
-        pg_store: Option<Arc<crate::store_pg::PgStore>>,
+        pg_store: Option<Arc<PgStore>>,
         pg_pool: Option<sqlx::PgPool>,
     ) -> Self {
         Self::from_shared(Some(SharedStores {
@@ -957,8 +973,7 @@ impl PublicApiState {
         // the in-memory seeded keys remain the fallback (env lifecycle
         // key, tests). A verified PG presentation also stamps
         // `lastRequest`/`requestCount` back onto the row.
-        let mut verified = VerifiedApiKey::Invalid;
-        let mut pg_answered = false;
+        let mut verified = None;
         if let Some(pool) = self
             .core
             .shared
@@ -970,40 +985,34 @@ impl PublicApiState {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            match repo
+            let record = repo
                 .find_by_hashes(&[hash_api_key(&key), hex])
                 .await
-            {
-                Ok(Some(record)) => {
-                    let now = now_ms();
-                    verified = {
-                        let mut limiter = self.core.limiter.lock().await;
-                        verify_api_key_record(
-                            &key,
-                            std::slice::from_ref(&record),
-                            &mut limiter,
-                            now,
-                        )
-                    };
-                    if matches!(verified, VerifiedApiKey::Ok { .. }) {
-                        pg_answered = true;
-                        let count = record.request_count.unwrap_or(0) as i64 + 1;
-                        if let Err(error) = repo.touch(&record.id, count, now, now).await {
-                            tracing::warn!(error = %error, key_id = %record.id, "api key touch failed");
-                        }
+                .map_err(|_| PublicFailure::storage_unavailable())?;
+            if let Some(record) = record {
+                let now = now_ms();
+                let result = {
+                    let mut limiter = self.core.limiter.lock().await;
+                    verify_api_key_record(&key, std::slice::from_ref(&record), &mut limiter, now)
+                };
+                if matches!(result, VerifiedApiKey::Ok { .. }) {
+                    let count = record.request_count.unwrap_or(0) as i64 + 1;
+                    if repo.touch(&record.id, count, now, now).await.is_err() {
+                        tracing::warn!("api key touch failed");
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "api key lookup failed; falling back to seeded keys");
-                }
+                verified = Some(result);
             }
         }
-        if !pg_answered {
-            let records = self.core.keys.lock().await;
-            let mut limiter = self.core.limiter.lock().await;
-            verified = verify_api_key_record(&key, &records, &mut limiter, now_ms());
-        }
+        let persisted_key = verified.is_some();
+        let verified = match verified {
+            Some(value) => value,
+            None => {
+                let records = self.core.keys.lock().await;
+                let mut limiter = self.core.limiter.lock().await;
+                verify_api_key_record(&key, &records, &mut limiter, now_ms())
+            }
+        };
         let (user_id, key_id) = match verified {
             VerifiedApiKey::Ok { user_id, key_id } => (user_id, key_id),
             VerifiedApiKey::RateLimited { retry_after_ms } => {
@@ -1024,6 +1033,7 @@ impl PublicApiState {
                     user_id,
                     email: user.email,
                     key_id,
+                    persisted_key,
                 });
             }
             // A seeded deactivated account stays refused even when the
@@ -1032,29 +1042,43 @@ impl PublicApiState {
             Some(_) => return Err(PublicFailure::unauthorized("Invalid API key")),
             None => {}
         }
-        // Live wiring: a user provisioned by sign-up (memory or PG auth
-        // store) authenticates by the same key check; the memory/PG
-        // user rows carry no deactivated flag, so existence is the gate.
-        if let Some(auth) = self.core.shared.as_ref().and_then(|s| s.auth.clone())
-            && let Ok(Some(record)) = auth.get_user_by_id(&user_id).await
+        if let Some(auth) = self
+            .core
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.auth.as_ref())
         {
-            return Ok(KeyCaller {
-                user_id,
-                email: record.email,
-                key_id,
-            });
+            let user = auth
+                .get_user_by_id(&user_id)
+                .await
+                .map_err(|_| PublicFailure::storage_unavailable())?;
+            if let Some(record) = user.filter(|record| !record.is_deactivated()) {
+                return Ok(KeyCaller {
+                    user_id,
+                    email: record.email,
+                    key_id,
+                    persisted_key,
+                });
+            }
         }
         Err(PublicFailure::unauthorized("Invalid API key"))
     }
 
-    /// The caller's bots in spaces that are not paused (`listBots`):
-    /// seeded core bots plus, on the live wiring, every bot in the
-    /// caller's spaces in the shared bots store (`bots.list` as the
-    /// caller, TS `spaceActors` + per-space `bots.list`). Shared-store
-    /// spaces carry no paused flag in memory, and the PG twin reads
-    /// the caller's default space (the space the session guard derives
-    /// for the user), so neither filters on paused.
-    async fn list_bots(&self, caller: &KeyCaller) -> Vec<SeedBot> {
+    fn pg_store(&self) -> Result<Option<&Arc<PgStore>>, PublicFailure> {
+        match self.core.shared.as_ref() {
+            Some(shared) if shared.pg_store.is_some() => Ok(shared.pg_store.as_ref()),
+            Some(shared) if shared.pg_pool.is_some() => Err(PublicFailure::storage_unavailable()),
+            _ => Ok(None),
+        }
+    }
+
+    async fn list_bots(&self, caller: &KeyCaller) -> Result<Vec<SeedBot>, PublicFailure> {
+        if let Some(store) = self.pg_store()? {
+            return store
+                .list_public_bots(&caller.user_id)
+                .await
+                .map_err(|_| PublicFailure::storage_unavailable());
+        }
         let mut bots: Vec<SeedBot> = self
             .core
             .bots
@@ -1065,13 +1089,13 @@ impl PublicApiState {
             .cloned()
             .collect();
         if let Some(shared) = self.core.shared.as_ref() {
-            for bot in shared_bots(shared, caller).await {
+            for bot in shared_bots(shared, caller) {
                 if !bots.iter().any(|existing| existing.id == bot.id) {
                     bots.push(bot);
                 }
             }
         }
-        bots
+        Ok(bots)
     }
 
     /// A bot by id, or by a name only one of the caller's bots has.
@@ -1080,34 +1104,43 @@ impl PublicApiState {
         caller: &KeyCaller,
         reference: &str,
     ) -> Result<SeedBot, PublicFailure> {
-        let bots = self.list_bots(caller).await;
-        if let Some(bot) = bots.iter().find(|bot| bot.id == reference) {
+        let bots = self.list_bots(caller).await?;
+        if let Some(bot) = bots
+            .iter()
+            .find(|bot| !bot.space_paused && bot.id == reference)
+        {
             return Ok(bot.clone());
         }
-        let named: Vec<&SeedBot> = bots
+        let mut named = bots
             .iter()
-            .filter(|bot| bot.name.eq_ignore_ascii_case(reference))
-            .collect();
-        if named.len() == 1 {
-            return Ok(named[0].clone());
+            .filter(|bot| !bot.space_paused && bot.name.eq_ignore_ascii_case(reference));
+        if let Some(bot) = named.next() {
+            if named.next().is_some() {
+                return Err(PublicFailure::bad_request(
+                    "More than one bot has that name; use its id",
+                ));
+            }
+            return Ok(bot.clone());
         }
-        if named.len() > 1 {
-            return Err(PublicFailure::bad_request(
-                "More than one bot has that name; use its id",
-            ));
-        }
-        let paused_match = self.core.bots.lock().await.iter().any(|bot| {
-            bot.owner_user_id == caller.user_id
-                && bot.space_paused
-                && (bot.id == reference || bot.name.eq_ignore_ascii_case(reference))
-        });
-        if paused_match {
-            return Err(PublicFailure::forbidden("This space is paused"));
+        let matches_paused = |bot: &SeedBot| {
+            bot.space_paused && (bot.id == reference || bot.name.eq_ignore_ascii_case(reference))
+        };
+        if bots.iter().any(matches_paused)
+            || (self.pg_store()?.is_none()
+                && self
+                    .core
+                    .bots
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|bot| bot.owner_user_id == caller.user_id && matches_paused(bot)))
+        {
+            return Err(PublicFailure::space_paused());
         }
         Err(PublicFailure::not_found("No bot with that id or name"))
     }
 
-    async fn own_task(
+    async fn own_memory_task(
         &self,
         caller: &KeyCaller,
         task_id: &str,
@@ -1119,99 +1152,26 @@ impl PublicApiState {
             .await
             .get(task_id)
             .filter(|cell| cell.owner_user_id == caller.user_id)
-            .cloned();
-        match cell {
-            Some(cell) if cell.space_paused => {
-                Err(PublicFailure::forbidden("This space is paused"))
-            }
-            Some(cell) => Ok(cell),
-            None => {
-                // Review H6: in Postgres mode the durable row is the
-                // source of truth — a task created by another API
-                // process (or before a restart) must still resolve.
-                // Synthesize a cell from the row (ownership via the
-                // bot's space membership) and start mirroring it.
-                if let Some(pool) = self
-                    .core
-                    .shared
-                    .as_ref()
-                    .and_then(|shared| shared.pg_pool.clone())
-                    && let Some(cell) = self.task_cell_from_pg(&pool, caller, task_id).await
-                {
-                    let paused = cell.space_paused;
-                    self.core
-                        .tasks
-                        .lock()
-                        .await
-                        .insert(task_id.to_string(), Arc::clone(&cell));
-                    if !paused {
-                        spawn_pg_poller(pool, Arc::clone(&cell));
-                    }
-                    return if paused {
-                        Err(PublicFailure::forbidden("This space is paused"))
-                    } else {
-                        Ok(cell)
-                    };
-                }
-                Err(PublicFailure::not_found("No task with that id"))
-            }
+            .cloned()
+            .ok_or_else(PublicFailure::task_not_found)?;
+        if cell.space_paused {
+            return Err(PublicFailure::space_paused());
         }
+        Ok(cell)
     }
 
-    /// Build a task cell from a `rakazo_runs` row when the caller
-    /// owns the bot (`bots.userId`, the PG twins' ownership column —
-    /// sign-up's default space has no `space_members` row) or is a
-    /// member of the bot's space (review H6). Returns None on any
-    /// miss (unknown run, not owner/member, unreadable row) so the
-    /// caller answers the same typed 404 as an unknown task.
-    async fn task_cell_from_pg(
+    async fn task_source(
         &self,
-        pool: &sqlx::PgPool,
         caller: &KeyCaller,
-        task_id: &str,
-    ) -> Option<Arc<TaskCell>> {
-        use sqlx::Row;
-        let row = sqlx::query(
-            "SELECT r.bot_id AS bot_id, r.status AS status, r.events AS events, \
-                    b.\"spaceId\" AS space_id, COALESCE(s.\"pausedAt\" IS NOT NULL, false) AS paused \
-             FROM public.rakazo_runs r \
-             JOIN \"bots\" b ON b.\"id\" = r.bot_id \
-             LEFT JOIN \"spaces\" s ON s.\"id\" = b.\"spaceId\" \
-             WHERE r.run_id = $1 \
-               AND (b.\"userId\" = $2 \
-                    OR EXISTS (SELECT 1 FROM \"space_members\" sm \
-                               WHERE sm.\"spaceId\" = b.\"spaceId\" AND sm.\"userId\" = $2))",
-        )
-        .bind(task_id)
-        .bind(&caller.user_id)
-        .fetch_optional(pool)
-        .await
-        .ok()??;
-        let bot_id: String = row.try_get("bot_id").ok()?;
-        let space_id: String = row.try_get("space_id").ok()?;
-        let paused: bool = row.try_get("paused").ok()?;
-        let status_text: String = row.try_get("status").ok()?;
-        let events: serde_json::Value = row.try_get("events").ok()?;
-        let (status, output, question, error) = pg_run_projection(&status_text, &events);
-        let now = now_iso();
-        Some(Arc::new(TaskCell::new(
-            caller.user_id.clone(),
-            bot_id.clone(),
-            space_id,
-            paused,
-            None,
-            PublicTask {
-                id: task_id.to_string(),
-                object: "task".to_owned(),
-                bot_id,
-                status,
-                output,
-                question,
-                error,
-                created_at: now.clone(),
-                updated_at: now,
-            },
-        )))
+        task_id: String,
+    ) -> Result<TaskSource, PublicFailure> {
+        match self.pg_store()? {
+            Some(store) => Ok(TaskSource::postgres(store, caller, task_id)),
+            None => self
+                .own_memory_task(caller, &task_id)
+                .await
+                .map(TaskSource::Memory),
+        }
     }
 
     async fn assert_can_follow(&self, caller: &KeyCaller) -> Result<(), PublicFailure> {
@@ -1247,9 +1207,6 @@ impl PublicApiState {
     }
 
     fn next_task_id(&self) -> String {
-        // Globally unique (review C1): this id is also the durable
-        // run primary key in Postgres mode, so per-process counter +
-        // PID collisions across replicas/restarts must be impossible.
         crate::store_pg::unique_id("task")
     }
 
@@ -1327,27 +1284,8 @@ impl PublicApiState {
         });
     }
 
-    /// Start one turn for a fresh task cell (TS `send`: the message
-    /// lands in the bot's thread, then the turn runs). With a PG pool
-    /// the turn is a `run.continue` job in `rakazo_runs` a worker
-    /// drains (its runtime/model, not this process's scripted one);
-    /// a dispatch failure falls back to the inline scripted turn with
-    /// a warning. In memory mode the message is appended to the shared
-    /// thread store best-effort and the turn runs inline scripted.
-    async fn start_turn(&self, cell: Arc<TaskCell>, bot: &SeedBot, text: String) {
-        if let Some(pool) = self
-            .core
-            .shared
-            .as_ref()
-            .and_then(|shared| shared.pg_pool.clone())
-        {
-            match self.start_pg_run(pool, Arc::clone(&cell), bot, &text).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(%error, "public task: Postgres run dispatch failed; running the turn inline");
-                }
-            }
-        }
+    /// Append to the memory chat before starting the scripted turn.
+    async fn start_memory_turn(&self, cell: Arc<TaskCell>, bot: &SeedBot, text: String) {
         let thread_id = self.append_thread_message(&cell, bot, &text).await;
         self.spawn_run(cell, text, thread_id);
     }
@@ -1364,9 +1302,6 @@ impl PublicApiState {
         text: &str,
     ) -> Option<String> {
         let shared = self.core.shared.as_ref()?;
-        if shared.pg_store.is_some() {
-            return None;
-        }
         let caller = KeyCaller {
             user_id: bot.owner_user_id.clone(),
             email: self
@@ -1378,6 +1313,7 @@ impl PublicApiState {
                 .map(|user| user.email.clone())
                 .unwrap_or_else(|| bot.owner_user_id.clone()),
             key_id: String::new(),
+            persisted_key: false,
         };
         let actor = actor_for(&caller, &bot.space_id)?;
         let task_id = cell.snapshot().await.id;
@@ -1388,8 +1324,8 @@ impl PublicApiState {
                 "clientNonce": format!("api:{task_id}"),
             }))
             .ok()?;
-        if let Err(error) = shared.store.send_message(&actor, &input) {
-            tracing::debug!(?error, bot_id = %bot.id, "public task: thread append skipped");
+        if shared.store.send_message(&actor, &input).is_err() {
+            tracing::debug!(bot_id = %bot.id, "public task: thread append skipped");
             return None;
         }
         shared
@@ -1398,63 +1334,52 @@ impl PublicApiState {
             .map(|(thread_id, _, _)| thread_id)
     }
 
-    /// Record the run in `rakazo_runs` and enqueue `run.continue` for
-    /// a worker (PG lease queue, `rakazo-db`); a poller then mirrors
-    /// the row into the task cell until it settles. The DDL mirrors
-    /// `CREATE_RUNS_TABLE_SQL` in bins/worker run_store.rs (kept
-    /// identical: both binaries must agree on the table).
-    async fn start_pg_run(
-        &self,
-        pool: sqlx::PgPool,
-        cell: Arc<TaskCell>,
-        bot: &SeedBot,
-        text: &str,
-    ) -> Result<(), String> {
-        sqlx::raw_sql(CREATE_RUNS_TABLE_SQL)
-            .execute(&pool)
-            .await
-            .map_err(|error| error.to_string())?;
-        let task_id = cell.snapshot().await.id;
-        let thread_id = match self.core.shared.as_ref().and_then(|s| s.pg_store.clone()) {
-            Some(pg_store) => pg_store
-                .resolve_subscribe_thread(Some(&bot.id), None, None)
-                .await
-                .ok()
-                .flatten()
-                .map(|(thread_id, _, _)| thread_id)
-                .unwrap_or_else(|| format!("thread_{}", bot.id)),
-            None => format!("thread_{}", bot.id),
+    async fn send_durable_task(
+        store: &Arc<PgStore>,
+        caller: &KeyCaller,
+        bot_id: String,
+        space_id: &str,
+        text: String,
+        follow_task_id: Option<&str>,
+    ) -> Result<StartedTask, PublicFailure> {
+        let actor = actor_for(caller, space_id).ok_or_else(PublicFailure::storage_unavailable)?;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| PublicFailure::storage_unavailable())?;
+        let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let input = ThreadSendInput {
+            target: ThreadTarget {
+                bot_id: Some(bot_id),
+                group_id: None,
+            },
+            text: Some(text),
+            client_nonce: Some(format!("api:{nonce}")),
+            image_handling: None,
+            artifact_ids: None,
+            mentions: None,
+            reply_to_message_id: None,
+            reply_quote: None,
+            reply_quotes: None,
+            native_calendar_device_key: None,
+            from_page: None,
+            expected_thread_id: None,
         };
-        // Insert-only (review C1): task ids are globally unique, so a
-        // conflict means a genuine duplicate submission bug — surface
-        // the error instead of resetting the existing durable run.
-        sqlx::query(
-            "INSERT INTO public.rakazo_runs \
-             (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events) \
-             VALUES ($1,$2,$3,$4,$5,$6,'queued','[\"queued\"]'::jsonb,0,'[]'::jsonb)",
-        )
-        .bind(&task_id)
-        .bind(&bot.id)
-        .bind(&thread_id)
-        .bind(text)
-        .bind(deployment_model().0)
-        .bind(deployment_model().1)
-        .execute(&pool)
-        .await
-        .map_err(|error| error.to_string())?;
-        rakazo_db::PgJobQueue::new(pool.clone())
-            .enqueue(&rakazo_db::Job {
-                name: "run.continue".to_string(),
-                payload: serde_json::json!({"runId": task_id}),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: Some(format!("run:{task_id}")),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        spawn_pg_poller(pool, cell);
-        Ok(())
+        let (provider, model_id) = deployment_model();
+        let snapshot = store
+            .send_public_message(
+                &actor,
+                &input,
+                PublicDispatch {
+                    key_id: caller.persisted_key_id(),
+                    follow_task_id,
+                    model: (&provider, &model_id),
+                },
+            )
+            .await?;
+        Ok(StartedTask {
+            source: TaskSource::postgres(store, caller, snapshot.id.clone()),
+            task: snapshot.into(),
+            callback_secret: None,
+        })
     }
 
     async fn new_task_cell(
@@ -1500,14 +1425,23 @@ impl PublicApiState {
         callback_url: Option<String>,
     ) -> Result<StartedTask, PublicFailure> {
         let bot = self.resolve_bot(caller, bot_reference).await?;
+        if let Some(store) = self.pg_store()? {
+            if callback_url.is_some() {
+                return Err(PublicFailure::new(
+                    503,
+                    "Task callback delivery is unavailable",
+                ));
+            }
+            return Self::send_durable_task(store, caller, bot.id, &bot.space_id, text, None).await;
+        }
         let cell = self.new_task_cell(caller, &bot, callback_url.clone()).await;
-        self.start_turn(Arc::clone(&cell), &bot, text).await;
+        self.start_memory_turn(Arc::clone(&cell), &bot, text).await;
         let task = cell.snapshot().await;
         let callback_secret = callback_url
             .as_ref()
             .map(|url| self.callback_secret(caller, url));
         Ok(StartedTask {
-            cell,
+            source: TaskSource::Memory(cell),
             task,
             callback_secret,
         })
@@ -1521,7 +1455,21 @@ impl PublicApiState {
         task_id: &str,
         text: String,
     ) -> Result<StartedTask, PublicFailure> {
-        let cell = self.own_task(caller, task_id).await?;
+        if let Some(store) = self.pg_store()? {
+            let current = store
+                .read_public_task(&caller.user_id, task_id, caller.persisted_key_id())
+                .await?;
+            return Self::send_durable_task(
+                store,
+                caller,
+                current.bot_id,
+                &current.space_id,
+                text,
+                Some(task_id),
+            )
+            .await;
+        }
+        let cell = self.own_memory_task(caller, task_id).await?;
         let current = cell.snapshot().await;
         if task_settled(current.status) {
             let bot = SeedBot {
@@ -1534,10 +1482,10 @@ impl PublicApiState {
             };
             let callback_url = cell.callback_url.clone();
             let fresh = self.new_task_cell(caller, &bot, callback_url).await;
-            self.start_turn(Arc::clone(&fresh), &bot, text).await;
+            self.start_memory_turn(Arc::clone(&fresh), &bot, text).await;
             let task = fresh.snapshot().await;
             return Ok(StartedTask {
-                cell: fresh,
+                source: TaskSource::Memory(fresh),
                 task,
                 callback_secret: None,
             });
@@ -1550,13 +1498,10 @@ impl PublicApiState {
             inner.task.updated_at = now_iso();
         }
         let _ = cell.tx.send(());
-        // A follow-up joining a live task keeps this process's inline
-        // turn (the join/steering semantics in memory mode); the PG
-        // fresh-task path above is the worker-dispatched one.
         self.spawn_run(Arc::clone(&cell), text, None);
         let task = cell.snapshot().await;
         Ok(StartedTask {
-            cell,
+            source: TaskSource::Memory(cell),
             task,
             callback_secret: None,
         })
@@ -1564,25 +1509,18 @@ impl PublicApiState {
 
     /// The task once it settles, or as it reads when the wait runs out
     /// (`waitForTask`); `wait` is the non-streaming chat wait.
-    async fn wait_for_task(&self, cell: &TaskCell) -> PublicTask {
-        let mut receiver = cell.subscribe();
-        let deadline = tokio::time::Instant::now() + self.wait_timeout();
-        loop {
-            let task = cell.snapshot().await;
-            if task_settled(task.status) {
-                return task;
-            }
-            tokio::select! {
-                changed = receiver.recv() => {
-                    if changed.is_err() {
-                        return cell.snapshot().await;
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    return cell.snapshot().await;
-                }
-            }
+    async fn wait_for_task(&self, source: TaskSource) -> Result<PublicTask, PublicFailure> {
+        let mut updates = TaskUpdates::new(source);
+        let deadline = tokio::time::sleep(self.wait_timeout());
+        tokio::pin!(deadline);
+        let mut task = updates.source.read().await?;
+        while !task_settled(task.status) {
+            task = tokio::select! {
+                next = updates.next() => next?,
+                _ = &mut deadline => return updates.source.read().await,
+            };
         }
+        Ok(task)
     }
 }
 
@@ -1604,126 +1542,83 @@ fn deployment_model() -> (String, String) {
     (provider, id)
 }
 
-/// Mirror one `rakazo_runs` row into a task cell every 50 ms until
-/// the run settles (the PG twin of the inline runtime's `mutate`
-/// calls: follow/wait wake on the same cell broadcasts). Repeated
-/// read failures fail the task after ~30 s instead of hanging it.
-fn spawn_pg_poller(pool: sqlx::PgPool, cell: Arc<TaskCell>) {
-    tokio::spawn(async move {
-        let task_id = cell.snapshot().await.id;
-        let mut failures = 0u32;
-        loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            match poll_pg_run(&pool, &task_id, &cell).await {
-                Ok(true) => return,
-                Ok(false) => failures = 0,
-                Err(error) => {
-                    failures += 1;
-                    if failures > 600 {
-                        tracing::warn!(%error, task_id = %task_id, "public task: run row unreadable; failing task");
-                        cell.mutate(|task| {
-                            task.error = Some(format!("run state unavailable: {error}"));
-                            task.status = TaskStatus::Failed;
-                        })
-                        .await;
-                        return;
-                    }
-                }
-            }
-        }
-    });
+enum TaskSource {
+    Memory(Arc<TaskCell>),
+    Postgres {
+        store: Arc<PgStore>,
+        user_id: String,
+        key_id: Option<String>,
+        task_id: String,
+    },
 }
 
-async fn poll_pg_run(pool: &sqlx::PgPool, task_id: &str, cell: &TaskCell) -> Result<bool, String> {
-    use sqlx::Row;
-    let row = sqlx::query("SELECT status, events FROM public.rakazo_runs WHERE run_id = $1")
-        .bind(task_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "run row missing".to_string())?;
-    let status_text: String = row.get("status");
-    let events: serde_json::Value = row.get("events");
-    let (status, output, question, error) = pg_run_projection(&status_text, &events);
-    let settled = task_settled(status);
-    cell.mutate(|task| {
-        task.status = status;
-        task.output = output;
-        task.question = question;
-        task.error = error;
-    })
-    .await;
-    Ok(settled)
-}
-
-/// Project a `rakazo_runs` (status, events) pair onto the public task
-/// fields: worker run statuses map to the five-way task enum, text
-/// deltas concatenate as output (blank-line separated only at turn
-/// boundaries), an ask/takeover event's text is the question, the
-/// last error event is the failure.
-fn pg_run_projection(
-    status_text: &str,
-    events: &serde_json::Value,
-) -> (TaskStatus, String, Option<String>, Option<String>) {
-    let mut output = String::new();
-    let mut question = None;
-    let mut error = None;
-    // Text events are streaming deltas within one reply (Pi) or one
-    // per turn (scripted): concatenate directly, separating only at
-    // recorded turn boundaries.
-    let mut turn_boundary = false;
-    if let Some(items) = events.as_array() {
-        for item in items {
-            let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-            let payload = item
-                .get("payload")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            match kind {
-                "turn" => turn_boundary = true,
-                "text" => {
-                    if !text.is_empty() {
-                        if turn_boundary && !output.is_empty() && !output.ends_with('\n') {
-                            output.push_str("\n\n");
-                        }
-                        turn_boundary = false;
-                        output.push_str(text);
-                    }
-                }
-                "ask" | "takeover" => {
-                    if !text.is_empty() {
-                        question = Some(text.to_owned());
-                    }
-                }
-                "error" => {
-                    error = Some(
-                        payload
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("The bot stopped")
-                            .to_owned(),
-                    );
-                }
-                _ => {}
-            }
+impl TaskSource {
+    fn postgres(store: &Arc<PgStore>, caller: &KeyCaller, task_id: String) -> Self {
+        Self::Postgres {
+            store: Arc::clone(store),
+            user_id: caller.user_id.clone(),
+            key_id: caller.persisted_key_id().map(str::to_owned),
+            task_id,
         }
     }
-    let status = match status_text {
-        "waiting_input" | "waiting_takeover" => TaskStatus::NeedsInput,
-        "completed" => TaskStatus::Completed,
-        "failed" => TaskStatus::Failed,
-        "cancelled" => TaskStatus::Cancelled,
-        _ => TaskStatus::Working,
-    };
-    if status != TaskStatus::NeedsInput {
-        question = None;
+
+    async fn read(&self) -> Result<PublicTask, PublicFailure> {
+        match self {
+            Self::Memory(cell) => Ok(cell.snapshot().await),
+            Self::Postgres {
+                store,
+                user_id,
+                key_id,
+                task_id,
+            } => store
+                .read_public_task(user_id, task_id, key_id.as_deref())
+                .await
+                .map(PublicTask::from),
+        }
     }
-    (status, output, question, error)
+
+    async fn earlier_output(&self) -> String {
+        match self {
+            Self::Memory(cell) => cell.earlier_output().await,
+            Self::Postgres { .. } => String::new(),
+        }
+    }
+}
+
+struct TaskUpdates {
+    source: TaskSource,
+    memory_events: Option<broadcast::Receiver<()>>,
+    next_poll: tokio::time::Instant,
+}
+
+impl TaskUpdates {
+    fn new(source: TaskSource) -> Self {
+        let memory_events = match &source {
+            TaskSource::Memory(cell) => Some(cell.subscribe()),
+            TaskSource::Postgres { .. } => None,
+        };
+        Self {
+            source,
+            memory_events,
+            next_poll: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn next(&mut self) -> Result<PublicTask, PublicFailure> {
+        if let Some(events) = &mut self.memory_events {
+            // A lagged receiver can still read the current snapshot.
+            let _ = events.recv().await;
+        } else {
+            tokio::time::sleep_until(self.next_poll).await;
+        }
+        let result = self.source.read().await;
+        self.next_poll = tokio::time::Instant::now() + DURABLE_TASK_POLL_INTERVAL;
+        result
+    }
 }
 
 pub(crate) struct StartedTask {
-    cell: Arc<TaskCell>,
+    source: TaskSource,
     pub task: PublicTask,
     pub callback_secret: Option<String>,
 }
@@ -1870,21 +1765,15 @@ fn validate_chat_request(request: &ChatCompletionRequest) -> Result<(), PublicFa
     Ok(())
 }
 
-/// Parses a JSON body the TS way: bad JSON is "Send a JSON body", a
-/// schema miss is a 400 naming the first issue.
+/// Parse JSON without reflecting submitted values in validation errors.
 fn parse_json<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, PublicFailure> {
-    match serde_json::from_slice::<T>(body) {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if error.is_data() || error.is_syntax() {
-                // Field-level detail is the serde message; the TS zod
-                // issue path cannot be recovered from serde errors.
-                Err(PublicFailure::bad_request(format!("body: {error}")))
-            } else {
-                Err(PublicFailure::bad_request("Send a JSON body"))
-            }
+    serde_json::from_slice::<T>(body).map_err(|error| {
+        if error.is_data() {
+            PublicFailure::bad_request("Invalid request body")
+        } else {
+            PublicFailure::bad_request("Send a JSON body")
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,10 +1793,13 @@ async fn models_handler(State(state): State<PublicApiState>, headers: HeaderMap)
         Ok(caller) => caller,
         Err(failure) => return failure.open_ai_response(),
     };
-    let bots: Vec<PublicBot> = state
-        .list_bots(&caller)
-        .await
+    let bots = match state.list_bots(&caller).await {
+        Ok(bots) => bots,
+        Err(failure) => return failure.open_ai_response(),
+    };
+    let bots: Vec<_> = bots
         .iter()
+        .filter(|bot| !bot.space_paused)
         .map(SeedBot::public_bot)
         .collect();
     Json(model_list(&bots)).into_response()
@@ -1952,8 +1844,12 @@ async fn get_task_handler(
         Ok(caller) => caller,
         Err(failure) => return failure.task_response(),
     };
-    match state.own_task(&caller, &task_id).await {
-        Ok(cell) => Json(cell.snapshot().await).into_response(),
+    let source = match state.task_source(&caller, task_id).await {
+        Ok(source) => source,
+        Err(failure) => return failure.task_response(),
+    };
+    match source.read().await {
+        Ok(task) => Json(task).into_response(),
         Err(failure) => failure.task_response(),
     }
 }
@@ -1983,17 +1879,20 @@ async fn send_message_handler(
 }
 
 struct TaskFollowState {
-    cell: Arc<TaskCell>,
-    receiver: broadcast::Receiver<()>,
+    updates: TaskUpdates,
     last: PublicTask,
     ping_interval: Duration,
     ping_due: tokio::time::Instant,
     _guard: FollowGuard,
     started: bool,
+    ended: bool,
 }
 
-type FollowStepFuture =
-    Pin<Box<dyn Future<Output = Option<(Result<Event, Infallible>, TaskFollowState)>> + Send>>;
+fn task_event(task: &PublicTask) -> Event {
+    Event::default()
+        .event("task")
+        .data(serde_json::to_string(task).expect("PublicTask serializes"))
+}
 
 async fn get_task_events_handler(
     State(state): State<PublicApiState>,
@@ -2004,97 +1903,62 @@ async fn get_task_events_handler(
         Ok(caller) => caller,
         Err(failure) => return failure.task_response(),
     };
-    let cell = match state.own_task(&caller, &task_id).await {
-        Ok(cell) => cell,
+    let source = match state.task_source(&caller, task_id).await {
+        Ok(source) => source,
+        Err(failure) => return failure.task_response(),
+    };
+    let updates = TaskUpdates::new(source);
+    let last = match updates.source.read().await {
+        Ok(task) => task,
         Err(failure) => return failure.task_response(),
     };
     let guard = match state.acquire_follow(&caller).await {
         Ok(guard) => guard,
         Err(failure) => return failure.task_response(),
     };
-    let receiver = cell.subscribe();
-    let last = cell.snapshot().await;
     let ping_interval = state.core.ping_interval;
+    let task_id = last.id.clone();
     let follow = TaskFollowState {
-        cell: Arc::clone(&cell),
-        receiver,
+        updates,
         last,
         ping_interval,
         ping_due: tokio::time::Instant::now() + ping_interval,
         _guard: guard,
         started: false,
+        ended: false,
     };
-    let task_id_for_header = follow.last.id.clone();
     let events = stream::unfold(follow, |mut follow| async move {
         if !follow.started {
             follow.started = true;
-            let event = Event::default()
-                .event("task")
-                .data(serde_json::to_string(&follow.last).expect("PublicTask serializes"));
-            if task_settled(follow.last.status) {
-                return Some((Ok(event), follow));
-            }
-            return Some((Ok(event), follow));
+            return Some((Ok(task_event(&follow.last)), follow));
         }
-        if task_settled(follow.last.status) {
+        if follow.ended || task_settled(follow.last.status) {
             return None;
         }
-        tokio::select! {
-            changed = follow.receiver.recv() => {
-                if changed.is_err() {
-                    // Lagged: fall through to the snapshot re-read below.
-                }
-                let next = follow.cell.snapshot().await;
-                if task_changed(&follow.last, &next) {
-                    follow.last = next.clone();
-                    follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
-                    let event = Event::default()
-                        .event("task")
-                        .data(serde_json::to_string(&next).expect("PublicTask serializes"));
-                    Some((Ok(event), follow))
-                } else {
-                    // Unchanged: loop again without emitting.
-                    Box::pin(follow_task_next(follow)).await
-                }
-            }
-            _ = tokio::time::sleep_until(follow.ping_due) => {
-                follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
-                Some((Ok(ping_event()), follow))
-            }
-        }
-    });
-    sse_response(events, Some(&task_id_for_header))
-}
-
-/// Resumes the task-events unfold after an unchanged notification by
-/// delegating to the next step (keeps the unfold closure flat).
-fn follow_task_next(follow: TaskFollowState) -> FollowStepFuture {
-    Box::pin(async move {
-        let mut follow = follow;
         loop {
-            if task_settled(follow.last.status) {
-                return None;
-            }
             tokio::select! {
-                changed = follow.receiver.recv() => {
-                    let _ = changed;
-                    let next = follow.cell.snapshot().await;
-                    if task_changed(&follow.last, &next) {
-                        follow.last = next.clone();
+                next = follow.updates.next() => match next {
+                    Ok(task) if task_changed(&follow.last, &task) => {
+                        follow.last = task;
                         follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
-                        let event = Event::default()
-                            .event("task")
-                            .data(serde_json::to_string(&next).expect("PublicTask serializes"));
+                        return Some((Ok(task_event(&follow.last)), follow));
+                    }
+                    Ok(_) => {}
+                    Err(failure) => {
+                        follow.ended = true;
+                        let event = Event::default().event("error")
+                            .data(serde_json::to_string(&failure.task_body()).expect("task error serializes"));
                         return Some((Ok(event), follow));
                     }
-                }
+                },
                 _ = tokio::time::sleep_until(follow.ping_due) => {
                     follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
                     return Some((Ok(ping_event()), follow));
                 }
             }
         }
-    })
+    });
+    sse_response(events, Some(&task_id))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2108,8 +1972,7 @@ enum ChatPhase {
 }
 
 struct ChatFollowState {
-    cell: Arc<TaskCell>,
-    receiver: broadcast::Receiver<()>,
+    updates: TaskUpdates,
     model: String,
     created: i64,
     earlier_output: String,
@@ -2118,13 +1981,31 @@ struct ChatFollowState {
     phase: ChatPhase,
     ping_interval: Duration,
     ping_due: tokio::time::Instant,
-    _guard: FollowGuard,
+    _guard: Option<FollowGuard>,
 }
 
 impl ChatFollowState {
     fn chunk(&self, delta: ChatDelta, finish: Option<&'static str>) -> Event {
         let body = chat_completion_chunk(&self.last, &self.model, self.created, delta, finish);
         Event::default().data(serde_json::to_string(&body).expect("chunk serializes"))
+    }
+
+    fn next_content(&mut self) -> Option<Event> {
+        if task_settled(self.last.status) {
+            return Some(self.terminal_event());
+        }
+        let answer = task_answer(&self.last, &self.earlier_output);
+        let content = unsent_text(&self.sent_answer, &answer);
+        self.sent_answer = answer;
+        (!content.is_empty()).then(|| {
+            self.chunk(
+                ChatDelta {
+                    role: None,
+                    content: Some(content),
+                },
+                None,
+            )
+        })
     }
 
     fn terminal_event(&mut self) -> Event {
@@ -2176,9 +2057,21 @@ async fn chat_completions_handler(
         Ok(text) => text,
         Err(failure) => return failure.open_ai_response(),
     };
-    if let Err(failure) = state.assert_can_follow(&caller).await {
-        return failure.open_ai_response();
-    }
+    let durable = match state.pg_store() {
+        Ok(store) => store.is_some(),
+        Err(failure) => return failure.open_ai_response(),
+    };
+    let guard = if request.stream == Some(true) || durable {
+        match state.acquire_follow(&caller).await {
+            Ok(guard) => Some(guard),
+            Err(failure) => return failure.open_ai_response(),
+        }
+    } else {
+        if let Err(failure) = state.assert_can_follow(&caller).await {
+            return failure.open_ai_response();
+        }
+        None
+    };
     let started = match state.create_task(&caller, &request.model, text, None).await {
         Ok(started) => started,
         Err(failure) => return failure.open_ai_response(),
@@ -2186,8 +2079,12 @@ async fn chat_completions_handler(
     let created = now_secs();
     let task_id = started.task.id.clone();
 
+    let earlier_output = started.source.earlier_output().await;
     if request.stream != Some(true) {
-        let task = state.wait_for_task(&started.cell).await;
+        let task = match state.wait_for_task(started.source).await {
+            Ok(task) => task,
+            Err(failure) => return failure.open_ai_response(),
+        };
         let mut response = if matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
             let message = task
                 .error
@@ -2199,7 +2096,7 @@ async fn chat_completions_handler(
                 &task,
                 &request.model,
                 created,
-                &started.cell.earlier_output().await,
+                &earlier_output,
             ))
             .into_response()
         };
@@ -2209,17 +2106,17 @@ async fn chat_completions_handler(
         return response;
     }
 
-    let guard = match state.acquire_follow(&caller).await {
-        Ok(guard) => guard,
+    let updates = TaskUpdates::new(started.source);
+    let last = match updates.source.read().await {
+        Ok(task) => task,
         Err(failure) => return failure.open_ai_response(),
     };
     let follow = ChatFollowState {
-        receiver: started.cell.subscribe(),
-        cell: Arc::clone(&started.cell),
+        updates,
         model: request.model.clone(),
         created,
-        earlier_output: started.cell.earlier_output().await,
-        last: started.task,
+        earlier_output,
+        last,
         sent_answer: String::new(),
         phase: ChatPhase::Role,
         ping_interval: state.core.ping_interval,
@@ -2240,38 +2137,31 @@ async fn chat_completions_handler(
                 Some((Ok(event), follow))
             }
             ChatPhase::Streaming => {
-                if task_settled(follow.last.status) {
-                    let event = follow.terminal_event();
+                if let Some(event) = follow.next_content() {
                     return Some((Ok(event), follow));
                 }
-                tokio::select! {
-                    changed = follow.receiver.recv() => {
-                        let _ = changed;
-                        let next = follow.cell.snapshot().await;
-                        if task_changed(&follow.last, &next) {
-                            follow.last = next.clone();
+                loop {
+                    tokio::select! {
+                        next = follow.updates.next() => match next {
+                            Ok(task) if task_changed(&follow.last, &task) => {
+                                follow.last = task;
+                                follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
+                                if let Some(event) = follow.next_content() {
+                                    return Some((Ok(event), follow));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(failure) => {
+                                follow.phase = ChatPhase::Done;
+                                let body = open_ai_error(failure.status, &failure.message);
+                                let event = Event::default().data(serde_json::to_string(&body).expect("error serializes"));
+                                return Some((Ok(event), follow));
+                            }
+                        },
+                        _ = tokio::time::sleep_until(follow.ping_due) => {
                             follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
-                        }
-                        if task_settled(follow.last.status) {
-                            let event = follow.terminal_event();
-                            return Some((Ok(event), follow));
-                        }
-                        let answer = task_answer(&follow.last, &follow.earlier_output);
-                        let content = unsent_text(&follow.sent_answer, &answer);
-                        follow.sent_answer = answer;
-                        if content.is_empty() {
-                            // Nothing new yet: ping instead of an empty delta.
                             return Some((Ok(ping_event()), follow));
                         }
-                        let event = follow.chunk(
-                            ChatDelta { role: None, content: Some(content) },
-                            None,
-                        );
-                        Some((Ok(event), follow))
-                    }
-                    _ = tokio::time::sleep_until(follow.ping_due) => {
-                        follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
-                        Some((Ok(ping_event()), follow))
                     }
                 }
             }
@@ -2703,34 +2593,53 @@ mod tests {
     }
 
     #[test]
-    fn pg_run_projection_joins_deltas_and_turns() {
-        let events = json!([
-            {"kind": "text", "payload": {"text": "hello "}},
-            {"kind": "text", "payload": {"text": "from fake"}},
-            {"kind": "turn", "payload": {"type": "turn"}},
-            {"kind": "text", "payload": {"text": "second turn"}},
-        ]);
-        let (status, output, question, error) = pg_run_projection("running", &events);
-        assert_eq!(status, TaskStatus::Working);
-        assert_eq!(output, "hello from fake\n\nsecond turn");
-        assert_eq!(question, None);
-        assert_eq!(error, None);
+    fn pg_run_projection_hides_failure_detail() {
+        let now = chrono::Utc::now();
+        let task = PublicTask::from(TaskSnapshot {
+            id: "task".to_owned(),
+            bot_id: "bot".to_owned(),
+            space_id: "space".to_owned(),
+            thread_id: "thread".to_owned(),
+            latest_run_id: "run".to_owned(),
+            status: PublicTaskStatus::Failed,
+            output: String::new(),
+            question: None,
+            created_at: now,
+            updated_at: now,
+        });
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(
+            task.error.as_deref(),
+            Some("The bot could not finish this task")
+        );
+    }
 
-        let events = json!([
-            {"kind": "text", "payload": {"text": "which one?"}},
-            {"kind": "ask", "payload": {"text": "pick one"}},
-        ]);
-        let (status, output, question, _) = pg_run_projection("waiting_input", &events);
-        assert_eq!(status, TaskStatus::NeedsInput);
-        assert_eq!(output, "which one?");
-        assert_eq!(question.as_deref(), Some("pick one"));
-
-        let events = json!([
-            {"kind": "error", "payload": {"message": "boom 500"}},
-        ]);
-        let (status, _, _, error) = pg_run_projection("failed", &events);
-        assert_eq!(status, TaskStatus::Failed);
-        assert_eq!(error.as_deref(), Some("boom 500"));
+    #[tokio::test]
+    async fn postgres_outage_has_retry_hint_and_leaves_memory_empty() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        pool.close().await;
+        let (mut state, key) = PublicApiState::seeded_for_tests();
+        Arc::get_mut(&mut state.core)
+            .expect("isolated state")
+            .shared = Some(SharedStores {
+            store: Arc::new(crate::store::InMemoryStore::new()),
+            auth: None,
+            pg_store: Some(Arc::new(PgStore::new(pool.clone()))),
+            pg_pool: Some(pool),
+        });
+        let response = public_api_router(state.clone())
+            .oneshot(authed(
+                "POST",
+                "/api/v1/tasks",
+                &key,
+                Some(json!({"bot":"Chief", "input":"synthetic input"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert!(state.core.tasks.lock().await.is_empty());
     }
 
     #[test]

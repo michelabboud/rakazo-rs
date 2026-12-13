@@ -26,26 +26,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::Row;
 
-/// Table DDL for the Postgres run store. Installed idempotently at
-/// boot on the Postgres path (the durable `runs` rows the TS executor
-/// loads, in this port's `rakazo_`-prefixed twin shape).
-pub const CREATE_RUNS_TABLE_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
-  run_id text PRIMARY KEY, \
-  bot_id text NOT NULL, \
-  thread_id text NOT NULL, \
-  prompt text NOT NULL, \
-  model_provider text, \
-  model_id text, \
-  script jsonb, \
-  status text NOT NULL, \
-  status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
-  fence bigint NOT NULL DEFAULT 0, \
-  events jsonb NOT NULL DEFAULT '[]'::jsonb, \
-  checkpoint jsonb, \
-  messaging_mirrored_at timestamptz, \
-  updated_at timestamptz NOT NULL DEFAULT now()\
-)";
+pub use rakazo_db::public_tasks::CREATE_RUNS_TABLE_SQL;
 
 /// One recorded runtime event (TS executor persists ProductEvents; here
 /// the twin keeps the wire payload verbatim).
@@ -398,22 +379,9 @@ impl MemoryRunStore {
 /// Install the run-store schema. Idempotent; called at boot on the
 /// Postgres path and by gated tests.
 pub async fn ensure_run_schema(pool: &PgPool) -> StoreResult<()> {
-    sqlx::raw_sql(CREATE_RUNS_TABLE_SQL)
-        .execute(pool)
+    rakazo_db::public_tasks::ensure_run_schema(pool)
         .await
-        .map_err(db_err)?;
-    // Pre-checkpoint deployments: add the column in place (idempotent).
-    sqlx::query("ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS checkpoint jsonb")
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
-    sqlx::query(
-        "ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS messaging_mirrored_at timestamptz",
-    )
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
-    Ok(())
+        .map_err(db_err)
 }
 
 #[derive(Debug, Clone)]
