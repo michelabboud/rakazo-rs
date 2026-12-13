@@ -561,7 +561,7 @@ pub(super) async fn sign_in(
     match sign_in? {
         PasswordSignIn::SignedIn(user, token, _) => {
             let response = signed_in_response(&state.store, &user, token);
-            Ok(state.limits.with_browser_cookie(response, &user, &headers, now_unix()))
+            Ok(state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix()))
         }
         PasswordSignIn::VerificationRequired(user) => {
             let cookie = state.store.signup_cookie(&user.id, now, true)?;

@@ -203,9 +203,9 @@ async fn full_client_and_address_stores_keep_separate_capacity() {
 }
 
 #[tokio::test]
-async fn unverified_password_sign_in_has_no_browser_allowance() {
+async fn unverified_password_sign_in_has_no_browser_allowance_while_mail_is_delivered() {
     let limits = with_clock(None, Arc::new(AtomicI64::new(CLOCK_START_MS)));
-    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]);
+    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]).with_email_enabled(true);
     store.sign_up(EMAIL, "test-password", None, crate::auth_routes::now_unix()).await.unwrap();
     let router = axum::Router::new().nest("/api/auth", auth_router_with_limits(store.clone(), limits));
     let sign_in = || {
@@ -224,6 +224,35 @@ async fn unverified_password_sign_in_has_no_browser_allowance() {
     let response = router.oneshot(sign_in()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(browser_cookie(&response).is_some());
+}
+
+#[tokio::test]
+async fn unverified_browser_keeps_its_allowance_when_mail_is_not_delivered() {
+    let limits = with_clock(None, Arc::new(AtomicI64::new(CLOCK_START_MS)));
+    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]).with_email_enabled(false);
+    let (user, _, _) = store.sign_up(EMAIL, "test-password", None, crate::auth_routes::now_unix()).await.unwrap();
+    assert!(!user.email_verified);
+    let router = axum::Router::new().nest("/api/auth", auth_router_with_limits(store, limits.clone()));
+    let sign_in = |cookie: Option<String>| {
+        let mut request = Request::post("/api/auth/sign-in/email").header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request
+            .body(Body::from(serde_json::json!({"email": EMAIL, "password": "test-password"}).to_string()))
+            .unwrap()
+    };
+    let response = router.clone().oneshot(sign_in(None)).await.unwrap();
+    let cookie = browser_cookie(&response).expect("browser allowance").to_owned();
+
+    for _ in 0..PASSWORD_LIMIT.max {
+        let attempt = limits.reserve_password(EMAIL, &HeaderMap::new()).await.unwrap();
+        limits.finish_password(attempt, PasswordOutcome::Failure).await.unwrap();
+    }
+    let anonymous = router.clone().oneshot(sign_in(None)).await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::TOO_MANY_REQUESTS);
+    let returning = router.oneshot(sign_in(Some(cookie))).await.unwrap();
+    assert_eq!(returning.status(), StatusCode::OK);
 }
 
 fn browser_cookie(response: &Response) -> Option<&str> {

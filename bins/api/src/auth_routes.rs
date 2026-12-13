@@ -3215,7 +3215,7 @@ async fn sign_in_email_otp(
         .await?;
     let response = signed_in_response(&state.store, &user, token);
     if existing_account {
-        return Ok(state.limits.with_browser_cookie(response, &user, &headers, now_unix()));
+        return Ok(state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix()));
     }
     Ok(response)
 }
@@ -3715,7 +3715,7 @@ async fn verify_authentication(
         "user": user_dto(&user),
     });
     let response = session_cookie_and_bearer(Json(payload).into_response(), &state.store, &raw_token);
-    let mut response = state.limits.with_browser_cookie(response, &user, &headers, now_unix());
+    let mut response = state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix());
     // mobile-passkey.ts after-hook on /passkey/verify-authentication.
     if let Some(challenge) = headers
         .get(MOBILE_CHALLENGE_HEADER)
@@ -4492,7 +4492,7 @@ async fn social_id_token_sign_in(
             .into_response();
             response = session_cookie_and_bearer(response, &state.store, &raw_token);
             if !new_user {
-                response = state.limits.with_browser_cookie(response, &user, headers, now_unix());
+                response = state.limits.with_browser_cookie(response, &state.store, &user, headers, now_unix());
             }
             Ok(response)
         }
@@ -4981,7 +4981,7 @@ async fn oauth_callback(
             if new_user {
                 response
             } else {
-                state.limits.with_browser_cookie(response, &user, &headers, now_unix())
+                state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix())
             }
         }
         Ok(SocialOutcome::Linked { .. }) => redirect_response(&pending.callback_url),

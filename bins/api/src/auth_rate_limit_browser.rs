@@ -9,7 +9,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rakazo_auth::{derive_key, sign_value, verify_signed_value};
 
-use crate::auth_routes::UserRecord;
+use crate::auth_routes::{AuthStore, UserRecord};
 
 use super::AuthRateLimits;
 
@@ -122,11 +122,14 @@ impl AuthRateLimits {
     pub(crate) fn with_browser_cookie(
         &self,
         mut response: Response,
+        store: &AuthStore,
         user: &UserRecord,
         headers: &HeaderMap,
         now: i64,
     ) -> Response {
-        if user.email_verified && let Some(limits) = &self.0 {
+        // Without mail delivery no address can be verified, and the slots still bound the allowances.
+        let eligible = user.email_verified || !store.email_enabled();
+        if eligible && let Some(limits) = &self.0 {
             let digest = limits.address_digest(ADDRESS_SCOPE, &user.email.trim().to_lowercase());
             if let Some(cookie) = limits.browser.refresh(headers, &digest, now) {
                 response.headers_mut().append(header::SET_COOKIE, cookie);
