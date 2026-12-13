@@ -43,7 +43,15 @@ Rust twin, or an explicitly recorded cut. Nothing is dropped in silence.
 | 7 | API completion: RPC domains, public bot API, auth routes, supervisor routes | Done — 759 tests green |
 | 8 | Hardening and cutover: migrations, Postgres stores, signed cookies, observability | Done — 850 tests green |
 
-All eight planned waves are executed and green through `checkpoint/0.2.0`. That is **not** a complete migration: of 388 client-called RPC procedures, 387 are implemented and 1 (`threads/subscribe`) is partial, with none missing (see [docs/wave7-contract-gaps.md](docs/wave7-contract-gaps.md)). Waves 1–2 at [checkpoint/0.1.0](https://github.com/michelabboud/rakazo-rs/releases/tag/checkpoint%2F0.1.0):
+All eight planned waves were executed by `checkpoint/0.2.0`. That is **not** a complete migration, and this server is not ready to replace the TypeScript one:
+
+- All but one of the 388 client-called procedures answer fully; `threads/subscribe` is partial (see [docs/wave7-contract-gaps.md](docs/wave7-contract-gaps.md)). About 275 of them still answer from sample data in process memory, also when the API runs on PostgreSQL.
+- Accounts and sign-in, conversations, bots, routines, files and the public API work on PostgreSQL.
+- The worker runs conversations but registers no bot tools yet, and handles 6 of the 39 TypeScript job types.
+
+The plan for the rest is [docs/plans/2026-12-13-areas-on-postgresql.md](docs/plans/2026-12-13-areas-on-postgresql.md).
+
+Waves 1–2 at [checkpoint/0.1.0](https://github.com/michelabboud/rakazo-rs/releases/tag/checkpoint%2F0.1.0):
 the full contract domains, the exact run-state transition table, the approval
 engine core, thread subscription and retry state machines, routine schedules,
 the three Postgres pools with the lease job queue, log redaction, the
