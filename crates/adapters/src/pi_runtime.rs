@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use crate::agent_runtime::{
     AgentRunModel, AgentRunRequest, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeError,
-    AgentRuntimeEvent, AgentToolCompletion, AgentUsage, HistoryRole,
+    AgentRuntimeEvent, AgentToolCompletion, AgentUsage,
 };
 use crate::pi_sse::{SseAccumulator, SseChunk};
 use crate::types::{AbortSignal, AdapterDescriptor, BoxFuture, PartialAdapterContext};
@@ -538,63 +538,30 @@ impl Default for PiAgentRuntime {
     }
 }
 
-/// Wire messages for one completion: system instructions, history rows,
-/// then the current prompt (speaker-labelled when TS supplies one).
-fn build_messages(request: &AgentRunRequest) -> Vec<Value> {
-    let mut messages = Vec::new();
-    if !request.instructions.trim().is_empty() {
-        messages.push(json!({ "role": "system", "content": request.instructions }));
-    }
-    for row in &request.history {
-        let role = match row.role {
-            HistoryRole::User => "user",
-            HistoryRole::Assistant => "assistant",
-            HistoryRole::System => "system",
-        };
-        let content = match &row.speaker {
-            Some(speaker) if row.role == HistoryRole::User => {
-                format!("[{speaker}]: {}", row.content)
+fn wire_tools(request: &AgentRunRequest) -> Value {
+    Value::Array(request.tools.iter().map(|tool| {
+        json!({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
             }
-            _ => row.content.clone(),
-        };
-        messages.push(json!({ "role": role, "content": content }));
-    }
-    let prompt = match &request.prompt_speaker {
-        Some(speaker) => format!("[{speaker}]: {}", request.prompt),
-        None => request.prompt.clone(),
-    };
-    messages.push(json!({ "role": "user", "content": prompt }));
-    messages
+        })
+    }).collect())
 }
 
 /// Request body for the OpenAI-compatible streaming completions call.
-fn build_body(request: &AgentRunRequest, config: &PiRuntimeConfig, messages: &[Value]) -> Value {
+fn build_body(config: &PiRuntimeConfig, messages: &[Value], tools: &Value, max_tokens: u32) -> Value {
     let mut body = json!({
         "model": config.model_id,
         "messages": Value::Array(messages.to_vec()),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
-    if let Some(max_tokens) = request.model.max_tokens {
-        body["max_tokens"] = json!(max_tokens);
-    }
-    if !request.tools.is_empty() {
-        body["tools"] = Value::Array(
-            request
-                .tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                        },
-                    })
-                })
-                .collect(),
-        );
+    body["max_tokens"] = json!(max_tokens);
+    if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
+        body["tools"] = tools.clone();
     }
     body
 }
@@ -689,7 +656,25 @@ async fn run_pi(
         .chain(std::iter::once(config.api_key.clone()))
         .collect();
 
-    let mut messages = build_messages(&request);
+    let tools = wire_tools(&request);
+    let (mut messages, max_tokens) =
+        match crate::pi_history::initial_messages(&request, tools.clone(), &env) {
+            Ok(assembled) => assembled,
+            Err(error) => {
+                fail(
+                    &sender,
+                    &running,
+                    &request,
+                    &controller,
+                    PiFailure {
+                        message: error.to_string(),
+                        status: None,
+                        kind: Some(PiRunErrorKind::Context),
+                    },
+                );
+                return;
+            }
+        };
     let mut all_text = String::new();
     let mut tool_call_count: u64 = 0;
     let mut wrap_up_sent = false;
@@ -705,7 +690,7 @@ async fn run_pi(
         .post(config.completions_url())
         .bearer_auth(&config.api_key)
         .header("accept", "text/event-stream")
-        .json(&build_body(&request, &config, &messages));
+        .json(&build_body(&config, &messages, &tools, max_tokens));
     for (name, value) in &config.headers {
         builder = builder.header(name, value);
     }

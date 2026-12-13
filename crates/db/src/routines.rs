@@ -175,10 +175,16 @@ fn record_from_row(row: &sqlx::postgres::PgRow) -> RoutineRecord {
 /// TS converts wall clocks through `Intl` zone offsets; the named-zone UTC
 /// fallback matches the core scheduler's own `valid_timezone_or_utc`.
 pub fn zone_offset_ms(timezone: &str, instant_ms: i64) -> i64 {
-    let zone = jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-    let stamp =
-        jiff::Timestamp::from_millisecond(instant_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    i64::from(zone.to_offset(stamp).seconds()) * 1000
+    i64::from(checked_zone_offset_seconds(timezone, instant_ms)
+        .or_else(|| checked_zone_offset_seconds(timezone, 0))
+        .unwrap_or(0)) * 1000
+}
+
+/// IANA offset at this instant, or none when the timezone or instant is unusable.
+pub fn checked_zone_offset_seconds(timezone: &str, instant_ms: i64) -> Option<i32> {
+    let zone = jiff::tz::TimeZone::get(timezone).ok()?;
+    let stamp = jiff::Timestamp::from_millisecond(instant_ms).ok()?;
+    Some(zone.to_offset(stamp).seconds())
 }
 
 /// TS `nextRoutineRunDateAcross` for a named zone; `None` for one-shot-only
@@ -703,7 +709,7 @@ impl RoutineRepository {
     /// `FOR UPDATE SKIP LOCKED` (due first, then id), advance each schedule
     /// to its successor occurrence, stamp `lastRunAt`, and commit the
     /// occurrence's task + run (timer nonce `routine-timer:<id>:<slot>`)
-    /// plus the worker's `rakazo_runs` mirror. The
+    /// plus the worker's `rakazo_runs` mirror and queue wake. The
     /// row lock is the fence TS gets from its `updateMany` predicate
     /// (active + `nextRunAt` still naming the slot + ends unchanged),
     /// extended with its bot-not-archived and space-not-paused guards.
@@ -854,6 +860,18 @@ impl RoutineRepository {
             };
             self.insert_run_mirror(&mut tx, &fired_run_id, &prompt)
                 .await?;
+            crate::PgJobQueue::enqueue_in(
+                &mut tx,
+                &crate::Job {
+                    name: "run.continue".to_owned(),
+                    payload: serde_json::json!({"runId": fired_run_id}),
+                    queue_name: None,
+                    available_at: None,
+                    max_attempts: None,
+                    replace_key: Some(format!("run:{fired_run_id}")),
+                },
+            )
+            .await?;
             outcome.fires.push(DueFire {
                 routine_id,
                 run_id: fired_run_id,

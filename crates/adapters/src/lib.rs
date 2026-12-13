@@ -16,6 +16,7 @@ pub mod mailer;
 pub mod memory_providers;
 pub mod messaging_rest;
 pub mod messaging_twa;
+mod pi_history;
 pub mod pi_runtime;
 pub mod plugin_marketplace;
 pub mod plugin_preview;

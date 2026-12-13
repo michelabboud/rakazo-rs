@@ -201,9 +201,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .pool()
         .map(|pool| tokio::spawn(run_reconciliation_loop(pool, stopping.clone())));
 
-    // Routine tick: claim due routines (fenced) and fire each once.
-    // The `routine.wakeup` jobs the tick enqueues are the durable-form
-    // path; this loop is the in-memory safety net between wakeups.
+    // The PG scan commits each occurrence with its run wake. In-memory
+    // routines use the local scan and wakeup handler.
     {
         let tick_queue = Arc::clone(&job_queue);
         let tick_runs = Arc::clone(&store);

@@ -288,11 +288,7 @@ async fn pi_http_failure_marks_run_failed() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, "error");
     let message = events[0].payload["message"].as_str().unwrap_or_default();
-    assert!(message.contains("500"), "status in error: {message}");
-    assert!(
-        message.contains("fake boom"),
-        "provider message kept: {message}"
-    );
+    assert_eq!(message, "The model provider returned HTTP 500.");
     assert_eq!(queue.memory_len(), Some(0), "failed job acked, not retried");
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rakazo_adapters::AbortSignal;
+use rakazo_adapters::{AbortSignal, AgentRuntimeError};
 use rakazo_contracts::ids::RunStatus;
 use rakazo_db::public_tasks::TASK_FAILURE_MESSAGE;
 use rakazo_db::queue::LEASE_SECS;
@@ -11,7 +11,7 @@ use crate::run_store::RunStore;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const RECONCILE_BATCH_SIZE: i64 = 100;
-// Routine and worker enqueues can commit the run before the job.
+// Legacy and worker enqueues can commit the run before the job.
 const ABANDONED_RUN_GRACE_SECS: i64 = LEASE_SECS;
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +36,28 @@ impl From<sqlx::Error> for FailureStorageError {
 enum FailureTarget<'a> {
     Attempt { run_id: &'a str, fence: i64 },
     Abandoned,
+}
+
+/// Provider failures can quote the request or response. Persist only fixed messages.
+pub(crate) fn runtime_failure_message(error: &AgentRuntimeError) -> String {
+    use rakazo_adapters::context::{MODEL_CONTEXT_TOO_SMALL_ERROR, MODEL_REQUIRED_CONTEXT_ERROR};
+    use rakazo_adapters::pi_runtime::MODEL_OUTPUT_LIMIT_ERROR;
+    let AgentRuntimeError::Failed(message) = error;
+    match message.as_str() {
+        MODEL_CONTEXT_TOO_SMALL_ERROR | MODEL_REQUIRED_CONTEXT_ERROR | MODEL_OUTPUT_LIMIT_ERROR => {
+            message.clone()
+        }
+        _ if message.starts_with("no API key for provider ") => {
+            "No API key is configured for this model.".into()
+        }
+        other => match other
+            .split_once(": ")
+            .and_then(|(code, _)| code.parse::<u16>().ok())
+        {
+            Some(status @ 400..=599) => format!("The model provider returned HTTP {status}."),
+            _ => TASK_FAILURE_MESSAGE.into(),
+        },
+    }
 }
 
 pub(crate) async fn fail_run(
@@ -171,6 +193,15 @@ async fn settle_pg_failures(
 mod tests {
     use super::*;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    #[test]
+    fn runtime_errors_keep_the_status_without_the_provider_body() {
+        let error = AgentRuntimeError::Failed("500: provider diagnostics".into());
+        assert_eq!(
+            runtime_failure_message(&error),
+            "The model provider returned HTTP 500."
+        );
+    }
 
     #[tokio::test]
     async fn sweep_reports_storage_failure_by_class() {
