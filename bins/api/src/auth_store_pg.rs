@@ -49,7 +49,7 @@ use chrono::{DateTime, Utc};
 use rakazo_auth::{
     Ceremony, CredentialRecord, DataKey, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
     OTP_ALLOWED_ATTEMPTS, StoredChallenge, StoredOtp, decode_stored_otp, encode_stored_otp,
-    generate_otp, generate_session_token, hash_identifier_b64url, hash_password,
+    generate_otp, generate_session_token, hash_identifier_b64url,
     hash_session_token, oauth_token_key_from_env, oauth_token_needs_sealing, oidc_from_env_vars,
     otp_is_expired, reset_password_identifier, seal_oauth_tokens, sign_in_otp_identifier,
 };
@@ -494,20 +494,20 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> PgAuthResult<UserRecord> {
     Ok(UserRecord {
         id: row
             .try_get("id")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         email: row
             .try_get("email")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         name: row
             .try_get("name")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         password_hash: row
             .try_get("password_hash")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         email_verified: row
             .try_get("email_verified")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
-        image: row.try_get::<Option<String>, _>("image").unwrap_or(None),
+            .map_err(registration_db_error)?,
+        image: row.try_get::<Option<String>, _>("image").map_err(registration_db_error)?,
         deactivated_at_unix: deactivated.map(dt_to_unix),
         created_at_unix: dt_to_unix(created),
         updated_at_unix: dt_to_unix(updated),
@@ -793,7 +793,7 @@ impl PgAuthStore {
             .bind(&email)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         match row {
             Some(r) => Ok(Some(row_to_user(&r)?)),
             None => Ok(None),
@@ -806,7 +806,7 @@ impl PgAuthStore {
             .bind(user_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         match row {
             Some(r) => Ok(Some(row_to_user(&r)?)),
             None => Ok(None),
@@ -915,7 +915,7 @@ impl PgAuthStore {
             .bind(oidc_bypass)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         let row = match row {
             Some(r) => Some(r),
             None => sqlx::query(SESSION_BY_TOKEN_SQL)
@@ -923,7 +923,7 @@ impl PgAuthStore {
                 .bind(oidc_bypass)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|e| AuthError::internal(e.to_string()))?,
+                .map_err(registration_db_error)?,
         };
         let Some(r) = row else {
             return Ok(None);
@@ -941,10 +941,10 @@ impl PgAuthStore {
             SessionRecord {
                 id: r
                     .try_get("session_id")
-                    .map_err(|e| AuthError::internal(e.to_string()))?,
+                    .map_err(registration_db_error)?,
                 user_id: r
                     .try_get("user_id")
-                    .map_err(|e| AuthError::internal(e.to_string()))?,
+                    .map_err(registration_db_error)?,
                 // Record shape keeps the in-memory meaning (SHA-256 hex
                 // of the token); the column itself holds the raw token.
                 token_hash: hash_session_token(token),
@@ -963,7 +963,7 @@ impl PgAuthStore {
             .bind(hash_session_token(token))
             .execute(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -986,7 +986,7 @@ impl PgAuthStore {
             .bind(email_lower)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         rows.iter().map(row_to_user).collect()
     }
 
@@ -1320,15 +1320,15 @@ impl PgAuthStore {
             .bind(id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         match row {
             Some(r) => {
                 let expires = utc_timestamp(&r, "expires_at").map_err(registration_db_error)?;
                 Ok(Some((
                     r.try_get("id")
-                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                        .map_err(registration_db_error)?,
                     r.try_get("value")
-                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                        .map_err(registration_db_error)?,
                     expires.timestamp_millis(),
                 )))
             }
@@ -1363,13 +1363,13 @@ impl PgAuthStore {
             .bind(stored)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         match row {
             Some(r) => {
                 let expires = utc_timestamp(&r, "expires_at").map_err(registration_db_error)?;
                 Ok(Some((
                     r.try_get("value")
-                        .map_err(|e| AuthError::internal(e.to_string()))?,
+                        .map_err(registration_db_error)?,
                     expires.timestamp_millis(),
                 )))
             }
@@ -1499,17 +1499,17 @@ impl PgAuthStore {
                     .bind(&id)
                     .execute(&self.pool)
                     .await
-                    .map_err(|e| AuthError::internal(e.to_string()))?;
+                    .map_err(registration_db_error)?;
                 match self
                     .insert_verification_with_id(&id, &stored, value, expires, now)
                     .await
                 {
                     Ok(_) => Ok(true),
                     Err(e) if is_unique_violation(&e) => Ok(false),
-                    Err(e) => Err(AuthError::internal(e.to_string())),
+                    Err(e) => Err(registration_db_error(e)),
                 }
             }
-            Err(e) => Err(AuthError::internal(e.to_string())),
+            Err(e) => Err(registration_db_error(e)),
         }
     }
 
@@ -1686,7 +1686,7 @@ impl PgAuthStore {
             .bind(credential_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         match row {
             Some(r) => Ok(Some(row_to_passkey(&r)?)),
             None => Ok(None),
@@ -1885,43 +1885,43 @@ fn row_to_passkey(row: &sqlx::postgres::PgRow) -> PgAuthResult<CredentialRecord>
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
     let public_key_text: String = row
         .try_get("public_key")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
+        .map_err(registration_db_error)?;
     let public_key = base64::engine::general_purpose::STANDARD
         .decode(&public_key_text)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&public_key_text))
         .unwrap_or_default();
     let counter: i32 = row
         .try_get("counter")
-        .map_err(|e| AuthError::internal(e.to_string()))?;
+        .map_err(registration_db_error)?;
     Ok(CredentialRecord {
         id: row
             .try_get("id")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         name: row
             .try_get("name")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         user_id: row
             .try_get("user_id")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         credential_id: row
             .try_get("credential_id")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         public_key,
         counter: counter.max(0) as u64,
         device_type: row
             .try_get("device_type")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         backed_up: row
             .try_get("backed_up")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         transports: normalize_transports(
             row.try_get::<Option<String>, _>("transports")
-                .map_err(|e| AuthError::internal(e.to_string()))?
+                .map_err(registration_db_error)?
                 .as_deref(),
         ),
         aaguid: row
             .try_get("aaguid")
-            .map_err(|e| AuthError::internal(e.to_string()))?,
+            .map_err(registration_db_error)?,
         created_at_unix: dt_to_unix(created),
         updated_at_unix: dt_to_unix(created),
         native: None,

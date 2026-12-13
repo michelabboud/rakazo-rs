@@ -506,6 +506,11 @@ async fn pg_typescript_session_pins_the_organization_and_skips_paused_siblings()
             Some(("team-default".into(), true)));
 
         exercise_typescript_routes(&pool, user_id, email).await;
+
+        let now = Utc::now().timestamp();
+        let reset = store.request_password_reset(email, now).await.unwrap().unwrap();
+        store.reset_password(&reset, "replacement password", now).await.unwrap();
+        assert!(store.reset_password(&reset, "replacement password", now).await.is_err());
     }).await;
 }
 

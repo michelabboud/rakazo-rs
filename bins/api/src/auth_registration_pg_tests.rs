@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth_routes::AuthError;
 
 use crate::pg_test_schema::with_schema as with_registration_schema;
 
@@ -10,6 +11,23 @@ fn postgres_store(pool: &sqlx::PgPool) -> AuthStore {
 
 #[path = "auth_registration_pg_key_tests.rs"]
 mod api_keys;
+
+#[tokio::test]
+async fn unavailable_email_lookup_returns_fixed_storage_error_to_sign_in_callers() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/auth_test")
+        .unwrap();
+    pool.close().await;
+    let store = postgres_store(&pool).with_signup_policy(true, vec![]);
+    let expected = AuthError::internal("Authentication storage operation failed");
+    let now = now_unix();
+    assert_eq!(
+        store.sign_in("ada@example.test", "test-password", now).await.unwrap_err(),
+        expected,
+    );
+    assert_eq!(store.issue_otp("ada@example.test", now).await.unwrap_err(), expected);
+    assert_eq!(store.request_password_reset("ada@example.test", now).await.unwrap_err(), expected);
+}
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]

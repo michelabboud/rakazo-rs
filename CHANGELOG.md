@@ -1,5 +1,20 @@
 # Changelog
 
+## checkpoint/0.2.55 — Sign-in, sign-up and mail requests are limited
+
+- **Per client ([ADR 0002](docs/adr/0002-request-limits-on-sign-in.md)):** the sign-in, sign-up, code, reset and passkey routes have the limits of the TypeScript server, and completing a password reset has one too. A test walks the mounted routes, so a new changing route needs a limit or a written exemption.
+- **Per email address:** 20 wrong passwords and five mails of each kind in 15 minutes, the same answer whether or not the account exists. A browser that signed in before keeps its own allowance, so strangers cannot use it up; an address has at most nine allowances.
+- **Shared counters:** in PostgreSQL mode all API instances count together in the existing `"rateLimit"` table. Refused requests answer 429 with `Retry-After`; an unavailable store answers 503.
+- **Password hashing** runs outside the async threads, at most one per logical CPU. A request that waits three seconds for a free one gets 503 with `Retry-After`, which is not counted as a wrong password.
+- **Client addresses:** forwarding headers count only when they come from a trusted proxy. Proxy host names are resolved in the background.
+- **Storage errors** in the sign-in store use fixed messages.
+- **Check before upgrading:**
+  - `BETTER_AUTH_SECRET` is now required with `RAKAZO_STORE=postgres`, the same on every instance. Without it the server does not start, unless `AUTH_RATE_LIMIT_ENABLED=false`.
+  - Behind a reverse proxy, set `TRUSTED_PROXIES`; otherwise all visitors can count as one client. With the API port published directly from a container, set `TRUSTED_PROXIES=none`.
+  - Limits are on in every environment, not only in production as in TypeScript.
+- **Verified gates:** clean build of all 14 crates at `ee70b2e`: 1,510 passed, 0 failed, 105 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 104 passed, 0 failed, 1 not run (the backup drill needs its own database URL). `25aae00` changes only `rakazo-api` and the ADR (browser allowance on servers without mail); `rakazo-api` then passed from a clean build with 552 tests, 66 on PostgreSQL and Clippy clean.
+- **Review:** three independent deep reviews (Claude Opus 5.5), the last of `ee70b2e`: nothing blocks. `25aae00` carries out its one request and was checked by the coordinator only.
+
 ## checkpoint/0.2.54 — Bots know their conversation and their instructions
 
 - **Instructions (`bins/worker/src/run_context/`):** a run in PostgreSQL mode gives the model the bot's identity, its owner's instructions, and the time, speaker and trust rules, in the wording of the TypeScript server.

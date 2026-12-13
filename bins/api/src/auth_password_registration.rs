@@ -1,3 +1,9 @@
+use std::{
+    sync::{Arc, LazyLock},
+    thread::available_parallelism,
+    time::Duration,
+};
+
 use axum::{
     Json,
     extract::{Query, State},
@@ -12,7 +18,10 @@ use rakazo_auth::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
+
+use crate::auth_rate_limit::{AuthRouteError, MailKind, PasswordOutcome};
 
 use super::registration::SignupPolicy;
 use super::{
@@ -27,6 +36,17 @@ const SIGNUP_COOKIE: &str = "rakazo.signup";
 const SECURE_SIGNUP_COOKIE: &str = "__Host-rakazo.signup";
 const SIGNUP_COOKIE_PURPOSE: &[u8] = b"rakazo:signup-browser-proof:v1";
 const SIGNUP_COOKIE_KEY_BYTES: usize = 32;
+const PASSWORD_WORK_TIMEOUT: Duration = Duration::from_secs(3);
+
+static PASSWORD_WORKERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let workers = available_parallelism().map(|parallelism| parallelism.get()).unwrap_or_else(|_| {
+        tracing::warn!("available parallelism unknown, using one password worker");
+        1
+    });
+    Arc::new(Semaphore::new(workers))
+});
+
+pub(super) struct PasswordWorkPermit(OwnedSemaphorePermit);
 
 pub(crate) struct PasswordRegistration {
     pub(crate) user: UserRecord,
@@ -55,15 +75,54 @@ impl PasswordSignIn {
     }
 }
 
-pub(crate) fn password_user(
+pub(super) async fn acquire_password_worker() -> AuthResult<PasswordWorkPermit> {
+    #[cfg(test)]
+    let test_workers = tests::TEST_PASSWORD_WORKERS.try_with(Arc::clone).ok();
+    #[cfg(test)]
+    let workers = test_workers.unwrap_or_else(|| PASSWORD_WORKERS.clone());
+    #[cfg(not(test))]
+    let workers = PASSWORD_WORKERS.clone();
+
+    let permit = tokio::time::timeout(PASSWORD_WORK_TIMEOUT, workers.acquire_owned())
+        .await
+        .map_err(|_| AuthError::unavailable())?
+        .map_err(|_| {
+            tracing::error!("password worker semaphore closed");
+            AuthError::unavailable()
+        })?;
+    Ok(PasswordWorkPermit(permit))
+}
+
+pub(super) async fn password_work<T: Send + 'static>(
+    permit: PasswordWorkPermit,
+    work: impl FnOnce() -> AuthResult<T> + Send + 'static,
+) -> AuthResult<T> {
+    tokio::task::spawn_blocking(move || {
+        // The worker owns the permit even if its caller is dropped.
+        let _permit = permit.0;
+        work()
+    }).await.map_err(|_| {
+        tracing::error!("password worker failed");
+        AuthError::internal("Password worker failed")
+    })?
+}
+
+pub(crate) async fn new_password_hash(password: &str) -> AuthResult<String> {
+    let password = password.to_owned();
+    let permit = acquire_password_worker().await?;
+    password_work(permit, move || {
+        hash_password(&password).map_err(|_| AuthError::internal("Could not hash the password"))
+    }).await
+}
+
+pub(crate) async fn password_user(
     email: String,
     password: &str,
     name: Option<&str>,
     now_unix: i64,
 ) -> AuthResult<UserRecord> {
     validate_password(password)?;
-    let password_hash =
-        hash_password(password).map_err(|_| AuthError::internal("Could not hash the password"))?;
+    let password_hash = new_password_hash(password).await?;
     Ok(UserRecord {
         id: new_id("user"),
         name: name
@@ -81,24 +140,26 @@ pub(crate) fn password_user(
     })
 }
 
-pub(crate) fn check_password(user: Option<UserRecord>, password: &str) -> AuthResult<UserRecord> {
-    let Some((user, stored)) = user
-        .as_ref()
-        .and_then(|user| user.password_hash.as_deref().map(|hash| (user, hash)))
-    else {
-        // Apply the configured hashing work even when no credential row exists.
-        hash_password(password).map_err(|_| AuthError::internal("Could not hash the password"))?;
-        return Err(AuthError::invalid_email_or_password());
-    };
-    if !verify_password(password, stored)
-        .map_err(|_| AuthError::internal("Could not verify the password"))?
-    {
-        return Err(AuthError::invalid_email_or_password());
-    }
-    if user.is_deactivated() {
-        return Err(AuthError::account_deactivated());
-    }
-    Ok(user.clone())
+pub(crate) async fn check_password(user: Option<UserRecord>, password: &str) -> AuthResult<UserRecord> {
+    let password = password.to_owned();
+    let permit = acquire_password_worker().await?;
+    password_work(permit, move || {
+        let Some(user) = user.filter(|user| user.password_hash.is_some()) else {
+            // Apply the configured hashing work even when no credential row exists.
+            hash_password(&password).map_err(|_| AuthError::internal("Could not hash the password"))?;
+            return Err(AuthError::invalid_email_or_password());
+        };
+        let stored = user.password_hash.as_deref().expect("credential row has a password");
+        if !verify_password(&password, stored)
+            .map_err(|_| AuthError::internal("Could not verify the password"))?
+        {
+            return Err(AuthError::invalid_email_or_password());
+        }
+        if user.is_deactivated() {
+            return Err(AuthError::account_deactivated());
+        }
+        Ok(user)
+    }).await
 }
 
 fn registration_requires_email() -> AuthError {
@@ -142,7 +203,7 @@ impl AuthStore {
         let email = policy
             .admit_password(email, headers, email_delivery)?
             .into_string();
-        let user = password_user(email, password, name, now_unix)?;
+        let user = password_user(email, password, name, now_unix).await?;
         let mut inner = self.lock();
         if inner.users_by_email.contains_key(&user.email) {
             if policy.has_allowlist() {
@@ -193,7 +254,7 @@ impl AuthStore {
         }
         let email = normalize_email(email)?;
         let existing = self.lock().users_by_email.get(&email).cloned();
-        let checked = check_password(existing, password)?;
+        let checked = check_password(existing, password).await?;
         let mut inner = self.lock();
         let user = inner
             .user_by_id(&checked.id)
@@ -405,15 +466,17 @@ pub(super) async fn sign_up(
     State(state): State<AuthState>,
     headers: HeaderMap,
     Json(body): Json<SignUpEmailRequest>,
-) -> AuthResult<Response> {
+) -> Result<Response, AuthRouteError> {
     let now = now_unix();
     let delivery = state.store.email_enabled();
     let mail = if delivery {
         // Both new and existing addresses reserve space before touching the store.
-        state
+        let email = state
             .store
             .signup_policy
-            .admit_password(&body.email, Some(&headers), true)?;
+            .admit_password(&body.email, Some(&headers), true)?
+            .into_string();
+        state.limits.check_mail(MailKind::Verification, &email, &headers).await?;
         Some(state.mail.reserve()?)
     } else {
         None
@@ -455,7 +518,7 @@ pub(super) async fn sign_up(
         mail.submit(message);
     }
     let mut response = match registration.session {
-        Some((token, _)) => signed_in_response(&state.store, registration.user, token),
+        Some((token, _)) => signed_in_response(&state.store, &registration.user, token),
         None => {
             Json(json!({ "token": null, "user": user_dto(&registration.user) })).into_response()
         }
@@ -466,20 +529,44 @@ pub(super) async fn sign_up(
 
 pub(super) async fn sign_in(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Json(body): Json<SignInEmailRequest>,
-) -> AuthResult<Response> {
+) -> Result<Response, AuthRouteError> {
+    SignupPolicy::check_address(&body.email)?;
+    let email = normalize_email(&body.email)?;
+    let attempt = state.limits.reserve_password(&email, &headers).await?;
     let now = now_unix();
-    match state
+    let sign_in = state
         .store
-        .password_sign_in(&body.email, &body.password, now)
-        .await?
-    {
+        .password_sign_in(&email, &body.password, now)
+        .await;
+    let outcome = match &sign_in {
+        Ok(_) => PasswordOutcome::Verified,
+        Err(error) if error.code == AuthError::INVALID_CREDENTIALS_CODE => {
+            PasswordOutcome::Failure
+        }
+        Err(error) if error.code == AuthError::ACCOUNT_DEACTIVATED_CODE => {
+            PasswordOutcome::Verified
+        }
+        Err(_) => PasswordOutcome::Unchecked,
+    };
+    if let Err(error) = state.limits.finish_password(attempt, outcome).await {
+        if let Ok(PasswordSignIn::SignedIn(_, token, _)) = &sign_in
+            && state.store.sign_out(token).await.is_err()
+        {
+            tracing::warn!("could not revoke an undelivered authentication session");
+        }
+        return Err(error.into());
+    }
+    match sign_in? {
         PasswordSignIn::SignedIn(user, token, _) => {
-            Ok(signed_in_response(&state.store, user, token))
+            let response = signed_in_response(&state.store, &user, token);
+            Ok(state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix()))
         }
         PasswordSignIn::VerificationRequired(user) => {
             let cookie = state.store.signup_cookie(&user.id, now, true)?;
             if state.store.email_enabled() {
+                state.limits.check_mail(MailKind::Verification, &email, &headers).await?;
                 let mail = state.mail.reserve()?;
                 mail.submit(Some(verification_email(&state, &user, now).await?));
             }
@@ -581,3 +668,7 @@ pub(super) async fn verify_email(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
+
+#[cfg(test)]
+#[path = "auth_password_registration_tests.rs"]
+mod tests;

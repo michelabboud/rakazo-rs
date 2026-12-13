@@ -18,8 +18,12 @@
 - 2026-12-13 · worker review · a member's main model pinned to a connection whose secret row is gone falls back to the operator key; TypeScript fails the run (`requireStoredSecret`). · when runs use saved keys
 - 2026-12-13 · worker review · an invalid per-model limit hides a valid connection-level one (`models.X.maxTokens: 0` beside `maxTokens: 400`); TypeScript drops the invalid entry and uses the outer value. · with the model catalog
 - 2026-12-13 · sign-in limits review · `"rateLimit"` has no index on `"lastRequest"`, so pruning scans every live counter; add one with the next migration. · open
-- 2026-12-13 · sign-in limits review · limits per client count IPv6 per /64; consider a second, higher limit per /48. · before any deployment
+- 2026-12-13 · sign-in limits review · limits per client count IPv6 per /64; consider a second, higher limit per /48, which would also protect the password workers of a small host. · before any deployment
 - 2026-12-13 · home-space lane · `crates/db` (routines, messaging, API keys) decodes timestamps only as `timestamptz`; on a database created by the TypeScript app they carry no zone. Share the decoder of `bins/api/src/pg_timestamp.rs` and stop swallowing decode errors. · next lane
 - 2026-12-13 · home-space lane · renewing a verification reservation reads an expired row and deletes it in two steps; make it one statement. · open
 - 2026-12-13 · home-space lane · some sign-in and artifact error paths still forward raw database error text. · open
 - 2026-12-13 · home-space review · small follow-ups: log an error when the start-up backfill skipped accounts and created none; log the `seq` of an event skipped for an unreadable date (`threads_stream.rs`); test two consumers of one code at the same time. · with the `crates/db` timestamp lane
+- 2026-12-13 · sign-in limits lane · an unchecked password attempt that is released can extend an active failure window. · open
+- 2026-12-13 · sign-in limits lane · identity confirmation: replacing expired attempt slots is not atomic, and a request cancelled after reserving keeps its slot. · open
+- 2026-12-13 · sign-in limits lane · some passkey management queries still forward raw database error text. · open
+- 2026-12-13 · sign-in limits lane · some sign-in id helpers outside the counters return only their prefix when the system random source fails; they must return an error. · open

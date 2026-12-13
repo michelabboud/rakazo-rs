@@ -331,7 +331,10 @@ pub(super) async fn reset_redirects(store: AuthStore) {
         .await
         .unwrap();
     let queue = super::AuthMailQueue::new(Arc::new(mailer.clone()));
-    let router = queue.build_router(|| app(store));
+    let limits = crate::auth_rate_limit::AuthRateLimits::new(false, None, None).unwrap();
+    let router = queue.build_router(|| {
+        Router::new().nest("/api/auth", super::auth_router_with_limits(store, limits))
+    });
 
     let reset = "/api/auth/request-password-reset";
     for redirect in [
