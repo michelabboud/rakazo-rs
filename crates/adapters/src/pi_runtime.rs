@@ -1708,7 +1708,7 @@ mod tests {
         [
             ("openai", None, Some(123), None, Some(("max_completion_tokens", 123))),
             ("openai", None, None, None, None),
-            ("openrouter", None, None, None, Some(("max_tokens", 4_096))),
+            ("openrouter", None, None, None, Some(("max_tokens", 32_768))),
             ("openrouter", Some(false), None, None, Some(("max_tokens", 4_096))),
             ("openrouter", Some(true), None, None, Some(("max_tokens", 32_768))),
             ("openrouter", Some(true), None, Some(8_000), Some(("max_tokens", 2_000))),

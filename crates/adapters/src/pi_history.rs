@@ -58,7 +58,9 @@ pub(super) fn initial_messages(
         None
     };
     let configured = explicit_output.map(u64::from).or(operator_output);
-    let default = if !local && request.model.reasoning == Some(true) {
+    // There is no model catalog yet, so an OpenRouter model of unknown kind gets the reasoning default.
+    let reasoning = request.model.reasoning.unwrap_or(openrouter);
+    let default = if !local && reasoning {
         REASONING_MODEL_MAX_TOKENS
     } else {
         DEFAULT_MODEL_MAX_TOKENS
