@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use futures_util::{StreamExt, stream};
 use rakazo_adapters::{EmailError, SharedMailer, TransactionalEmail};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -9,6 +10,9 @@ use tokio::{
 use super::AuthError;
 
 const AUTH_MAIL_CAPACITY: usize = 64;
+const IDENTITY_MAIL_CAPACITY: usize = 8;
+const GENERAL_MAIL_SENDERS: usize = 3;
+const IDENTITY_MAIL_SENDERS: usize = 2;
 
 tokio::task_local! {
     static ROUTER_MAIL_QUEUE: AuthMailQueue;
@@ -17,11 +21,23 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct AuthMailQueue(Arc<Mutex<Worker>>);
 
+struct MailChannels<T> {
+    general: T,
+    identity: T,
+}
+
+#[derive(Clone, Copy)]
+enum MailKind {
+    General,
+    Identity,
+}
+
 struct Worker {
-    sender: Option<mpsc::Sender<Job>>,
-    start: Option<(mpsc::Receiver<Job>, SharedMailer)>,
+    senders: Option<MailChannels<mpsc::Sender<Job>>>,
+    start: Option<(MailChannels<mpsc::Receiver<Job>>, SharedMailer)>,
     task: Option<JoinHandle<()>>,
     abort: Option<AbortHandle>,
+    general_concurrency: usize,
 }
 
 struct Job {
@@ -36,17 +52,33 @@ impl AuthMailQueue {
         Self::new(super::default_dev_mailer())
     }
 
-    pub(super) fn new(mailer: SharedMailer) -> Self {
-        Self::bounded(mailer, AUTH_MAIL_CAPACITY)
+    /// Build a queue around a provider, with space and senders reserved for identity codes.
+    pub fn new(mailer: SharedMailer) -> Self {
+        Self::bounded(
+            mailer,
+            AUTH_MAIL_CAPACITY - IDENTITY_MAIL_CAPACITY,
+            GENERAL_MAIL_SENDERS,
+        )
     }
 
-    fn bounded(mailer: SharedMailer, capacity: usize) -> Self {
-        let (sender, receiver) = mpsc::channel(capacity);
+    fn bounded(mailer: SharedMailer, capacity: usize, general_concurrency: usize) -> Self {
+        let (general_sender, general_receiver) = mpsc::channel(capacity);
+        let (identity_sender, identity_receiver) = mpsc::channel(IDENTITY_MAIL_CAPACITY);
         Self(Arc::new(Mutex::new(Worker {
-            sender: Some(sender),
-            start: Some((receiver, mailer)),
+            senders: Some(MailChannels {
+                general: general_sender,
+                identity: identity_sender,
+            }),
+            start: Some((
+                MailChannels {
+                    general: general_receiver,
+                    identity: identity_receiver,
+                },
+                mailer,
+            )),
             task: None,
             abort: None,
+            general_concurrency,
         })))
     }
 
@@ -62,18 +94,31 @@ impl AuthMailQueue {
     }
 
     pub(super) fn reserve(&self) -> Result<MailPermit, AuthError> {
+        self.reserve_for(MailKind::General)
+    }
+
+    pub(super) fn reserve_identity(&self) -> Result<MailPermit, AuthError> {
+        self.reserve_for(MailKind::Identity)
+    }
+
+    fn reserve_for(&self, kind: MailKind) -> Result<MailPermit, AuthError> {
         let mut worker = self.0.lock().expect("auth mail queue poisoned");
-        let Some(sender) = worker.sender.clone() else {
+        let Some(senders) = worker.senders.as_ref() else {
             tracing::warn!(
                 class = "queue_closed",
                 "authentication mail delivery failed"
             );
             return Err(mail_unavailable());
         };
-        match sender.try_reserve_owned() {
+        let sender = match kind {
+            MailKind::General => &senders.general,
+            MailKind::Identity => &senders.identity,
+        };
+        match sender.clone().try_reserve_owned() {
             Ok(permit) => {
-                if let Some((receiver, mailer)) = worker.start.take() {
-                    let task = tokio::spawn(send_loop(receiver, mailer));
+                if let Some((receivers, mailer)) = worker.start.take() {
+                    let task =
+                        tokio::spawn(send_loop(receivers, mailer, worker.general_concurrency));
                     worker.abort = Some(task.abort_handle());
                     worker.task = Some(task);
                 }
@@ -94,7 +139,7 @@ impl AuthMailQueue {
     pub async fn drain(&self) {
         let task = {
             let mut worker = self.0.lock().expect("auth mail queue poisoned");
-            worker.sender.take();
+            worker.senders.take();
             worker.task.take()
         };
         if let Some(task) = task
@@ -109,7 +154,7 @@ impl AuthMailQueue {
 
     pub fn abort(&self) {
         let mut worker = self.0.lock().expect("auth mail queue poisoned");
-        worker.sender.take();
+        worker.senders.take();
         if let Some(abort) = worker.abort.take() {
             abort.abort();
         }
@@ -138,21 +183,35 @@ impl MailPermit {
     }
 }
 
-async fn send_loop(mut receiver: mpsc::Receiver<Job>, mailer: SharedMailer) {
-    while let Some(job) = receiver.recv().await {
-        if let Some(message) = job.message {
-            let result = mailer.send(message).await;
-            if let Err(error) = &result {
-                log_mail_failure(error);
-            }
-            if let Some(delivered) = job.delivered {
-                let _ = delivered.send(result.is_ok());
-            }
-        }
-    }
+async fn send_loop(
+    receivers: MailChannels<mpsc::Receiver<Job>>,
+    mailer: SharedMailer,
+    general_concurrency: usize,
+) {
+    tokio::join!(
+        send_jobs(receivers.general, &mailer, general_concurrency),
+        send_jobs(receivers.identity, &mailer, IDENTITY_MAIL_SENDERS),
+    );
     if let Err(error) = mailer.drain().await {
         log_mail_failure(&error);
     }
+}
+
+async fn send_jobs(mut receiver: mpsc::Receiver<Job>, mailer: &SharedMailer, concurrency: usize) {
+    // The worker task owns the deliveries so shutdown can cancel all of them together.
+    stream::poll_fn(|context| receiver.poll_recv(context))
+        .for_each_concurrent(concurrency, |job| async move {
+            if let Some(message) = job.message {
+                let result = mailer.send(message).await;
+                if let Err(error) = &result {
+                    log_mail_failure(error);
+                }
+                if let Some(delivered) = job.delivered {
+                    let _ = delivered.send(result.is_ok());
+                }
+            }
+        })
+        .await;
 }
 
 pub(super) fn log_mail_failure(error: &EmailError) {
@@ -244,7 +303,7 @@ mod tests {
             sent: AtomicUsize::new(0),
             drained: AtomicBool::new(false),
         });
-        let queue = AuthMailQueue::bounded(mailer.clone(), 1);
+        let queue = AuthMailQueue::bounded(mailer.clone(), 1, 1);
         let store = AuthStore::new_in_memory();
         store
             .sign_up(EMAIL, PASSWORD, None, now_unix())
@@ -320,6 +379,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn general_delivery_runs_in_parallel() {
+        let mailer = Arc::new(ControlledMailer {
+            started: Notify::new(),
+            send: Semaphore::new(0),
+            sent: AtomicUsize::new(0),
+            drained: AtomicBool::new(false),
+        });
+        let queue = AuthMailQueue::new(mailer.clone());
+        for _ in 0..2 {
+            queue
+                .reserve()
+                .unwrap()
+                .submit(Some(TransactionalEmail::new(EMAIL, "Example", "Example")));
+            tokio::time::timeout(TEST_DEADLINE, mailer.started.notified())
+                .await
+                .expect("delivery can start while the other is pending");
+        }
+        assert_eq!(mailer.sent.load(Ordering::Relaxed), 0);
+        mailer.send.add_permits(2);
+        tokio::time::timeout(TEST_DEADLINE, queue.drain())
+            .await
+            .unwrap();
+        assert_eq!(mailer.sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn identity_code_has_capacity_when_general_mail_is_full() {
+        let mailer = Arc::new(ControlledMailer {
+            started: Notify::new(),
+            send: Semaphore::new(0),
+            sent: AtomicUsize::new(0),
+            drained: AtomicBool::new(false),
+        });
+        let queue = AuthMailQueue::bounded(mailer.clone(), 1, 1);
+        queue
+            .reserve()
+            .unwrap()
+            .submit(Some(TransactionalEmail::new(EMAIL, "Example", "Example")));
+        tokio::time::timeout(TEST_DEADLINE, mailer.started.notified())
+            .await
+            .unwrap();
+        let held = queue.reserve().unwrap();
+        assert!(queue.reserve().is_err());
+
+        let store = AuthStore::new_in_memory().with_email_enabled(true);
+        let code = store.issue_otp(EMAIL, now_unix()).await.unwrap();
+        let (_, token, _) = store
+            .verify_otp(EMAIL, &code, None, now_unix())
+            .await
+            .unwrap();
+        let router = queue.build_router(|| Router::new().nest("/api/auth", auth_router(store)));
+        let cookie = format!("better-auth.session_token={token}");
+        let identity_request = super::super::tests::post_json_cookie(
+            &router,
+            "/api/auth/request-identity-code",
+            json!({}),
+            &cookie,
+        );
+        tokio::pin!(identity_request);
+        tokio::select! {
+            result = tokio::time::timeout(TEST_DEADLINE, mailer.started.notified()) => {
+                result.expect("the identity delivery has its own sender");
+            }
+            response = &mut identity_request => {
+                panic!("identity response before delivery: {}", response.status());
+            }
+        }
+        // Both active sends can now finish, and the unused reservation can be returned.
+        drop(held);
+        mailer.send.add_permits(2);
+        let response = tokio::time::timeout(TEST_DEADLINE, identity_request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(TEST_DEADLINE, queue.drain())
+            .await
+            .unwrap();
+        assert_eq!(mailer.sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn signup_verification_does_not_wait_for_delivery() {
         let mailer = Arc::new(ControlledMailer {
             started: Notify::new(),
@@ -327,7 +467,7 @@ mod tests {
             sent: AtomicUsize::new(0),
             drained: AtomicBool::new(false),
         });
-        let queue = AuthMailQueue::bounded(mailer.clone(), 1);
+        let queue = AuthMailQueue::bounded(mailer.clone(), 1, 1);
         let store = AuthStore::new_in_memory()
             .with_signup_policy(true, vec!["@example.test".into()])
             .with_email_enabled(true);
@@ -370,7 +510,7 @@ mod tests {
     async fn delivery_failure_reaches_waiting_caller_without_stopping_queue() {
         let mailer = Arc::new(EmulatorEmail::new());
         mailer.fail_next_sends(1);
-        let queue = AuthMailQueue::bounded(mailer.clone(), 1);
+        let queue = AuthMailQueue::bounded(mailer.clone(), 1, 1);
         let message = || TransactionalEmail::new(EMAIL, "Example", "Example");
         let failed = queue
             .reserve()

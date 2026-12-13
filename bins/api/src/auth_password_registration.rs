@@ -1,11 +1,15 @@
 use axum::{
     Json,
     extract::{Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rakazo_adapters::TransactionalEmail;
-use rakazo_auth::{hash_password, hash_session_token, random_b64url_token, verify_password};
+use rakazo_auth::{
+    derive_key, hash_password, hash_session_token, random_b64url_token, sign_value,
+    verify_password, verify_signed_value,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
@@ -14,12 +18,14 @@ use super::registration::SignupPolicy;
 use super::{
     AuthError, AuthResult, AuthState, AuthStore, SessionRecord, SignInEmailRequest,
     SignUpEmailRequest, UserRecord, create_session, escape_html, new_id, normalize_email, now_unix,
-    signed_in_response, user_dto, validate_password,
+    presented_token, secure_cookie_suffix, signed_in_response, user_dto, validate_password,
 };
 
 const VERIFICATION_EXPIRES_IN_SECONDS: i64 = 60 * 60;
 const VERIFICATION_PATH: &str = "/api/auth/verify-email";
-const DEFAULT_WEB_ORIGIN: &str = "http://127.0.0.1:5173";
+const SIGNUP_COOKIE: &str = "rakazo.signup";
+const SIGNUP_COOKIE_PURPOSE: &[u8] = b"rakazo:signup-browser-proof:v1";
+const SIGNUP_COOKIE_KEY_BYTES: usize = 32;
 
 pub(crate) struct PasswordRegistration {
     pub(crate) user: UserRecord,
@@ -204,38 +210,46 @@ impl AuthStore {
         Ok(PasswordSignIn::SignedIn(user, token, session))
     }
 
-    async fn verify_mailbox_link(&self, identifier: &str, now: i64) -> AuthResult<()> {
+    async fn verify_mailbox_link(
+        &self,
+        identifier: &str,
+        browser: &VerificationBrowser,
+        now: i64,
+    ) -> AuthResult<bool> {
         if let Some(pg) = &self.pg {
-            return pg.verify_mailbox_link(identifier, now).await;
+            return pg.verify_mailbox_link(identifier, browser, now).await;
         }
         let mut inner = self.lock();
-        let record = inner
-            .verifications
-            .get(identifier)
-            .ok_or_else(AuthError::invalid_token)?;
+        let Some(record) = inner.verifications.get(identifier) else {
+            return Ok(false);
+        };
         if record.expires_at_ms <= now * 1000 {
-            inner.verifications.remove(identifier);
-            return Err(AuthError::invalid_token());
+            return Ok(false);
         }
         let mut proof = EmailVerification::read(&record.value)?;
         let expires_at_ms = record.expires_at_ms;
-        let mut user = inner
+        let Some(mut user) = inner
             .user_by_id(&proof.user_id)
             .filter(|user| proof.matches(user))
             .cloned()
-            .ok_or_else(AuthError::invalid_token)?;
-        let used_value = if !proof.used {
-            proof.used = true;
-            Some(proof.value()?)
-        } else {
-            None
+        else {
+            return Ok(false);
         };
-        if !user.email_verified {
-            self.revoke_unproven_credentials(&mut inner, &mut user, now);
-            user.email_verified = true;
-            inner.insert_user(&user);
+        let owns_session = browser
+            .session_token
+            .as_deref()
+            .and_then(|token| inner.sessions_by_hash.get(&hash_session_token(token)))
+            .is_some_and(|session| {
+                session.user_id == user.id
+                    && session.expires_at_unix > now
+                    && self.session_owner_allowed(&inner, &user)
+            });
+        if !browser.has_signup_proof(&user.id) && !owns_session {
+            return Ok(false);
         }
-        if let Some(value) = used_value {
+        if !proof.used {
+            proof.used = true;
+            let value = proof.value()?;
             inner.verifications.insert(
                 identifier.to_owned(),
                 super::VerificationRecord {
@@ -244,7 +258,97 @@ impl AuthStore {
                 },
             );
         }
-        Ok(())
+        if !user.email_verified {
+            user.email_verified = true;
+            user.updated_at_unix = now;
+            inner.insert_user(&user);
+        }
+        Ok(true)
+    }
+
+    fn signup_cookie_key(&self) -> AuthResult<String> {
+        if let Some(secret) = self.secret() {
+            let derived = derive_key(
+                secret.as_bytes(),
+                &[],
+                SIGNUP_COOKIE_PURPOSE,
+                SIGNUP_COOKIE_KEY_BYTES,
+            )
+            .map_err(|_| AuthError::internal("Could not derive sign-up cookie key"))?;
+            return Ok(URL_SAFE_NO_PAD.encode(derived));
+        }
+        // A server without a configured signing secret can still sign its own cookies.
+        let mut key = self
+            .signup_cookie_key
+            .lock()
+            .expect("sign-up cookie key poisoned");
+        if let Some(key) = key.as_ref() {
+            return Ok(key.clone());
+        }
+        let generated = random_b64url_token()
+            .map_err(|_| AuthError::internal("Could not generate sign-up cookie key"))?;
+        *key = Some(generated.clone());
+        Ok(generated)
+    }
+
+    pub(super) fn signup_cookie(
+        &self,
+        user_id: &str,
+        now: i64,
+        owns_account: bool,
+    ) -> AuthResult<HeaderValue> {
+        let expires = now + VERIFICATION_EXPIRES_IN_SECONDS;
+        let key = if owns_account {
+            self.signup_cookie_key()?
+        } else {
+            // Duplicate sign-ups get the same cookie format without granting browser proof.
+            random_b64url_token()
+                .map_err(|_| AuthError::internal("Could not issue sign-up cookie"))?
+        };
+        let signed = sign_value(&format!("{user_id}:{expires}"), &key);
+        HeaderValue::from_str(&format!(
+            "{SIGNUP_COOKIE}={signed}; Path=/; HttpOnly; SameSite=Lax; Max-Age={VERIFICATION_EXPIRES_IN_SECONDS}{}",
+            secure_cookie_suffix(self),
+        ))
+        .map_err(|_| AuthError::internal("Could not issue sign-up cookie"))
+    }
+}
+
+pub(crate) struct VerificationBrowser {
+    signup_user_id: Option<String>,
+    pub(crate) session_token: Option<String>,
+}
+
+impl VerificationBrowser {
+    fn from_headers(store: &AuthStore, headers: &HeaderMap, now: i64) -> AuthResult<Self> {
+        let signup_cookie = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|part| part.trim().split_once('='))
+            .find_map(|(name, value)| (name == SIGNUP_COOKIE).then_some(value));
+        let signup_user_id = match signup_cookie {
+            Some(cookie) => {
+                verify_signed_value(cookie, &store.signup_cookie_key()?).and_then(|claim| {
+                    let (id, expiry) = claim.split_once(':')?;
+                    (expiry.parse::<i64>().ok()? > now).then(|| id.to_owned())
+                })
+            }
+            None => None,
+        };
+        Ok(Self {
+            signup_user_id,
+            session_token: presented_token(headers, store),
+        })
+    }
+
+    pub(crate) fn has_signup_proof(&self, user_id: &str) -> bool {
+        self.signup_user_id.as_deref() == Some(user_id)
+    }
+
+    fn has_credentials(&self) -> bool {
+        self.signup_user_id.is_some() || self.session_token.is_some()
     }
 }
 
@@ -312,20 +416,25 @@ pub(super) async fn sign_up(
             delivery,
         )
         .await?;
+    let cookie = state
+        .store
+        .signup_cookie(&registration.user.id, now, registration.created)?;
     if let Some(mail) = mail {
         let message = if registration.created {
-            Some(verification_email(&state.store, &registration.user, now).await?)
+            Some(verification_email(&state, &registration.user, now).await?)
         } else {
             None
         };
         mail.submit(message);
     }
-    match registration.session {
-        Some((token, _)) => Ok(signed_in_response(&state.store, registration.user, token)),
-        None => Ok(
-            Json(json!({ "token": null, "user": user_dto(&registration.user) })).into_response(),
-        ),
-    }
+    let mut response = match registration.session {
+        Some((token, _)) => signed_in_response(&state.store, registration.user, token),
+        None => {
+            Json(json!({ "token": null, "user": user_dto(&registration.user) })).into_response()
+        }
+    };
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(response)
 }
 
 pub(super) async fn sign_in(
@@ -342,44 +451,32 @@ pub(super) async fn sign_in(
             Ok(signed_in_response(&state.store, user, token))
         }
         PasswordSignIn::VerificationRequired(user) => {
+            let cookie = state.store.signup_cookie(&user.id, now, true)?;
             if state.store.email_enabled() {
                 let mail = state.mail.reserve()?;
-                mail.submit(Some(verification_email(&state.store, &user, now).await?));
+                mail.submit(Some(verification_email(&state, &user, now).await?));
             }
-            Err(email_not_verified())
+            let mut response = email_not_verified().into_response();
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+            Ok(response)
         }
     }
-}
-
-fn sign_in_url() -> AuthResult<Url> {
-    let web = match std::env::var("WEB_ORIGIN") {
-        Ok(web) if !web.trim().is_empty() => web,
-        Ok(_) | Err(std::env::VarError::NotPresent) => DEFAULT_WEB_ORIGIN.to_owned(),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(AuthError::internal("Invalid web origin"));
-        }
-    };
-    Url::parse(web.trim())
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
-        .and_then(|url| url.join("/sign-in").ok())
-        .ok_or_else(|| AuthError::internal("Invalid web origin"))
 }
 
 fn verification_identifier(token: &str) -> String {
     format!("email-verification-{}", hash_session_token(token))
 }
 
-async fn verification_link(store: &AuthStore, user: &UserRecord, now: i64) -> AuthResult<Url> {
-    let mut link = Url::parse(&store.base_url())
-        .ok()
+async fn verification_link(state: &AuthState, user: &UserRecord, now: i64) -> AuthResult<Url> {
+    let store = &state.store;
+    let mut link = super::redirects::absolute_url(&store.base_url())
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
         .ok_or_else(|| AuthError::internal("Invalid authentication base URL"))?;
     let path = format!("{}{VERIFICATION_PATH}", link.path().trim_end_matches('/'));
     link.set_path(&path);
     link.set_query(None);
     link.set_fragment(None);
-    let callback = sign_in_url()?;
+    let callback = state.redirects()?.web_url("/sign-in")?;
     let token = random_b64url_token()
         .map_err(|_| AuthError::internal("Could not issue email verification"))?;
     let value = EmailVerification {
@@ -403,20 +500,19 @@ async fn verification_link(store: &AuthStore, user: &UserRecord, now: i64) -> Au
 }
 
 async fn verification_email(
-    store: &AuthStore,
+    state: &AuthState,
     user: &UserRecord,
     now: i64,
 ) -> AuthResult<TransactionalEmail> {
-    let link = verification_link(store, user, now).await?;
+    let link = verification_link(state, user, now).await?;
+    let instructions = "Open this link in the browser where you signed up or signed in with your password. If you use a different browser, sign in with an emailed code instead. This link expires in one hour.";
     let mut message = TransactionalEmail::new(
         &user.email,
         "Verify your Rakazo email",
-        format!(
-            "Verify your Rakazo email:\n\n{link}\n\nThen return to Rakazo to sign in. This link expires in one hour."
-        ),
+        format!("Verify your Rakazo email:\n\n{link}\n\n{instructions}"),
     );
     message.html = Some(format!(
-        "<p><a href=\"{}\">Verify email</a></p><p>Then return to Rakazo to sign in. This link expires in one hour.</p>",
+        "<p><a href=\"{}\">Verify email</a></p><p>{instructions}</p>",
         escape_html(link.as_str()),
     ));
     Ok(message)
@@ -424,21 +520,37 @@ async fn verification_email(
 
 #[derive(Deserialize)]
 pub(super) struct VerifyEmailQuery {
-    token: String,
+    token: Option<String>,
 }
 
 pub(super) async fn verify_email(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Query(query): Query<VerifyEmailQuery>,
 ) -> AuthResult<Response> {
     let now = now_unix();
-    let callback = sign_in_url()?;
-    let key = verification_identifier(&query.token);
-    state.store.verify_mailbox_link(&key, now).await?;
+    let mut callback = state.redirects()?.web_url("/sign-in")?;
+    let browser = VerificationBrowser::from_headers(&state.store, &headers, now)?;
+    let verified = match query.token.filter(|token| !token.is_empty()) {
+        Some(token) if browser.has_credentials() => {
+            let key = verification_identifier(&token);
+            state.store.verify_mailbox_link(&key, &browser, now).await?
+        }
+        _ => false,
+    };
+    if !verified {
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "EMAIL_VERIFICATION_REQUIRED")
+            .append_pair("verification", "email-code");
+    }
     let mut response = super::redirect_response(callback.as_str());
     response.headers_mut().insert(
-        axum::http::header::REFERRER_POLICY,
-        axum::http::HeaderValue::from_static("no-referrer"),
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }

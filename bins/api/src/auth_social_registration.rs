@@ -2,8 +2,8 @@ use axum::http::HeaderMap;
 use rakazo_auth::is_messaging_email;
 
 use super::{
-    AuthError, AuthStore, OAuthProfile, OauthAccountRecord, SessionRecord, SocialCallbackError,
-    SocialOutcome, UserRecord, create_session, normalize_email,
+    AuthError, AuthStore, OAuthProfile, OauthAccountRecord, SessionRecord, SignupPolicy,
+    SocialCallbackError, SocialOutcome, UserRecord, create_session, normalize_email,
 };
 
 impl SocialCallbackError {
@@ -22,6 +22,18 @@ pub(crate) enum SocialAdmission<'a> {
         email: &'a str,
         directory_enabled: bool,
     },
+}
+
+fn linked_profile_email(email: &str) -> Option<String> {
+    let email = email.trim().to_lowercase();
+    let (local, domain) = email.split_once('@')?;
+    (!local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !email
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control()))
+    .then_some(email)
 }
 
 pub(crate) fn refresh_oidc_email(
@@ -139,13 +151,7 @@ impl AuthStore {
         now_unix: i64,
         headers: &HeaderMap,
     ) -> Result<SocialOutcome, SocialCallbackError> {
-        let email = profile
-            .email
-            .as_deref()
-            .map(normalize_email)
-            .transpose()
-            .map_err(|_| SocialCallbackError("email_not_found"))?;
-        if email.as_deref().is_some_and(is_messaging_email) {
+        if profile.email.as_deref().is_some_and(is_messaging_email) {
             return Err(SocialCallbackError("EMAIL_NOT_AVAILABLE"));
         }
         if let Some(link_user_id) = link_user_id {
@@ -157,6 +163,22 @@ impl AuthStore {
             .oauth_account(&profile.provider_id, &profile.account_id)
             .await
             .map_err(SocialCallbackError::storage)?;
+        let email = if linked.is_some() {
+            profile
+                .email
+                .as_deref()
+                .map(|email| {
+                    linked_profile_email(email).ok_or(SocialCallbackError("email_not_found"))
+                })
+                .transpose()?
+        } else {
+            let raw = profile
+                .email
+                .as_deref()
+                .ok_or(SocialCallbackError("email_not_found"))?;
+            SignupPolicy::check_address(raw).map_err(|_| SocialCallbackError("email_not_found"))?;
+            Some(normalize_email(raw).map_err(|_| SocialCallbackError("email_not_found"))?)
+        };
         let (user_id, admission) = if let Some(account) = linked {
             (account.user_id, SocialAdmission::Linked)
         } else {

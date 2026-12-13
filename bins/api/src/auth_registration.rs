@@ -173,6 +173,12 @@ impl SignupPolicy {
         self.password_enabled
     }
 
+    pub(crate) fn require_passkey_auth(&self) -> AuthResult<()> {
+        self.password_enabled
+            .then_some(())
+            .ok_or_else(AuthError::passkey_not_configured)
+    }
+
     pub(crate) fn require_password_auth(&self) -> AuthResult<()> {
         if self.password_enabled {
             Ok(())

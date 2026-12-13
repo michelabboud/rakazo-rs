@@ -110,19 +110,19 @@ use rakazo_auth::{
     MIN_PASSWORD_LENGTH, MOBILE_CHALLENGE_HEADER, MOBILE_CODE_EXPIRES_IN_SECONDS,
     MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE, PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError,
     PasskeyService, ResolveUserOutcome, SocialAuthConfig, StoredAppleUser, StoredChallenge,
-    StoredOtp, apple_user_info, display_name, generate_otp,
-    generate_session_token, google_email_verified, hash_identity_code, hash_password,
-    hash_session_token, identity_attempt_key, identity_code_hash_matches, identity_code_key,
-    identity_code_value, identity_confirmation_key, is_builtin_authorization_url,
-    is_current_oidc_account, is_messaging_email, is_mobile_challenge, mobile_challenge_matches,
+    StoredOtp, apple_user_info, display_name, generate_otp, generate_session_token,
+    google_email_verified, hash_identity_code, hash_password, hash_session_token,
+    identity_attempt_key, identity_code_hash_matches, identity_code_key, identity_code_value,
+    identity_confirmation_key, is_builtin_authorization_url, is_current_oidc_account,
+    is_messaging_email, is_mobile_challenge, is_ts_ciphertext, mobile_challenge_matches,
     mobile_challenge_of, oauth_token_key_from_env, oidc_account_subject, oidc_auth_time_fresh,
     oidc_email_verified, oidc_from_env_vars, oidc_proof_expiry_ms, oidc_proof_key,
-    open_oauth_tokens_with_ts_secret, otp_is_expired, parse_eq_filter, parse_identity_code_value,
-    parse_scim_active, pkce_s256_challenge, proof_is_current, public_sign_in_providers,
-    random_b64url_token, raw_token_from_cookie, reconcile_plan, resolve_user_action,
-    is_ts_ciphertext, open_ts_oauth_token, seal_oauth_tokens, seal_ts_oauth_token,
-    sign_apple_client_secret, sign_or_raw, social_from_env_vars, strict_true,
-    ts_oauth_secret_from_env, verify_password, verify_signed_value,
+    open_oauth_tokens_with_ts_secret, open_ts_oauth_token, otp_is_expired, parse_eq_filter,
+    parse_identity_code_value, parse_scim_active, pkce_s256_challenge, proof_is_current,
+    public_sign_in_providers, random_b64url_token, raw_token_from_cookie, reconcile_plan,
+    resolve_user_action, seal_oauth_tokens, seal_ts_oauth_token, sign_apple_client_secret,
+    sign_or_raw, social_from_env_vars, strict_true, ts_oauth_secret_from_env, verify_password,
+    verify_signed_value,
 };
 use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,10 @@ pub use mail::AuthMailQueue;
 #[path = "auth_registration.rs"]
 mod registration;
 
+#[path = "auth_redirects.rs"]
+mod redirects;
+use redirects::{AuthRedirects, RESET_PASSWORD_PATH, password_reset_url};
+
 #[path = "auth_password_registration.rs"]
 mod password_registration;
 
@@ -148,7 +152,8 @@ pub(crate) use social_registration::{
 };
 
 pub(crate) use password_registration::{
-    EmailVerification, PasswordRegistration, PasswordSignIn, check_password, password_user,
+    EmailVerification, PasswordRegistration, PasswordSignIn, VerificationBrowser, check_password,
+    password_user,
 };
 pub(crate) use registration::{AdmittedEmail, SignupPolicy};
 use registration::{DirectoryAccess, DirectoryAuthError};
@@ -945,6 +950,7 @@ pub struct AuthStore {
     /// `BETTER_AUTH_SECRET` when configured; `None` is the unsigned
     /// legacy/dev presentation mode.
     secret: Arc<Mutex<Option<String>>>,
+    signup_cookie_key: Arc<Mutex<Option<String>>>,
     passkey: Arc<Mutex<PasskeyService>>,
     /// Postgres backend: when set, sign-up/sign-in, session
     /// resolve/create/delete, user by id, OTP issue/verify, password
@@ -1001,6 +1007,7 @@ impl AuthStore {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             secret: Arc::new(Mutex::new(secret_from_env())),
+            signup_cookie_key: Arc::new(Mutex::new(None)),
             passkey: Arc::new(Mutex::new(PasskeyService::from_env())),
             pg: None,
             social: Arc::new(Mutex::new(social)),
@@ -1213,6 +1220,9 @@ impl AuthStore {
     }
 
     pub fn passkey_service(&self) -> PasskeyService {
+        if !self.signup_policy.password_enabled() {
+            return PasskeyService::disabled();
+        }
         self.passkey
             .lock()
             .expect("passkey service poisoned")
@@ -1562,6 +1572,7 @@ impl AuthStore {
     // `PasskeyService` store (mobile codes always stay there).
 
     pub async fn passkey_list_for_user(&self, user_id: &str) -> AuthResult<Vec<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.list_passkeys_for_user(user_id).await;
         }
@@ -1572,6 +1583,7 @@ impl AuthStore {
         &self,
         credential_id: &str,
     ) -> AuthResult<Option<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.get_passkey_by_credential_id(credential_id).await;
         }
@@ -1582,6 +1594,7 @@ impl AuthStore {
     }
 
     pub async fn passkey_by_id(&self, id: &str) -> AuthResult<Option<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.get_passkey_by_id(id).await;
         }
@@ -1589,6 +1602,7 @@ impl AuthStore {
     }
 
     pub async fn insert_passkey_credential(&self, record: CredentialRecord) -> AuthResult<bool> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.insert_passkey(&record).await;
         }
@@ -1602,6 +1616,7 @@ impl AuthStore {
         open_session: bool,
         now: i64,
     ) -> AuthResult<Option<(String, SessionRecord)>> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg
                 .register_session_passkey(record, session_id, open_session, now)
@@ -1631,6 +1646,7 @@ impl AuthStore {
         new_counter: u64,
         now: i64,
     ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.sign_in_with_passkey(record, new_counter, now).await;
         }
@@ -1657,6 +1673,7 @@ impl AuthStore {
         new_counter: u64,
         now_unix: i64,
     ) -> AuthResult<()> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.update_passkey_counter(credential_id, new_counter).await;
         }
@@ -1672,6 +1689,7 @@ impl AuthStore {
         name: &str,
         now_unix: i64,
     ) -> AuthResult<Option<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.rename_passkey(id, name).await;
         }
@@ -1679,6 +1697,7 @@ impl AuthStore {
     }
 
     pub async fn delete_passkey(&self, id: &str) -> AuthResult<bool> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.delete_passkey(id).await;
         }
@@ -1691,6 +1710,7 @@ impl AuthStore {
         challenge: StoredChallenge,
         now_unix: i64,
     ) -> AuthResult<()> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.put_challenge(&token, challenge, now_unix).await;
         }
@@ -1705,6 +1725,7 @@ impl AuthStore {
         token: &str,
         now_unix: i64,
     ) -> AuthResult<Option<StoredChallenge>> {
+        self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
             return pg.consume_challenge(token, now_unix).await;
         }
@@ -2702,6 +2723,13 @@ fn session_dto(session: &SessionRecord) -> AuthSessionInfo {
 pub struct AuthState {
     pub store: AuthStore,
     mail: AuthMailQueue,
+    redirects: AuthResult<AuthRedirects>,
+}
+
+impl AuthState {
+    fn redirects(&self) -> AuthResult<&AuthRedirects> {
+        self.redirects.as_ref().map_err(Clone::clone)
+    }
 }
 
 /// The default mailer for `auth_router`: the env-configured provider
@@ -2785,29 +2813,34 @@ fn identity_code_email(email: &str, code: &str) -> TransactionalEmail {
     message
 }
 
-/// Better Auth appends the token to the caller's redirect target; without
-/// one the link targets the web reset page path.
-fn password_reset_url(redirect_to: Option<&str>, token: &str) -> String {
-    let base = redirect_to
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("/reset-password");
-    let separator = if base.contains('?') { "&" } else { "?" };
-    format!("{base}{separator}token={token}")
-}
-
 // ---------------------------------------------------------------------------
 // Handlers (mounted under /api/auth by `auth_router`)
 // ---------------------------------------------------------------------------
 
-fn session_cookie_value(token: &str) -> String {
+fn secure_cookie_suffix(store: &AuthStore) -> &'static str {
+    if store
+        .base_url()
+        .parse::<url::Url>()
+        .is_ok_and(|url| url.scheme() == "https")
+    {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
+fn session_cookie_value(store: &AuthStore, token: &str) -> String {
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_EXPIRES_IN_SECONDS}"
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_EXPIRES_IN_SECONDS}{}",
+        secure_cookie_suffix(store),
     )
 }
 
-fn clear_cookie_value() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+fn clear_cookie_value(store: &AuthStore) -> String {
+    format!(
+        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+        secure_cookie_suffix(store),
+    )
 }
 
 fn signed_in_response(store: &AuthStore, user: UserRecord, token: String) -> Response {
@@ -2819,7 +2852,7 @@ fn signed_in_response(store: &AuthStore, user: UserRecord, token: String) -> Res
         user: user_dto(&user),
     })
     .into_response();
-    if let Ok(value) = axum::http::HeaderValue::from_str(&session_cookie_value(&signed)) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&session_cookie_value(store, &signed)) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     // TS bearer plugin after-hook (`set-auth-token` response header).
@@ -2958,7 +2991,7 @@ async fn request_identity_code(
     if !state.store.email_enabled() || user.password_hash.is_some() {
         return Err(AuthError::email_code_unavailable());
     }
-    let delivery = state.mail.reserve()?;
+    let delivery = state.mail.reserve_identity()?;
     let now = now_ms();
     let code = generate_otp().map_err(|error| AuthError::internal(error.to_string()))?;
     let code_key = identity_code_key(&session.id);
@@ -3025,7 +3058,7 @@ async fn sign_out(
         state.store.sign_out(&token).await?;
     }
     let mut response = Json(SuccessResponse { success: true }).into_response();
-    if let Ok(value) = axum::http::HeaderValue::from_str(&clear_cookie_value()) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&clear_cookie_value(&state.store)) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     Ok(response)
@@ -3100,6 +3133,13 @@ async fn request_password_reset(
     State(state): State<AuthState>,
     Json(body): Json<RequestPasswordResetRequest>,
 ) -> Result<Response, AuthError> {
+    let redirects = state.redirects()?;
+    let target = match body.redirect_to.as_deref() {
+        None | Some("") => redirects.web_url(RESET_PASSWORD_PATH)?,
+        Some(value) => redirects
+            .target(value)
+            .ok_or_else(|| AuthError::new("INVALID_REDIRECT_URL", "Invalid redirectURL", 403))?,
+    };
     SignupPolicy::check_address(&body.email)?;
     let email = normalize_email(&body.email)?;
     if let Ok(delivery) = state.mail.reserve() {
@@ -3108,8 +3148,8 @@ async fn request_password_reset(
             .request_password_reset(&email, now_unix())
             .await?;
         delivery.submit(token.map(|token| {
-            let url = password_reset_url(body.redirect_to.as_deref(), &token);
-            password_reset_email(&email, &url)
+            let url = password_reset_url(target, &token);
+            password_reset_email(&email, url.as_str())
         }));
     }
     Ok(Json(StatusResponse {
@@ -3346,7 +3386,7 @@ fn session_cookie_and_bearer(
     raw_token: &str,
 ) -> Response {
     let signed = store.sign_token(raw_token);
-    if let Ok(value) = axum::http::HeaderValue::from_str(&session_cookie_value(&signed)) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&session_cookie_value(store, &signed)) {
         response
             .headers_mut()
             .insert(header::SET_COOKIE, value.clone());
@@ -3698,6 +3738,8 @@ async fn update_passkey(
 // Mobile-passkey browser flow (mobile-passkey.ts)
 // ---------------------------------------------------------------------------
 
+const MOBILE_PASSKEY_PATH: &str = "/api/auth/mobile-passkey";
+
 /// POST /mobile-passkey/start -> `{url, verifier}` (PKCE pair).
 async fn start_mobile_passkey(State(state): State<AuthState>) -> Result<Response, AuthError> {
     let service = state.store.passkey_service();
@@ -3706,7 +3748,7 @@ async fn start_mobile_passkey(State(state): State<AuthState>) -> Result<Response
         .ok_or_else(AuthError::passkey_not_configured)?;
     let verifier = random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?;
     let url = format!(
-        "{}/api/auth/mobile-passkey?challenge={}",
+        "{}{MOBILE_PASSKEY_PATH}?challenge={}",
         config.web_origin.trim_end_matches('/'),
         mobile_challenge_of(&verifier)
     );
@@ -3992,31 +4034,6 @@ fn body_str<'a>(body: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(|value| value.as_str())
 }
 
-fn callback_origin_allowed(store: &AuthStore, raw: &str) -> bool {
-    let value = raw.trim();
-    if value.is_empty() || value.starts_with('/') {
-        return true;
-    }
-    if value.starts_with("rakazo://") {
-        return true;
-    }
-    // App schemes the TS trust list carries (exact-sign-in return).
-    if value.contains("://") {
-        let scheme = value.split("://").next().unwrap_or("");
-        let federal = ["rakazo", "rakazo-exact"];
-        if federal.contains(&scheme) {
-            return true;
-        }
-    }
-    let Ok(url) = value.parse::<url::Url>() else {
-        return false;
-    };
-    let Ok(base) = store.base_url().parse::<url::Url>() else {
-        return false;
-    };
-    url.origin() == base.origin()
-}
-
 fn redirect_uri_for(store: &AuthStore, provider_id: &str) -> String {
     format!(
         "{}/api/auth/callback/{}",
@@ -4025,11 +4042,15 @@ fn redirect_uri_for(store: &AuthStore, provider_id: &str) -> String {
     )
 }
 
-fn append_error_param(base: &str, error: &str, description: Option<&str>) -> String {
+fn append_error_param(base: &str, error: &str) -> String {
+    let (base, fragment) = base
+        .split_once('#')
+        .map_or((base, None), |(base, fragment)| (base, Some(fragment)));
     let separator = if base.contains('?') { '&' } else { '?' };
     let mut url = format!("{base}{separator}error={}", form_encode(error));
-    if let Some(description) = description {
-        url.push_str(&format!("&error_description={}", form_encode(description)));
+    if let Some(fragment) = fragment {
+        url.push('#');
+        url.push_str(fragment);
     }
     url
 }
@@ -4055,12 +4076,12 @@ fn redirect_response(location: &str) -> Response {
     response
 }
 
-fn redirect_on_error(error_url: Option<&str>, error: &str, description: Option<&str>) -> Response {
+fn redirect_on_error(error_url: Option<&str>, error: &str) -> Response {
     let base = error_url
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| "/api/auth/error".to_string());
-    redirect_response(&append_error_param(&base, error, description))
+    redirect_response(&append_error_param(&base, error))
 }
 
 /// Shared initiation for `/sign-in/social` and `/link-social`
@@ -4148,19 +4169,23 @@ async fn social_initiate(
     if let Some(id_token_body) = body.get("idToken") {
         return social_id_token_sign_in(state, &resolved, id_token_body, headers).await;
     }
-    // Callback allow-list (Better Auth origin check): untrusted
-    // absolute callback URLs are refused.
-    for key in ["callbackURL", "errorCallbackURL", "newUserCallbackURL"] {
-        if let Some(value) = body_str(body, key)
-            && !callback_origin_allowed(&state.store, value)
-        {
-            return Err(AuthError::new(
-                "INVALID_CALLBACK_URL",
-                "Invalid callbackURL",
-                403,
-            ));
-        }
-    }
+    let redirects = state.redirects()?;
+    let callback = |key| -> AuthResult<Option<String>> {
+        body_str(body, key)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                redirects
+                    .target(value)
+                    .map(|url| url.to_string())
+                    .ok_or_else(|| {
+                        AuthError::new("INVALID_CALLBACK_URL", "Invalid callbackURL", 403)
+                    })
+            })
+            .transpose()
+    };
+    let callback_url = callback("callbackURL")?.unwrap_or_else(|| state.store.base_url());
+    let error_url = callback("errorCallbackURL")?;
+    let new_user_url = callback("newUserCallbackURL")?;
     if let Some(params) = body.get("additionalParams").and_then(|v| v.as_object()) {
         const RESERVED: &[&str] = &[
             "client_id",
@@ -4191,17 +4216,13 @@ async fn social_initiate(
         random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?
     );
     let nonce = random_b64url_token().map_err(|e| AuthError::internal(e.to_string()))?;
-    let callback_url = body_str(body, "callbackURL")
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| state.store.base_url());
     let pending = PendingOAuth {
         provider_id: provider_id.clone(),
         code_verifier: code_verifier.clone(),
         nonce: Some(nonce.clone()),
         callback_url: callback_url.clone(),
-        error_url: body_str(body, "errorCallbackURL").map(str::to_owned),
-        new_user_url: body_str(body, "newUserCallbackURL").map(str::to_owned),
+        error_url,
+        new_user_url,
         link_user_id,
         link_session_id,
         reauth_user_id,
@@ -4604,8 +4625,6 @@ pub struct OAuthCallbackQuery {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    pub error_description: Option<String>,
-    #[serde(default)]
     pub iss: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
@@ -4634,6 +4653,9 @@ async fn oauth_callback_post(
     Query(query): Query<HashMap<String, String>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    if !matches!(provider_id.as_str(), "apple" | "google" | "oidc") {
+        return AuthError::provider_not_found().into_response();
+    }
     let mut params = form;
     for (key, value) in query {
         params.insert(key, value);
@@ -4656,54 +4678,47 @@ async fn oauth_callback(
 ) -> Response {
     let now = now_unix();
     let Some(state_token) = query.state.clone() else {
-        return redirect_on_error(None, "state_not_found", None);
+        return redirect_on_error(None, "state_not_found");
     };
     // State cookie must match the state param (Better Auth generic
     // state security binding; the mobile proxy forwards it).
     if let Some(cookie_state) = oauth_state_cookie(&headers, &state.store)
         && cookie_state != state_token
     {
-        return redirect_on_error(None, "state_mismatch", None);
+        return redirect_on_error(None, "state_mismatch");
     }
     let Some(pending) = state.store.take_pending_oauth(&state_token, now) else {
-        return redirect_on_error(None, "state_not_found", None);
+        return redirect_on_error(None, "state_not_found");
     };
     if let Some(error) = &query.error {
-        return redirect_on_error(
-            pending.error_url.as_deref(),
-            error,
-            query.error_description.as_deref(),
-        );
+        let code = match error.as_str() {
+            "access_denied" => "access_denied",
+            "temporarily_unavailable" => "temporarily_unavailable",
+            _ => "oauth_provider_error",
+        };
+        return redirect_on_error(pending.error_url.as_deref(), code);
     }
     let Some(code) = query.code.clone() else {
-        return redirect_on_error(pending.error_url.as_deref(), "no_code", None);
+        return redirect_on_error(pending.error_url.as_deref(), "no_code");
     };
     if pending.provider_id != provider_id {
-        return redirect_on_error(
-            pending.error_url.as_deref(),
-            "oauth_provider_not_found",
-            None,
-        );
+        return redirect_on_error(pending.error_url.as_deref(), "oauth_provider_not_found");
     }
     let resolved = match state.store.resolve_provider(&provider_id).await {
         Ok(Some(resolved)) => resolved,
         _ => {
-            return redirect_on_error(
-                pending.error_url.as_deref(),
-                "oauth_provider_not_found",
-                None,
-            );
+            return redirect_on_error(pending.error_url.as_deref(), "oauth_provider_not_found");
         }
     };
     if let (Some(iss), Some(expected)) = (&query.iss, resolved.issuers.first())
         && iss != expected
     {
-        return redirect_on_error(pending.error_url.as_deref(), "issuer_mismatch", None);
+        return redirect_on_error(pending.error_url.as_deref(), "issuer_mismatch");
     }
     // Nonce-binding marker (social-callback-protection): pending
     // state consumption above is the single-use claim.
     let Some(expected_nonce) = pending.nonce.clone() else {
-        return redirect_on_error(pending.error_url.as_deref(), "nonce_binding_missing", None);
+        return redirect_on_error(pending.error_url.as_deref(), "nonce_binding_missing");
     };
     let redirect_uri = redirect_uri_for(&state.store, &provider_id);
     let tokens = match state
@@ -4714,15 +4729,11 @@ async fn oauth_callback(
     {
         Ok(tokens) => tokens,
         Err(_) => {
-            return redirect_on_error(pending.error_url.as_deref(), "invalid_code", None);
+            return redirect_on_error(pending.error_url.as_deref(), "invalid_code");
         }
     };
     let Some(id_token) = tokens.id_token.clone() else {
-        return redirect_on_error(
-            pending.error_url.as_deref(),
-            "unable_to_get_user_info",
-            None,
-        );
+        return redirect_on_error(pending.error_url.as_deref(), "unable_to_get_user_info");
     };
     let Some(claims) = verify_id_token(
         state.store.gateway().as_ref(),
@@ -4734,11 +4745,7 @@ async fn oauth_callback(
     )
     .await
     else {
-        return redirect_on_error(
-            pending.error_url.as_deref(),
-            "unable_to_get_user_info",
-            None,
-        );
+        return redirect_on_error(pending.error_url.as_deref(), "unable_to_get_user_info");
     };
     // OIDC reauthentication (oidc.ts getUserInfo): the verified
     // subject must name a currently-bound account of the session
@@ -4789,11 +4796,7 @@ async fn oauth_callback(
             _ => false,
         };
         if !account_ok || !session_ok || !fresh {
-            return redirect_on_error(
-                pending.error_url.as_deref(),
-                "unable_to_get_user_info",
-                None,
-            );
+            return redirect_on_error(pending.error_url.as_deref(), "unable_to_get_user_info");
         }
         reauth_expires_at_ms =
             auth_time.map(|auth_time| oidc_proof_expiry_ms(auth_time, now as f64));
@@ -4811,27 +4814,19 @@ async fn oauth_callback(
         {
             Some(profile) => profile,
             None => {
-                return redirect_on_error(
-                    pending.error_url.as_deref(),
-                    "unable_to_get_user_info",
-                    None,
-                );
+                return redirect_on_error(pending.error_url.as_deref(), "unable_to_get_user_info");
             }
         }
     } else {
         match profile_from_claims(&resolved, &claims, &tokens, authenticated_link, None, None) {
             Some(profile) => profile,
             None => {
-                return redirect_on_error(
-                    pending.error_url.as_deref(),
-                    "unable_to_get_user_info",
-                    None,
-                );
+                return redirect_on_error(pending.error_url.as_deref(), "unable_to_get_user_info");
             }
         }
     };
     if profile.email.is_none() {
-        return redirect_on_error(pending.error_url.as_deref(), "email_not_found", None);
+        return redirect_on_error(pending.error_url.as_deref(), "email_not_found");
     }
     let outcome = match (
         pending.link_user_id.as_deref(),
@@ -4887,9 +4882,7 @@ async fn oauth_callback(
             session_cookie_and_bearer(response, &state.store, &raw_token)
         }
         Ok(SocialOutcome::Linked { .. }) => redirect_response(&pending.callback_url),
-        Err(SocialCallbackError(code)) => {
-            redirect_on_error(pending.error_url.as_deref(), code, None)
-        }
+        Err(SocialCallbackError(code)) => redirect_on_error(pending.error_url.as_deref(), code),
     }
 }
 
@@ -4968,6 +4961,8 @@ async fn expo_authorization_proxy(
     Query(query): Query<ExpoProxyQuery>,
 ) -> Result<Response, AuthError> {
     let authorization_url = query.authorization_url.unwrap_or_default();
+    let actual = redirects::absolute_url(&authorization_url)
+        .ok_or_else(|| AuthError::new("BAD_REQUEST", "Invalid authorizationURL", 400))?;
     let mut valid = false;
     let social = state.store.social_config();
     if let Some(social) = &social {
@@ -4981,14 +4976,9 @@ async fn expo_authorization_proxy(
         && state.store.oidc_config().is_some()
         && let Ok(Some(resolved)) = state.store.resolve_provider("oidc").await
     {
-        let valid_url = authorization_url.parse::<url::Url>().ok();
-        let expected_url = resolved.authorize_url.parse::<url::Url>().ok();
-        if let (Some(actual), Some(expected)) = (valid_url, expected_url)
-            && actual.origin() == expected.origin()
-            && actual.path() == expected.path()
-        {
-            valid = true;
-        }
+        valid = redirects::absolute_url(&resolved.authorize_url).is_some_and(|expected| {
+            actual.origin() == expected.origin() && actual.path() == expected.path()
+        });
     }
     if !valid {
         return Err(AuthError::new(
@@ -5016,7 +5006,10 @@ async fn expo_authorization_proxy(
 /// `GET /capabilities` (apps/api `auth-capabilities.ts`): providers
 /// are the social surface; remaining fields mirror the TS defaults
 /// for the options enabled by the deployment.
-async fn auth_capabilities(State(state): State<AuthState>, headers: HeaderMap) -> Response {
+async fn auth_capabilities(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+) -> AuthResult<Response> {
     let oidc = state.store.oidc_config();
     let providers = public_sign_in_providers(
         state.store.social_config().as_ref(),
@@ -5024,16 +5017,30 @@ async fn auth_capabilities(State(state): State<AuthState>, headers: HeaderMap) -
     );
     let password_enabled = state.store.signup_policy.password_enabled();
     let password_mail = password_enabled && state.store.email_enabled();
+    let passkeys = state.store.passkey_service();
+    let rp = passkeys.config();
+    let passkey_sign_in_url = rp
+        .map(|config| {
+            redirects::absolute_url(&config.web_origin)
+                .and_then(|url| url.join(MOBILE_PASSKEY_PATH).ok())
+                .ok_or_else(|| AuthError::internal("Invalid passkey web origin"))
+        })
+        .transpose()?;
+    let reset_url = if password_mail {
+        Some(state.redirects()?.web_url(RESET_PASSWORD_PATH)?)
+    } else {
+        None
+    };
     let mut capabilities = serde_json::json!({
         "sso": oidc.map(|config| serde_json::json!({ "name": config.name, "availability": "available" })),
         "providers": providers,
         "passwordAuth": password_enabled,
         "passwordReset": password_mail,
-        "resetUrl": serde_json::Value::Null,
+        "resetUrl": reset_url.as_ref().map(url::Url::as_str),
         "emailCode": password_mail,
         "billing": false,
-        "passkeyRpId": serde_json::Value::Null,
-        "passkeySignInUrl": serde_json::Value::Null,
+        "passkeyRpId": rp.map(|config| config.rp_id.as_str()),
+        "passkeySignInUrl": passkey_sign_in_url.as_ref().map(url::Url::as_str),
         "crispWebsiteId": serde_json::Value::Null,
         "demoAccount": serde_json::Value::Null,
     });
@@ -5041,7 +5048,7 @@ async fn auth_capabilities(State(state): State<AuthState>, headers: HeaderMap) -
         capabilities["registrationOpen"] =
             state.store.signup_policy.enabled_for(Some(&headers)).into();
     }
-    Json(capabilities).into_response()
+    Ok(Json(capabilities).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -5966,7 +5973,17 @@ async fn password_auth_route(
     Ok(next.run(request).await)
 }
 
+async fn passkey_auth_route(
+    State(policy): State<SignupPolicy>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> AuthResult<Response> {
+    policy.require_passkey_auth()?;
+    Ok(next.run(request).await)
+}
+
 fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
+    let redirects = AuthRedirects::from_process(&store.base_url());
     let password_routes = Router::new()
         .route("/sign-up/email", post(password_registration::sign_up))
         .route("/sign-in/email", post(password_registration::sign_in))
@@ -5982,21 +5999,7 @@ fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
             password_auth_route,
         ));
 
-    password_routes
-        .route("/verify-email", get(password_registration::verify_email))
-        .route("/sign-out", post(sign_out))
-        .route("/get-session", get(get_session))
-        .route("/sign-in/social", post(sign_in_social))
-        .route("/link-social", post(link_social))
-        .route("/account-security", get(account_security))
-        .route("/confirm-identity", post(confirm_identity))
-        .route("/request-identity-code", post(request_identity_code))
-        .route(
-            "/callback/{id}",
-            get(oauth_callback).post(oauth_callback_post),
-        )
-        .route("/expo-authorization-proxy", get(expo_authorization_proxy))
-        .route("/capabilities", get(auth_capabilities))
+    let passkey_routes = Router::new()
         // Compat alias: the passkey client drives generate+verify; a
         // direct assertion POST here lands on the same finish handler.
         .route("/sign-in/passkey", post(verify_authentication))
@@ -6025,6 +6028,27 @@ fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
         .route("/mobile-passkey", get(mobile_passkey_page))
         .route("/mobile-passkey.css", get(mobile_passkey_css))
         .route("/mobile-passkey.js", get(mobile_passkey_js))
+        .route_layer(axum::middleware::from_fn_with_state(
+            store.signup_policy.clone(),
+            passkey_auth_route,
+        ));
+
+    password_routes
+        .merge(passkey_routes)
+        .route("/verify-email", get(password_registration::verify_email))
+        .route("/sign-out", post(sign_out))
+        .route("/get-session", get(get_session))
+        .route("/sign-in/social", post(sign_in_social))
+        .route("/link-social", post(link_social))
+        .route("/account-security", get(account_security))
+        .route("/confirm-identity", post(confirm_identity))
+        .route("/request-identity-code", post(request_identity_code))
+        .route(
+            "/callback/{id}",
+            get(oauth_callback).post(oauth_callback_post),
+        )
+        .route("/expo-authorization-proxy", get(expo_authorization_proxy))
+        .route("/capabilities", get(auth_capabilities))
         .route(
             "/scim/v2/{*rest}",
             get(scim_handler)
@@ -6034,7 +6058,11 @@ fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
                 .delete(scim_handler),
         )
         .route("/{*rest}", get(auth_fallthrough).post(auth_fallthrough))
-        .with_state(AuthState { store, mail })
+        .with_state(AuthState {
+            store,
+            mail,
+            redirects,
+        })
 }
 
 async fn scim_handler(
@@ -6280,7 +6308,7 @@ mod tests {
         let request = post_json(
             &router,
             "/api/auth/request-password-reset",
-            json!({ "email": "ada@example.test", "redirectTo": "http://localhost/reset" }),
+            json!({ "email": "ada@example.test", "redirectTo": "/reset" }),
         )
         .await;
         assert_eq!(request.status(), StatusCode::OK);
@@ -7202,7 +7230,7 @@ AQamIY4FCjPCPIckwY66AA==
         let request = post_json(
             &router,
             "/api/auth/request-password-reset",
-            json!({ "email": "ada@example.test", "redirectTo": "http://localhost/reset" }),
+            json!({ "email": "ada@example.test", "redirectTo": "/reset" }),
         )
         .await;
         assert_eq!(request.status(), StatusCode::OK);

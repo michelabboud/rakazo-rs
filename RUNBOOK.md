@@ -62,25 +62,34 @@ DATABASE_URL=postgres://rakazo_app:...@127.0.0.1:5432/rakazo \
 | `RUST_LOG` | `info` | Log filter |
 | `SIGNUPS_ENABLED` | `true` | Set to `false` to close public registration. Existing accounts and accounts provisioned through the directory can still sign in. |
 | `SIGNUP_ALLOWLIST` | unset | Comma-separated exact email addresses and domains prefixed with `@`. A domain entry matches that domain only. A nonempty list requires verified addresses for sessions, subject to the configured OpenID Connect (OIDC) bypass. Password sign-up with an allowlist requires outbound mail. |
-| `AUTH_PASSWORD_ENABLED` | `true` | Set to `false` to turn off password sign-up, password sign-in, password reset, and email-code sign-in. Startup requires a complete OIDC configuration in this mode. |
+| `AUTH_PASSWORD_ENABLED` | `true` | Set to `false` to turn off password sign-up, password sign-in, password reset, email-code sign-in, and passkeys. Startup requires a complete OIDC configuration in this mode. |
 
 For a closed server, temporarily set `SIGNUPS_ENABLED=true` and restart
 the API to create the first account. To restrict that opening, also set
 `SIGNUP_ALLOWLIST` to the intended email address. With password sign-up,
-configure outbound mail and use the verification link. Then use an email
-sign-in code or set a password through the reset link. Once the account
-can sign in, restore `SIGNUPS_ENABLED=false` and restart the API. Operators
+configure outbound mail and open the verification link in the browser
+used for sign-up. Then sign in with the password you chose. In a different
+browser, sign in with an emailed code instead. Once the account can sign
+in, restore `SIGNUPS_ENABLED=false` and restart the API. Operators
 who have configured OIDC can use it for the first sign-in instead.
+On an open server, password sign-up signs the person in at once. With an
+allowlist, sign-up returns without a session and the browser shows the
+email instructions. Set the same `BETTER_AUTH_SECRET` on each API
+instance so the sign-up cookie remains valid across instances.
 
 `RAKAZO_FIRST_ACCOUNT_SETUP=true` has no effect in this server. The API
 logs an error naming the setting at startup.
 
-A new directory-created account can use a matching, verified OIDC
-address for its first sign-in. For a directory account provisioned before
-the API tracked first sign-ins, use an email code to sign in and link the
-provider from account settings.
+An active account created by the directory can use a matching, verified
+OIDC address for its first sign-in, including accounts provisioned before
+the API tracked first sign-ins. An account that has already signed in
+must link a new provider from account settings.
 
 Non-Unicode values for `RAKAZO_EXTRA_AUTH_ORIGINS` or `NODE_ENV` stop startup.
+
+API shutdown allows up to 20 seconds for HTTP requests and then up to
+5 seconds for authentication mail. Configure the process manager to
+allow at least 25 seconds total before forcing the API to exit.
 
 Health checks: `GET /health` is liveness (`{"ok":true}`, always 200).
 `GET /ready` probes Postgres with a 1500 ms deadline: 200 when the

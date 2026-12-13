@@ -11,7 +11,33 @@ const NEW_PASSWORD: &str = "new password 2";
 pub(super) async fn password_disabled(mut store: AuthStore) {
     let enabled = store.clone();
     let now = now_unix();
-    enabled.sign_up(EMAIL, PASSWORD, None, now).await.unwrap();
+    let (user, _, _) = enabled.sign_up(EMAIL, PASSWORD, None, now).await.unwrap();
+    let config = rakazo_auth::PasskeyConfig::from_web_origin(APP_ORIGIN, &[]).unwrap();
+    store.set_passkey_service(rakazo_auth::PasskeyService::new(
+        Some(config),
+        Arc::new(rakazo_auth::HandRolledOptionsVerifier),
+    ));
+    add_credentials(&enabled, &user, now).await;
+    let record = enabled
+        .passkey_list_for_user(&user.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let enabled_router = app(enabled.clone());
+    let available = get_cookie(&enabled_router, "/api/auth/capabilities", None).await;
+    let available = body_json(available).await;
+    assert_eq!(available["passkeyRpId"], "rakazo.example.test");
+    assert_eq!(
+        available["passkeySignInUrl"],
+        format!("{APP_ORIGIN}/api/auth/mobile-passkey")
+    );
+    let options = get_cookie(
+        &enabled_router,
+        "/api/auth/passkey/generate-authenticate-options",
+        None,
+    )
+    .await;
+    assert_eq!(options.status(), StatusCode::OK);
     let otp = enabled.issue_otp(EMAIL, now).await.unwrap();
     let reset = enabled
         .request_password_reset(EMAIL, now)
@@ -49,7 +75,67 @@ pub(super) async fn password_disabled(mut store: AuthStore) {
         let invalid_body = post_json(&router, path, json!({})).await;
         assert_eq!(invalid_body.status(), StatusCode::FORBIDDEN, "{path}");
     }
+    for path in [
+        "/api/auth/passkey/generate-register-options",
+        "/api/auth/passkey/generate-registration-options",
+        "/api/auth/passkey/generate-authenticate-options",
+        "/api/auth/passkey/list-user-passkeys",
+        "/api/auth/mobile-passkey",
+        "/api/auth/mobile-passkey.css",
+        "/api/auth/mobile-passkey.js",
+    ] {
+        let response = get_cookie(&router, path, None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body_json(response).await["code"], "NOT_FOUND", "{path}");
+    }
+    for path in [
+        "/api/auth/passkey/verify-registration",
+        "/api/auth/passkey/verify-authentication",
+        "/api/auth/sign-in/passkey",
+        "/api/auth/passkey/delete-passkey",
+        "/api/auth/passkey/update-passkey",
+        "/api/auth/mobile-passkey/start",
+        "/api/auth/mobile-passkey/exchange",
+    ] {
+        let response = post_json(&router, path, json!({})).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body_json(response).await["code"], "NOT_FOUND", "{path}");
+    }
+    assert!(store.passkey_service().config().is_none());
+    assert_eq!(
+        store
+            .insert_passkey_credential(record.clone())
+            .await
+            .unwrap_err()
+            .code,
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        store
+            .sign_in_with_passkey(&record, 1, now)
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .code,
+        "NOT_FOUND"
+    );
+    if let Some(pg) = &store.pg {
+        assert_eq!(
+            pg.insert_passkey(&record).await.unwrap_err().code,
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            pg.sign_in_with_passkey(&record, 1, now)
+                .await
+                .map(|_| ())
+                .unwrap_err()
+                .code,
+            "NOT_FOUND"
+        );
+    }
     let capabilities = body_json(get_cookie(&router, "/api/auth/capabilities", None).await).await;
+    assert_eq!(capabilities["passkeyRpId"], Value::Null);
+    assert_eq!(capabilities["passkeySignInUrl"], Value::Null);
     for capability in ["passwordAuth", "passwordReset", "emailCode"] {
         assert_eq!(capabilities[capability], false, "{capability}");
     }
@@ -131,7 +217,7 @@ async fn password_disabled_in_memory() {
     password_disabled(AuthStore::new_in_memory()).await;
 }
 
-async fn add_credentials(store: &AuthStore, user: &UserRecord, now: i64) {
+pub(super) async fn add_credentials(store: &AuthStore, user: &UserRecord, now: i64) {
     assert!(
         store
             .insert_passkey_credential(CredentialRecord {
@@ -174,13 +260,28 @@ async fn add_related_records(pool: &sqlx::PgPool, user_id: &str) {
            VALUES ($1, $1, 'Example', 'test', $1)"#,
         r#"INSERT INTO "page_apps" ("id", "pageId", "userId", "spaceId", "tokenHash")
            VALUES ($1, 'page', $1, 'space', $1)"#,
-        r#"INSERT INTO "messaging_identities" ("id", "provider", "address", "userId", "spaceId", "botId")
-           VALUES ($1, 'test', $1, $1, 'space', 'bot')"#,
+        r#"INSERT INTO "messaging_identities" ("id", "provider", "address", "userId", "spaceId", "botId", "updatedAt")
+           VALUES ($1, 'test', $1, $1, 'space', 'bot', now())"#,
         r#"INSERT INTO "messaging_link_codes" ("id", "code", "userId", "spaceId", "botId", "expiresAt")
            VALUES ($1, $1, $1, 'space', 'bot', now() + interval '1 hour')"#,
     ] {
         sqlx::query(sql).bind(user_id).execute(pool).await.unwrap();
     }
+}
+
+async fn add_api_key(pool: &sqlx::PgPool, user_id: &str, phase: &str, now: i64) -> String {
+    use rakazo_auth::api_keys::{API_KEY_ENTROPY_BYTES, create_api_key};
+
+    let id = format!("key_{user_id}_{phase}");
+    let mut entropy = [0; API_KEY_ENTROPY_BYTES];
+    getrandom::fill(&mut entropy).expect("fixture key entropy");
+    let key =
+        create_api_key(&id, user_id, "Fixture", &entropy, now * 1000, None).expect("fixture key");
+    rakazo_db::ApiKeyRepository::new(pool.clone())
+        .create(&key.record)
+        .await
+        .expect("insert fixture key");
+    id
 }
 
 async fn assert_related_records(
@@ -219,9 +320,12 @@ pub(super) async fn mailbox_proof_credentials(store: AuthStore) {
         let email = format!("{method}-{previously_verified}@example.test");
         let (user, old_token, _) = store.sign_up(&email, PASSWORD, None, now).await.unwrap();
         add_credentials(&store, &user, now).await;
-        if let Some(pg) = &store.pg {
+        let key_before = if let Some(pg) = &store.pg {
             add_related_records(pg.pool(), &user.id).await;
-        }
+            Some(add_api_key(pg.pool(), &user.id, "before", now).await)
+        } else {
+            None
+        };
         if previously_verified {
             store
                 .update_user_fields(&user.id, None, Some(true), None, None, now)
@@ -241,7 +345,9 @@ pub(super) async fn mailbox_proof_credentials(store: AuthStore) {
                 let path = proof_path(&store, &user, now).await;
                 let router = app(store.clone());
                 for _ in 0..2 {
-                    let response = get_cookie(&router, &path, None).await;
+                    let cookie =
+                        format!("better-auth.session_token={}", store.sign_token(&old_token));
+                    let response = get_cookie(&router, &path, Some(&cookie)).await;
                     assert_eq!(response.status(), StatusCode::FOUND);
                     assert!(!response.headers().contains_key(header::SET_COOKIE));
                 }
@@ -265,15 +371,23 @@ pub(super) async fn mailbox_proof_credentials(store: AuthStore) {
         assert!(verified.email_verified);
         assert_eq!(
             verified.password_hash.is_some(),
-            previously_verified || method == "reset"
+            previously_verified || method == "reset" || method == "link"
         );
         assert_eq!(
             store.passkey_list_for_user(&user.id).await.unwrap().len(),
-            usize::from(previously_verified)
+            usize::from(previously_verified || method == "link")
         );
         assert_eq!(
-            store.oauth_accounts_for_user(&user.id).await.unwrap().len(),
-            usize::from(previously_verified)
+            store
+                .oauth_accounts_for_user(&user.id)
+                .await
+                .unwrap()
+                .iter()
+                // PostgreSQL keeps the password in the same table as linked providers.
+                .filter(|account| account.provider_id != "credential")
+                .count(),
+            usize::from(previously_verified || method == "link"),
+            "{method}, previously verified: {previously_verified}"
         );
         assert_eq!(
             store
@@ -281,16 +395,29 @@ pub(super) async fn mailbox_proof_credentials(store: AuthStore) {
                 .await
                 .unwrap()
                 .is_some(),
-            previously_verified && method == "code"
+            method == "link" || (previously_verified && method == "code")
         );
         if let Some(pg) = &store.pg {
             assert_related_records(
                 pg.pool(),
                 &user.id,
-                previously_verified,
-                previously_verified && method == "code",
+                previously_verified || method == "link",
+                method == "link" || (previously_verified && method == "code"),
             )
             .await;
+            let after = add_api_key(pg.pool(), &user.id, "after", now).await;
+            let code = store.issue_otp(&email, now).await.unwrap();
+            store.verify_otp(&email, &code, None, now).await.unwrap();
+            let keys = rakazo_db::ApiKeyRepository::new(pg.pool().clone())
+                .list_for_reference(&user.id)
+                .await
+                .unwrap();
+            assert!(keys.iter().any(|key| key.id == after));
+            let before = key_before.expect("fixture key before proof");
+            assert_eq!(
+                keys.iter().any(|key| key.id == before),
+                previously_verified || method == "link"
+            );
         }
         if let Some(token) = new_token {
             assert!(
@@ -413,7 +540,7 @@ async fn existing_accounts_follow_policy_in_memory() {
 pub(super) async fn verification_link_is_bound_to_current_email(store: AuthStore) {
     let now = now_unix();
     let (user, token, _) = store.sign_up(EMAIL, PASSWORD, None, now).await.unwrap();
-    let expired = proof_path(&store, &user, now - 3600).await;
+    let expired = proof_path(&store, &user, now - 7200).await;
     let previous_address = proof_path(&store, &user, now).await;
     let reset = store
         .request_password_reset(EMAIL, now)
@@ -421,10 +548,9 @@ pub(super) async fn verification_link_is_bound_to_current_email(store: AuthStore
         .unwrap()
         .unwrap();
     let router = app(store.clone());
-    assert_eq!(
-        get_cookie(&router, &expired, None).await.status(),
-        StatusCode::BAD_REQUEST
-    );
+    let session_cookie = format!("better-auth.session_token={}", store.sign_token(&token));
+    let expired = get_cookie(&router, &expired, Some(&session_cookie)).await;
+    assert_eq!(expired.status(), StatusCode::FOUND);
     store
         .update_user_fields(
             &user.id,
@@ -437,10 +563,11 @@ pub(super) async fn verification_link_is_bound_to_current_email(store: AuthStore
         .await
         .unwrap()
         .unwrap();
-    let stale = get_cookie(&router, &previous_address, None).await;
+    let stale = get_cookie(&router, &previous_address, Some(&session_cookie)).await;
     let unknown = get_cookie(&router, "/api/auth/verify-email?token=unknown", None).await;
-    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(stale).await, body_json(unknown).await);
+    assert_eq!(stale.status(), StatusCode::FOUND);
+    assert!(stale.headers()[header::LOCATION] == unknown.headers()[header::LOCATION]);
+    assert!(expired.headers()[header::LOCATION] == unknown.headers()[header::LOCATION]);
     assert_eq!(
         store
             .reset_password(&reset, NEW_PASSWORD, now)
@@ -576,4 +703,65 @@ pub(super) async fn oidc_verification_downgrade(store: AuthStore) {
 #[tokio::test]
 async fn oidc_verification_downgrade_in_memory() {
     oidc_verification_downgrade(AuthStore::new_in_memory()).await;
+}
+
+pub(super) async fn linked_oidc_accepts_directory_address(store: AuthStore) {
+    let gateway = Arc::new(FixtureProvider::default());
+    let store = with_social(store, gateway.clone(), false).with_signup_policy(true, vec![]);
+    let router = app(store.clone());
+    let first = social_callback(&router, &gateway, "oidc", "directory-user", EMAIL, true).await;
+    assert_social_result(&first, None);
+
+    let local_address = "directory-user@workgroup";
+    let unlinked =
+        social_callback(&router, &gateway, "oidc", "new-user", local_address, true).await;
+    assert_social_result(&unlinked, Some("email_not_found"));
+    let linked = social_callback(
+        &router,
+        &gateway,
+        "oidc",
+        "directory-user",
+        local_address,
+        true,
+    )
+    .await;
+    assert_social_result(&linked, None);
+    let user = store.users_by_email_matches(local_address).await.unwrap();
+    assert_eq!(user.len(), 1);
+    assert!(user[0].email_verified);
+}
+
+#[tokio::test]
+async fn linked_oidc_accepts_directory_address_in_memory() {
+    linked_oidc_accepts_directory_address(AuthStore::new_in_memory()).await;
+}
+
+#[tokio::test]
+async fn social_callback_targets_use_the_same_origin_policy() {
+    let gateway = Arc::new(FixtureProvider::default());
+    let router = app(with_social(AuthStore::new_in_memory(), gateway, false));
+    for field in ["callbackURL", "errorCallbackURL", "newUserCallbackURL"] {
+        for value in [
+            "//outside.example.test/app",
+            "/%2Foutside.example.test/app",
+            "https://name@rakazo.example.test",
+        ] {
+            let mut body = json!({ "provider": "oidc", "disableRedirect": true });
+            body[field] = json!(value);
+            let response = post_json(&router, "/api/auth/sign-in/social", body).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{field}");
+            assert_eq!(body_json(response).await["code"], "INVALID_CALLBACK_URL");
+        }
+        for value in [
+            "/app?tab=account#top",
+            APP_ORIGIN,
+            "rakazo://sso",
+            "rakazo-exact://sign-in",
+        ] {
+            let mut body = json!({ "provider": "oidc", "disableRedirect": true });
+            body[field] = json!(value);
+            let response = post_json(&router, "/api/auth/sign-in/social", body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{field}");
+        }
+    }
 }

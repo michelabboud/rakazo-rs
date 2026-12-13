@@ -122,13 +122,23 @@ async fn postgres_oidc_session_bypass() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn postgres_directory_claim_requires_first_sign_in_state() {
+async fn postgres_legacy_directory_account_can_sign_in_once() {
     with_registration_schema(async |pool| {
         let gateway = Arc::new(FixtureProvider::default());
-        let store = with_social(postgres_store(&pool), gateway.clone(), false)
-            .with_signup_policy(false, vec![])
-            .with_scim_token(Some(SCIM_TOKEN.into()));
+        let other_gateway = Arc::new(FixtureProvider::default());
+        let sso_only = |gateway| {
+            let mut store = postgres_store(&pool);
+            store.signup_policy = SignupPolicy::read(|key| match key {
+                "AUTH_PASSWORD_ENABLED" => Ok("false".into()),
+                _ => Err(VarError::NotPresent),
+            })
+            .unwrap();
+            with_social(store.with_signup_policy(false, vec![]), gateway, false)
+                .with_scim_token(Some(SCIM_TOKEN.into()))
+        };
+        let store = sso_only(gateway.clone());
         let router = app(store.clone());
+        let other = app(sso_only(other_gateway.clone()));
         assert_eq!(
             directory_post(&router, EMAIL, SCIM_TOKEN, true)
                 .await
@@ -140,8 +150,24 @@ async fn postgres_directory_claim_requires_first_sign_in_state() {
             .delete_verification(&format!("directory-first-sign-in:{}", user.id))
             .await
             .unwrap();
-        let sso = social_callback(&router, &gateway, "oidc", "subject", EMAIL, true).await;
-        assert_social_result(&sso, Some("account_not_linked"));
+        let (one, two) = tokio::join!(
+            social_callback(&router, &gateway, "oidc", "subject", EMAIL, true),
+            social_callback(
+                &other,
+                &other_gateway,
+                "oidc",
+                "second-subject",
+                EMAIL,
+                true
+            ),
+        );
+        let (winner, refused) = if one.headers().contains_key("set-auth-token") {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert_social_result(&winner, None);
+        assert_social_result(&refused, Some("account_not_linked"));
     })
     .await;
 }
@@ -241,9 +267,12 @@ async fn postgres_password_and_code_registration() {
         assert_eq!(persisted_users(&pool, EMAIL).await, 1);
         otp_signin_flow(open.clone().with_signup_policy(false, vec![]), EMAIL).await;
 
-        let restricted = open.with_signup_policy(true, vec!["@approved.test".into()]);
+        let restricted = open
+            .clone()
+            .with_signup_policy(true, vec!["@approved.test".into()]);
         otp_signin_flow(restricted.clone(), "code@approved.test").await;
-        password_verification_flow(restricted, "password@approved.test").await;
+        password_verification_flow(restricted, "password@approved.test", true).await;
+        password_verification_flow(open, "password@public.test", false).await;
         assert_eq!(persisted_users(&pool, "password@approved.test").await, 1);
     })
     .await;
@@ -325,6 +354,75 @@ async fn postgres_social_and_directory_registration() {
                 .unwrap();
         assert_eq!(sessions, 0);
         assert_eq!(persisted_users(&pool, EMAIL).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_reset_redirects() {
+    with_registration_schema(async |pool| reset_redirects(postgres_store(&pool)).await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_linked_oidc_accepts_directory_address() {
+    with_registration_schema(async |pool| {
+        policy::linked_oidc_accepts_directory_address(postgres_store(&pool)).await
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_passkey_challenge_is_consumed_once() {
+    use rakazo_auth::{Ceremony, StoredChallenge};
+
+    with_registration_schema(async |pool| {
+        let store = postgres_store(&pool);
+        let pg = store.pg.as_ref().unwrap();
+        let now = now_unix();
+        let test_challenge = |expires_at_unix| StoredChallenge {
+            ceremony: Ceremony::Authentication,
+            expected_challenge: "fixture-challenge".into(),
+            user_id: String::new(),
+            expires_at_unix,
+        };
+        pg.put_challenge("active", test_challenge(now + 3600), now)
+            .await
+            .unwrap();
+        let (left, right) = tokio::join!(
+            pg.consume_challenge("active", now),
+            pg.consume_challenge("active", now),
+        );
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert!(left.is_some() ^ right.is_some());
+        assert_eq!(
+            left.or(right).unwrap().expected_challenge,
+            "fixture-challenge"
+        );
+
+        pg.put_challenge("expired", test_challenge(now - 3600), now - 7200)
+            .await
+            .unwrap();
+        assert!(
+            pg.consume_challenge("expired", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pg.consume_challenge("expired", now - 7200)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pg.consume_challenge("missing", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
     })
     .await;
 }

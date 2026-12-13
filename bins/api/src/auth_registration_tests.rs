@@ -135,87 +135,299 @@ async fn code_registration_allowlist() {
     check_code_policy(true, vec!["@allowed.example.test".into()]).await;
 }
 
-async fn password_verification_flow(store: AuthStore, email: &str) {
-    let mailer = EmulatorEmail::new();
-    let router = app_with_mailer(
-        store
-            .clone()
-            .with_email_enabled(true)
-            .with_base_url(format!("{APP_ORIGIN}/edge")),
-        Arc::new(mailer.clone()),
-    );
-    let first = post_json(&router, PASSWORD_SIGNUP, signup_body(email)).await;
-    assert_eq!(first.status(), StatusCode::OK);
-    assert!(!first.headers().contains_key(header::SET_COOKIE));
-    assert!(!first.headers().contains_key("set-auth-token"));
-    let first = body_json(first).await;
-    assert_eq!(first["token"], Value::Null);
-    assert_eq!(first["user"]["emailVerified"], false);
-    wait_for_auth_mail(&mailer, 1).await;
-    assert_eq!(mailer.sent().len(), 1);
-    if let Some(pg) = &store.pg {
-        let sessions: i64 = sqlx::query_scalar(
-            r#"SELECT count(*) FROM "session" s
-            JOIN "user" u ON u."id" = s."userId" WHERE u."email" = $1"#,
-        )
-        .bind(email)
-        .fetch_one(pg.pool())
-        .await
-        .unwrap();
-        assert_eq!(sessions, 0);
-    } else {
-        assert!(store.lock().sessions_by_hash.is_empty());
+fn signup_cookie(response: &Response) -> String {
+    let cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .find(|cookie| cookie.starts_with("rakazo.signup="))
+        .expect("sign-up cookie");
+    for attribute in [
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Secure",
+        "Max-Age=3600",
+    ] {
+        assert!(
+            cookie.split("; ").any(|part| part == attribute),
+            "{attribute}"
+        );
     }
+    cookie.split(';').next().unwrap().to_owned()
+}
 
-    let again = post_json(&router, PASSWORD_SIGNUP, signup_body(email)).await;
-    assert_eq!(again.status(), StatusCode::OK);
-    assert!(!again.headers().contains_key(header::SET_COOKIE));
-    let again = body_json(again).await;
-    assert_eq!(again["token"], Value::Null);
-    assert_eq!(again["user"]["emailVerified"], false);
-    assert_eq!(mailer.sent().len(), 1);
-
-    let refused = post_json(&router, PASSWORD_SIGNIN, signup_body(email)).await;
-    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    assert_eq!(body_json(refused).await["code"], "EMAIL_NOT_VERIFIED");
-    wait_for_auth_mail(&mailer, 2).await;
+fn verification_path(mailer: &EmulatorEmail, index: usize) -> String {
     let messages = mailer.sent();
-    assert_eq!(messages.len(), 2);
-    let url = messages[1]
+    let url = messages[index]
         .text
         .lines()
         .find_map(|line| Url::parse(line).ok())
         .expect("verification link in message");
     assert_eq!(url.path(), "/edge/api/auth/verify-email");
-    let path = format!(
+    format!(
         "/api/auth/verify-email?{}",
         url.query().expect("verification query")
-    );
-    let invalid = get_cookie(&router, "/api/auth/verify-email?token=invalid", None).await;
-    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-    assert!(!store.users_by_email_matches(email).await.unwrap()[0].email_verified);
-    let verified = get_cookie(&router, &path, None).await;
-    assert_eq!(verified.status(), StatusCode::FOUND);
-    assert!(!verified.headers().contains_key(header::SET_COOKIE));
-    assert_eq!(
-        get_cookie(&router, &path, None).await.status(),
-        StatusCode::FOUND
-    );
+    )
+}
 
+pub(super) async fn password_verification_flow(store: AuthStore, email: &str, allowlisted: bool) {
+    let other_email = format!("other@{}", email.split_once('@').unwrap().1);
+    let mailer = EmulatorEmail::new();
+    let store = store
+        .with_email_enabled(true)
+        .with_secret(Some("test-signup-cookie-key".into()))
+        .with_base_url(format!("{APP_ORIGIN}/edge"));
+    let router = app_with_mailer(store.clone(), Arc::new(mailer.clone()));
+
+    let first = post_json(&router, PASSWORD_SIGNUP, signup_body(email)).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_cookie = signup_cookie(&first);
+    // Only an allowlisted server withholds the session until the address is verified.
+    assert_eq!(first.headers().contains_key("set-auth-token"), !allowlisted);
+    let first_body = body_json(first).await;
+    assert_eq!(first_body["token"].is_null(), allowlisted);
+    wait_for_auth_mail(&mailer, 1).await;
+
+    let duplicate = post_json(&router, PASSWORD_SIGNUP, signup_body(email)).await;
+    let duplicate_cookie = if allowlisted {
+        assert_eq!(duplicate.status(), StatusCode::OK);
+        assert!(!duplicate.headers().contains_key("set-auth-token"));
+        let cookie = signup_cookie(&duplicate);
+        assert_eq!(first_cookie.len(), cookie.len());
+        let duplicate_body = body_json(duplicate).await;
+        assert_eq!(first_body["user"]["email"], duplicate_body["user"]["email"]);
+        assert_eq!(
+            first_body["user"]["emailVerified"],
+            duplicate_body["user"]["emailVerified"]
+        );
+        assert!(duplicate_body["token"].is_null());
+        Some(cookie)
+    } else {
+        assert!(duplicate.status().is_client_error());
+        assert!(!duplicate.headers().contains_key(header::SET_COOKIE));
+        None
+    };
+    assert_eq!(mailer.sent().len(), 1);
+
+    let (path, owner_cookie, existing_session) = if allowlisted {
+        let refused = post_json(&router, PASSWORD_SIGNIN, signup_body(email)).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let cookie = signup_cookie(&refused);
+        assert_eq!(body_json(refused).await["code"], "EMAIL_NOT_VERIFIED");
+        wait_for_auth_mail(&mailer, 2).await;
+        (verification_path(&mailer, 1), cookie, None)
+    } else {
+        let signed_in = post_json(&router, PASSWORD_SIGNIN, signup_body(email)).await;
+        assert_eq!(signed_in.status(), StatusCode::OK);
+        let session = body_json(signed_in).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (verification_path(&mailer, 0), first_cookie, Some(session))
+    };
+
+    let other = post_json(&router, PASSWORD_SIGNUP, signup_body(&other_email)).await;
+    assert_eq!(other.status(), StatusCode::OK);
+    let other_cookie = signup_cookie(&other);
+    let unknown = get_cookie(&router, "/api/auth/verify-email?token=unknown", None).await;
+    assert_eq!(unknown.status(), StatusCode::FOUND);
+    let fallback = unknown.headers()[header::LOCATION].clone();
+    assert!(
+        fallback
+            .to_str()
+            .unwrap()
+            .contains("verification=email-code")
+    );
+    let user = store.users_by_email_matches(email).await.unwrap().remove(0);
+    let session_value = store.sign_token(&format!("{}:{}", user.id, now_unix() + 7200));
+    let session_value = format!("rakazo.signup={session_value}");
+    let expired_cookie = store
+        .signup_cookie(&user.id, now_unix() - 7200, true)
+        .unwrap();
+    let expired_cookie = expired_cookie.to_str().unwrap().split(';').next().unwrap();
+    for cookie in [
+        None,
+        Some(other_cookie.as_str()),
+        duplicate_cookie.as_deref(),
+        Some(session_value.as_str()),
+        Some(expired_cookie),
+    ] {
+        let elsewhere = get_cookie(&router, &path, cookie).await;
+        assert_eq!(elsewhere.status(), StatusCode::FOUND);
+        assert!(elsewhere.headers()[header::LOCATION] == fallback);
+        assert!(!store.users_by_email_matches(email).await.unwrap()[0].email_verified);
+    }
+
+    if !allowlisted {
+        policy::add_credentials(&store, &user, now_unix()).await;
+    }
+    let session_cookie = existing_session
+        .as_ref()
+        .map(|token| format!("better-auth.session_token={token}"));
+    for cookie in [
+        &owner_cookie,
+        session_cookie.as_ref().unwrap_or(&owner_cookie),
+    ] {
+        let verified = get_cookie(&router, &path, Some(cookie)).await;
+        assert_eq!(verified.status(), StatusCode::FOUND);
+        assert!(verified.headers()[header::LOCATION] != fallback);
+        assert!(!verified.headers().contains_key(header::SET_COOKIE));
+    }
     let signin = post_json(&router, PASSWORD_SIGNIN, signup_body(email)).await;
-    assert_eq!(signin.status(), StatusCode::UNAUTHORIZED);
-    let code = store.issue_otp(email, now_unix()).await.unwrap();
-    let signed_in = post_json(&router, OTP_SIGNIN, json!({ "email": email, "otp": code })).await;
+    assert_eq!(signin.status(), StatusCode::OK);
+    assert_eq!(body_json(signin).await["user"]["emailVerified"], true);
+    if let Some(token) = existing_session {
+        assert!(
+            store
+                .resolve_session_token(&token, now_unix())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.passkey_list_for_user(&user.id).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .oauth_accounts_for_user(&user.id)
+                .await
+                .unwrap()
+                .iter()
+                // PostgreSQL keeps the password in the same table as linked providers.
+                .filter(|account| account.provider_id != "credential")
+                .count(),
+            1
+        );
+    }
+
+    let index = if allowlisted { 2 } else { 1 };
+    wait_for_auth_mail(&mailer, index + 1).await;
+    let elsewhere = get_cookie(&router, &verification_path(&mailer, index), None).await;
+    assert_eq!(elsewhere.status(), StatusCode::FOUND);
+    assert!(elsewhere.headers()[header::LOCATION] == fallback);
+    let code = store.issue_otp(&other_email, now_unix()).await.unwrap();
+    let signed_in = post_json(
+        &router,
+        OTP_SIGNIN,
+        json!({ "email": other_email, "otp": code }),
+    )
+    .await;
     assert_eq!(signed_in.status(), StatusCode::OK);
-    assert!(signed_in.headers().contains_key(header::SET_COOKIE));
     assert_eq!(body_json(signed_in).await["user"]["emailVerified"], true);
-    assert_eq!(store.users_by_email_matches(email).await.unwrap().len(), 1);
+    let signin = post_json(&router, PASSWORD_SIGNIN, signup_body(&other_email)).await;
+    assert_eq!(signin.status(), StatusCode::UNAUTHORIZED);
+}
+
+pub(super) async fn reset_redirects(store: AuthStore) {
+    let mailer = EmulatorEmail::new();
+    let store = store
+        .with_base_url(APP_ORIGIN)
+        .with_signup_policy(true, vec![]);
+    store
+        .sign_up(EMAIL, PASSWORD, None, now_unix())
+        .await
+        .unwrap();
+    let queue = super::AuthMailQueue::new(Arc::new(mailer.clone()));
+    let router = queue.build_router(|| app(store));
+
+    let reset = "/api/auth/request-password-reset";
+    for redirect in [
+        "//outside.example.test/reset",
+        r"/\outside.example.test/reset",
+        "/%2Foutside.example.test/reset",
+        "/%255Coutside.example.test/reset",
+        "https://outside.example.test/reset",
+        "https://name@rakazo.example.test/reset",
+        "https://%72akazo.example.test/reset",
+        "other://reset",
+    ] {
+        for email in [EMAIL, "unknown@example.test"] {
+            let denied = post_json(
+                &router,
+                reset,
+                json!({ "email": email, "redirectTo": redirect }),
+            )
+            .await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let denied = body_json(denied).await;
+            assert_eq!(denied["code"], "INVALID_REDIRECT_URL");
+            assert_eq!(denied["message"], "Invalid redirectURL");
+        }
+    }
+    assert_eq!(mailer.sent_count(), 0);
+
+    for (redirect, expected_path, scheme) in [
+        (None, "/reset-password", None),
+        (Some(""), "/reset-password", None),
+        (Some("/finish"), "/finish", None),
+        (
+            Some("https://rakazo.example.test/finish?state=ok#confirm"),
+            "/finish",
+            Some("https"),
+        ),
+        (Some("rakazo://account/finish"), "/finish", Some("rakazo")),
+        (
+            Some("rakazo-exact://account/finish"),
+            "/finish",
+            Some("rakazo-exact"),
+        ),
+    ] {
+        let mut body = json!({ "email": EMAIL });
+        if let Some(redirect) = redirect {
+            body["redirectTo"] = json!(redirect);
+        }
+        let sent_before = mailer.sent_count();
+        let known = post_json(&router, reset, body.clone()).await;
+        body["email"] = json!("unknown@example.test");
+        let unknown = post_json(&router, reset, body).await;
+        assert_eq!(known.status(), StatusCode::OK);
+        assert_eq!(unknown.status(), StatusCode::OK);
+        assert_eq!(body_json(known).await, body_json(unknown).await);
+        wait_for_auth_mail(&mailer, sent_before + 1).await;
+        let messages = mailer.sent();
+        let link = messages[sent_before]
+            .text
+            .lines()
+            .find_map(|line| Url::parse(line).ok())
+            .expect("absolute reset link");
+        assert_eq!(link.path(), expected_path);
+        if let Some(scheme) = scheme {
+            assert_eq!(link.scheme(), scheme);
+        } else {
+            assert!(matches!(link.scheme(), "http" | "https"));
+            assert!(link.has_host());
+        }
+        assert!(
+            link.query_pairs()
+                .any(|(name, value)| name == "token" && !value.is_empty())
+        );
+        if scheme == Some("https") {
+            assert!(
+                link.query_pairs()
+                    .any(|(name, value)| name == "state" && value == "ok")
+            );
+            assert_eq!(link.fragment(), Some("confirm"));
+        }
+    }
+    queue.drain().await;
+    assert_eq!(mailer.sent_count(), 6);
+}
+
+#[tokio::test]
+async fn reset_redirects_in_memory() {
+    reset_redirects(AuthStore::new_in_memory()).await;
 }
 
 #[tokio::test]
 async fn password_registration_mailbox_verification() {
-    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![" @EXAMPLE.TEST ".into()]);
-    password_verification_flow(store, EMAIL).await;
+    for allowlist in [vec![], vec![" @EXAMPLE.TEST ".into()]] {
+        let allowlisted = !allowlist.is_empty();
+        let store = AuthStore::new_in_memory().with_signup_policy(true, allowlist);
+        password_verification_flow(store, EMAIL, allowlisted).await;
+    }
 }
 
 #[tokio::test]

@@ -2,8 +2,8 @@ use axum::http::HeaderMap;
 
 use super::*;
 use crate::auth_routes::{
-    EmailVerification, PasswordRegistration, PasswordSignIn, SignupPolicy, check_password,
-    password_user,
+    EmailVerification, PasswordRegistration, PasswordSignIn, SignupPolicy, VerificationBrowser,
+    check_password, password_user,
 };
 
 const LOCK_USER_BY_EMAIL_SQL: &str = r#"SELECT "id" FROM "user" WHERE "email" = $1 FOR UPDATE"#;
@@ -19,6 +19,7 @@ const MARK_ADDRESS_VERIFIED_SQL: &str =
 
 const RESET_ADDRESS_PREFIX: &str = "reset-address:";
 const DIRECTORY_CLAIM_PREFIX: &str = "directory-first-sign-in:";
+const DIRECTORY_SIGNED_IN: &str = "signed-in";
 // Use a finite value that the TypeScript database adapter can decode.
 const DIRECTORY_CLAIM_EXPIRY: i64 = 253_402_300_799; // 9999-12-31 23:59:59 UTC
 
@@ -49,7 +50,7 @@ impl PgAuthStore {
         let restricted = sqlx::query_scalar::<_, bool>(
             r#"SELECT
             (row_security_active('"page_apps"') OR row_security_active('"messaging_identities"')
-                OR row_security_active('"security_events"'))
+                OR row_security_active('"security_events"') OR row_security_active('"api_keys"'))
             AND to_regprocedure('app_rls_bypass()') IS NOT NULL"#,
         )
         .fetch_one(&mut **tx)
@@ -213,6 +214,7 @@ impl PgAuthStore {
         open_session: bool,
         now: i64,
     ) -> PgAuthResult<Option<(String, SessionRecord)>> {
+        self.signup_policy.require_passkey_auth()?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         let user = self
             .lock_session_owner(&mut tx, &record.user_id, session_id, now)
@@ -235,6 +237,7 @@ impl PgAuthStore {
         new_counter: u64,
         now: i64,
     ) -> PgAuthResult<(UserRecord, String, SessionRecord)> {
+        self.signup_policy.require_passkey_auth()?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         let user = lock_user(&mut tx, &record.user_id)
             .await?
@@ -259,35 +262,56 @@ impl PgAuthStore {
         Ok((user, token, session))
     }
 
-    pub(crate) async fn verify_mailbox_link(&self, identifier: &str, now: i64) -> PgAuthResult<()> {
+    pub(crate) async fn verify_mailbox_link(
+        &self,
+        identifier: &str,
+        browser: &VerificationBrowser,
+        now: i64,
+    ) -> PgAuthResult<bool> {
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
-        let row = sqlx::query(PROOF_FOR_UPDATE_SQL)
+        let Some(row) = sqlx::query(PROOF_FOR_UPDATE_SQL)
             .bind(identifier)
             .bind(identifier)
             .fetch_optional(&mut *tx)
             .await
             .map_err(registration_db_error)?
-            .ok_or_else(AuthError::invalid_token)?;
+        else {
+            return Ok(false);
+        };
         let expires: DateTime<Utc> = row.try_get("expiresAt").map_err(registration_db_error)?;
         if expires <= unix_to_dt(now) {
-            let id: &str = row.try_get("id").map_err(registration_db_error)?;
-            sqlx::query(DELETE_VERIFICATION_BY_ID_SQL)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(registration_db_error)?;
-            tx.commit().await.map_err(registration_db_error)?;
-            return Err(AuthError::invalid_token());
+            return Ok(false);
         }
         let mut proof =
             EmailVerification::read(row.try_get("value").map_err(registration_db_error)?)?;
-        let mut user = lock_user(&mut tx, &proof.user_id)
+        let Some(user) = lock_user(&mut tx, &proof.user_id)
             .await?
             .filter(|user| proof.matches(user))
-            .ok_or_else(AuthError::invalid_token)?;
+        else {
+            return Ok(false);
+        };
+        if !browser.has_signup_proof(&user.id) {
+            let Some(token) = &browser.session_token else {
+                return Ok(false);
+            };
+            let (live, bypass): (bool, bool) = sqlx::query_as(r#"SELECT
+                EXISTS (SELECT 1 FROM "session" WHERE "userId" = $1
+                    AND "token" IN ($2, $3) AND "expiresAt" > $4),
+                ($5 AND EXISTS (SELECT 1 FROM "account" WHERE "userId" = $1 AND "providerId" = 'oidc'))"#)
+                .bind(&user.id)
+                .bind(token)
+                .bind(hash_session_token(token))
+                .bind(unix_to_dt(now))
+                .bind(self.oidc_signup_bypass.load(Ordering::Relaxed))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+            if !live || self.signup_policy.check_session(&user, bypass).is_err() {
+                return Ok(false);
+            }
+        }
         if !user.email_verified {
-            self.set_registration_system_context(&mut tx).await?;
-            prove_mailbox(&mut tx, &mut user, now).await?;
+            mark_address_verified(&mut tx, &user.id, now).await?;
         }
         if !proof.used {
             proof.used = true;
@@ -300,7 +324,8 @@ impl PgAuthStore {
                 .await
                 .map_err(registration_db_error)?;
         }
-        tx.commit().await.map_err(registration_db_error)
+        tx.commit().await.map_err(registration_db_error)?;
+        Ok(true)
     }
 
     pub async fn request_password_reset(
@@ -664,6 +689,7 @@ async fn prove_mailbox(
         r#"DELETE FROM "messaging_identities" WHERE "userId" = $1"#,
         r#"DELETE FROM "messaging_link_codes" WHERE "userId" = $1"#,
         DELETE_PAGE_APPS_SQL,
+        r#"DELETE FROM "api_keys" WHERE "referenceId" = $1"#,
     ] {
         sqlx::query(sql)
             .bind(&user.id)
@@ -710,7 +736,6 @@ pub(super) async fn allow_initial_directory_claim(
     user_id: &str,
     now: i64,
 ) -> PgAuthResult<()> {
-    // Provisioning is the only point where we know the account has never signed in.
     let key = directory_claim_key(user_id);
     sqlx::query(
         r#"INSERT INTO "verification"
@@ -731,12 +756,26 @@ pub(super) async fn allow_initial_directory_claim(
 pub(super) async fn close_initial_directory_claim(
     conn: &mut sqlx::PgConnection,
     user_id: &str,
+    now: i64,
 ) -> PgAuthResult<()> {
-    sqlx::query(DELETE_VERIFICATION_BY_ID_SQL)
-        .bind(deterministic_verification_id(&directory_claim_key(user_id)))
-        .execute(conn)
-        .await
-        .map_err(registration_db_error)?;
+    let key = directory_claim_key(user_id);
+    // Remember a first sign-in even if the session ends before workspace setup.
+    sqlx::query(
+        r#"INSERT INTO "verification" ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt")
+           SELECT $1, $2, $3, $4, $5, $5
+           WHERE EXISTS (SELECT 1 FROM "scim_subjects" WHERE "userId" = $6 AND "profileSourceId" IS NOT NULL)
+           ON CONFLICT ("id") DO UPDATE SET "value" = EXCLUDED."value", "updatedAt" = EXCLUDED."updatedAt"
+           WHERE "verification"."value" <> EXCLUDED."value""#,
+    )
+    .bind(deterministic_verification_id(&key))
+    .bind(key)
+    .bind(DIRECTORY_SIGNED_IN)
+    .bind(unix_to_dt(DIRECTORY_CLAIM_EXPIRY))
+    .bind(unix_to_dt(now))
+    .bind(user_id)
+    .execute(conn)
+    .await
+    .map_err(registration_db_error)?;
     Ok(())
 }
 
@@ -745,9 +784,10 @@ pub(super) async fn directory_claimable(
     user_id: &str,
 ) -> PgAuthResult<bool> {
     let key = directory_claim_key(user_id);
+    // The caller locks the active account while inspecting both legacy and current records.
     sqlx::query_scalar(r#"SELECT
         EXISTS (SELECT 1 FROM "scim_subjects" WHERE "userId" = $1 AND "profileSourceId" IS NOT NULL)
-        AND EXISTS (SELECT 1 FROM "verification" WHERE "id" = $2)
+        AND NOT EXISTS (SELECT 1 FROM "verification" WHERE "id" = $2 AND "value" = $3)
         AND NOT EXISTS (SELECT 1 FROM "session" WHERE "userId" = $1)
         AND NOT EXISTS (SELECT 1 FROM "space_members" WHERE "userId" = $1)
         AND NOT EXISTS (SELECT 1 FROM "security_events" WHERE "userId" = $1 AND "type" = 'auth.sign_in')
@@ -755,6 +795,7 @@ pub(super) async fn directory_claimable(
         AND NOT EXISTS (SELECT 1 FROM "account" WHERE "userId" = $1 AND "providerId" <> 'credential')"#)
         .bind(user_id)
         .bind(deterministic_verification_id(&key))
+        .bind(DIRECTORY_SIGNED_IN)
         .fetch_one(conn)
         .await
         .map_err(registration_db_error)

@@ -862,7 +862,7 @@ impl PgAuthStore {
             .execute(&mut *conn)
             .await
             .map_err(registration_db_error)?;
-        close_initial_directory_claim(conn, &session.user_id).await?;
+        close_initial_directory_claim(conn, &session.user_id, now_unix).await?;
         Ok((token, session))
     }
 
@@ -1279,32 +1279,6 @@ impl PgAuthStore {
 
     // -- verification rows (OTP / reset / passkey challenges) ----------------
 
-    async fn verification_by_identifier(
-        &self,
-        identifier: &str,
-    ) -> PgAuthResult<Option<(String, String, i64)>> {
-        let row = sqlx::query(VERIFICATION_BY_IDENTIFIER_SQL)
-            .bind(identifier)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
-        match row {
-            Some(r) => {
-                let expires: DateTime<Utc> = r
-                    .try_get("expires_at")
-                    .map_err(|e| AuthError::internal(e.to_string()))?;
-                Ok(Some((
-                    r.try_get("id")
-                        .map_err(|e| AuthError::internal(e.to_string()))?,
-                    r.try_get("value")
-                        .map_err(|e| AuthError::internal(e.to_string()))?,
-                    dt_to_unix(expires),
-                )))
-            }
-            None => Ok(None),
-        }
-    }
-
     async fn insert_verification(
         &self,
         identifier: &str,
@@ -1321,7 +1295,7 @@ impl PgAuthStore {
             .bind(unix_to_dt(now_unix))
             .execute(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         Ok(())
     }
 
@@ -1330,7 +1304,7 @@ impl PgAuthStore {
             .bind(identifier)
             .execute(&self.pool)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         Ok(())
     }
 
@@ -1432,16 +1406,12 @@ impl PgAuthStore {
         now_ms: i64,
     ) -> PgAuthResult<()> {
         let stored = stored_identifier(identifier);
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         sqlx::query(DELETE_VERIFICATION_BY_IDENTIFIER_SQL)
             .bind(&stored)
             .execute(&mut *tx)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         let expires = DateTime::<Utc>::from_timestamp_millis(expires_at_ms).unwrap_or_default();
         let now = DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap_or_default();
         sqlx::query(INSERT_VERIFICATION_SQL)
@@ -1453,10 +1423,8 @@ impl PgAuthStore {
             .bind(now)
             .execute(&mut *tx)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
+        tx.commit().await.map_err(registration_db_error)?;
         Ok(())
     }
 
@@ -1488,7 +1456,7 @@ impl PgAuthStore {
                 .bind(candidate)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|e| AuthError::internal(e.to_string()))?;
+                .map_err(registration_db_error)?;
             if rows.is_empty() {
                 continue;
             }
@@ -1500,12 +1468,9 @@ impl PgAuthStore {
             let Some(r) = latest else {
                 continue;
             };
-            let expires: DateTime<Utc> = r
-                .try_get("expiresAt")
-                .map_err(|e| AuthError::internal(e.to_string()))?;
+            let expires: DateTime<Utc> = r.try_get("expiresAt").map_err(registration_db_error)?;
             return Ok(Some((
-                r.try_get("value")
-                    .map_err(|e| AuthError::internal(e.to_string()))?,
+                r.try_get("value").map_err(registration_db_error)?,
                 expires.timestamp_millis(),
             )));
         }
@@ -1646,6 +1611,7 @@ impl PgAuthStore {
         challenge: StoredChallenge,
         now_unix: i64,
     ) -> PgAuthResult<()> {
+        self.signup_policy.require_passkey_auth()?;
         let identifier = format!("{CHALLENGE_IDENTIFIER_PREFIX}{token}");
         let value = serde_json::json!({
             "ceremony": match challenge.ceremony {
@@ -1668,17 +1634,17 @@ impl PgAuthStore {
         token: &str,
         now_unix: i64,
     ) -> PgAuthResult<Option<StoredChallenge>> {
+        self.signup_policy.require_passkey_auth()?;
         let identifier = format!("{CHALLENGE_IDENTIFIER_PREFIX}{token}");
-        let Some((_, value, expires_at)) = self.verification_by_identifier(&identifier).await?
-        else {
+        let Some((value, expires_at_ms)) = self.consume_verification(&identifier).await? else {
             return Ok(None);
         };
-        self.delete_verification_by_identifier(&identifier).await?;
+        let expires_at = expires_at_ms.div_euclid(1000);
         if now_unix >= expires_at {
             return Ok(None);
         }
-        let parsed: serde_json::Value =
-            serde_json::from_str(&value).map_err(|e| AuthError::internal(e.to_string()))?;
+        let parsed: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|_| AuthError::internal("Invalid passkey challenge record"))?;
         let ceremony = match parsed.get("ceremony").and_then(|v| v.as_str()) {
             Some("registration") => Ceremony::Registration,
             Some("authentication") => Ceremony::Authentication,
@@ -1710,6 +1676,7 @@ impl PgAuthStore {
         &self,
         user_id: &str,
     ) -> PgAuthResult<Vec<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_passkeys_sql()))
             .bind(user_id)
             .fetch_all(&self.pool)
@@ -1723,6 +1690,7 @@ impl PgAuthStore {
         &self,
         credential_id: &str,
     ) -> PgAuthResult<Option<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         let row = sqlx::query(sqlx::AssertSqlSafe(passkey_by_credential_id_sql()))
             .bind(credential_id)
             .fetch_optional(&self.pool)
@@ -1736,6 +1704,7 @@ impl PgAuthStore {
 
     /// One credential by row id.
     pub async fn get_passkey_by_id(&self, id: &str) -> PgAuthResult<Option<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         let row = sqlx::query(sqlx::AssertSqlSafe(passkey_by_id_sql()))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -1750,6 +1719,7 @@ impl PgAuthStore {
     /// Insert a credential; `false` when the credential id exists
     /// (unique violation — TS PREVIOUSLY_REGISTERED shape).
     pub async fn insert_passkey(&self, record: &CredentialRecord) -> PgAuthResult<bool> {
+        self.signup_policy.require_passkey_auth()?;
         let mut conn = self.pool.acquire().await.map_err(registration_db_error)?;
         Self::insert_passkey_on(&mut conn, record).await
     }
@@ -1786,6 +1756,7 @@ impl PgAuthStore {
         credential_id: &str,
         new_counter: u64,
     ) -> PgAuthResult<()> {
+        self.signup_policy.require_passkey_auth()?;
         sqlx::query(UPDATE_PASSKEY_COUNTER_SQL)
             .bind(credential_id)
             .bind(new_counter as i32)
@@ -1802,6 +1773,7 @@ impl PgAuthStore {
         id: &str,
         name: &str,
     ) -> PgAuthResult<Option<CredentialRecord>> {
+        self.signup_policy.require_passkey_auth()?;
         let done = sqlx::query(RENAME_PASSKEY_SQL)
             .bind(id)
             .bind(name)
@@ -1816,6 +1788,7 @@ impl PgAuthStore {
 
     /// Delete one credential by row id; true when a row went.
     pub async fn delete_passkey(&self, id: &str) -> PgAuthResult<bool> {
+        self.signup_policy.require_passkey_auth()?;
         let done = sqlx::query(DELETE_PASSKEY_SQL)
             .bind(id)
             .execute(&self.pool)
@@ -2305,23 +2278,9 @@ mod pg_tests {
             .connect(&url)
             .await
             .expect("connect TEST_DATABASE_URL");
-        for ddl in SUBSET_DDL {
-            sqlx::query(*ddl).execute(&pool).await.expect("subset DDL");
-        }
-        for ddl in [
-            r#"ALTER TABLE "user" ADD COLUMN IF NOT EXISTS "image" TEXT"#,
-            r#"ALTER TABLE "user" ADD COLUMN IF NOT EXISTS "deactivatedAt" TIMESTAMPTZ"#,
-            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "accessToken" TEXT"#,
-            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "refreshToken" TEXT"#,
-            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "idToken" TEXT"#,
-            r#"ALTER TABLE "account" ADD COLUMN IF NOT EXISTS "scope" TEXT"#,
-            r#"CREATE TABLE IF NOT EXISTS "verification" (
-              "id" TEXT PRIMARY KEY, "identifier" TEXT NOT NULL,
-              "value" TEXT NOT NULL, "expiresAt" TIMESTAMPTZ NOT NULL,
-              "createdAt" TIMESTAMPTZ DEFAULT now(), "updatedAt" TIMESTAMPTZ)"#,
-        ] {
-            sqlx::query(ddl).execute(&pool).await.expect("token DDL");
-        }
+        rakazo_db::migrate::migrate_all(&pool)
+            .await
+            .expect("migrate test database");
         let key =
             rakazo_auth::oauth_token_key_from_material(b"pg-test-secret").expect("key derives");
         let pg = Arc::new(PgAuthStore::new(pool.clone()));

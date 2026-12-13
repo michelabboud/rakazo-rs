@@ -2,8 +2,9 @@
 //! app.ts (`createApp`). Binds `API_HOST`/`API_PORT` (default 127.0.0.1:3100,
 //! env.ts) and serves the Axum app from `app.rs`.
 //! SIGINT and Unix SIGTERM stop accepting connections and give active
-//! requests up to 20 seconds to finish. Unix SIGUSR2 uses the same HTTP
-//! drain for deploy handoff. Worker-owned runs drain in the worker.
+//! requests up to 20 seconds to finish, then give auth mail 5 seconds.
+//! Unix SIGUSR2 uses the same 25-second shutdown budget. Worker-owned runs
+//! drain in the worker.
 
 use std::{io, time::Duration};
 
@@ -14,6 +15,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+const AUTH_MAIL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ShutdownSignals {
     #[cfg(unix)]
@@ -61,7 +63,7 @@ async fn serve_until_shutdown(
     application: Router,
     mail: AuthMailQueue,
     mut signals: ShutdownSignals,
-    drain_timeout: Duration,
+    http_drain_timeout: Duration,
 ) -> io::Result<()> {
     let (stop, stopped) = oneshot::channel();
     let server = async move {
@@ -73,7 +75,7 @@ async fn serve_until_shutdown(
     };
     tokio::pin!(server);
     let signal = tokio::select! {
-        result = &mut server => return drain_server(std::future::ready(result), &mail, drain_timeout).await,
+        result = &mut server => return drain_server(std::future::ready(result), &mail, http_drain_timeout, AUTH_MAIL_DRAIN_TIMEOUT).await,
         signal = signals.wait() => signal?,
     };
 
@@ -81,31 +83,27 @@ async fn serve_until_shutdown(
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.
-    drain_server(server, &mail, drain_timeout).await
+    drain_server(server, &mail, http_drain_timeout, AUTH_MAIL_DRAIN_TIMEOUT).await
 }
 
 async fn drain_server(
     server: impl Future<Output = io::Result<()>>,
     mail: &AuthMailQueue,
-    drain_timeout: Duration,
+    http_drain_timeout: Duration,
+    mail_drain_timeout: Duration,
 ) -> io::Result<()> {
-    match timeout(drain_timeout, async {
-        let result = server.await;
-        mail.drain().await;
-        result
-    })
-    .await
-    {
+    let result = match timeout(http_drain_timeout, server).await {
         Ok(result) => result,
         Err(_) => {
-            mail.abort();
-            warn!(
-                ?drain_timeout,
-                "API connection or authentication mail drain timed out"
-            );
+            warn!(?http_drain_timeout, "API connection drain timed out");
             Ok(())
         }
+    };
+    if timeout(mail_drain_timeout, mail.drain()).await.is_err() {
+        mail.abort();
+        warn!(?mail_drain_timeout, "authentication mail drain timed out");
     }
+    result
 }
 
 fn main() -> io::Result<()> {
@@ -113,7 +111,7 @@ fn main() -> io::Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(run());
-    // After the HTTP drain, outstanding blocking I/O must not hold the process open.
+    // Outstanding blocking I/O must not extend the shutdown budget.
     runtime.shutdown_background();
     result
 }
@@ -165,6 +163,143 @@ mod tests {
     use futures_util::{StreamExt, stream};
     use std::{convert::Infallible, net::SocketAddr, process::Stdio};
     use tokio::{io::AsyncBufReadExt, net::TcpStream, process::Command, time::sleep};
+
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use rakazo_adapters::{
+        EmailError, EmailProvider, EmailProviderDescriptor, EmulatorEmail, TransactionalEmail,
+    };
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    const MAIL_TEST_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[derive(Default)]
+    struct ShutdownMailer {
+        started: Notify,
+        release: Notify,
+        cancelled: Notify,
+        sent: AtomicBool,
+        drained: AtomicBool,
+    }
+
+    struct ObserveCancellation<'a>(&'a ShutdownMailer);
+
+    impl Drop for ObserveCancellation<'_> {
+        fn drop(&mut self) {
+            if !self.0.sent.load(Ordering::Relaxed) {
+                self.0.cancelled.notify_one();
+            }
+        }
+    }
+
+    impl EmailProvider for ShutdownMailer {
+        fn describe(&self) -> EmailProviderDescriptor {
+            EmulatorEmail::new().describe()
+        }
+
+        fn send<'a>(
+            &'a self,
+            _message: TransactionalEmail,
+        ) -> Pin<Box<dyn Future<Output = Result<(), EmailError>> + Send + 'a>> {
+            Box::pin(async {
+                let _send = ObserveCancellation(self);
+                self.started.notify_one();
+                self.release.notified().await;
+                self.sent.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+
+        fn drain(&self) -> Pin<Box<dyn Future<Output = Result<(), EmailError>> + Send + '_>> {
+            Box::pin(async {
+                self.drained.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    async fn queue_auth_mail(mailer: Arc<ShutdownMailer>) -> AuthMailQueue {
+        use axum::http::{Request, StatusCode, header};
+        use rakazo_api::auth_routes::{AuthStore, auth_router};
+
+        let mail = AuthMailQueue::new(mailer.clone());
+        let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]);
+        let router = mail.build_router(|| auth_router(store));
+        let response = router
+            .oneshot(
+                Request::post("/email-otp/send-verification-otp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"email":"shutdown@example.test","type":"sign-in"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        timeout(MAIL_TEST_DEADLINE, mailer.started.notified())
+            .await
+            .unwrap();
+        mail
+    }
+
+    #[tokio::test]
+    async fn mail_drains_after_the_http_deadline() {
+        let mailer = Arc::new(ShutdownMailer::default());
+        let mail = queue_auth_mail(mailer.clone()).await;
+        struct OnHttpDrop(Option<oneshot::Sender<()>>);
+        impl Drop for OnHttpDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        let guard = OnHttpDrop(Some(tx));
+        let server = async move {
+            let _guard = guard;
+            std::future::pending().await
+        };
+        let release = async {
+            rx.await.unwrap();
+            mailer.release.notify_one();
+        };
+        let (result, ()) = timeout(MAIL_TEST_DEADLINE * 2, async {
+            tokio::join!(
+                drain_server(server, &mail, Duration::ZERO, MAIL_TEST_DEADLINE),
+                release,
+            )
+        })
+        .await
+        .expect("HTTP and mail shutdown finished");
+        result.unwrap();
+        assert!(mailer.sent.load(Ordering::Relaxed));
+        assert!(mailer.drained.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn mail_deadline_cancels_pending_delivery() {
+        let mailer = Arc::new(ShutdownMailer::default());
+        let mail = queue_auth_mail(mailer.clone()).await;
+        drain_server(
+            std::future::ready(Err(io::Error::other("fixture server error"))),
+            &mail,
+            MAIL_TEST_DEADLINE,
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("mail timeout preserves the server error");
+        timeout(MAIL_TEST_DEADLINE, mailer.cancelled.notified())
+            .await
+            .unwrap();
+        assert!(!mailer.sent.load(Ordering::Relaxed));
+    }
 
     const CHILD_ENV: &str = "RAKAZO_API_SHUTDOWN_TEST_CHILD";
 
