@@ -13,9 +13,9 @@ use axum::http::{
 };
 use url::{Host, Url};
 
-const DEFAULT_WEB_ORIGIN: &str = "http://127.0.0.1:5173";
+pub(crate) const DEFAULT_WEB_ORIGIN: &str = "http://127.0.0.1:5173";
 const DEFAULT_API_ORIGIN: &str = "http://127.0.0.1:3100";
-const NATIVE_ORIGIN_PREFIX: &str = "rakazo://";
+pub(crate) const NATIVE_ORIGIN_PREFIX: &str = "rakazo://";
 const EXPO_WEB_PORTS: [u16; 2] = [8081, 19006];
 const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
 const SHARED_NETWORK_METADATA_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
@@ -53,8 +53,7 @@ impl TrustedOrigins {
         Ok(origins)
     }
 
-    #[cfg(test)]
-    fn from_vars(
+    pub(crate) fn from_vars(
         get: impl Fn(&'static str) -> Result<Option<String>, ()>,
     ) -> Result<Self, &'static str> {
         Self::load(get).map(|(origins, _)| origins)
@@ -119,6 +118,11 @@ impl TrustedOrigins {
             warnings.push(DEVELOPMENT_WEB_ORIGIN);
         }
         Ok((Self(Arc::new(origins)), warnings))
+    }
+
+    pub(crate) fn contains_http_origin(&self, url: &Url) -> bool {
+        matches!(url.scheme(), "http" | "https")
+            && self.0.contains(&url.origin().ascii_serialization())
     }
 
     pub(super) fn refuses_cookie_request(&self, headers: &HeaderMap) -> bool {

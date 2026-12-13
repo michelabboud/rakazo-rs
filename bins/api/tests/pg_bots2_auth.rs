@@ -539,7 +539,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 401, "wrong OTP attempt {attempt}");
+        assert_eq!(resp.status(), 400, "wrong OTP attempt {attempt}");
     }
     let after_wrong: String =
         sqlx::query(r#"SELECT "value" AS v FROM "verification" WHERE "identifier" = $1"#)
