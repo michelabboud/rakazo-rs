@@ -1,5 +1,17 @@
 # Changelog
 
+## checkpoint/0.2.56 — Stored rows are read correctly or reported as unreadable
+
+- **Timestamps:** API keys, routines, messaging, public tasks and the worker conversation now read both column types: the zone-less UTC columns of a database created by the TypeScript app and the `timestamptz` columns of the schema exported here. One decoder in `crates/db` serves the API, the worker and the database crate. API key expiry is enforced on both.
+- **No silent defaults:** in `crates/db`, a missing column, a wrong type or an unexpected NULL is an error instead of an empty value.
+- **One bad row does not stop the others:** due routines, routine lists and outgoing messages skip an unreadable row, log its id and leave it unchanged. Opening that row directly returns an error.
+- **Content encryption migration:** it stops at a row it cannot read, naming table and id but never content, and resumes after the repair. It pages by primary key. Re-encryption loads the newest key first. A typed prompt that only starts like encrypted text is treated as text.
+- **Check before migrating content:** a message whose thread no longer exists stops the migration. Delete it or restore its thread, then run the migration again.
+- **Tool actions:** when the record of an earlier action cannot be read, the action is not repeated.
+- **Routine email senders** are stored in the form the TypeScript app uses; the earlier form is still read.
+- **Verified gates:** clean build of all 14 crates at `f7de22e`: 1,514 passed, 0 failed, 116 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 115 passed, 0 failed, 1 not run (the backup drill needs its own database URL).
+- **Review:** independent deep review (Claude Opus 5.5) of `6e92200`: nothing blocks. `f7de22e` fixes its four main findings and two minor ones and was checked by the coordinator only.
+
 ## checkpoint/0.2.55 — Sign-in, sign-up and mail requests are limited
 
 - **Per client ([ADR 0002](docs/adr/0002-request-limits-on-sign-in.md)):** the sign-in, sign-up, code, reset and passkey routes have the limits of the TypeScript server, and completing a password reset has one too. A test walks the mounted routes, so a new changing route needs a limit or a written exemption.
