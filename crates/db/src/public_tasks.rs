@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS rakazo_runs (\
   status text NOT NULL, \
   status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
   fence bigint NOT NULL DEFAULT 0, \
+  canonical_lease_fence integer, \
+  settlement_mismatch boolean NOT NULL DEFAULT false, \
   events jsonb NOT NULL DEFAULT '[]'::jsonb, \
   checkpoint jsonb, \
   messaging_mirrored_at timestamptz, \
@@ -38,6 +40,8 @@ ALTER TABLE rakazo_runs \
   ADD COLUMN IF NOT EXISTS trigger text, \
   ADD COLUMN IF NOT EXISTS space_id text, \
   ADD COLUMN IF NOT EXISTS user_id text, \
+  ADD COLUMN IF NOT EXISTS canonical_lease_fence integer, \
+  ADD COLUMN IF NOT EXISTS settlement_mismatch boolean NOT NULL DEFAULT false, \
   ADD COLUMN IF NOT EXISTS created_at timestamptz; \
 CREATE INDEX IF NOT EXISTS rakazo_runs_task_id_idx ON rakazo_runs (task_id) \
   WHERE task_id IS NOT NULL; \
@@ -54,7 +58,8 @@ const RUN_SCHEMA_READY_SQL: &str = r#"
        AND to_regclass(format('%I.rakazo_runs_queued_conversation_idx', $1::text)) IS NOT NULL
        AND NOT EXISTS (
            SELECT unnest(ARRAY['checkpoint', 'messaging_mirrored_at', 'task_id',
-                               'space_id', 'user_id', 'created_at', 'trigger'])::name
+                               'space_id', 'user_id', 'created_at', 'trigger',
+                               'canonical_lease_fence', 'settlement_mismatch'])::name
            EXCEPT
            SELECT attname FROM pg_attribute
            WHERE attrelid = to_regclass(format('%I.rakazo_runs', $1::text))

@@ -49,13 +49,12 @@ pub async fn cancel_locked_thread_run(
         return Ok(true);
     };
 
-    let canonical = lock_canonical(conn, &mirror, false).await?;
+    let canonical = lock_canonical(conn, &mirror).await?;
     let run = LockedRun { mirror, canonical };
     if run.follow_canonical_result(conn).await? {
         return Ok(false);
     }
-    if is_terminal(run.status()?) {
-        repair_locked(conn, &run).await?;
+    if is_terminal(run.status()?) && repair_locked(conn, &run).await? {
         return Ok(false);
     }
     run.release(

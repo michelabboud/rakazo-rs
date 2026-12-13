@@ -5,6 +5,7 @@ use std::time::Duration;
 use rakazo_adapters::AbortSignal;
 use rakazo_core::runs::{RunStatus, next_fence};
 use rakazo_db::ClaimedJob;
+use rakazo_db::run_settlement::StartOutcome;
 
 use super::JobContext;
 use crate::run_store::{RunRecord, RunStore, StoreResult};
@@ -13,10 +14,10 @@ pub(super) async fn claim(
     store: &RunStore,
     record: &RunRecord,
     job: &ClaimedJob,
-) -> StoreResult<Option<i64>> {
+) -> StoreResult<StartOutcome> {
     match store {
         RunStore::Pg(pg) => {
-            pg.claim_fenced(&record.run_id, record.fence, &job.locked_by, Some(job))
+            pg.start(&record.run_id, record.fence, &job.locked_by, Some(job))
                 .await
         }
         RunStore::Memory(memory) => {
@@ -24,16 +25,24 @@ pub(super) async fn claim(
             match record.status {
                 RunStatus::Queued => {
                     if !memory.transition_fenced(&record.run_id, RunStatus::Leased, fence)? {
-                        return Ok(None);
+                        return Ok(StartOutcome::Unavailable);
                     }
                     fence = next_fence(fence);
                 }
                 RunStatus::Leased => {}
-                RunStatus::Running => return memory.bump_fence(&record.run_id, fence),
-                _ => return Ok(None),
+                RunStatus::Running => {
+                    return Ok(memory
+                        .bump_fence(&record.run_id, fence)?
+                        .map_or(StartOutcome::Unavailable, StartOutcome::Started));
+                }
+                _ => return Ok(StartOutcome::Unavailable),
             }
             let started = memory.transition_fenced(&record.run_id, RunStatus::Running, fence)?;
-            Ok(started.then(|| next_fence(fence)))
+            Ok(if started {
+                StartOutcome::Started(next_fence(fence))
+            } else {
+                StartOutcome::Unavailable
+            })
         }
     }
 }

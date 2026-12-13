@@ -1,10 +1,13 @@
 use std::time::Duration;
 
 use rakazo_db::run_cancellation::{append_cancellation_event, cancel_locked_thread_run};
-use rakazo_db::run_settlement::repair_terminal_runs;
 
 use super::*;
+use crate::run_failure::repair_terminal_runs;
 use crate::run_store::{PgRunStore, status_str};
+
+#[path = "settlement_review.rs"]
+mod review;
 
 const WORKER: &str = "settlement-worker";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -397,6 +400,12 @@ async fn pg_worker_abandonment_settles_the_run_task_and_lost_attempt() {
         let run = paired_run(&db, "lost_worker").await;
         let store = PgRunStore::new(db.pool.clone());
         let fence = claim(&store, &run, run.fence).await;
+        sqlx::query(r#"UPDATE runs SET "leaseExpiresAt" = $2 WHERE id = $1"#)
+            .bind(&run.run_id)
+            .bind(baseline(0))
+            .execute(&db.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE public.rakazo_runs SET updated_at = $2 WHERE run_id = $1")
             .bind(&run.run_id)
             .bind(baseline(0))
@@ -689,6 +698,7 @@ async fn check_prisma_settlement(db: &Fixture) {
     .await
     .unwrap();
     let completed = utc_timestamp(&done, "completedAt").unwrap();
+    assert_eq!(completed, utc_timestamp(&done, "firstResponseAt").unwrap());
     assert_eq!(completed, utc_timestamp(&done, "finishedAt").unwrap());
     assert_eq!(completed, utc_timestamp(&done, "task_updated").unwrap());
     assert_eq!(

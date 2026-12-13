@@ -14,14 +14,28 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::Utc;
-use rakazo_db::{ClaimedJob, DbError, Job, MemoryJobQueue, PgJobQueue};
+use rakazo_db::row_security::system_policies_allow;
+use rakazo_db::{
+    ClaimedJob, DbContext, DbError, Job, MemoryJobQueue, PgJobQueue, SET_SESSION_SQL,
+    rls_bypass_key, settings_for,
+};
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
     #[error("database queue error: {0}")]
     Db(#[from] DbError),
-    #[error("invalid DATABASE_URL: {0}")]
-    InvalidUrl(String),
+    #[error("invalid DATABASE_URL")]
+    InvalidUrl,
+    #[error("could not connect worker PostgreSQL pool ({0})")]
+    Connect(&'static str),
+    #[error("could not verify the worker PostgreSQL row-level security context")]
+    RowSecurityCheck,
+    #[error(
+        "worker PostgreSQL row-level security requires the system bypass for this login; check the database bypass key and policies"
+    )]
+    RowSecurityBlocked,
     #[error("run store error: {0}")]
     Store(String),
 }
@@ -37,19 +51,75 @@ pub type QueueResult<T> = Result<T, QueueError>;
 /// Connect a worker pool (`application_name: rakazo-worker`, pool from
 /// `DB_POOL_MAX` with the TS worker default of 8). Shared by the job
 /// queue and the Postgres run store so both ride one pool shape.
-pub async fn connect_pool(url: &str, pool_max: u32) -> QueueResult<sqlx::PgPool> {
-    let opts = sqlx::postgres::PgConnectOptions::from_str(url)
-        .map_err(|e| QueueError::InvalidUrl(e.to_string()))?
+pub async fn connect_pool(url: &str, pool_max: u32) -> QueueResult<PgPool> {
+    let opts = PgConnectOptions::from_str(url)
+        .map_err(|_| QueueError::InvalidUrl)?
         .application_name("rakazo-worker");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    let context = DbContext::system("worker process");
+    let settings = Arc::new(settings_for(Some(&context), &rls_bypass_key(Some(url))));
+    let pool = PgPoolOptions::new()
         .max_connections(pool_max)
         .min_connections(0)
         .acquire_timeout(std::time::Duration::from_secs(10))
         .idle_timeout(None)
+        .after_connect(move |conn, _| {
+            let settings = Arc::clone(&settings);
+            Box::pin(async move {
+                let [space, user, bypass, key] = settings.params();
+                sqlx::query(SET_SESSION_SQL)
+                    .bind(space)
+                    .bind(user)
+                    .bind(bypass)
+                    .bind(key)
+                    .execute(conn)
+                    .await
+                    .map_err(|_| {
+                        sqlx::Error::Protocol(
+                            "could not set the worker row-level security session".into(),
+                        )
+                    })?;
+                Ok(())
+            })
+        })
         .connect_with(opts)
         .await
-        .map_err(DbError::Sqlx)?;
+        .map_err(connection_error)?;
+    let mut conn = pool.acquire().await.map_err(connection_error)?;
+    if !system_policies_allow(&mut conn, &["runs", "tasks", "attempts"])
+        .await
+        .map_err(|_| QueueError::RowSecurityCheck)?
+    {
+        return Err(QueueError::RowSecurityBlocked);
+    }
+    drop(conn);
     Ok(pool)
+}
+
+fn connection_error(error: sqlx::Error) -> QueueError {
+    let reason = match error {
+        sqlx::Error::Database(_) => "server rejected the connection",
+        sqlx::Error::PoolTimedOut => "connection timed out",
+        sqlx::Error::Io(_) => "network connection failed",
+        sqlx::Error::Tls(_) => "TLS connection failed",
+        _ => "connection setup failed",
+    };
+    QueueError::Connect(reason)
+}
+
+pub(crate) async fn ensure_queue_schema(queue: &PgJobQueue) -> QueueResult<()> {
+    // Even CREATE INDEX IF NOT EXISTS needs ownership of an existing table.
+    let ready: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.rakazo_jobs') IS NOT NULL
+            AND to_regclass('public.rakazo_jobs_claim_idx') IS NOT NULL
+            AND to_regclass('public.rakazo_jobs_named_lease_idx') IS NOT NULL",
+    )
+    .fetch_one(queue.pool())
+    .await
+    .map_err(DbError::Sqlx)?;
+    if !ready {
+        queue.migrate().await?;
+    }
+    Ok(())
 }
 
 /// Connect the Postgres lease queue. Schema (`rakazo_jobs`) is

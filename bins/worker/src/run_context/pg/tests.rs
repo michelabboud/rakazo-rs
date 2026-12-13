@@ -490,6 +490,12 @@ async fn pg_second_turn_receives_predecessor_and_retry_has_the_same_history() {
             .unwrap();
         let reclaimed = db.request(&second, None).await.unwrap();
         assert_eq!(initial.history, reclaimed.history);
+        sqlx::query(r#"UPDATE runs SET "leaseExpiresAt" = $2 WHERE id = $1"#)
+            .bind(&second.run_id)
+            .bind(baseline(0))
+            .execute(&db.pool)
+            .await
+            .unwrap();
         queue.enqueue(&dispatch(&second)).await.unwrap();
         let claim = pg_queue
             .claim(&ctx.worker_id, Some(&queue_name))

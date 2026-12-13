@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use chrono::Utc;
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::ids::RunStatus;
 use rakazo_contracts::threads_message_blocks::MessageBlock;
@@ -72,19 +71,19 @@ pub async fn persist_bot_completion(
     assert_transition(run.status().map_err(storage_error)?, RunStatus::Completed)
         .map_err(|error| error.to_string())?;
 
-    let now = Utc::now();
-    run.release(
-        &mut tx,
-        Release::Completed {
-            first_response_at: Some(now),
-        },
-        Some(MirrorEvent {
-            kind: "done",
-            payload: serde_json::json!({"type": "done", "text": text}),
-        }),
-    )
-    .await
-    .map_err(storage_error)?;
+    let now = run
+        .release(
+            &mut tx,
+            Release::Completed {
+                first_response: true,
+            },
+            Some(MirrorEvent {
+                kind: "done",
+                payload: serde_json::json!({"type": "done", "text": text}),
+            }),
+        )
+        .await
+        .map_err(storage_error)?;
 
     // Message seq: TS counter semantics (zero-based) with the
     // legacy max-seq guard, identical to the API send allocation.

@@ -113,8 +113,9 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let otel_config = telemetry::OtelConfig::from_env();
     let span_exporter = telemetry::default_span_exporter(&otel_config);
     match &otel_config.endpoint {
-        Some(endpoint) => {
-            info!(otel_endpoint = %endpoint, "OTLP trace export configured");
+        // The URL can carry credentials, so it stays out of the log.
+        Some(_) => {
+            info!("OTLP trace export configured");
         }
         None => {
             info!("OTLP tracing disabled (OTEL_EXPORTER_OTLP_ENDPOINT unset)");

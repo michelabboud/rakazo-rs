@@ -40,10 +40,11 @@ use futures_util::StreamExt;
 use rakazo_adapters::{
     AbortSignal, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
 };
-use rakazo_contracts::ids::RunStatus;
 use rakazo_adapters::tools_executor::{
     EffectReceiptUnavailable, EffectReceipts, MemoryEffectReceipts,
 };
+use rakazo_contracts::ids::RunStatus;
+use rakazo_db::run_settlement::StartOutcome;
 use rakazo_db::{ClaimedJob, EffectReceiptRepository, Job};
 
 use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
@@ -51,7 +52,9 @@ use crate::config::{QueueKind, WorkerConfig};
 use crate::health::{HealthStatus, now_ms};
 use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
-use crate::run_failure::{fail_run, runtime_failure_message, settle_context_error};
+use crate::run_failure::{
+    PREMATURE_EOF_FAILURE, fail_run, runtime_failure_message, settle_context_error,
+};
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
 mod lease;
@@ -62,7 +65,7 @@ use crate::telemetry::{
 };
 
 /// Graphile task identifier for run turns (unchanged wire name).
-pub const RUN_CONTINUE_TASK: &str = "run.continue";
+pub use rakazo_db::run_settlement::RUN_CONTINUE_TASK;
 
 /// What a handler decided for its claimed job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +171,7 @@ pub async fn build_queue_and_run_store(
             let pg = crate::queue::connect_pg(url, config.pool_max)
                 .await
                 .map_err(|e| format!("job queue unreachable: {e}"))?;
-            pg.migrate()
+            crate::queue::ensure_queue_schema(&pg)
                 .await
                 .map_err(|e| format!("job queue schema install failed: {e}"))?;
             let pool = crate::queue::connect_pool(url, config.pool_max)
@@ -503,14 +506,24 @@ async fn handle_run_continue(
     }
     let run_started_unix_nano = crate::telemetry::unix_nano_now();
 
-    let Some(fence) = lease::claim(store, &record, job).await.map_err(err_string)? else {
-        let working = store.status(&run_id).await.map_err(err_string)?
-            .is_some_and(|status| rakazo_core::runs::WORKING_RUN_STATUSES.contains(&status));
-        return Ok(if working {
-            HandlerOutcome::Retry { delay_secs: 0 }
-        } else {
-            HandlerOutcome::Ack
-        });
+    let fence = match lease::claim(store, &record, job)
+        .await
+        .map_err(err_string)?
+    {
+        StartOutcome::Started(fence) => fence,
+        StartOutcome::Deferred => return Ok(HandlerOutcome::Deferred),
+        StartOutcome::Unavailable => {
+            let working = store
+                .status(&run_id)
+                .await
+                .map_err(err_string)?
+                .is_some_and(|status| rakazo_core::runs::WORKING_RUN_STATUSES.contains(&status));
+            return Ok(if working {
+                HandlerOutcome::Retry { delay_secs: 0 }
+            } else {
+                HandlerOutcome::Ack
+            });
+        }
     };
     let lease_lost = Arc::new(AtomicBool::new(false));
     let run_signal = AbortSignal::new();
@@ -785,9 +798,8 @@ async fn handle_run_continue(
         .map_err(|_| "could not read run status after runtime stream".to_owned())?;
     let premature_eof = status == Some(RunStatus::Running);
     if premature_eof {
-        const MESSAGE: &str = "runtime stream ended without a terminal event";
         tracing::warn!(%run_id, "runtime stream ended without a terminal event; failing run");
-        if !fail_run(store, &run_id, fence, MESSAGE).await? {
+        if !fail_run(store, &run_id, fence, PREMATURE_EOF_FAILURE).await? {
             tracing::warn!(%run_id, "settle lost the fence race; replacement owns the run");
         }
     }

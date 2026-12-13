@@ -5,8 +5,8 @@ use rakazo_db::ClaimedJob;
 use rakazo_db::pg_row::column;
 use rakazo_db::public_tasks::TASK_FAILURE_MESSAGE;
 use rakazo_db::run_settlement::{
-    MirrorEvent, Release, append_worker_event, check_legacy_seed, lock_fenced_run, lock_run_thread,
-    lock_worker_run,
+    MirrorEvent, Release, StartOutcome, append_worker_event, check_legacy_seed, lock_fenced_run,
+    lock_run_thread, lock_worker_run,
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -142,6 +142,21 @@ impl PgRunStore {
         worker_id: &str,
         job: Option<&ClaimedJob>,
     ) -> StoreResult<Option<i64>> {
+        Ok(
+            match self.start(run_id, expected_fence, worker_id, job).await? {
+                StartOutcome::Started(fence) => Some(fence),
+                _ => None,
+            },
+        )
+    }
+
+    pub(crate) async fn start(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        worker_id: &str,
+        job: Option<&ClaimedJob>,
+    ) -> StoreResult<StartOutcome> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
         let Some(run) = lock_fenced_run(&mut tx, run_id, expected_fence)
@@ -149,10 +164,10 @@ impl PgRunStore {
             .map_err(db_err)?
         else {
             tx.commit().await.map_err(db_err)?;
-            return Ok(None);
+            return Ok(StartOutcome::Unavailable);
         };
         if !WORKING_RUN_STATUSES.contains(&run.status().map_err(db_err)?) {
-            return Ok(None);
+            return Ok(StartOutcome::Unavailable);
         }
         let fence = run.start(&mut tx, worker_id, job).await.map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
@@ -202,7 +217,7 @@ impl PgRunStore {
             RunStatus::WaitingInput => Release::WaitingInput { checkpoint: None },
             RunStatus::WaitingTakeover => Release::WaitingTakeover,
             RunStatus::Completed => Release::Completed {
-                first_response_at: None,
+                first_response: false,
             },
             RunStatus::Failed => Release::Failed {
                 message: TASK_FAILURE_MESSAGE,
@@ -257,7 +272,7 @@ impl PgRunStore {
             run_id,
             expected_fence,
             Release::Completed {
-                first_response_at: None,
+                first_response: false,
             },
             Some(MirrorEvent {
                 kind: event_kind(event),
@@ -390,7 +405,7 @@ impl PgRunStore {
     pub async fn bump_fence(&self, run_id: &str, expected_fence: i64) -> StoreResult<Option<i64>> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
-        let fence = match lock_fenced_run(&mut tx, run_id, expected_fence)
+        let fence = match lock_worker_run(&mut tx, run_id, expected_fence)
             .await
             .map_err(db_err)?
         {

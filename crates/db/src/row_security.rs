@@ -5,8 +5,8 @@
 //! `app.*` session/transaction settings that carry it to Postgres, the
 //! bypass key that proves a system context, and the protected-model list.
 //!
-//! This module is pure builders only (no live DB): SQL text, bound
-//! parameters, settings derivation, and key derivation. Recorded cuts
+//! It provides settings, key derivation, and a probe for the system policy
+//! on a live connection. Recorded cuts
 //! against row-security.ts, deferred to executor/pool wiring:
 //! - `installDbContext` pool-connect wrapping and the `applied` per-client
 //!   cache: the sqlx analogue is a pool `after_acquire` hook (pool.rs).
@@ -138,6 +138,49 @@ pub const LOCAL_SETTINGS_SQL: &str = "SELECT set_config('app.space_id', $1, true
 /// pool checkout. Parameters are $1..$4 in [`RowSecuritySettings::params`]
 /// order.
 pub const SET_SESSION_SQL: &str = "SELECT set_config('app.space_id', $1, false), set_config('app.user_id', $2, false), set_config('app.rls_bypass', $3, false), set_config('app.rls_bypass_key', $4, false), set_config('app.vault_access_version', '1', false)";
+
+/// Verify the TypeScript system policy and key for the effective database role.
+/// Tables without row-level security for this login need no bypass.
+pub async fn system_policies_allow(
+    conn: &mut sqlx::PgConnection,
+    tables: &[&str],
+) -> Result<bool, sqlx::Error> {
+    // A valid key only helps if the login can use the system policy on every protected table.
+    let (restricted, has_system_policies): (bool, bool) = sqlx::query_as(
+        "WITH protected AS (
+             SELECT pg_catalog.to_regclass(name) AS relation
+             FROM unnest($1::text[]) t(name)
+             WHERE pg_catalog.row_security_active(pg_catalog.to_regclass(name))
+         ), applicable AS (
+             SELECT p.* FROM pg_catalog.pg_policy p JOIN protected r ON p.polrelid = r.relation
+             WHERE EXISTS (
+                 SELECT FROM unnest(p.polroles) AS roles(role)
+                 WHERE CASE WHEN role = 0 THEN true ELSE pg_catalog.pg_has_role(role, 'USAGE') END)
+         )
+         SELECT EXISTS (SELECT FROM protected),
+                NOT EXISTS (
+                    SELECT FROM protected r WHERE NOT EXISTS (
+                        SELECT FROM applicable p JOIN pg_catalog.pg_depend d ON d.objid = p.oid
+                        WHERE p.polrelid = r.relation AND p.polpermissive AND p.polcmd = '*'
+                          AND p.polwithcheck IS NULL
+                          AND d.classid = 'pg_catalog.pg_policy'::regclass
+                          AND d.refclassid = 'pg_catalog.pg_proc'::regclass
+                          AND d.refobjid = pg_catalog.to_regprocedure('app_rls_bypass()')))
+                AND NOT EXISTS (SELECT FROM applicable p WHERE NOT p.polpermissive)",
+    )
+    .bind(tables)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !restricted {
+        return Ok(true);
+    }
+    if !has_system_policies {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT app_rls_bypass() IS TRUE")
+        .fetch_one(conn)
+        .await
+}
 
 /// TS `runAsSystemInTransaction` read of the previous local settings.
 pub const CURRENT_RLS_SETTINGS_SQL: &str = "SELECT current_setting('app.rls_bypass', true) AS bypass, current_setting('app.rls_bypass_key', true) AS key, session_user AS login";

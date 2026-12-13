@@ -1,4 +1,4 @@
-//! The worker copy's fence authorizes writes to both run representations.
+//! Worker writes are fenced on both run representations.
 
 use chrono::{DateTime, Utc};
 use rakazo_core::runs::run_state::{RunStatus, is_terminal, status_from_name, status_name};
@@ -8,13 +8,17 @@ use sqlx::{PgConnection, Row};
 use crate::pg_timestamp::optional_utc_timestamp;
 use crate::public_tasks::{RUN_ATTEMPT_RESET_EVENT, TASK_FAILURE_MESSAGE};
 use crate::queue::{ClaimedJob, LEASE_SECS};
+use crate::row_security::system_policies_allow;
 
 pub mod cancellation;
+mod maintenance;
 mod repair;
+pub use maintenance::{MaintenanceRun, lock_run_for_maintenance, maintenance_lock_busy};
 pub use repair::repair_terminal_runs;
 
 const INTERRUPTED: &str = "interrupted";
 const SETUP_FAILED: &str = "setup_failed";
+pub const RUN_CONTINUE_TASK: &str = "run.continue";
 
 #[derive(sqlx::FromRow)]
 struct Mirror {
@@ -26,6 +30,8 @@ struct Mirror {
     task_id: Option<String>,
     status: String,
     fence: i64,
+    canonical_lease_fence: Option<i32>,
+    settlement_mismatch: bool,
     updated_at: DateTime<Utc>,
     has_canonical_schema: bool,
 }
@@ -35,6 +41,7 @@ struct Canonical {
     fence: i32,
     owner: Option<String>,
     expires_at: Option<DateTime<Utc>>,
+    same_scope: bool,
 }
 
 /// The copy and matching canonical row are both locked until the caller commits.
@@ -48,6 +55,13 @@ pub struct MirrorEvent {
     pub payload: Value,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    Started(i64),
+    Unavailable,
+    Deferred,
+}
+
 /// Data written when a worker releases its run lease.
 pub enum Release<'a> {
     Queued,
@@ -58,12 +72,8 @@ pub enum Release<'a> {
         checkpoint: Option<Value>,
     },
     WaitingTakeover,
-    Completed {
-        first_response_at: Option<DateTime<Utc>>,
-    },
-    Failed {
-        message: &'a str,
-    },
+    Completed { first_response: bool },
+    Failed { message: &'a str },
     Cancelled,
 }
 
@@ -145,7 +155,7 @@ pub async fn check_legacy_seed(
         .await?;
     if sqlx::query_scalar::<_, String>("SELECT id FROM runs WHERE id = $1 FOR UPDATE")
         .bind(run_id)
-        .fetch_optional(conn)
+        .fetch_optional(&mut *conn)
         .await?
         .is_some()
     {
@@ -153,7 +163,7 @@ pub async fn check_legacy_seed(
             "cannot seed an existing canonical run from the legacy store".into(),
         ));
     }
-    Ok(())
+    require_settlement_visibility(conn, &["runs"]).await
 }
 
 async fn lock_mirror(
@@ -164,6 +174,7 @@ async fn lock_mirror(
 ) -> Result<Option<Mirror>, sqlx::Error> {
     let mut query = sqlx::QueryBuilder::new(
         r#"SELECT run_id, thread_id, bot_id, space_id, user_id, task_id, status, fence, updated_at,
+                  canonical_lease_fence, settlement_mismatch,
                   to_regclass('runs') IS NOT NULL AS has_canonical_schema
            FROM public.rakazo_runs WHERE run_id = "#,
     );
@@ -181,21 +192,34 @@ async fn lock_mirror(
 async fn lock_canonical(
     conn: &mut PgConnection,
     mirror: &Mirror,
-    skip_locked: bool,
+) -> Result<Option<Canonical>, sqlx::Error> {
+    let canonical = read_locked_canonical(conn, mirror, false).await?;
+    if canonical.as_ref().is_some_and(|run| !run.same_scope) {
+        return Err(sqlx::Error::Protocol(
+            "worker and canonical run scopes disagree".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+async fn read_locked_canonical(
+    conn: &mut PgConnection,
+    mirror: &Mirror,
+    no_wait: bool,
 ) -> Result<Option<Canonical>, sqlx::Error> {
     if !mirror.has_canonical_schema {
         return Ok(None);
     }
     let mut query = sqlx::QueryBuilder::new(
         r#"SELECT status, "leaseFence", "leaseOwner", "leaseExpiresAt",
-                  "threadId" = $1 AND "botId" = $2
+                  ("threadId" = $1 AND "botId" = $2
                     AND ($3::text IS NULL OR "spaceId" = $3)
                     AND ($4::text IS NULL OR "userId" = $4)
-                    AND ($5::text IS NULL OR "taskId" = $5) AS same_scope
+                    AND ($5::text IS NULL OR "taskId" = $5)) IS TRUE AS same_scope
            FROM runs WHERE id = $6 FOR UPDATE"#,
     );
-    if skip_locked {
-        query.push(" SKIP LOCKED");
+    if no_wait {
+        query.push(" NOWAIT");
     }
     let row = query
         .build()
@@ -208,24 +232,30 @@ async fn lock_canonical(
         .fetch_optional(conn)
         .await?;
     row.map(|row| {
-        if !row.try_get::<bool, _>("same_scope")? {
-            return Err(sqlx::Error::Protocol(
-                "worker and canonical run scopes disagree".into(),
-            ));
-        }
         Ok(Canonical {
             status: status(row.try_get("status")?)?,
             fence: row.try_get("leaseFence")?,
             owner: row.try_get("leaseOwner")?,
             expires_at: optional_utc_timestamp(&row, "leaseExpiresAt")?,
+            same_scope: row.try_get("same_scope")?,
         })
     })
     .transpose()
 }
 
-/// Use with the thread lock for state changes. Heartbeats take only the two
-/// run locks. A false match can still reconcile the copy to a canonical result.
-pub async fn lock_fenced_run(
+async fn require_settlement_visibility(
+    conn: &mut PgConnection,
+    tables: &[&str],
+) -> Result<(), sqlx::Error> {
+    if !system_policies_allow(conn, tables).await? {
+        return Err(sqlx::Error::Protocol(
+            "worker row-level security system bypass is unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn lock_scoped_run(
     conn: &mut PgConnection,
     run_id: &str,
     fence: i64,
@@ -233,30 +263,60 @@ pub async fn lock_fenced_run(
     let Some(mirror) = lock_mirror(conn, run_id, Some(fence), false).await? else {
         return Ok(None);
     };
-    let canonical = lock_canonical(conn, &mirror, false).await?;
-    let run = LockedRun { mirror, canonical };
+    if mirror.settlement_mismatch {
+        return Ok(None);
+    }
+    let canonical = lock_canonical(conn, &mirror).await?;
+    if canonical.is_none() {
+        if mirror.has_canonical_schema {
+            require_settlement_visibility(conn, &["runs"]).await?;
+        }
+        if mirror.canonical_lease_fence.is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(LockedRun { mirror, canonical }))
+}
+
+/// Lock a copy for a new claim. A claim may also pick up a canonical outcome.
+pub async fn lock_fenced_run(
+    conn: &mut PgConnection,
+    run_id: &str,
+    fence: i64,
+) -> Result<Option<LockedRun>, sqlx::Error> {
+    let Some(run) = lock_scoped_run(conn, run_id, fence).await? else {
+        return Ok(None);
+    };
     if run.follow_canonical_result(conn).await? {
         return Ok(None);
     }
     Ok(Some(run))
 }
 
-/// Turn writes must also arrive before the canonical lease expires. Recovery
-/// uses the copy fence but can take over an expired lease.
+/// Turn writes must hold the canonical generation and arrive before it expires.
 pub async fn lock_worker_run(
     conn: &mut PgConnection,
     run_id: &str,
     fence: i64,
 ) -> Result<Option<LockedRun>, sqlx::Error> {
-    let run = lock_fenced_run(conn, run_id, fence).await?;
-    if let Some(expires_at) = run
-        .as_ref()
-        .and_then(|run| run.canonical.as_ref()?.expires_at)
-        && expires_at <= clock(conn).await?
-    {
+    let Some(run) = lock_scoped_run(conn, run_id, fence).await? else {
         return Ok(None);
+    };
+    if let Some(canonical) = &run.canonical {
+        if !run.matches_worker_lease(conn).await? || run.follow_canonical_result(conn).await? {
+            return Ok(None);
+        }
+        let Some(expiry) = canonical.expires_at else {
+            return Ok(None);
+        };
+        if canonical.status != RunStatus::Running
+            || canonical.owner.is_none()
+            || expiry <= clock(conn).await?
+        {
+            return Ok(None);
+        }
     }
-    Ok(run)
+    Ok(Some(run))
 }
 
 /// Progress and steering events use the same fence without allocating a
@@ -286,38 +346,6 @@ pub async fn append_worker_event(
     Ok(true)
 }
 
-/// A sweep skips a busy thread or copy. A copy that never had a thread
-/// still participates in abandoned-run recovery.
-pub async fn lock_run_for_sweep(
-    conn: &mut PgConnection,
-    run_id: &str,
-    fence: i64,
-) -> Result<Option<LockedRun>, sqlx::Error> {
-    let thread = lock_thread(conn, run_id, true).await?;
-    let Some(mirror) = lock_mirror(conn, run_id, Some(fence), true).await? else {
-        return Ok(None);
-    };
-    if thread.is_none()
-        && relation_exists(conn, "threads").await?
-        && sqlx::query_scalar::<_, bool>(
-            r#"SELECT EXISTS (SELECT FROM threads WHERE id = $1
-                   AND ($2::text IS NULL OR "spaceId" = $2))"#,
-        )
-        .bind(&mirror.thread_id)
-        .bind(&mirror.space_id)
-        .fetch_one(&mut *conn)
-        .await?
-    {
-        return Ok(None);
-    }
-    let canonical = lock_canonical(conn, &mirror, false).await?;
-    let run = LockedRun { mirror, canonical };
-    if run.follow_canonical_result(conn).await? {
-        return Ok(None);
-    }
-    Ok(Some(run))
-}
-
 async fn clock(conn: &mut PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
     sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(conn)
@@ -333,7 +361,7 @@ async fn job_lease_expiry(
          FROM public.rakazo_jobs
          WHERE id = $1 AND locked_by = $2 AND attempts = $3
            AND locked_at > clock_timestamp() - make_interval(secs => $4::bigint)
-         FOR SHARE",
+         FOR UPDATE",
     )
     .bind(job.id)
     .bind(&job.locked_by)
@@ -341,6 +369,28 @@ async fn job_lease_expiry(
     .bind(LEASE_SECS)
     .fetch_optional(conn)
     .await
+}
+
+async fn defer_delivery(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    retry_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    // Return the attempt, as for a blocked follow-up. A detached delivery has a successor.
+    let result = sqlx::query(
+        "UPDATE public.rakazo_jobs
+         SET locked_at = NULL, locked_by = NULL, attempts = attempts - 1,
+             run_at = GREATEST(run_at, $4), updated_at = clock_timestamp()
+         WHERE id = $1 AND locked_by = $2 AND attempts = $3 AND key IS NOT DISTINCT FROM $5",
+    )
+    .bind(job.id)
+    .bind(&job.locked_by)
+    .bind(job.attempts)
+    .bind(retry_at)
+    .bind(&job.replace_key)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 async fn utc_writes(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
@@ -362,6 +412,31 @@ impl LockedRun {
 
     pub fn matches_thread(&self, thread_id: &str, bot_id: &str) -> bool {
         self.mirror.thread_id == thread_id && self.mirror.bot_id == bot_id
+    }
+
+    async fn matches_worker_lease(&self, conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+        let Some(canonical) = &self.canonical else {
+            return Ok(false);
+        };
+        if let Some(fence) = self.mirror.canonical_lease_fence {
+            return Ok(fence == canonical.fence);
+        }
+        // Old in-flight copies have no fence. As for heartbeat, prove ownership with the delivery token.
+        let Some(owner) = &canonical.owner else {
+            return Ok(false);
+        };
+        if !relation_exists(conn, "public.rakazo_jobs").await? {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM public.rakazo_jobs
+             WHERE task = $1 AND payload->'runId' = to_jsonb($2::text) AND locked_by = $3)",
+        )
+        .bind(RUN_CONTINUE_TASK)
+        .bind(&self.mirror.run_id)
+        .bind(owner)
+        .fetch_one(conn)
+        .await
     }
 
     async fn follow_canonical_result(&self, conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
@@ -390,18 +465,39 @@ impl LockedRun {
         conn: &mut PgConnection,
         owner: &str,
         job: Option<&ClaimedJob>,
-    ) -> Result<Option<i64>, sqlx::Error> {
+    ) -> Result<StartOutcome, sqlx::Error> {
         let from = self.status()?;
         let expires_at = if let (Some(_), Some(job)) = (&self.canonical, job) {
+            if owner != job.locked_by {
+                return Ok(StartOutcome::Unavailable);
+            }
             let Some(expires_at) = job_lease_expiry(conn, job).await? else {
-                return Ok(None);
+                return Ok(StartOutcome::Unavailable);
             };
             Some(expires_at)
         } else {
             None
         };
         let now = clock(conn).await?;
-        if let Some(canonical) = &self.canonical {
+        if expires_at.is_some_and(|expiry| expiry <= now) {
+            return Ok(StartOutcome::Unavailable);
+        }
+        let canonical_fence = if let Some(canonical) = &self.canonical {
+            if matches!(canonical.status, RunStatus::Leased | RunStatus::Running)
+                && canonical.owner.as_deref() != Some(owner)
+                && canonical.expires_at.is_none_or(|expiry| expiry > now)
+            {
+                let recheck_at = now + chrono::TimeDelta::seconds(LEASE_SECS);
+                let retry_at = canonical
+                    .expires_at
+                    .map_or(recheck_at, |expiry| expiry.min(recheck_at));
+                return Ok(match job {
+                    Some(job) if defer_delivery(conn, job, retry_at).await? => {
+                        StartOutcome::Deferred
+                    }
+                    _ => StartOutcome::Unavailable,
+                });
+            }
             utc_writes(conn).await?;
             finish_attempt(
                 conn,
@@ -412,36 +508,47 @@ impl LockedRun {
                 now,
             )
             .await?;
-            sqlx::query(
+            let fence = sqlx::query_scalar::<_, i32>(
                 r#"UPDATE runs SET status = 'leased', error = NULL, "leaseOwner" = $2,
                           "leaseFence" = "leaseFence" + 1,
                           "leaseExpiresAt" = $4, checkpoint = NULL, "wakeAt" = NULL, "updatedAt" = $3
-                   WHERE id = $1"#,
+                   WHERE id = $1 RETURNING "leaseFence""#,
             )
             .bind(&self.mirror.run_id)
             .bind(owner)
             .bind(now)
             .bind(expires_at.unwrap_or(now + chrono::TimeDelta::seconds(LEASE_SECS)))
-            .execute(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-        }
+            Some(fence)
+        } else {
+            None
+        };
         if from == RunStatus::Queued {
             self.mirror.fence =
                 write_mirror(conn, &self.mirror, RunStatus::Leased, now, None, None).await?;
             self.mirror.status = status_name(RunStatus::Leased).to_owned();
         }
-        if self.canonical.is_some() {
-            sqlx::query(
+        if let Some(fence) = canonical_fence {
+            sqlx::query_scalar::<_, i32>(
                 r#"WITH started AS (
                        UPDATE runs SET status = 'running', "startedAt" = COALESCE("startedAt", $2),
-                              "updatedAt" = $2 WHERE id = $1 RETURNING id, "leaseFence"
+                              "computerUseStartedAt" = NULL, "updatedAt" = $2
+                       WHERE id = $1 AND status = 'leased' AND "leaseOwner" = $3 AND "leaseFence" = $4
+                       RETURNING id, "leaseFence"
+                   ), attempted AS (
+                       INSERT INTO attempts (id, "runId", fence, status, "startedAt")
+                       SELECT 'attempt_' || gen_random_uuid(), id, "leaseFence", 'running', $2 FROM started
+                       RETURNING "runId", fence
                    )
-                   INSERT INTO attempts (id, "runId", fence, status, "startedAt")
-                   SELECT 'attempt_' || gen_random_uuid(), id, "leaseFence", 'running', $2 FROM started"#,
+                   UPDATE public.rakazo_runs w SET canonical_lease_fence = attempted.fence
+                   FROM attempted WHERE w.run_id = attempted."runId" RETURNING canonical_lease_fence"#,
             )
             .bind(&self.mirror.run_id)
             .bind(now)
-            .execute(&mut *conn)
+            .bind(owner)
+            .bind(fence)
+            .fetch_one(&mut *conn)
             .await?;
         }
         let event = (from == RunStatus::Running).then(|| MirrorEvent {
@@ -450,7 +557,7 @@ impl LockedRun {
         });
         write_mirror(conn, &self.mirror, RunStatus::Running, now, event, None)
             .await
-            .map(Some)
+            .map(StartOutcome::Started)
     }
 
     /// The dispatch queue has renewed before this call. Locking the copy first
@@ -504,7 +611,7 @@ impl LockedRun {
         conn: &mut PgConnection,
         release: Release<'_>,
         event: Option<MirrorEvent>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<DateTime<Utc>, sqlx::Error> {
         let now = clock(conn).await?;
         let to = release.status();
         let event = event.or_else(|| match &release {
@@ -520,7 +627,7 @@ impl LockedRun {
             _ => None,
         };
         write_mirror(conn, &self.mirror, to, now, event, checkpoint).await?;
-        Ok(())
+        Ok(now)
     }
 
     /// Compatibility for direct store transitions of copy-only runs.
@@ -544,7 +651,10 @@ impl LockedRun {
             let owner = canonical.owner.clone().ok_or_else(|| {
                 sqlx::Error::Protocol("canonical run claims require a worker lease owner".into())
             })?;
-            return self.start(conn, &owner, None).await;
+            return Ok(match self.start(conn, &owner, None).await? {
+                StartOutcome::Started(fence) => Some(fence),
+                _ => None,
+            });
         }
         let now = clock(conn).await?;
         let event = MirrorEvent {
@@ -620,10 +730,13 @@ async fn write_canonical_release(
         Release::SetupRetry { delay_secs } => Some(*delay_secs),
         _ => None,
     };
-    let first_response_at = match release {
-        Release::Completed { first_response_at } => *first_response_at,
-        _ => None,
-    };
+    let first_response_at = matches!(
+        release,
+        Release::Completed {
+            first_response: true
+        }
+    )
+    .then_some(now);
     sqlx::query(
         r#"UPDATE runs
            SET status = $2, "updatedAt" = $3, "leaseOwner" = NULL, "leaseExpiresAt" = NULL,
