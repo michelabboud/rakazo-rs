@@ -633,9 +633,6 @@ fn author_of(actor: &Actor) -> MessageAuthor {
 }
 
 /// Whether a message is exactly one reaction emoji (TS `messageReaction`).
-/// One `messages` row as the PG pins procedures read it (blocks still
-/// in stored text form; opened per row through the store's located
-/// reader so sealed rows unwrap exactly like thread reads).
 /// What a pinned row means to the list and to the pin limit.
 enum PgPin {
     Preview(PinnedMessage),
@@ -645,6 +642,9 @@ enum PgPin {
     Locked,
 }
 
+/// One `messages` row as the PG pins procedures read it (blocks still
+/// in stored text form; opened per row through the store's located
+/// reader so sealed rows unwrap exactly like thread reads).
 #[derive(Clone)]
 #[allow(dead_code)] // seq rides along for TS ordering parity/debugging
 struct PgPinRow {
