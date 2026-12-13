@@ -1,9 +1,10 @@
 use axum::http::HeaderMap;
 
 use super::*;
+use crate::auth_rate_limit::{AuthRateLimits, AuthRouteError};
 use crate::auth_routes::{
     EmailVerification, PasswordRegistration, PasswordSignIn, SignupPolicy, VerificationBrowser,
-    check_password, now_unix, password_user,
+    check_password, new_password_hash, now_unix, password_user,
 };
 
 const LOCK_USER_BY_EMAIL_SQL: &str = r#"SELECT "id" FROM "user" WHERE "email" = $1 FOR UPDATE"#;
@@ -13,6 +14,10 @@ const PROOF_FOR_UPDATE_SQL: &str = r#"SELECT "id", "identifier", "value", "creat
     FROM "verification" WHERE "identifier" IN ($1, $2)
     ORDER BY ("identifier" = $1) DESC, "createdAt" DESC, "id" DESC
     LIMIT 1 FOR UPDATE"#;
+
+const RESET_LOOKUP_SQL: &str = r#"SELECT "id", "expiresAt" FROM "verification"
+    WHERE "identifier" IN ($1, $2)
+    ORDER BY ("identifier" = $1) DESC, "createdAt" DESC, "id" DESC LIMIT 1"#;
 
 const MARK_ADDRESS_VERIFIED_SQL: &str =
     r#"UPDATE "user" SET "emailVerified" = true, "updatedAt" = $2 WHERE "id" = $1"#;
@@ -99,7 +104,7 @@ impl PgAuthStore {
         let email = policy
             .admit_password(email, headers, email_delivery)?
             .into_string();
-        let user = password_user(email, password, name, now_unix)?;
+        let user = password_user(email, password, name, now_unix).await?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         if !insert_registered_user(&mut tx, &user).await? {
             tx.rollback().await.map_err(registration_db_error)?;
@@ -158,7 +163,7 @@ impl PgAuthStore {
     ) -> PgAuthResult<PasswordSignIn> {
         self.signup_policy.require_password_auth()?;
         SignupPolicy::check_address(email)?;
-        let checked = check_password(self.user_by_email(email).await?, password)?;
+        let checked = check_password(self.user_by_email(email).await?, password).await?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         let user = lock_user(&mut tx, &checked.id)
             .await?
@@ -371,13 +376,37 @@ impl PgAuthStore {
         new_password: &str,
         now: i64,
     ) -> PgAuthResult<()> {
+        self.reset_password_with_limits(token, new_password, || now, &AuthRateLimits::default())
+            .await
+            .map_err(AuthRouteError::into_auth_error)
+    }
+
+    pub(crate) async fn reset_password_with_limits(
+        &self,
+        token: &str,
+        new_password: &str,
+        clock: impl Fn() -> i64,
+        limits: &AuthRateLimits,
+    ) -> Result<(), AuthRouteError> {
         self.signup_policy.require_password_auth()?;
         validate_password(new_password)?;
-        let password_hash = hash_password(new_password)
-            .map_err(|_| AuthError::internal("Could not hash the password"))?;
         let identifier = reset_password_identifier(token);
         let legacy = format!("{RESET_IDENTIFIER_PREFIX}{}", hash_session_token(token));
         let address = format!("{RESET_ADDRESS_PREFIX}{identifier}");
+        let found = sqlx::query(RESET_LOOKUP_SQL)
+            .bind(&identifier)
+            .bind(&legacy)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(registration_db_error)?
+            .ok_or_else(AuthError::invalid_token)?;
+        let id: String = found.try_get("id").map_err(registration_db_error)?;
+        let expires = utc_timestamp(&found, "expiresAt").map_err(registration_db_error)?;
+        let password_hash = if expires > unix_to_dt(clock()) {
+            Some(new_password_hash(new_password).await?)
+        } else {
+            None
+        };
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         let reset = sqlx::query(PROOF_FOR_UPDATE_SQL)
             .bind(&identifier)
@@ -387,12 +416,18 @@ impl PgAuthStore {
             .map_err(registration_db_error)?
             .ok_or_else(AuthError::invalid_token)?;
         let expires = utc_timestamp(&reset, "expiresAt").map_err(registration_db_error)?;
+        let locked_id: &str = reset.try_get("id").map_err(registration_db_error)?;
+        if locked_id != id {
+            return Err(AuthError::invalid_token().into());
+        }
         let user_id: &str = reset.try_get("value").map_err(registration_db_error)?;
+        let now = clock();
         if expires <= unix_to_dt(now) {
             consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
             tx.commit().await.map_err(registration_db_error)?;
-            return Err(AuthError::invalid_token());
+            return Err(AuthError::invalid_token().into());
         }
+        let password_hash = password_hash.ok_or_else(AuthError::invalid_token)?;
         let mut user = lock_user(&mut tx, user_id)
             .await?
             .filter(|user| !user.is_deactivated() && !rakazo_auth::is_messaging_email(&user.email))
@@ -419,7 +454,13 @@ impl PgAuthStore {
             }
         };
         if !valid_address {
-            return Err(AuthError::invalid_token());
+            return Err(AuthError::invalid_token().into());
+        }
+        let now = clock();
+        if expires <= unix_to_dt(now) {
+            consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
+            tx.commit().await.map_err(registration_db_error)?;
+            return Err(AuthError::invalid_token().into());
         }
         self.set_registration_system_context(&mut tx).await?;
         if !user.email_verified {
@@ -454,7 +495,10 @@ impl PgAuthStore {
                 .map_err(registration_db_error)?;
         }
         consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
-        tx.commit().await.map_err(registration_db_error)
+        limits.clear_postgres_password(&mut tx, &user.email).await?;
+        tx.commit().await.map_err(registration_db_error)?;
+        limits.forget_password_refusal(&user.email);
+        Ok(())
     }
 
     pub async fn issue_otp(&self, email: &str, now_unix: i64) -> PgAuthResult<String> {
@@ -506,7 +550,9 @@ impl PgAuthStore {
         name: Option<&str>,
         now: i64,
     ) -> PgAuthResult<(UserRecord, String, SessionRecord)> {
-        self.verify_otp_request(email, code, name, now, None).await
+        self.verify_otp_request(email, code, name, now, None)
+            .await
+            .map(|(user, token, session, _)| (user, token, session))
     }
 
     pub(crate) async fn verify_otp_request(
@@ -516,7 +562,7 @@ impl PgAuthStore {
         name: Option<&str>,
         now: i64,
         headers: Option<&HeaderMap>,
-    ) -> PgAuthResult<(UserRecord, String, SessionRecord)> {
+    ) -> PgAuthResult<(UserRecord, String, SessionRecord, bool)> {
         self.signup_policy.require_password_auth()?;
         SignupPolicy::check_address(email)?;
         let email = normalize_email(email)?;
@@ -575,6 +621,7 @@ impl PgAuthStore {
             tx.commit().await.map_err(registration_db_error)?;
             return Err(error);
         }
+        let existing_account = admitted.is_none();
         let user = if let Some(admitted) = admitted {
             let user = crate::auth_routes::otp_user(admitted, name, now);
             if !insert_registered_user(&mut tx, &user).await? {
@@ -595,7 +642,7 @@ impl PgAuthStore {
         };
         let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
         tx.commit().await.map_err(registration_db_error)?;
-        Ok((user, token, session))
+        Ok((user, token, session, existing_account))
     }
 }
 

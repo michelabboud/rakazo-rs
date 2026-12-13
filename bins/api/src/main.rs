@@ -67,11 +67,14 @@ async fn serve_until_shutdown(
 ) -> io::Result<()> {
     let (stop, stopped) = oneshot::channel();
     let server = async move {
-        axum::serve(listener, application)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
+        axum::serve(
+            listener,
+            application.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
     };
     tokio::pin!(server);
     let signal = tokio::select! {
@@ -142,8 +145,8 @@ async fn run() -> io::Result<()> {
     };
     let startup_pool = state.pool.clone().filter(|_| postgres);
     let mail = AuthMailQueue::from_process();
-    let application = mail
-        .build_router(|| app::try_live_router(state))
+    let application = app::try_live_router_ready(state, &mail)
+        .await
         .inspect_err(|error| {
             tracing::error!(%error, "invalid API startup configuration");
         })?;

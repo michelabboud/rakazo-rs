@@ -75,8 +75,7 @@
 //! sealing key is wired here). Memory mode is unchanged when no PG
 //! backend is installed.
 //! TODO(wave-8+): session-create bootstrap hook (first space auto-create,
-//! `apps/api/src/auth/session-hooks.ts`); rate limits
-//! (`authRateLimitOptions`); encrypted-at-rest mobile codes.
+//! `apps/api/src/auth/session-hooks.ts`); encrypted-at-rest mobile codes.
 //!
 //! Wire shapes are serde structs (Better Auth field names); `rakazo-*`
 //! contracts carry no auth DTOs, so the camelCase names below are the
@@ -94,7 +93,6 @@ use axum::{
     extract::{Form, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use rakazo_adapters::{
@@ -111,7 +109,7 @@ use rakazo_auth::{
     MOBILE_CODE_HEADER, PASSKEY_CHALLENGE_COOKIE, PASSKEY_CHALLENGE_COOKIE_NAMES, PasskeyError,
     PasskeyService, ResolveUserOutcome, SocialAuthConfig, StoredAppleUser, StoredChallenge,
     StoredOtp, apple_user_info, display_name, generate_otp, generate_session_token,
-    google_email_verified, hash_identity_code, hash_password, hash_session_token,
+    google_email_verified, hash_identity_code, hash_session_token,
     identity_attempt_key, identity_code_hash_matches, identity_code_key, identity_code_value,
     identity_confirmation_key, is_builtin_authorization_url, is_current_oidc_account,
     is_messaging_email, is_mobile_challenge, is_ts_ciphertext, mobile_challenge_matches,
@@ -127,7 +125,15 @@ use rakazo_auth::{
 use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
 
-use crate::auth_guard::{RequestAuthShape, SESSION_COOKIE_NAMES};
+use crate::{
+    app::set_database_retry_after,
+    auth_guard::{AuthGuardError, RequestAuthShape, SESSION_COOKIE_NAMES},
+    auth_rate_limit::{AuthRateLimits, AuthRouteError, MailKind},
+};
+
+#[path = "auth_mounts.rs"]
+mod mounts;
+use mounts::auth_router_with_queue;
 
 #[path = "auth_mail.rs"]
 mod mail;
@@ -153,7 +159,7 @@ pub(crate) use social_registration::{
 
 pub(crate) use password_registration::{
     EmailVerification, PasswordRegistration, PasswordSignIn, VerificationBrowser, check_password,
-    password_user,
+    new_password_hash, password_user,
 };
 pub(crate) use registration::{AdmittedEmail, SignupPolicy};
 use registration::{DirectoryAccess, DirectoryAuthError};
@@ -306,7 +312,10 @@ pub struct AuthError {
 }
 
 impl AuthError {
-    fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
+    const INVALID_CREDENTIALS_CODE: &str = "INVALID_EMAIL_OR_PASSWORD";
+    const ACCOUNT_DEACTIVATED_CODE: &str = "ACCOUNT_DEACTIVATED";
+
+    pub(crate) fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
         Self {
             code,
             message: message.into(),
@@ -314,11 +323,16 @@ impl AuthError {
         }
     }
 
+    pub(crate) fn unavailable() -> Self {
+        let error = AuthGuardError::StorageUnavailable;
+        Self::new(error.code(), error.message(), error.status().as_u16())
+    }
+
     /// Generic credential failure: unknown email and wrong password answer
     /// identically so the route does not enumerate accounts.
     pub fn invalid_email_or_password() -> Self {
         Self::new(
-            "INVALID_EMAIL_OR_PASSWORD",
+            Self::INVALID_CREDENTIALS_CODE,
             "Invalid email or password",
             401,
         )
@@ -485,7 +499,7 @@ impl AuthError {
     /// Session-create hook for directory-deactivated accounts
     /// (index.ts session hook `ACCOUNT_DEACTIVATED`).
     pub fn account_deactivated() -> Self {
-        Self::new("ACCOUNT_DEACTIVATED", "This account is deactivated", 403)
+        Self::new(Self::ACCOUNT_DEACTIVATED_CODE, "This account is deactivated", 403)
     }
 
     pub fn registration_closed() -> Self {
@@ -531,7 +545,11 @@ impl IntoResponse for AuthError {
             message: &self.message,
             status: self.status,
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            set_database_retry_after(response.headers_mut());
+        }
+        response
     }
 }
 
@@ -1326,6 +1344,7 @@ impl AuthStore {
     ) -> AuthResult<(UserRecord, String, SessionRecord)> {
         self.verify_otp_request(email, code, name, now_unix, None)
             .await
+            .map(|(user, token, session, _)| (user, token, session))
     }
 
     async fn verify_otp_request(
@@ -1335,7 +1354,7 @@ impl AuthStore {
         name: Option<&str>,
         now_unix: i64,
         headers: Option<&HeaderMap>,
-    ) -> AuthResult<(UserRecord, String, SessionRecord)> {
+    ) -> AuthResult<(UserRecord, String, SessionRecord, bool)> {
         self.signup_policy.require_password_auth()?;
         if let Some(pg) = &self.pg {
             return pg
@@ -1372,6 +1391,7 @@ impl AuthStore {
                 Err(AuthError::otp_invalid())
             }
         } else {
+            let existing_account = admitted.is_none();
             let mut user = match admitted {
                 Some(email) => otp_user(email, name, now_unix),
                 None => existing.ok_or_else(AuthError::otp_invalid)?,
@@ -1390,7 +1410,7 @@ impl AuthStore {
             inner.otps.remove(&email);
             inner.insert_user(&user);
             inner.insert_session(&session);
-            Ok((user, token, session))
+            Ok((user, token, session, existing_account))
         }
     }
 
@@ -1447,28 +1467,49 @@ impl AuthStore {
         new_password: &str,
         now_unix: i64,
     ) -> AuthResult<()> {
+        self.reset_password_with_limits(token, new_password, || now_unix, &AuthRateLimits::default())
+            .await
+            .map_err(AuthRouteError::into_auth_error)
+    }
+
+    async fn reset_password_with_limits(
+        &self,
+        token: &str,
+        new_password: &str,
+        clock: impl Fn() -> i64,
+        limits: &AuthRateLimits,
+    ) -> Result<(), AuthRouteError> {
         self.signup_policy.require_password_auth()?;
         if let Some(pg) = &self.pg {
-            return pg.reset_password(token, new_password, now_unix).await;
+            return pg.reset_password_with_limits(token, new_password, clock, limits).await;
         }
         validate_password(new_password)?;
-        let password_hash =
-            hash_password(new_password).map_err(|_| AuthError::internal("Could not hash the password"))?;
         let key = hash_session_token(token);
+        {
+            let mut inner = self.lock();
+            let record = inner.reset_by_hash.get(&key).ok_or_else(AuthError::invalid_token)?;
+            if clock() >= record.expires_at_unix {
+                inner.reset_by_hash.remove(&key);
+                return Err(AuthError::invalid_token().into());
+            }
+        }
+        let password_hash = new_password_hash(new_password).await?;
         let mut inner = self.lock();
+        let now_unix = clock();
         let record = inner
             .reset_by_hash
             .get(&key)
             .ok_or_else(AuthError::invalid_token)?;
         if now_unix >= record.expires_at_unix {
             inner.reset_by_hash.remove(&key);
-            return Err(AuthError::invalid_token());
+            return Err(AuthError::invalid_token().into());
         }
         let mut user = inner
             .user_by_id(&record.user_id)
             .filter(|user| user.email == record.email && !user.is_deactivated())
             .cloned()
             .ok_or_else(AuthError::invalid_token)?;
+        limits.clear_memory_password(&user.email)?;
         if !user.email_verified {
             self.revoke_unproven_credentials(&mut inner, &mut user, now_unix);
             user.email_verified = true;
@@ -2756,9 +2797,14 @@ pub struct AuthState {
     pub store: AuthStore,
     mail: AuthMailQueue,
     redirects: AuthResult<AuthRedirects>,
+    pub(crate) limits: AuthRateLimits,
 }
 
 impl AuthState {
+    pub(crate) fn check_request_origin(&self, headers: &HeaderMap) -> AuthResult<()> {
+        self.redirects()?.check_request_origin(headers)
+    }
+
     fn redirects(&self) -> AuthResult<&AuthRedirects> {
         self.redirects.as_ref().map_err(Clone::clone)
     }
@@ -2849,7 +2895,7 @@ fn identity_code_email(email: &str, code: &str) -> TransactionalEmail {
 // Handlers (mounted under /api/auth by `auth_router`)
 // ---------------------------------------------------------------------------
 
-fn secure_cookie_suffix(store: &AuthStore) -> &'static str {
+pub(crate) fn secure_cookie_suffix(store: &AuthStore) -> &'static str {
     if store
         .base_url()
         .parse::<url::Url>()
@@ -2875,13 +2921,13 @@ fn clear_cookie_value(store: &AuthStore) -> String {
     )
 }
 
-fn signed_in_response(store: &AuthStore, user: UserRecord, token: String) -> Response {
+fn signed_in_response(store: &AuthStore, user: &UserRecord, token: String) -> Response {
     // TS `withSignedSessionToken`: the body carries the signed value
     // from the session cookie so native clients store a working bearer.
     let signed = store.sign_token(&token);
     let mut response = Json(SignInResponse {
         token: signed.clone(),
-        user: user_dto(&user),
+        user: user_dto(user),
     })
     .into_response();
     if let Ok(value) = axum::http::HeaderValue::from_str(&session_cookie_value(store, &signed)) {
@@ -2945,12 +2991,18 @@ async fn confirm_identity(
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .ok_or_else(AuthError::invalid_password)?;
+        // A capacity timeout must leave the password lockout untouched.
+        let permit = password_registration::acquire_password_worker().await?;
         if !reserve_password_attempt(&state.store, &user.id, now).await? {
             return Err(AuthError::identity_too_many_requests());
         }
         // A wrong password keeps its reserved attempt until lockout.
-        let ok = verify_password(password, hash)
-            .map_err(|error| AuthError::internal(error.to_string()))?;
+        let password = password.to_owned();
+        let hash = hash.clone();
+        let ok = password_registration::password_work(permit, move || {
+            verify_password(&password, &hash)
+                .map_err(|_| AuthError::internal("Could not verify the password"))
+        }).await?;
         if !ok {
             return Err(AuthError::invalid_password());
         }
@@ -3018,11 +3070,13 @@ async fn confirm_identity(
 async fn request_identity_code(
     State(state): State<AuthState>,
     headers: HeaderMap,
-) -> Result<Response, AuthError> {
+) -> Result<Response, AuthRouteError> {
     let (user, session) = require_session(&state.store, &headers).await?;
     if !state.store.email_enabled() || user.password_hash.is_some() {
-        return Err(AuthError::email_code_unavailable());
+        return Err(AuthError::email_code_unavailable().into());
     }
+    let email = normalize_email(&user.email)?;
+    state.limits.check_mail(MailKind::IdentityCode, &email, &headers).await?;
     let delivery = state.mail.reserve_identity()?;
     let now = now_ms();
     let code = generate_otp().map_err(|error| AuthError::internal(error.to_string()))?;
@@ -3121,18 +3175,19 @@ async fn send_verification_otp(
     State(state): State<AuthState>,
     headers: HeaderMap,
     Json(body): Json<SendVerificationOtpRequest>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, AuthRouteError> {
     // Rakazo keeps only sign-in codes open (TS `isUnusedEmailCodePath`,
     // index.ts:185-188 + hook :693): every other type is blocked with
     // Better Auth's NOT_FOUND before the handler — TS parity, not 501.
     match body.otp_type.as_deref() {
         Some("sign-in") | None => {}
         Some(_) => {
-            return Err(AuthError::route_not_found());
+            return Err(AuthError::route_not_found().into());
         }
     }
     SignupPolicy::check_address(&body.email)?;
     let email = normalize_email(&body.email)?;
+    state.limits.check_mail(MailKind::SignInCode, &email, &headers).await?;
     if let Ok(delivery) = state.mail.reserve() {
         let code = state
             .store
@@ -3148,7 +3203,7 @@ async fn sign_in_email_otp(
     headers: HeaderMap,
     Json(body): Json<SignInEmailOtpRequest>,
 ) -> Result<Response, AuthError> {
-    let (user, token, _session) = state
+    let (user, token, _, existing_account) = state
         .store
         .verify_otp_request(
             &body.email,
@@ -3158,13 +3213,18 @@ async fn sign_in_email_otp(
             Some(&headers),
         )
         .await?;
-    Ok(signed_in_response(&state.store, user, token))
+    let response = signed_in_response(&state.store, &user, token);
+    if existing_account {
+        return Ok(state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix()));
+    }
+    Ok(response)
 }
 
 async fn request_password_reset(
     State(state): State<AuthState>,
+    headers: HeaderMap,
     Json(body): Json<RequestPasswordResetRequest>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, AuthRouteError> {
     let redirects = state.redirects()?;
     let target = match body.redirect_to.as_deref() {
         None | Some("") => redirects.web_url(RESET_PASSWORD_PATH)?,
@@ -3174,6 +3234,7 @@ async fn request_password_reset(
     };
     SignupPolicy::check_address(&body.email)?;
     let email = normalize_email(&body.email)?;
+    state.limits.check_mail(MailKind::PasswordReset, &email, &headers).await?;
     if let Ok(delivery) = state.mail.reserve() {
         let token = state
             .store
@@ -3195,11 +3256,14 @@ async fn request_password_reset(
 async fn reset_password(
     State(state): State<AuthState>,
     Json(body): Json<ResetPasswordRequest>,
-) -> Result<Response, AuthError> {
-    state
-        .store
-        .reset_password(&body.token, &body.new_password, now_unix())
-        .await?;
+) -> Result<Response, AuthRouteError> {
+    // Finish invalidating the local refusal even if the response is dropped.
+    tokio::spawn(async move {
+        state.store.reset_password_with_limits(&body.token, &body.new_password, now_unix, &state.limits).await
+    }).await.map_err(|_| {
+        tracing::error!("password reset task failed");
+        AuthError::internal("Password reset task failed")
+    })??;
     Ok(Json(StatusResponse {
         status: true,
         message: "Password updated successfully".to_owned(),
@@ -3650,8 +3714,8 @@ async fn verify_authentication(
         "session": session_json_with_token(&state.store, &session, &raw_token),
         "user": user_dto(&user),
     });
-    let mut response =
-        session_cookie_and_bearer(Json(payload).into_response(), &state.store, &raw_token);
+    let response = session_cookie_and_bearer(Json(payload).into_response(), &state.store, &raw_token);
+    let mut response = state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix());
     // mobile-passkey.ts after-hook on /passkey/verify-authentication.
     if let Some(challenge) = headers
         .get(MOBILE_CHALLENGE_HEADER)
@@ -4417,7 +4481,7 @@ async fn social_id_token_sign_in(
         .await
     {
         Ok(SocialOutcome::SignedIn {
-            user, raw_token, ..
+            user, raw_token, new_user, ..
         }) => {
             let signed = state.store.sign_token(&raw_token);
             let mut response = Json(serde_json::json!({
@@ -4427,6 +4491,9 @@ async fn social_id_token_sign_in(
             }))
             .into_response();
             response = session_cookie_and_bearer(response, &state.store, &raw_token);
+            if !new_user {
+                response = state.limits.with_browser_cookie(response, &state.store, &user, headers, now_unix());
+            }
             Ok(response)
         }
         Ok(SocialOutcome::Linked { .. }) => Err(AuthError::internal("unexpected link outcome")),
@@ -4910,8 +4977,12 @@ async fn oauth_callback(
             } else {
                 pending.callback_url.clone()
             };
-            let response = redirect_response(&target);
-            session_cookie_and_bearer(response, &state.store, &raw_token)
+            let response = session_cookie_and_bearer(redirect_response(&target), &state.store, &raw_token);
+            if new_user {
+                response
+            } else {
+                state.limits.with_browser_cookie(response, &state.store, &user, &headers, now_unix())
+            }
         }
         Ok(SocialOutcome::Linked { .. }) => redirect_response(&pending.callback_url),
         Err(SocialCallbackError(code)) => redirect_on_error(pending.error_url.as_deref(), code),
@@ -5995,113 +6066,22 @@ async fn auth_fallthrough(State(state): State<AuthState>, Path(rest): Path<Strin
 /// prefix already stripped by the router nest, exactly as the TS mount
 /// strips `/api/auth` from the pathname before the handler sees it.
 pub fn auth_router(store: AuthStore) -> Router {
-    auth_router_with_queue(store, AuthMailQueue::for_router(default_dev_mailer))
+    let limits = configured_limits(&store);
+    auth_router_with_limits(store, limits)
 }
 
 /// [`auth_router`] with an explicit mailer (tests inject the emulator).
 pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router {
-    auth_router_with_queue(store, AuthMailQueue::new(mailer))
+    let limits = configured_limits(&store);
+    auth_router_with_queue(store, AuthMailQueue::new(mailer), limits)
 }
 
-async fn password_auth_route(
-    State(policy): State<SignupPolicy>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> AuthResult<Response> {
-    policy.require_password_auth()?;
-    Ok(next.run(request).await)
+fn configured_limits(store: &AuthStore) -> AuthRateLimits {
+    AuthRateLimits::from_process(store).unwrap_or_else(|error| panic!("{error}"))
 }
 
-async fn passkey_auth_route(
-    State(policy): State<SignupPolicy>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> AuthResult<Response> {
-    policy.require_passkey_auth()?;
-    Ok(next.run(request).await)
-}
-
-fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
-    let redirects = AuthRedirects::from_process(&store.base_url());
-    let password_routes = Router::new()
-        .route("/sign-up/email", post(password_registration::sign_up))
-        .route("/sign-in/email", post(password_registration::sign_in))
-        .route(
-            "/email-otp/send-verification-otp",
-            post(send_verification_otp),
-        )
-        .route("/sign-in/email-otp", post(sign_in_email_otp))
-        .route("/request-password-reset", post(request_password_reset))
-        .route("/reset-password", post(reset_password))
-        .route_layer(axum::middleware::from_fn_with_state(
-            store.signup_policy.clone(),
-            password_auth_route,
-        ));
-
-    let passkey_routes = Router::new()
-        // Compat alias: the passkey client drives generate+verify; a
-        // direct assertion POST here lands on the same finish handler.
-        .route("/sign-in/passkey", post(verify_authentication))
-        .route(
-            "/passkey/generate-register-options",
-            get(generate_registration_options).post(generate_registration_options),
-        )
-        .route(
-            "/passkey/generate-registration-options",
-            get(generate_registration_options).post(generate_registration_options),
-        )
-        .route(
-            "/passkey/generate-authenticate-options",
-            get(generate_authentication_options).post(generate_authentication_options),
-        )
-        .route("/passkey/verify-registration", post(verify_registration))
-        .route(
-            "/passkey/verify-authentication",
-            post(verify_authentication),
-        )
-        .route("/passkey/list-user-passkeys", get(list_passkeys))
-        .route("/passkey/delete-passkey", post(delete_passkey))
-        .route("/passkey/update-passkey", post(update_passkey))
-        .route("/mobile-passkey/start", post(start_mobile_passkey))
-        .route("/mobile-passkey/exchange", post(exchange_mobile_passkey))
-        .route("/mobile-passkey", get(mobile_passkey_page))
-        .route("/mobile-passkey.css", get(mobile_passkey_css))
-        .route("/mobile-passkey.js", get(mobile_passkey_js))
-        .route_layer(axum::middleware::from_fn_with_state(
-            store.signup_policy.clone(),
-            passkey_auth_route,
-        ));
-
-    password_routes
-        .merge(passkey_routes)
-        .route("/verify-email", get(password_registration::verify_email))
-        .route("/sign-out", post(sign_out))
-        .route("/get-session", get(get_session))
-        .route("/sign-in/social", post(sign_in_social))
-        .route("/link-social", post(link_social))
-        .route("/account-security", get(account_security))
-        .route("/confirm-identity", post(confirm_identity))
-        .route("/request-identity-code", post(request_identity_code))
-        .route(
-            "/callback/{id}",
-            get(oauth_callback).post(oauth_callback_post),
-        )
-        .route("/expo-authorization-proxy", get(expo_authorization_proxy))
-        .route("/capabilities", get(auth_capabilities))
-        .route(
-            "/scim/v2/{*rest}",
-            get(scim_handler)
-                .post(scim_handler)
-                .put(scim_handler)
-                .patch(scim_handler)
-                .delete(scim_handler),
-        )
-        .route("/{*rest}", get(auth_fallthrough).post(auth_fallthrough))
-        .with_state(AuthState {
-            store,
-            mail,
-            redirects,
-        })
+pub(crate) fn auth_router_with_limits(store: AuthStore, limits: AuthRateLimits) -> Router {
+    auth_router_with_queue(store, AuthMailQueue::for_router(default_dev_mailer), limits)
 }
 
 async fn scim_handler(
@@ -8499,8 +8479,8 @@ AQamIY4FCjPCPIckwY66AA==
         )
         .await;
         assert_eq!(body_json(refused).await["code"], "EMAIL_CODE_UNAVAILABLE");
-        // Unauthenticated is refused first.
-        let anon = post_json(&router, "/api/auth/request-identity-code", json!({})).await;
+        // Use a fresh quota to exercise the session check independently.
+        let anon = post_json(&app(store), "/api/auth/request-identity-code", json!({})).await;
         assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
     }
 

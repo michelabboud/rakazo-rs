@@ -4471,7 +4471,7 @@ mod tests {
     }
 
     async fn exercise_webhook_confirmation(pool: Option<PgPool>) {
-        use crate::{app, auth_routes::auth_router, auth_store_pg::PgAuthStore};
+        use crate::{app, auth_rate_limit::AuthRateLimits, auth_routes::auth_router_with_limits, auth_store_pg::PgAuthStore};
 
         let in_memory = Arc::new(InMemoryStore::new());
         let auth = AuthStore::new_in_memory().with_secret(None);
@@ -4486,6 +4486,8 @@ mod tests {
             }
             None => (auth, None),
         };
+        // The unsigned cookies used here leave no key for shared limits.
+        let limits = AuthRateLimits::new(false, None, None).unwrap();
         let now = Utc::now();
         let email = format!(
             "webhook-{}-{}@example.test",
@@ -4537,7 +4539,7 @@ mod tests {
                 (router_with_guard(in_memory.clone(), guard, auth.clone()), bot_id)
             }
         };
-        let router = router.nest("/api/auth", auth_router(auth.clone()));
+        let router = router.nest("/api/auth", auth_router_with_limits(auth.clone(), limits));
         let body = json!({"json": {"botId": bot_id}});
         let (status, created) = call(
             &router,
