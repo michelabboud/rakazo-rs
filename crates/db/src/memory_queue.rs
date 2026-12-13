@@ -7,7 +7,7 @@
 //! a dead worker claimed. No timers: claim is driven by the caller's clock,
 //! which keeps tests deterministic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
@@ -55,19 +55,34 @@ impl MemoryJobQueue {
     /// A row under a live claim is never reset: the wake coalesces into the
     /// claimed row (Postgres twin: `ENQUEUE_JOB_SQL`'s locked_by guard).
     pub fn enqueue(&self, job: Job) -> i64 {
+        self.enqueue_inner(job, None)
+    }
+
+    /// Enqueue a successor when the current key belongs to a live claim.
+    pub fn enqueue_after_claim(&self, job: Job, now: DateTime<Utc>) -> i64 {
+        self.enqueue_inner(job, Some(now - Duration::seconds(self.lease_secs)))
+    }
+
+    fn enqueue_inner(&self, job: Job, live_since: Option<DateTime<Utc>>) -> i64 {
         let mut st = self.state.lock().expect("queue mutex poisoned");
         if let Some(key) = &job.replace_key
             && let Some(id) = st.keyed.get(key).copied()
             && let Some(row) = st.rows.iter_mut().find(|r| r.id == id)
         {
-            if row.locked_by.is_some() {
+            if live_since.is_none() && row.locked_by.is_some() {
                 return id;
             }
-            row.job = job;
-            row.attempts = 0;
-            row.locked_by = None;
-            row.locked_at = None;
-            return id;
+            if live_since.is_some_and(|cutoff| row.locked_at.is_some_and(|t| t > cutoff)) {
+                // Reserve retries for the successor while preserving the current lease.
+                row.job.replace_key = None;
+                row.attempts = row.job.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+            } else {
+                row.job = job;
+                row.attempts = 0;
+                row.locked_by = None;
+                row.locked_at = None;
+                return id;
+            }
         }
         st.next_id += 1;
         let id = st.next_id;
@@ -106,13 +121,23 @@ impl MemoryJobQueue {
         now: DateTime<Utc>,
     ) -> Option<ClaimedJob> {
         let mut st = self.state.lock().expect("queue mutex poisoned");
-        let lease = Duration::seconds(self.lease_secs);
+        let live_since = now - Duration::seconds(self.lease_secs);
+        let active_queues: HashSet<&str> = st
+            .rows
+            .iter()
+            .filter(|r| r.locked_at.is_some_and(|t| t > live_since))
+            .filter_map(|r| r.job.queue_name.as_deref())
+            .collect();
         let idx = st.rows.iter().position(|r| {
             let due = r.job.available_at.is_none_or(|t| t <= now);
             let max = r.job.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
-            let free = r.locked_at.is_none_or(|t| t < now - lease);
+            let free = r.locked_at.is_none_or(|t| t <= live_since);
             due && r.attempts < max
                 && free
+                && r.job
+                    .queue_name
+                    .as_deref()
+                    .is_none_or(|q| !active_queues.contains(q))
                 && queue.is_none_or(|q| r.job.queue_name.as_deref() == Some(q))
                 && tasks.is_none_or(|ts| ts.iter().any(|t| t == &r.job.name))
         })?;
@@ -168,15 +193,26 @@ impl MemoryJobQueue {
     pub fn renew(&self, claimed: &ClaimedJob, now: DateTime<Utc>) -> bool {
         let mut st = self.state.lock().expect("queue mutex poisoned");
         let cutoff = now - Duration::seconds(self.lease_secs);
-        let Some(row) = st.rows.iter_mut().find(|r| {
+        let Some(idx) = st.rows.iter().position(|r| {
             r.id == claimed.id && r.locked_by.as_deref() == Some(claimed.locked_by.as_str())
         }) else {
             return false;
         };
+        let row = &st.rows[idx];
         if row.locked_at.is_none_or(|t| t <= cutoff) {
             return false;
         }
-        row.locked_at = Some(now);
+        // The caller may have sampled its clock before another worker claimed the queue.
+        if let Some(queue_name) = &row.job.queue_name
+            && st.rows.iter().any(|other| {
+                other.id != row.id
+                    && other.job.queue_name.as_ref() == Some(queue_name)
+                    && other.locked_at.is_some_and(|t| t > cutoff)
+            })
+        {
+            return false;
+        }
+        st.rows[idx].locked_at = Some(now);
         true
     }
 
@@ -186,7 +222,7 @@ impl MemoryJobQueue {
         let cutoff = now - Duration::seconds(self.lease_secs);
         let mut freed = 0;
         for row in &mut st.rows {
-            if row.locked_at.is_some_and(|t| t < cutoff) {
+            if row.locked_at.is_some_and(|t| t <= cutoff) {
                 row.locked_at = None;
                 row.locked_by = None;
                 freed += 1;
@@ -264,11 +300,16 @@ mod tests {
         assert_eq!(c.name, "run.continue");
         assert!(q.ack(&c));
         assert_eq!(q.len(), 1, "unknown job retained, not dropped");
-        assert!(q.claim_supported("w1", None, Some(&supported), t0()).is_none());
+        assert!(
+            q.claim_supported("w1", None, Some(&supported), t0())
+                .is_none()
+        );
         assert!(q.claim_supported("w1", None, Some(&[]), t0()).is_none());
         // A capable worker later claims it.
         let capable = vec!["future.task".to_string()];
-        let c2 = q.claim_supported("w2", None, Some(&capable), t0()).expect("retained job claimable later");
+        let c2 = q
+            .claim_supported("w2", None, Some(&capable), t0())
+            .expect("retained job claimable later");
         assert_eq!(c2.name, "future.task");
     }
     #[test]
@@ -344,5 +385,105 @@ mod tests {
         assert!(q.claim("w", Some("interactive"), t0()).is_some());
         assert!(q.cancel("k"));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn named_claim_blocks_only_its_queue_even_for_other_supported_tasks() {
+        let q = MemoryJobQueue::new();
+        let mut first = job("first");
+        first.queue_name = Some("serial".into());
+        first.max_attempts = Some(1);
+        let first_id = q.enqueue(first);
+        let mut second = job("second");
+        second.queue_name = Some("serial".into());
+        let second_id = q.enqueue(second.clone());
+        second.queue_name = Some("independent".into());
+        let independent_id = q.enqueue(second);
+
+        let first_claim = q.claim("w1", None, t0()).unwrap();
+        assert_eq!(first_claim.id, first_id);
+        let supported = [String::from("second")];
+        let next = q
+            .claim_supported("w2", None, Some(&supported), t0())
+            .unwrap();
+        assert_eq!(next.id, independent_id);
+        assert!(q.claim("w2", Some("serial"), t0()).is_none());
+
+        let after_expiry = t0() + Duration::seconds(LEASE_SECS);
+        assert_eq!(
+            q.claim("w2", Some("serial"), after_expiry).unwrap().id,
+            second_id
+        );
+        assert!(!q.renew(&first_claim, t0() + Duration::seconds(LEASE_SECS - 1)));
+    }
+
+    #[test]
+    fn concurrent_enqueue_after_claim_preserves_one_successor_after_ack() {
+        let q = MemoryJobQueue::new();
+        let mut current = job("callback");
+        current.replace_key = Some("recheck".into());
+        current.queue_name = Some("serial".into());
+        q.enqueue(current.clone());
+        let claimed = q.claim("handler", None, t0()).unwrap();
+
+        let next_id = std::thread::scope(|scope| {
+            let first = scope.spawn(|| q.enqueue_after_claim(current.clone(), t0()));
+            let second = scope.spawn(|| q.enqueue_after_claim(current.clone(), t0()));
+            let next_id = first.join().unwrap();
+            assert_eq!(next_id, second.join().unwrap());
+            next_id
+        });
+        assert_ne!(next_id, claimed.id);
+        assert_eq!(q.len(), 2);
+        assert!(q.claim("other", None, t0()).is_none());
+        assert!(q.ack(&claimed));
+
+        let successor = q.claim("other", None, t0()).unwrap();
+        assert_eq!(successor.id, next_id);
+        assert_eq!(successor.replace_key, current.replace_key);
+        assert!(q.ack(&successor));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn detached_job_cannot_retry_after_nack() {
+        for max_attempts in [None, Some(DEFAULT_MAX_ATTEMPTS + 1)] {
+            let q = MemoryJobQueue::new();
+            let mut current = job("callback");
+            current.replace_key = Some("recheck".into());
+            current.queue_name = Some("serial".into());
+            current.max_attempts = max_attempts;
+            q.enqueue(current.clone());
+            let claimed = q.claim("handler", None, t0()).unwrap();
+
+            current.max_attempts = Some(2);
+            let successor_id = q.enqueue_after_claim(current, t0());
+            assert_ne!(successor_id, claimed.id);
+            assert!(q.renew(&claimed, t0()));
+            assert!(q.nack(&claimed, 0, t0()));
+
+            let successor = q.claim("other", None, t0()).unwrap();
+            assert_eq!(successor.id, successor_id);
+            assert!(q.ack(&successor));
+            assert!(q.claim("other", None, t0()).is_none());
+        }
+    }
+
+    #[test]
+    fn enqueue_after_claim_replaces_an_expired_job_in_place() {
+        let q = MemoryJobQueue::new();
+        let mut current = job("original");
+        current.replace_key = Some("recheck".into());
+        q.enqueue(current.clone());
+        let claimed = q.claim("handler", None, t0()).unwrap();
+
+        let after_expiry = t0() + Duration::seconds(LEASE_SECS);
+        current.name = "updated".into();
+        assert_eq!(q.enqueue_after_claim(current, after_expiry), claimed.id);
+        assert!(!q.ack(&claimed));
+        let updated = q.claim("other", None, after_expiry).unwrap();
+        assert_eq!(updated.name, "updated");
+        assert_eq!(updated.attempts, 1);
+        assert_eq!(q.len(), 1);
     }
 }

@@ -20,6 +20,7 @@ pub mod secret_seal;
 pub mod sessions;
 pub mod signed_cookie;
 pub mod social;
+pub mod task_callback;
 
 pub use api_keys::{
     API_KEY_ENTROPY_BYTES, API_KEY_NAME_LIMIT, API_KEY_PREFIX, API_KEY_RATE_LIMIT,

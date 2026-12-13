@@ -21,6 +21,7 @@ pub mod plugin_marketplace;
 pub mod plugin_preview;
 pub mod pi_sse;
 pub mod registry;
+pub mod safe_http;
 pub mod scripted_runtime;
 pub mod telephony;
 pub mod tools_executor;
