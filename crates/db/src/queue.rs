@@ -95,7 +95,8 @@ const LOCK_QUEUE_SQL: &str =
 /// Enqueue with Graphile replace-key semantics: an existing keyed row is
 /// reset (attempts/run_at/payload replaced), never duplicated — except a
 /// row under a live claim, whose lease an identical wake must never clear
-/// (the wake coalesces into the claimed row instead).
+/// (the wake coalesces into the claimed row instead). The same SQL
+/// enqueues a scheduled occurrence in its run-creation transaction.
 pub const ENQUEUE_JOB_SQL: &str = "\
 INSERT INTO public.rakazo_jobs (task, payload, queue_name, run_at, max_attempts, key) \
 VALUES ($1, $2, $3, COALESCE($4, now()), COALESCE($5, 25), $6) \
@@ -227,6 +228,12 @@ impl PgJobQueue {
         enqueue_query(ENQUEUE_JOB_SQL, job)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Publish a wake in the transaction that makes its run visible.
+    pub(crate) async fn enqueue_in(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
+        enqueue_query(ENQUEUE_JOB_SQL, job).execute(&mut **tx).await?;
         Ok(())
     }
 

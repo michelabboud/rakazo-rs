@@ -918,32 +918,6 @@ impl PgStore {
         self
     }
 
-    /// Load (and cache) one space key by ciphertext header id.
-    async fn ensure_key_by_id(&self, id: &str) -> PgStoreResult<()> {
-        let Some(ring) = &self.content_ring else {
-            return Ok(());
-        };
-        if ring.key_by_id(id).is_some() {
-            return Ok(());
-        }
-        let row = sqlx::query(
-            r#"SELECT "id", "spaceId", "version", "masterKeyId", "wrappedKey"
-               FROM "space_keys" WHERE "id" = $1"#,
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(row) = row {
-            let space_id: String = row.try_get("spaceId").map_err(db_err)?;
-            let version: i32 = row.try_get("version").map_err(db_err)?;
-            let master_key_id: String = row.try_get("masterKeyId").map_err(db_err)?;
-            let wrapped_key: String = row.try_get("wrappedKey").map_err(db_err)?;
-            ring.register_record(id, &space_id, i64::from(version), &master_key_id, &wrapped_key)
-                .map_err(PgStoreError::Db)?;
-        }
-        Ok(())
-    }
-
     /// Load (and cache) every space-key row for one space.
     async fn load_space_keys(&self, space_id: &str) -> PgStoreResult<i64> {
         let Some(ring) = &self.content_ring else {
@@ -1017,26 +991,25 @@ impl PgStore {
         owner: &str,
         text: &str,
     ) -> PgStoreResult<String> {
-        let Some(ring) = &self.content_ring else {
-            return Ok(text.to_string());
-        };
-        let value: serde_json::Value = serde_json::from_str(text)
-            .map_err(|e| PgStoreError::Db(format!("{column}: {e}")))?;
-        if rakazo_auth::content_crypto::json_key_ids(&value).is_empty() {
-            return Ok(text.to_string());
-        }
-        for id in rakazo_auth::content_crypto::json_key_ids(&value) {
-            self.ensure_key_by_id(&id).await?;
-        }
+        let value = serde_json::from_str(text)
+            .map_err(|_| PgStoreError::Db("stored content is not valid JSON".into()))?;
         let location = rakazo_auth::content_crypto::ContentLocation {
-            table: table.to_string(),
-            column: column.to_string(),
-            row_id: row_id.to_string(),
-            owner: owner.to_string(),
+            table: table.to_owned(),
+            column: column.to_owned(),
+            row_id: row_id.to_owned(),
+            owner: owner.to_owned(),
         };
-        let opened = rakazo_auth::content_rows::open_json_located(ring, &location, space_id, &value)
-            .map_err(|e| PgStoreError::Db(e.to_string()))?;
-        serde_json::to_string(&opened).map_err(|e| PgStoreError::Db(e.to_string()))
+        let opened = rakazo_db::content_read::open_json(
+            rakazo_db::content_read::ContentSource::Pool(&self.pool),
+            self.content_ring.as_deref(),
+            space_id,
+            &location,
+            value,
+        )
+        .await
+        .map_err(|error| PgStoreError::Db(error.to_string()))?;
+        serde_json::to_string(&opened)
+            .map_err(|_| PgStoreError::Db("stored content could not be encoded".into()))
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -1166,7 +1139,7 @@ impl PgStore {
             .open_json_column(&space_id, "messages", "blocks", &message_id, &thread_id, &blocks_text)
             .await?;
         let blocks: Vec<MessageBlock> = serde_json::from_str(&blocks_text)
-            .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?;
+            .map_err(|_| PgStoreError::Db("stored message blocks are invalid".into()))?;
         let role_text: String = row.try_get("role").map_err(db_err)?;
         let role: MessageRole = text_to_enum(&role_text)
             .ok_or_else(|| PgStoreError::Db(format!("unknown message role {role_text}")))?;
@@ -1197,7 +1170,7 @@ impl PgStore {
         let reply_quotes = match quotes_text {
             Some(t) if t.trim() != "null" => Some(
                 serde_json::from_str(&t)
-                    .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?,
+                    .map_err(|_| PgStoreError::Db("stored reply quotes are invalid".into()))?,
             ),
             _ => None,
         };

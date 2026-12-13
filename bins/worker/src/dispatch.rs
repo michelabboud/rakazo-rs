@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use rakazo_adapters::{
-    AbortSignal, AgentRunRequest, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
+    AbortSignal, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
 };
 use rakazo_contracts::ids::RunStatus;
 use rakazo_adapters::tools_executor::{
@@ -51,9 +51,11 @@ use crate::config::{QueueKind, WorkerConfig};
 use crate::health::{HealthStatus, now_ms};
 use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
-use crate::run_failure::fail_run;
+use crate::run_failure::{fail_run, runtime_failure_message, settle_context_error};
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
+mod lease;
+
 use crate::telemetry::{
     SPAN_NAME_AGENT_RUN, SPAN_NAME_PI_AGENT_TOOL, SPAN_NAME_PI_AI_REQUEST, SpanAttr, SpanExporter,
     SpanRecord,
@@ -322,6 +324,7 @@ pub fn run_continue_handler_with_tools(
                 &tools,
                 &memory_receipts,
                 &content_ring,
+                LEASE_RENEW_INTERVAL,
             )
             .await
         })
@@ -476,6 +479,7 @@ async fn handle_run_continue(
     tools: &Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
     memory_receipts: &Arc<MemoryEffectReceipts>,
     content_ring: &Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    renew_interval: Duration,
 ) -> Result<HandlerOutcome, String> {
     let run_id = job
         .payload
@@ -565,74 +569,29 @@ async fn handle_run_continue(
     // every LEASE_RENEW_INTERVAL; losing either aborts the turn. The
     // drain signal forwards into the same runtime signal, preserving
     // the shutdown hand-back.
-    let heartbeat = {
-        let store_hb = Arc::clone(store);
-        let queue_hb = Arc::clone(&ctx.queue);
-        let job_hb = job.clone();
-        let lost_hb = Arc::clone(&lease_lost);
-        let fence_hb = Arc::clone(&fence_shared);
-        let signal_hb = run_signal.clone();
-        let drain_hb = ctx.drain.clone();
-        let run_id_hb = run_id.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            let mut last_renew = tokio::time::Instant::now();
-            loop {
-                tick.tick().await;
-                if drain_hb.is_aborted() || lost_hb.load(Ordering::SeqCst) {
-                    signal_hb.abort();
-                    break;
-                }
-                if last_renew.elapsed() >= LEASE_RENEW_INTERVAL {
-                    last_renew = tokio::time::Instant::now();
-                    let current = fence_hb.load(Ordering::SeqCst);
-                    let touched = store_hb
-                        .touch_fenced(&run_id_hb, current)
-                        .await
-                        .unwrap_or(false);
-                    let renewed = touched && queue_hb.renew(&job_hb).await.unwrap_or(false);
-                    if !renewed {
-                        tracing::warn!(run_id = %run_id_hb, "lease heartbeat lost; aborting turn");
-                        lost_hb.store(true, Ordering::SeqCst);
-                        signal_hb.abort();
-                        break;
-                    }
-                }
-            }
-        })
-    };
+    let heartbeat = lease::Heartbeat::start(
+        store, ctx, job, &run_id, &fence_shared, &lease_lost, &run_signal, renew_interval,
+    );
 
-    // H1b: open the sealed mirror prompt (legacy plaintext passes
-    // through). A sealed value naming an unknown key fails the delivery
-    // loudly instead of running with ciphertext as the prompt.
-    let prompt_text = match content_ring {
-        Some(ring) => rakazo_auth::content_rows::open_mirror_prompt(
-            ring,
-            &rakazo_auth::content_crypto::ContentLocation {
-                table: "rakazo_runs".to_string(),
-                column: "prompt".to_string(),
-                row_id: run_id.clone(),
-                owner: record.thread_id.clone(),
-            },
-            &record.prompt,
-        )
-        .map_err(|e| e.to_string())?,
-        None => record.prompt.clone(),
+    let prepared = match crate::run_context::prepare(store, &record, content_ring.as_deref()).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::warn!(%run_id, class = error.class(), "run context could not be loaded");
+            heartbeat.abort();
+            if lease_lost.load(Ordering::SeqCst) {
+                return Err(lease_lost_error(&run_id));
+            }
+            if error.retryable() {
+                return Err(error.to_string());
+            }
+            return if settle_context_error(store, &run_id, fence, &error).await? {
+                Ok(HandlerOutcome::Ack)
+            } else {
+                Err(lease_lost_error(&run_id))
+            };
+        }
     };
-    let mut request = AgentRunRequest {
-        run_id: run_id.clone(),
-        bot_id: record.bot_id.clone(),
-        thread_id: record.thread_id.clone(),
-        prompt: prompt_text,
-        script: record.script.clone(),
-        ..Default::default()
-    };
-    // A pinned model connection rides the request for the Pi runtime;
-    // the scripted runtime ignores it (same event surface either way).
-    if let (Some(provider), Some(model_id)) = (&record.model_provider, &record.model_id) {
-        request.model.provider = provider.clone();
-        request.model.id = model_id.clone();
-    }
+    let mut request = prepared.request;
     // H5-rest: offer the run's tool catalog and execute model calls
     // through the executor; completions persist as fenced progress
     // events (name + outcome + duration only — never raw results).
@@ -647,10 +606,12 @@ async fn handle_run_continue(
         let completion_store = Arc::clone(store);
         let completion_run = run_id.clone();
         let completion_signal = run_signal.clone();
+        let completion_lost = Arc::clone(&lease_lost);
         request.on_tool_completed = Some(Arc::new(move |completion| {
             let store = Arc::clone(&completion_store);
             let run_id = completion_run.clone();
             let signal = completion_signal.clone();
+            let lost = Arc::clone(&completion_lost);
             Box::pin(async move {
                 let outcome = if completion.paused {
                     "paused"
@@ -671,7 +632,7 @@ async fn handle_run_continue(
                     .await
                     .unwrap_or(false);
                 if !recorded {
-                    // Lost the lease fence mid-turn: stop the runtime.
+                    lost.store(true, Ordering::SeqCst);
                     signal.abort();
                 }
             })
@@ -683,6 +644,9 @@ async fn handle_run_continue(
     let mut outcome = HandlerOutcome::Ack;
 
     while let Some(item) = stream.next().await {
+        if lease_lost.load(Ordering::SeqCst) {
+            break;
+        }
         match item {
             Ok(event) => {
                 let recorded = store
@@ -809,7 +773,7 @@ async fn handle_run_continue(
                             // completion). Empty text and memory mode
                             // keep the plain transition.
                             let completed = match &**store {
-                                RunStore::Pg(pg_store) => {
+                                RunStore::Pg(pg_store) if prepared.saved_thread => {
                                     let trimmed = text.as_deref().filter(|t| !t.trim().is_empty());
                                     match trimmed {
                                         Some(final_text) => crate::bot_message::persist_bot_completion(
@@ -821,14 +785,14 @@ async fn handle_run_continue(
                                             fence,
                                             final_text,
                                         )
-                                        .await?,
+                                        .await.map_err(|_| "bot completion storage failed".to_owned())?,
                                         None => store
                                             .transition_fenced(&run_id, RunStatus::Completed, fence)
                                             .await
                                             .map_err(err_string)?,
                                     }
                                 }
-                                RunStore::Memory(_) => store
+                                _ => store
                                     .transition_fenced(&run_id, RunStatus::Completed, fence)
                                     .await
                                     .map_err(err_string)?,
@@ -837,7 +801,7 @@ async fn handle_run_continue(
                                 true => {
                                     fence += 1;
                                     fence_shared.store(fence, Ordering::SeqCst);
-                                    if store.is_pg() {
+                                    if prepared.saved_thread {
                                         enqueue_messaging_reply(ctx, &run_id).await;
                                     }
                                 }
@@ -851,7 +815,7 @@ async fn handle_run_continue(
             }
             Err(error) => {
                 heartbeat.abort();
-                if !fail_run(store, &run_id, fence, &error.to_string()).await? {
+                if !fail_run(store, &run_id, fence, &runtime_failure_message(&error)).await? {
                     lease_lost.store(true, Ordering::SeqCst);
                 }
                 break;
@@ -863,9 +827,7 @@ async fn handle_run_continue(
     if lease_lost.load(Ordering::SeqCst) {
         // The replacement lease owns the run now: settle nothing here.
         // The Err nacks our (stale) claim, which affects zero rows.
-        return Err(format!(
-            "run {run_id} lease lost; replacement owns the run"
-        ));
+        return Err(lease_lost_error(&run_id));
     }
 
     // The scripted runtime always ends with done/ask/takeover; anything
@@ -903,6 +865,10 @@ async fn handle_run_continue(
         ));
     }
     Ok(outcome)
+}
+
+fn lease_lost_error(run_id: &str) -> String {
+    format!("run {run_id} lease lost; replacement owns the run")
 }
 
 #[derive(Debug, Clone)]
@@ -1023,641 +989,4 @@ pub async fn run_dispatch_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rakazo_adapters::{ScriptedAsk, ScriptedTurn};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn fast_config() -> DispatchConfig {
-        DispatchConfig {
-            poll_interval: Duration::from_millis(10),
-            retry_delay_secs: 1,
-            worker_id: "test-worker".to_string(),
-        }
-    }
-
-    #[test]
-    fn claim_tokens_are_unique_per_claim() {
-        let a = claim_token("w1");
-        let b = claim_token("w1");
-        assert_ne!(a, b);
-        assert!(a.starts_with("w1:"));
-        assert_eq!(a.len(), "w1:".len() + 32);
-    }
-
-    /// Run the dispatch loop until `done` holds (or the deadline), then
-    /// stop it and return the run's status history. `done` builds the
-    /// poll future each round (the run store is async now).
-    async fn drive_until<F, Fut>(
-        queue: Arc<WorkerQueue>,
-        registry: HandlerRegistry,
-        store: Arc<RunStore>,
-        run_id: &str,
-        mut done: F,
-    ) -> Vec<RunStatus>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = bool>,
-    {
-        let stopping = AbortSignal::new();
-        let stopper = stopping.clone();
-        let health = HealthStatus::new(now_ms());
-        let handle = tokio::spawn(async move {
-            run_dispatch_loop(
-                queue,
-                registry,
-                stopper,
-                AbortSignal::new(),
-                health,
-                fast_config(),
-            )
-            .await;
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !done().await && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let reached = done().await;
-        stopping.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        assert!(reached, "condition reached before deadline");
-        store
-            .status_history(run_id)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    }
-
-    /// Poll future: the run reached `target`.
-    fn at_status(
-        store: &Arc<RunStore>,
-        run_id: &'static str,
-        target: RunStatus,
-    ) -> impl Future<Output = bool> {
-        let store = Arc::clone(store);
-        async move { matches!(store.status(run_id).await, Ok(Some(s)) if s == target) }
-    }
-
-    #[tokio::test]
-    async fn memory_queue_run_lifecycle_end_to_end() {
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let runtime = WorkerRuntime::scripted();
-        let registry = default_registry(Arc::clone(&store), runtime.clone());
-
-        let record = RunRecord::new("run-1", "bot-1", "thread-1", "say hello").with_script(vec![
-            ScriptedTurn {
-                assistant: Some("hello back".to_string()),
-                complete: true,
-                ..Default::default()
-            },
-        ]);
-        enqueue_run(&queue, &store, record).await.unwrap();
-
-        let history = drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-1",
-            || at_status(&store, "run-1", RunStatus::Completed),
-        )
-        .await;
-
-        assert_eq!(
-            history,
-            vec![
-                RunStatus::Queued,
-                RunStatus::Leased,
-                RunStatus::Running,
-                RunStatus::Completed
-            ]
-        );
-        let events = store.events("run-1").await.unwrap().unwrap();
-        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
-        assert_eq!(
-            kinds,
-            vec!["progress", "text", "usage", "done"],
-            "{events:?}"
-        );
-        assert_eq!(events[1].payload["text"], "hello back");
-        assert_eq!(queue.memory_len(), Some(0), "job acked after completion");
-        assert_eq!(runtime.kind_id(), "scripted");
-    }
-
-    #[tokio::test]
-    async fn unsupported_jobs_are_retained_while_supported_work_runs() {
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
-
-        // An unsupported job sits ahead of the run in queue order.
-        queue
-            .enqueue(&Job {
-                name: "future.task".to_string(),
-                payload: serde_json::json!({"x": 1}),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: Some("future:1".to_string()),
-            })
-            .await
-            .unwrap();
-        let record = RunRecord::new("run-1", "bot-1", "thread-1", "say hello").with_script(vec![
-            ScriptedTurn {
-                assistant: Some("hello back".to_string()),
-                complete: true,
-                ..Default::default()
-            },
-        ]);
-        enqueue_run(&queue, &store, record).await.unwrap();
-
-        let history = drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-1",
-            || at_status(&store, "run-1", RunStatus::Completed),
-        )
-        .await;
-        assert_eq!(history.last(), Some(&RunStatus::Completed));
-        assert_eq!(
-            queue.memory_len(),
-            Some(1),
-            "run job acked; unsupported job retained, not dropped"
-        );
-
-        // A later capable worker claims the retained row.
-        let claimed = queue
-            .claim_supported("capable", &["future.task".to_string()])
-            .await
-            .unwrap()
-            .expect("retained job claimable by a capable worker");
-        assert_eq!(claimed.name, "future.task");
-    }
-
-    #[tokio::test]
-    async fn scripted_failure_marks_run_failed_and_acks() {
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
-
-        // The scripted runtime fails any prompt containing "fail this run".
-        enqueue_run(
-            &queue,
-            &store,
-            RunRecord::new("run-2", "bot-1", "thread-1", "please fail this run"),
-        )
-        .await
-        .unwrap();
-
-        let history = drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-2",
-            || at_status(&store, "run-2", RunStatus::Failed),
-        )
-        .await;
-
-        assert_eq!(
-            history,
-            vec![
-                RunStatus::Queued,
-                RunStatus::Leased,
-                RunStatus::Running,
-                RunStatus::Failed
-            ]
-        );
-        let events = store.events("run-2").await.unwrap().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "error");
-        assert_eq!(
-            queue.memory_len(),
-            Some(0),
-            "failed run job acked, not retried forever"
-        );
-    }
-
-    #[tokio::test]
-    async fn ask_pauses_run_waiting_input() {
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
-
-        let record = RunRecord::new("run-3", "bot-1", "thread-1", "ask me").with_script(vec![
-            ScriptedTurn {
-                assistant: Some("which one?".to_string()),
-                ask: Some(ScriptedAsk {
-                    text: "pick one".to_string(),
-                    detail: None,
-                    actions: None,
-                }),
-                ..Default::default()
-            },
-        ]);
-        enqueue_run(&queue, &store, record).await.unwrap();
-
-        let history = drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-3",
-            || at_status(&store, "run-3", RunStatus::WaitingInput),
-        )
-        .await;
-
-        assert_eq!(
-            history,
-            vec![
-                RunStatus::Queued,
-                RunStatus::Leased,
-                RunStatus::Running,
-                RunStatus::WaitingInput
-            ]
-        );
-        let events = store.events("run-3").await.unwrap().unwrap();
-        assert_eq!(events.last().unwrap().kind, "ask");
-        assert_eq!(queue.memory_len(), Some(0));
-    }
-
-    #[tokio::test]
-    async fn unknown_run_dropped_unknown_task_retained() {
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
-
-        queue
-            .enqueue(&Job {
-                name: RUN_CONTINUE_TASK.to_string(),
-                payload: serde_json::json!({"runId": "gone"}),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: None,
-            })
-            .await
-            .unwrap();
-        queue
-            .enqueue(&Job {
-                name: "bogus.task".to_string(),
-                payload: serde_json::json!({}),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: None,
-            })
-            .await
-            .unwrap();
-
-        let _ = drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "gone",
-            || {
-                let queue = Arc::clone(&queue);
-                async move { queue.memory_len() == Some(1) }
-            },
-        )
-        .await;
-        // The unknown run's job was acked by its handler (dropped); the
-        // bogus.task job was never claimed and stays queued (H11).
-        assert!(
-            store.is_empty().await.unwrap(),
-            "no phantom runs created for dropped jobs"
-        );
-        assert_eq!(queue.memory_len(), Some(1), "bogus.task retained");
-    }
-
-    #[tokio::test]
-    async fn registry_routes_custom_handler() {
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let mut registry = HandlerRegistry::new();
-        let calls = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&calls);
-        registry.register(
-            "test.echo",
-            Arc::new(move |_ctx: JobContext, _job: ClaimedJob| {
-                let counter = Arc::clone(&counter);
-                Box::pin(async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Ok(HandlerOutcome::Ack)
-                })
-            }),
-        );
-        queue
-            .enqueue(&Job {
-                name: "test.echo".to_string(),
-                payload: serde_json::json!({"runId": "run-x"}),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: None,
-            })
-            .await
-            .unwrap();
-
-        let _ = drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-x",
-            || {
-                let queue = Arc::clone(&queue);
-                let calls = Arc::clone(&calls);
-                async move { calls.load(Ordering::SeqCst) == 1 && queue.memory_len() == Some(0) }
-            },
-        )
-        .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn single_mode_pg_failure_is_fatal_not_fallback() {
-        // Review H3 regression: explicit Postgres mode (DATABASE_URL
-        // present) with an unusable database must fail startup, never
-        // fall back per-store into split-brain memory state.
-        let config = WorkerConfig::from_get(&|key| match key {
-            "DATABASE_URL" => Some("not-a-valid-url".to_string()),
-            "WAKEUP_DRIVER" => Some("graphile".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(config.queue_kind, QueueKind::Pg);
-        match build_queue_and_run_store(&config).await {
-            Ok(_) => panic!("explicit PG with unusable database must fail startup"),
-            Err(err) => assert!(err.contains("unreachable"), "fatal PG error: {err}"),
-        }
-
-        // Memory mode stays consistent: both stores memory, no error.
-        let config = WorkerConfig::from_get(&|key| match key {
-            "WAKEUP_DRIVER" => Some("memory".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(config.queue_kind, QueueKind::Memory);
-        assert!(build_queue_and_run_store(&config).await.is_ok());
-    }
-    /// H5-rest proof: a Pi turn's model tool call executes through the
-    /// dispatch-built executor (registered echo tool), the result feeds
-    /// the next provider request, and the completion persists as a
-    /// fenced progress event on the run.
-    #[tokio::test]
-    async fn pi_tool_call_executes_through_dispatch_executor() {
-        use rakazo_adapters::tools_executor::{ToolDefinition, ToolsExecutor, handler_fn};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        fn sse(body: &str) -> String {
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            )
-        }
-        let tool_body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"path\\\":\\\"/x.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\ndata: [DONE]\n\n";
-        let text_body = "data: {\"choices\":[{\"delta\":{\"content\":\"done echoing\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5,\"total_tokens\":16}}\n\ndata: [DONE]\n\n";
-        let responses = vec![sse(tool_body), sse(text_body)];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
-        tokio::spawn(async move {
-            let mut captured = Vec::new();
-            for response in &responses {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = socket.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf);
-                    if let Some(head_end) = text.find("\r\n\r\n") {
-                        let len = text[..head_end]
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|v| v.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= head_end + 4 + len {
-                            break;
-                        }
-                    }
-                }
-                captured.push(String::from_utf8_lossy(&buf).into_owned());
-                socket.write_all(response.as_bytes()).await.ok();
-                socket.flush().await.ok();
-            }
-            let _ = tx.send(captured);
-        });
-
-        let invocations = Arc::new(AtomicU64::new(0));
-        let tools = Arc::new(ToolsExecutor::new());
-        {
-            let invocations = Arc::clone(&invocations);
-            tools.registry.register(
-                ToolDefinition {
-                    name: "echo".to_string(),
-                    description: "Echo arguments".to_string(),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    via_connector: false,
-                    read_only: Some(true),
-                    parallel_safe: true,
-                },
-                handler_fn(move |args: serde_json::Value| {
-                    let invocations = Arc::clone(&invocations);
-                    async move {
-                        invocations.fetch_add(1, Ordering::SeqCst);
-                        Ok(serde_json::json!({"echoed": args}))
-                    }
-                }),
-            );
-        }
-
-        let mut env = std::collections::HashMap::new();
-        env.insert(
-            "RAKAZO_LOCAL_MODELS_URL".to_string(),
-            format!("http://127.0.0.1:{port}"),
-        );
-        env.insert(
-            "RAKAZO_LOCAL_MODELS_API_KEY".to_string(),
-            "test-key".to_string(),
-        );
-        let runtime = WorkerRuntime::Pi(rakazo_adapters::pi_runtime::PiAgentRuntime::with_env(env));
-
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let mut registry = HandlerRegistry::new();
-        registry.register(
-            RUN_CONTINUE_TASK,
-            run_continue_handler_with_tools(
-                Arc::clone(&store),
-                runtime,
-                Arc::new(crate::telemetry::NoopSpanExporter),
-                tools,
-            ),
-        );
-
-        let mut record = RunRecord::new("run-pi-tools", "bot-1", "thread-1", "echo /x.txt");
-        record.model_provider = Some("local".to_string());
-        record.model_id = Some("test-model".to_string());
-        enqueue_run(&queue, &store, record).await.unwrap();
-
-        drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-pi-tools",
-            || at_status(&store, "run-pi-tools", RunStatus::Completed),
-        )
-        .await;
-
-        assert_eq!(invocations.load(Ordering::SeqCst), 1, "echo handler ran once");
-        let bodies = rx.await.unwrap();
-        assert_eq!(bodies.len(), 2, "two provider responses: {bodies:?}");
-        assert!(bodies[0].contains("\"tools\""), "catalog offered: {}", bodies[0]);
-        assert!(bodies[0].contains("\"echo\""), "echo in catalog: {}", bodies[0]);
-        assert!(bodies[1].contains("echoed"), "result fed back: {}", bodies[1]);
-        let events = store.events("run-pi-tools").await.unwrap().unwrap();
-        let texts: Vec<String> = events
-            .iter()
-            .map(|e| serde_json::to_string(&e.payload).unwrap())
-            .collect();
-        assert!(
-            texts.iter().any(|t| t.contains("tool echo completed")),
-            "fenced completion persisted: {events:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn approval_gated_tool_pauses_run_with_checkpoint() {
-        use rakazo_adapters::tools_executor::{ToolDefinition, ToolsExecutor, handler_fn};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        fn sse(body: &str) -> String {
-            format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            )
-        }
-        let tool_body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"place_call\",\"arguments\":\"{\\\"number\\\":\\\"555\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\ndata: [DONE]\n\n";
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = socket.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf);
-                    if let Some(head_end) = text.find("\r\n\r\n") {
-                        let len = text[..head_end]
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|v| v.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= head_end + 4 + len {
-                            break;
-                        }
-                    }
-                }
-                socket.write_all(sse(tool_body).as_bytes()).await.ok();
-                socket.flush().await.ok();
-            }
-        });
-
-        let invocations = Arc::new(AtomicU64::new(0));
-        let tools = Arc::new(ToolsExecutor::new());
-        {
-            let invocations = Arc::clone(&invocations);
-            tools.registry.register(
-                ToolDefinition::builtin("place_call"),
-                handler_fn(move |_args: serde_json::Value| {
-                    let invocations = Arc::clone(&invocations);
-                    async move {
-                        invocations.fetch_add(1, Ordering::SeqCst);
-                        Ok(serde_json::json!({ "called": true }))
-                    }
-                }),
-            );
-        }
-
-        let mut env = std::collections::HashMap::new();
-        env.insert(
-            "RAKAZO_LOCAL_MODELS_URL".to_string(),
-            format!("http://127.0.0.1:{port}"),
-        );
-        env.insert(
-            "RAKAZO_LOCAL_MODELS_API_KEY".to_string(),
-            "test-key".to_string(),
-        );
-        let runtime = WorkerRuntime::Pi(rakazo_adapters::pi_runtime::PiAgentRuntime::with_env(env));
-
-        let queue = Arc::new(WorkerQueue::memory());
-        let store = Arc::new(RunStore::new());
-        let mut registry = HandlerRegistry::new();
-        registry.register(
-            RUN_CONTINUE_TASK,
-            run_continue_handler_with_tools(
-                Arc::clone(&store),
-                runtime,
-                Arc::new(crate::telemetry::NoopSpanExporter),
-                tools,
-            ),
-        );
-
-        let mut record = RunRecord::new("run-pi-pause", "bot-1", "thread-1", "call the number");
-        record.model_provider = Some("local".to_string());
-        record.model_id = Some("test-model".to_string());
-        enqueue_run(&queue, &store, record).await.unwrap();
-
-        drive_until(
-            Arc::clone(&queue),
-            registry,
-            Arc::clone(&store),
-            "run-pi-pause",
-            || at_status(&store, "run-pi-pause", RunStatus::WaitingInput),
-        )
-        .await;
-
-        assert_eq!(
-            invocations.load(Ordering::SeqCst),
-            0,
-            "approval-gated handler never ran"
-        );
-        let record = store.get("run-pi-pause").await.unwrap().unwrap();
-        assert_eq!(record.status, RunStatus::WaitingInput);
-        let checkpoint = record.checkpoint.expect("pause checkpoint persisted");
-        assert_eq!(checkpoint["approvalPause"]["tool"], "place_call");
-        let effect_key = checkpoint["approvalPause"]["effectKey"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            effect_key.starts_with("run-pi-pause:place_call:"),
-            "effect key scoped to run+tool: {effect_key}"
-        );
-        let events = store.events("run-pi-pause").await.unwrap().unwrap();
-        let texts: Vec<String> = events
-            .iter()
-            .map(|e| serde_json::to_string(&e.payload).unwrap())
-            .collect();
-        assert!(
-            texts.iter().any(|t| t.contains("tool place_call paused")),
-            "paused completion persisted: {events:?}"
-        );
-    }
-
-}
+mod tests;

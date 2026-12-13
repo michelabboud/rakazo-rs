@@ -13,10 +13,12 @@
 //! disposable because claims are queue-scoped but unscoped (queue_name
 //! NULL) rows anywhere in the table remain claimable.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rakazo_db::queue_pg::{Job, PgJobQueue};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, postgres::PgPoolOptions};
+
+const LEASE_SECS: i64 = 60;
 
 fn nonce() -> String {
     let nanos = SystemTime::now()
@@ -31,10 +33,25 @@ fn job(queue: &str, key: &str, run_id: &str) -> Job {
         name: "run.continue".into(),
         payload: serde_json::json!({"runId": run_id}),
         queue_name: Some(queue.into()),
-        available_at: None,
+        // Due in the past: the host may step its clock back right after the insert.
+        available_at: Some(chrono::DateTime::UNIX_EPOCH),
         max_attempts: None,
         replace_key: Some(key.into()),
     }
+}
+
+/// Age a lease past its end in the database, because the host may step its
+/// clock back while a test waits for a short one.
+async fn expire_lease(pool: &PgPool, key: &str) {
+    let aged = sqlx::query(
+        "UPDATE public.rakazo_jobs SET locked_at = locked_at - interval '1 hour' \
+         WHERE key = $1 AND locked_at IS NOT NULL",
+    )
+    .bind(key)
+    .execute(pool)
+    .await
+    .expect("age lease");
+    assert_eq!(aged.rows_affected(), 1);
 }
 
 #[tokio::test]
@@ -189,28 +206,28 @@ async fn enqueue_claim_ack_and_lease_reclaim() {
     assert_eq!(redelivered.attempts, 2);
     assert!(queue.ack(&redelivered).await.expect("ack n"));
 
-    // Lease reclaim: short lease via claim_with_lease_secs, dead worker,
+    // Lease reclaim: a lease of a dead worker runs out,
     // then a second worker reclaims the same row after expiry.
     queue
         .enqueue(&job(&qname, &key("lease"), "lease-1"))
         .await
         .expect("enqueue lease");
     let dead = queue
-        .claim_with_lease_secs("dead", Some(&qname), 1)
+        .claim_with_lease_secs("dead", Some(&qname), LEASE_SECS)
         .await
         .expect("dead claim")
         .expect("lease job claimed by dead worker");
     assert!(
         queue
-            .claim_with_lease_secs("w2", Some(&qname), 1)
+            .claim_with_lease_secs("w2", Some(&qname), LEASE_SECS)
             .await
             .expect("claim before expiry")
             .is_none(),
         "lease still valid immediately after claim"
     );
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    expire_lease(&pool, &key("lease")).await;
     let reclaimed = queue
-        .claim_with_lease_secs("w2", Some(&qname), 1)
+        .claim_with_lease_secs("w2", Some(&qname), LEASE_SECS)
         .await
         .expect("reclaim after expiry")
         .expect("expired lease reclaimed");
@@ -229,13 +246,13 @@ async fn enqueue_claim_ack_and_lease_reclaim() {
         .await
         .expect("enqueue exp");
     queue
-        .claim_with_lease_secs("dead", Some(&qname), 1)
+        .claim_with_lease_secs("dead", Some(&qname), LEASE_SECS)
         .await
         .expect("dead claim exp")
         .expect("exp job claimed");
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    expire_lease(&pool, &key("exp")).await;
     let freed = queue
-        .expire_leases_with_lease_secs(1)
+        .expire_leases_with_lease_secs(LEASE_SECS)
         .await
         .expect("expire leases");
     assert!(freed >= 1, "expired lease freed, got {freed}");
