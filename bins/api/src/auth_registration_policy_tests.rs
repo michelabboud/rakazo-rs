@@ -455,6 +455,28 @@ async fn mailbox_proof_credentials_in_memory() {
     mailbox_proof_credentials(AuthStore::new_in_memory()).await;
 }
 
+pub(super) async fn passkey_rename_requires_live_session(store: AuthStore) {
+    let store = store.with_signup_policy(true, vec![]);
+    let now = now_unix();
+    let (user, token, session) = store.sign_up(EMAIL, PASSWORD, None, now).await.unwrap();
+    add_credentials(&store, &user, now).await;
+    let id = format!("passkey_{}", user.id);
+    let renamed = store.rename_passkey(&id, "Current name", &session, now)
+        .await.unwrap().unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("Current name"));
+    store.sign_out(&token).await.unwrap();
+
+    let refused = store.rename_passkey(&id, "New name", &session, now).await;
+    assert_eq!(refused.unwrap_err().code, "UNAUTHORIZED");
+    let stored = store.passkey_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(stored.name.as_deref(), Some("Current name"));
+}
+
+#[tokio::test]
+async fn passkey_rename_requires_live_session_in_memory() {
+    passkey_rename_requires_live_session(AuthStore::new_in_memory()).await;
+}
+
 pub(super) async fn existing_accounts_follow_policy(store: AuthStore) {
     let now = now_unix();
     let plus = "team+events@example.test";
@@ -616,6 +638,51 @@ pub(super) async fn directory_claim_requires_unused_account(store: AuthStore) {
 #[tokio::test]
 async fn directory_claim_requires_unused_account_in_memory() {
     directory_claim_requires_unused_account(AuthStore::new_in_memory()).await;
+}
+
+pub(super) async fn directory_link_keeps_existing_sign_in_methods(store: AuthStore) {
+    let gateway = Arc::new(FixtureProvider::default());
+    let store = with_social(store, gateway.clone(), false)
+        .with_signup_policy(true, vec![])
+        .with_scim_token(Some(SCIM_TOKEN.into()));
+    let router = app(store.clone());
+    let now = now_unix();
+    for (email, has_password) in [(EMAIL, true), ("passwordless@example.test", false)] {
+        let (user, token, _) = store.sign_up(email, PASSWORD, None, now).await.unwrap();
+        store.sign_out(&token).await.unwrap();
+        if has_password {
+            store
+                .update_user_fields(&user.id, None, Some(true), None, None, now)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            let code = store.issue_otp(email, now).await.unwrap();
+            let (_, token, _) = store.verify_otp(email, &code, None, now).await.unwrap();
+            store.sign_out(&token).await.unwrap();
+        }
+        assert_eq!(
+            directory_post(&router, email, SCIM_TOKEN, true).await.status(),
+            StatusCode::CREATED
+        );
+        let linked = social_callback(&router, &gateway, "oidc", email, email, true).await;
+        assert_social_result(&linked, Some("account_not_linked"));
+    }
+
+    let directory_email = "directory-password@example.test";
+    assert_eq!(
+        directory_post(&router, directory_email, SCIM_TOKEN, true).await.status(),
+        StatusCode::CREATED
+    );
+    let reset = store.request_password_reset(directory_email, now).await.unwrap().unwrap();
+    store.reset_password(&reset, PASSWORD, now).await.unwrap();
+    let response = social_callback(&router, &gateway, "oidc", "directory-subject", directory_email, true).await;
+    assert_social_result(&response, Some("account_not_linked"));
+}
+
+#[tokio::test]
+async fn directory_link_keeps_existing_sign_in_methods_in_memory() {
+    directory_link_keeps_existing_sign_in_methods(AuthStore::new_in_memory()).await;
 }
 
 pub(super) async fn oidc_session_bypass(store: AuthStore) {

@@ -140,7 +140,7 @@ pub fn router_with_bts(
         rpc_bts::BtsStore::Memory(store.clone()),
         crate::rpc_bots2::Bots2Store::Memory(store),
         guard,
-        crate::auth_routes::AuthStore::new_in_memory(),
+        None,
         None,
         threads_stream::ThreadsStreamState::new(std::sync::Arc::new(
             threads_stream::InMemoryEventSource::new(),
@@ -253,7 +253,7 @@ pub fn try_live_router(state: AppState) -> io::Result<Router> {
         bts_store,
         bots2_store,
         Some(guard),
-        auth_store,
+        Some(auth_store),
         Some(event_source),
         threads_state,
         public_state,
@@ -631,11 +631,13 @@ fn build_router(
     bts_store: rpc_bts::BtsStore,
     bots2_store: crate::rpc_bots2::Bots2Store,
     guard: Option<ProductSessionGuard>,
-    auth_store: crate::auth_routes::AuthStore,
+    auth_store: Option<crate::auth_routes::AuthStore>,
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
     threads_state: threads_stream::ThreadsStreamState,
     public_state: public_api::PublicApiState,
 ) -> Router {
+    let account_auth = auth_store.clone();
+    let auth_store = auth_store.unwrap_or_else(crate::auth_routes::AuthStore::new_in_memory);
     let bots2_router = crate::rpc_bots2::router_with_auth(bots2_store, auth_store.clone());
     let bts_router = rpc_bts::router_with_state(rpc_bts::BtsState {
         store: bts_store.clone(),
@@ -675,11 +677,9 @@ fn build_router(
     let billing_store = std::sync::Arc::new(crate::rpc_billing2::Billing2Store::new_seeded());
     let account_store = crate::rpc_account::AccountStore::new_seeded()
         .with_billing_timezones(billing_store.clone());
-    let account_store = match &bts_store {
-        rpc_bts::BtsStore::Postgres(pg_store) => {
-            account_store.with_pg_keys(rakazo_db::ApiKeyRepository::new(pg_store.pool().clone()))
-        }
-        rpc_bts::BtsStore::Memory(_) => account_store,
+    let account_store = match account_auth {
+        Some(auth) => account_store.with_api_key_auth(auth),
+        None => account_store,
     };
     let computer_router = match &state.pool {
         Some(pool) => {

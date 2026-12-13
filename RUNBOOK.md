@@ -77,6 +77,13 @@ allowlist, sign-up returns without a session and the browser shows the
 email instructions. Set the same `BETTER_AUTH_SECRET` on each API
 instance so the sign-up cookie remains valid across instances.
 
+Set `WEB_ORIGIN` (or its legacy alias `RAKAZO_WEB_ORIGIN`) to the public
+web origin in production. It supplies the origin for default password
+reset links in mail, the return destination for email verification, and
+relative return targets. The verification endpoint itself uses
+`BETTER_AUTH_URL`. If only `BETTER_AUTH_URL` is set, the web destinations
+fall back to `http://127.0.0.1:5173`.
+
 `RAKAZO_FIRST_ACCOUNT_SETUP=true` has no effect in this server. The API
 logs an error naming the setting at startup.
 

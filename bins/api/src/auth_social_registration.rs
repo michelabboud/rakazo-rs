@@ -3,7 +3,7 @@ use rakazo_auth::is_messaging_email;
 
 use super::{
     AuthError, AuthStore, OAuthProfile, OauthAccountRecord, SessionRecord, SignupPolicy,
-    SocialCallbackError, SocialOutcome, UserRecord, create_session, normalize_email,
+    SocialCallbackError, SocialOutcome, UserRecord, create_session, normalize_email, now_unix,
 };
 
 impl SocialCallbackError {
@@ -276,7 +276,8 @@ impl AuthStore {
                         .scim_subjects
                         .get(&user.id)
                         .is_some_and(Option::is_some)
-                    && inner.directory_claims.contains(&user.id)
+                    && !inner.directory_signed_in.contains(&user.id)
+                    && user.password_hash.is_none()
                     && !inner
                         .sessions_by_hash
                         .values()
@@ -339,14 +340,14 @@ impl AuthStore {
         let mut record = Self::oauth_record(profile, user_id, now);
         if let Some(pg) = &self.pg {
             let user = pg
-                .link_social_profile(profile, &record, session_id, now)
+                .link_social_profile(profile, &record, session_id)
                 .await?;
             return Ok(SocialOutcome::Linked { user });
         }
         let mut inner = self.lock();
         let target = match session_id {
             Some(session) => self
-                .require_live_session(&inner, user_id, session, now)
+                .require_live_session(&inner, user_id, session, now_unix())
                 .map_err(|_| SocialCallbackError("unable_to_link_account"))?,
             None => inner
                 .user_by_id(user_id)

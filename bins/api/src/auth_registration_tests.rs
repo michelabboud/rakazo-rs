@@ -141,7 +141,7 @@ fn signup_cookie(response: &Response) -> String {
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|header| header.to_str().ok())
-        .find(|cookie| cookie.starts_with("rakazo.signup="))
+        .find(|cookie| cookie.starts_with("__Host-rakazo.signup="))
         .expect("sign-up cookie");
     for attribute in [
         "Path=/",
@@ -242,7 +242,7 @@ pub(super) async fn password_verification_flow(store: AuthStore, email: &str, al
     );
     let user = store.users_by_email_matches(email).await.unwrap().remove(0);
     let session_value = store.sign_token(&format!("{}:{}", user.id, now_unix() + 7200));
-    let session_value = format!("rakazo.signup={session_value}");
+    let session_value = format!("__Host-rakazo.signup={session_value}");
     let expired_cookie = store
         .signup_cookie(&user.id, now_unix() - 7200, true)
         .unwrap();
@@ -942,10 +942,9 @@ mod pg;
 #[path = "auth_registration_policy_tests.rs"]
 mod policy;
 
-#[tokio::test]
-async fn directory_provisioned_account_can_sign_in_when_closed() {
+async fn directory_provisioned_account_can_sign_in(store: AuthStore) {
     let gateway = Arc::new(FixtureProvider::default());
-    let store = with_social(AuthStore::new_in_memory(), gateway.clone(), false)
+    let store = with_social(store, gateway.clone(), false)
         .with_signup_policy(false, vec!["listed@example.test".into()])
         .with_scim_token(Some(SCIM_TOKEN.into()));
     let router = app(store.clone());
@@ -964,6 +963,11 @@ async fn directory_provisioned_account_can_sign_in_when_closed() {
     let users = store.users_by_email_matches(EMAIL).await.unwrap();
     assert_eq!(users.len(), 1);
     assert!(users[0].email_verified);
+}
+
+#[tokio::test]
+async fn directory_provisioned_account_can_sign_in_when_closed() {
+    directory_provisioned_account_can_sign_in(AuthStore::new_in_memory()).await;
 }
 
 #[tokio::test]
@@ -1001,3 +1005,6 @@ async fn code_request_does_not_wait_for_delivery() {
     assert_eq!(body_json(response).await, json!({ "success": true }));
     assert!(store.lock().otps.contains_key(EMAIL));
 }
+
+#[path = "auth_registration_cookie_tests.rs"]
+mod cookies;

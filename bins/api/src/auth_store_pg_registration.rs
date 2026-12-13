@@ -3,7 +3,7 @@ use axum::http::HeaderMap;
 use super::*;
 use crate::auth_routes::{
     EmailVerification, PasswordRegistration, PasswordSignIn, SignupPolicy, VerificationBrowser,
-    check_password, password_user,
+    check_password, now_unix, password_user,
 };
 
 const LOCK_USER_BY_EMAIL_SQL: &str = r#"SELECT "id" FROM "user" WHERE "email" = $1 FOR UPDATE"#;
@@ -181,27 +181,28 @@ impl PgAuthStore {
         Ok(PasswordSignIn::SignedIn(user, token, session))
     }
 
-    pub(super) async fn lock_session_owner(
+    pub(crate) async fn lock_session_owner(
         &self,
-        conn: &mut sqlx::PgConnection,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         user_id: &str,
         session_id: &str,
-        now: i64,
+        now: impl FnOnce() -> i64,
     ) -> PgAuthResult<UserRecord> {
-        let user = lock_user(conn, user_id)
+        let user = lock_user(tx, user_id)
             .await?
             .ok_or_else(AuthError::unauthorized)?;
-        let (live, bypass): (bool, bool) = sqlx::query_as(r#"SELECT
-            EXISTS (SELECT 1 FROM "session" WHERE "id" = $1 AND "userId" = $2 AND "expiresAt" > $3),
-            ($4 AND EXISTS (SELECT 1 FROM "account" WHERE "userId" = $2 AND "providerId" = 'oidc'))"#)
+        let (expires, bypass): (Option<DateTime<Utc>>, bool) = sqlx::query_as(r#"SELECT
+            (SELECT "expiresAt" FROM "session" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE),
+            ($3 AND EXISTS (SELECT 1 FROM "account" WHERE "userId" = $2 AND "providerId" = 'oidc'))"#)
             .bind(session_id)
             .bind(user_id)
-            .bind(unix_to_dt(now))
             .bind(self.oidc_signup_bypass.load(Ordering::Relaxed))
-            .fetch_one(conn)
+            .fetch_one(&mut **tx)
             .await
             .map_err(registration_db_error)?;
-        if !live || self.signup_policy.check_session(&user, bypass).is_err() {
+        if expires.is_none_or(|expiry| expiry <= unix_to_dt(now()))
+            || self.signup_policy.check_session(&user, bypass).is_err()
+        {
             return Err(AuthError::unauthorized());
         }
         Ok(user)
@@ -217,7 +218,7 @@ impl PgAuthStore {
         self.signup_policy.require_passkey_auth()?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
         let user = self
-            .lock_session_owner(&mut tx, &record.user_id, session_id, now)
+            .lock_session_owner(&mut tx, &record.user_id, session_id, now_unix)
             .await?;
         if !Self::insert_passkey_on(&mut tx, record).await? {
             return Err(AuthError::previously_registered());
@@ -713,6 +714,22 @@ async fn prove_mailbox(
     Ok(())
 }
 
+#[cfg(test)]
+impl PgAuthStore {
+    pub(crate) async fn prove_mailbox_for_test(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: &str,
+        now: i64,
+    ) -> PgAuthResult<()> {
+        let mut user = lock_user(tx, user_id)
+            .await?
+            .ok_or_else(AuthError::unauthorized)?;
+        self.set_registration_system_context(tx).await?;
+        prove_mailbox(tx, &mut user, now).await
+    }
+}
+
 async fn mark_address_verified(
     conn: &mut sqlx::PgConnection,
     user_id: &str,
@@ -792,7 +809,8 @@ pub(super) async fn directory_claimable(
         AND NOT EXISTS (SELECT 1 FROM "space_members" WHERE "userId" = $1)
         AND NOT EXISTS (SELECT 1 FROM "security_events" WHERE "userId" = $1 AND "type" = 'auth.sign_in')
         AND NOT EXISTS (SELECT 1 FROM "passkey" WHERE "userId" = $1)
-        AND NOT EXISTS (SELECT 1 FROM "account" WHERE "userId" = $1 AND "providerId" <> 'credential')"#)
+        AND NOT EXISTS (SELECT 1 FROM "account" WHERE "userId" = $1
+            AND ("providerId" <> 'credential' OR "password" IS NOT NULL))"#)
         .bind(user_id)
         .bind(deterministic_verification_id(&key))
         .bind(DIRECTORY_SIGNED_IN)

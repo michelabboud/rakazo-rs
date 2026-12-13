@@ -68,6 +68,47 @@ fn postgres_store(pool: &sqlx::PgPool) -> AuthStore {
     )))
 }
 
+#[path = "auth_registration_pg_key_tests.rs"]
+mod api_keys;
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_repeat_password_signup_keeps_browser_proof() {
+    with_registration_schema(async |pool| {
+        cookies::repeat_password_signup_keeps_browser_proof(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_signup_cookie_matches_base_scheme() {
+    for https in [false, true] {
+        with_registration_schema(async |pool| {
+            cookies::signup_cookie_matches_base_scheme(postgres_store(&pool), https).await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_directory_link_keeps_existing_sign_in_methods() {
+    with_registration_schema(async |pool| {
+        policy::directory_link_keeps_existing_sign_in_methods(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_directory_created_account_can_sign_in() {
+    with_registration_schema(async |pool| {
+        directory_provisioned_account_can_sign_in(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn postgres_password_disabled() {
@@ -80,6 +121,15 @@ async fn postgres_password_disabled() {
 async fn postgres_mailbox_proof_credentials() {
     with_registration_schema(async |pool| {
         policy::mailbox_proof_credentials(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_passkey_rename_requires_live_session() {
+    with_registration_schema(async |pool| {
+        policy::passkey_rename_requires_live_session(postgres_store(&pool)).await;
     })
     .await;
 }

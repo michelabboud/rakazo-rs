@@ -24,6 +24,7 @@ use super::{
 const VERIFICATION_EXPIRES_IN_SECONDS: i64 = 60 * 60;
 const VERIFICATION_PATH: &str = "/api/auth/verify-email";
 const SIGNUP_COOKIE: &str = "rakazo.signup";
+const SECURE_SIGNUP_COOKIE: &str = "__Host-rakazo.signup";
 const SIGNUP_COOKIE_PURPOSE: &[u8] = b"rakazo:signup-browser-proof:v1";
 const SIGNUP_COOKIE_KEY_BYTES: usize = 32;
 
@@ -291,6 +292,16 @@ impl AuthStore {
         Ok(generated)
     }
 
+    fn signup_cookie_settings(&self) -> (&'static str, &'static str) {
+        let suffix = secure_cookie_suffix(self);
+        let name = if suffix.is_empty() {
+            SIGNUP_COOKIE
+        } else {
+            SECURE_SIGNUP_COOKIE
+        };
+        (name, suffix)
+    }
+
     pub(super) fn signup_cookie(
         &self,
         user_id: &str,
@@ -306,11 +317,29 @@ impl AuthStore {
                 .map_err(|_| AuthError::internal("Could not issue sign-up cookie"))?
         };
         let signed = sign_value(&format!("{user_id}:{expires}"), &key);
+        let (name, suffix) = self.signup_cookie_settings();
         HeaderValue::from_str(&format!(
-            "{SIGNUP_COOKIE}={signed}; Path=/; HttpOnly; SameSite=Lax; Max-Age={VERIFICATION_EXPIRES_IN_SECONDS}{}",
-            secure_cookie_suffix(self),
+            "{name}={signed}; Path=/; HttpOnly; SameSite=Lax; Max-Age={VERIFICATION_EXPIRES_IN_SECONDS}{suffix}",
         ))
         .map_err(|_| AuthError::internal("Could not issue sign-up cookie"))
+    }
+
+    fn signup_user_id(&self, headers: &HeaderMap, now: i64) -> AuthResult<Option<String>> {
+        let (expected_name, _) = self.signup_cookie_settings();
+        let cookie = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|part| part.trim().split_once('='))
+            .find_map(|(name, value)| (name == expected_name).then_some(value));
+        let Some(cookie) = cookie else {
+            return Ok(None);
+        };
+        Ok(verify_signed_value(cookie, &self.signup_cookie_key()?).and_then(|claim| {
+            let (id, expiry) = claim.split_once(':')?;
+            (expiry.parse::<i64>().ok()? > now).then(|| id.to_owned())
+        }))
     }
 }
 
@@ -321,24 +350,8 @@ pub(crate) struct VerificationBrowser {
 
 impl VerificationBrowser {
     fn from_headers(store: &AuthStore, headers: &HeaderMap, now: i64) -> AuthResult<Self> {
-        let signup_cookie = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|part| part.trim().split_once('='))
-            .find_map(|(name, value)| (name == SIGNUP_COOKIE).then_some(value));
-        let signup_user_id = match signup_cookie {
-            Some(cookie) => {
-                verify_signed_value(cookie, &store.signup_cookie_key()?).and_then(|claim| {
-                    let (id, expiry) = claim.split_once(':')?;
-                    (expiry.parse::<i64>().ok()? > now).then(|| id.to_owned())
-                })
-            }
-            None => None,
-        };
         Ok(Self {
-            signup_user_id,
+            signup_user_id: store.signup_user_id(headers, now)?,
             session_token: presented_token(headers, store),
         })
     }
@@ -416,9 +429,23 @@ pub(super) async fn sign_up(
             delivery,
         )
         .await?;
-    let cookie = state
-        .store
-        .signup_cookie(&registration.user.id, now, registration.created)?;
+    let store = &state.store;
+    let mut browser_user_id = None;
+    if !registration.created
+        && let Some(id) = store.signup_user_id(&headers, now)?
+        && store
+            .get_user_by_id(&id)
+            .await
+            .map_err(|_| AuthError::internal("Could not check the sign-up cookie"))?
+            .is_some_and(|user| user.email == registration.user.email)
+    {
+        browser_user_id = Some(id);
+    }
+    let cookie = store.signup_cookie(
+        browser_user_id.as_deref().unwrap_or(&registration.user.id),
+        now,
+        registration.created || browser_user_id.is_some(),
+    )?;
     if let Some(mail) = mail {
         let message = if registration.created {
             Some(verification_email(&state, &registration.user, now).await?)

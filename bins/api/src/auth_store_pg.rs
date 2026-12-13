@@ -62,7 +62,7 @@ use std::sync::{
 use crate::auth_routes::{
     AuthError, ExternalUser, OauthAccountRecord, RESET_TOKEN_EXPIRES_IN_SECONDS,
     SESSION_EXPIRES_IN_SECONDS, ScimUserRecord, SessionRecord, SignupPolicy, UserRecord,
-    create_session, normalize_email, scim_external_key,
+    check_scim_link_address, create_session, normalize_email, scim_external_key,
 };
 use rakazo_auth::DirectoryAccountChange;
 use sha2::{Digest, Sha256};
@@ -404,7 +404,8 @@ pub const UPDATE_PASSKEY_COUNTER_SQL: &str =
     r#"UPDATE "passkey" SET "counter" = $2 WHERE "credentialID" = $1"#;
 
 /// Rename a credential (update-passkey).
-pub const RENAME_PASSKEY_SQL: &str = r#"UPDATE "passkey" SET "name" = $2 WHERE "id" = $1"#;
+pub const RENAME_PASSKEY_SQL: &str =
+    r#"UPDATE "passkey" SET "name" = $2 WHERE "id" = $1 AND "userId" = $3"#;
 
 /// Delete one credential by row id.
 pub const DELETE_PASSKEY_SQL: &str = r#"DELETE FROM "passkey" WHERE "id" = $1"#;
@@ -700,7 +701,7 @@ async fn upsert_scim_subject(
         .bind(ms_to_dt(record.updated_at_ms))
         .execute(&mut **tx)
         .await
-        .map_err(|e| AuthError::internal(e.to_string()))?;
+        .map_err(registration_db_error)?;
     Ok(())
 }
 
@@ -875,7 +876,8 @@ impl PgAuthStore {
         token: &str,
         now_unix: i64,
     ) -> PgAuthResult<Option<(UserRecord, SessionRecord)>> {
-        let Some((user, mut session)) = self.session_by_token(token).await? else {
+        let started = std::time::Instant::now();
+        let Some((mut user, mut session)) = self.session_by_token(token).await? else {
             return Ok(None);
         };
         if now_unix >= session.expires_at_unix {
@@ -883,17 +885,25 @@ impl PgAuthStore {
             return Ok(None);
         }
         if now_unix >= session.updated_at_unix + SESSION_UPDATE_AGE_SECONDS {
+            let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+            let refresh_time = || now_unix.saturating_add(started.elapsed().as_secs() as i64);
+            user = match self.lock_session_owner(&mut tx, &user.id, &session.id, refresh_time).await {
+                Ok(current) => current,
+                Err(error) if error.code == "UNAUTHORIZED" => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let now_unix = refresh_time();
             let new_expires = now_unix + SESSION_EXPIRES_IN_SECONDS;
             let done = sqlx::query(UPDATE_SESSION_REFRESH_SQL)
                 .bind(&session.id)
                 .bind(unix_to_dt(new_expires))
                 .bind(unix_to_dt(now_unix))
                 .bind(unix_to_dt(session.updated_at_unix))
-                .execute(&self.pool)
-                .await;
-            if let Ok(done) = done
-                && done.rows_affected() > 0
-            {
+                .execute(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+            tx.commit().await.map_err(registration_db_error)?;
+            if done.rows_affected() > 0 {
                 session.expires_at_unix = new_expires;
                 session.updated_at_unix = now_unix;
             }
@@ -1187,17 +1197,23 @@ impl PgAuthStore {
         }
     }
 
-    pub async fn scim_insert_user(&self, record: &ScimUserRecord) -> PgAuthResult<()> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+    pub(crate) async fn scim_insert_user(
+        &self,
+        record: &ScimUserRecord,
+        link_existing: bool,
+    ) -> PgAuthResult<()> {
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let user = lock_user(&mut tx, &record.user_id)
+            .await?
+            .ok_or_else(AuthError::user_already_exists)?;
+        if link_existing {
+            check_scim_link_address(&user, record)?;
+        }
         insert_scim_user(&mut tx, record).await?;
-        tx.commit()
-            .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
-        Ok(())
+        if link_existing {
+            close_initial_directory_claim(&mut tx, &user.id, record.updated_at_ms / 1000).await?;
+        }
+        tx.commit().await.map_err(registration_db_error)
     }
 
     pub async fn scim_replace_user(&self, record: &ScimUserRecord) -> PgAuthResult<()> {
@@ -1768,22 +1784,34 @@ impl PgAuthStore {
 
     /// Rename a credential; the re-read row (with `updatedAt` repeated
     /// from `createdAt`) when it exists.
-    pub async fn rename_passkey(
+    pub(crate) async fn rename_passkey(
         &self,
         id: &str,
         name: &str,
+        session: &SessionRecord,
     ) -> PgAuthResult<Option<CredentialRecord>> {
         self.signup_policy.require_passkey_auth()?;
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        self.lock_session_owner(&mut tx, &session.user_id, &session.id, crate::auth_routes::now_unix)
+            .await?;
         let done = sqlx::query(RENAME_PASSKEY_SQL)
             .bind(id)
             .bind(name)
-            .execute(&self.pool)
+            .bind(&session.user_id)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| AuthError::internal(e.to_string()))?;
+            .map_err(registration_db_error)?;
         if done.rows_affected() == 0 {
             return Ok(None);
         }
-        self.get_passkey_by_id(id).await
+        let row = sqlx::query(sqlx::AssertSqlSafe(passkey_by_id_sql()))
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(registration_db_error)?;
+        let credential = row_to_passkey(&row)?;
+        tx.commit().await.map_err(registration_db_error)?;
+        Ok(Some(credential))
     }
 
     /// Delete one credential by row id; true when a row went.

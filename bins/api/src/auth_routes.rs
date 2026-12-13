@@ -635,7 +635,8 @@ struct Inner {
     scim_by_external: HashMap<String, String>,
     scim_tombstones: HashMap<String, String>,
     scim_subjects: HashMap<String, Option<String>>,
-    directory_claims: std::collections::HashSet<String>,
+    directory_signed_in: std::collections::HashSet<String>,
+    api_keys: Vec<rakazo_auth::api_keys::StoredApiKey>,
 }
 
 impl Inner {
@@ -665,7 +666,9 @@ impl Inner {
     }
 
     fn insert_session(&mut self, session: &SessionRecord) {
-        self.directory_claims.remove(&session.user_id);
+        if self.scim_subjects.get(&session.user_id).is_some_and(Option::is_some) {
+            self.directory_signed_in.insert(session.user_id.clone());
+        }
         self.sessions_by_hash
             .insert(session.token_hash.clone(), session.clone());
     }
@@ -1393,6 +1396,7 @@ impl AuthStore {
 
     fn revoke_unproven_credentials(&self, inner: &mut Inner, user: &mut UserRecord, now: i64) {
         inner.revoke_user_sessions(&user.id);
+        inner.api_keys.retain(|key| key.reference_id != user.id);
         inner
             .oauth_accounts
             .retain(|_, account| account.user_id != user.id);
@@ -1549,6 +1553,17 @@ impl AuthStore {
         Ok(user.clone())
     }
 
+    pub(crate) fn with_session_api_keys<T>(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        use_keys: impl FnOnce(&mut Vec<rakazo_auth::api_keys::StoredApiKey>) -> T,
+    ) -> AuthResult<T> {
+        let mut inner = self.lock();
+        self.require_live_session(&inner, user_id, session_id, now_unix())?;
+        Ok(use_keys(&mut inner.api_keys))
+    }
+
     /// End the presented session, if it exists. Signing out twice is fine.
     pub async fn sign_out(&self, token: &str) -> AuthResult<()> {
         if let Some(pg) = &self.pg {
@@ -1623,7 +1638,7 @@ impl AuthStore {
                 .await;
         }
         let mut inner = self.lock();
-        let user = self.require_live_session(&inner, &record.user_id, session_id, now)?;
+        let user = self.require_live_session(&inner, &record.user_id, session_id, now_unix())?;
         let session = open_session
             .then(|| create_session(&self.signup_policy, &user, false, now))
             .transpose()?;
@@ -1683,17 +1698,25 @@ impl AuthStore {
         Ok(())
     }
 
-    pub async fn rename_passkey(
+    async fn rename_passkey(
         &self,
         id: &str,
         name: &str,
-        now_unix: i64,
+        session: &SessionRecord,
+        now: i64,
     ) -> AuthResult<Option<CredentialRecord>> {
         self.signup_policy.require_passkey_auth()?;
         if let Some(pg) = &self.pg {
-            return pg.rename_passkey(id, name).await;
+            return pg.rename_passkey(id, name, session).await;
         }
-        Ok(self.passkey_service().store().rename(id, name, now_unix))
+        let inner = self.lock();
+        self.require_live_session(&inner, &session.user_id, &session.id, now_unix())?;
+        let service = self.passkey_service();
+        let store = service.store();
+        if !store.get_by_id(id).is_some_and(|key| key.user_id == session.user_id) {
+            return Ok(None);
+        }
+        Ok(store.rename(id, name, now))
     }
 
     pub async fn delete_passkey(&self, id: &str) -> AuthResult<bool> {
@@ -2125,7 +2148,6 @@ impl AuthStore {
                 user.deactivated_at_unix = Some(now);
             }
             inner.insert_scim_user(record.clone())?;
-            inner.directory_claims.insert(user.id.clone());
             inner.insert_user(&user);
         }
         Ok(record)
@@ -2270,11 +2292,21 @@ impl AuthStore {
         Ok(rows)
     }
 
-    pub async fn scim_insert_user(&self, record: ScimUserRecord) -> AuthResult<()> {
+    async fn scim_insert_user(&self, record: ScimUserRecord, link_existing: bool) -> AuthResult<()> {
         if let Some(pg) = &self.pg {
-            return pg.scim_insert_user(&record).await;
+            return pg.scim_insert_user(&record, link_existing).await;
         }
-        self.lock().insert_scim_user(record)
+        let mut inner = self.lock();
+        let user = inner.user_by_id(&record.user_id).ok_or_else(AuthError::user_already_exists)?;
+        if link_existing {
+            check_scim_link_address(user, &record)?;
+        }
+        let user_id = record.user_id.clone();
+        inner.insert_scim_user(record)?;
+        if link_existing {
+            inner.directory_signed_in.insert(user_id);
+        }
+        Ok(())
     }
 
     pub async fn scim_replace_user(&self, record: ScimUserRecord) -> AuthResult<()> {
@@ -2674,7 +2706,7 @@ fn iso_ms(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
@@ -3714,7 +3746,7 @@ async fn update_passkey(
     headers: HeaderMap,
     Json(body): Json<UpdatePasskeyRequest>,
 ) -> Result<Response, AuthError> {
-    let user = require_session_user(&state.store, &headers).await?;
+    let (user, session) = require_session(&state.store, &headers).await?;
     let name = body.name.trim();
     if name.is_empty() {
         return Err(AuthError::new("BAD_REQUEST", "name is required", 400));
@@ -3728,7 +3760,7 @@ async fn update_passkey(
     .await?;
     let updated = state
         .store
-        .rename_passkey(&record.id, name, now_unix())
+        .rename_passkey(&record.id, name, &session, now_unix())
         .await?
         .ok_or_else(AuthError::failed_to_update_passkey)?;
     Ok(Json(serde_json::json!({ "passkey": credential_dto_json(&updated) })).into_response())
@@ -5613,7 +5645,7 @@ async fn scim_create_user(
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
             };
-            if let Err(error) = store.scim_insert_user(record.clone()).await {
+            if let Err(error) = store.scim_insert_user(record.clone(), false).await {
                 return error.into_response();
             }
             if let Err(error) = scim_apply_active(store, &user_id, active, now).await {
@@ -5684,13 +5716,20 @@ async fn scim_create_user(
         }
     };
     let record = make_record(&user.id);
-    if let Err(error) = store.scim_insert_user(record.clone()).await {
+    if let Err(error) = store.scim_insert_user(record.clone(), true).await {
         return error.into_response();
     }
     if !active && let Err(error) = scim_apply_active(store, &user.id, false, now).await {
         return error.into_response();
     }
     scim_created(store, &record)
+}
+
+pub(crate) fn check_scim_link_address(user: &UserRecord, record: &ScimUserRecord) -> AuthResult<()> {
+    if user.email_verified && user.email.eq_ignore_ascii_case(&record.primary_email) {
+        return Ok(());
+    }
+    Err(AuthError::new("CONFLICT", "Account email could not be linked", 409))
 }
 
 fn scim_created(store: &AuthStore, record: &ScimUserRecord) -> Response {

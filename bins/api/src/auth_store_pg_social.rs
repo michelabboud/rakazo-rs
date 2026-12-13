@@ -1,7 +1,7 @@
 use super::*;
 use crate::auth_routes::{
-    OAuthProfile, SocialAdmission, SocialCallbackError, admit_existing_social, refresh_oidc_email,
-    validate_social_link,
+    OAuthProfile, SocialAdmission, SocialCallbackError, admit_existing_social, now_unix,
+    refresh_oidc_email, validate_social_link,
 };
 
 impl PgAuthStore {
@@ -86,7 +86,6 @@ impl PgAuthStore {
         profile: &OAuthProfile,
         record: &OauthAccountRecord,
         session_id: Option<&str>,
-        now: i64,
     ) -> Result<UserRecord, SocialCallbackError> {
         let link_error = |_| SocialCallbackError("unable_to_link_account");
         let mut tx = self
@@ -100,7 +99,7 @@ impl PgAuthStore {
             .map_err(link_error)?;
         let user = match session_id {
             Some(id) => self
-                .lock_session_owner(&mut tx, &record.user_id, id, now)
+                .lock_session_owner(&mut tx, &record.user_id, id, now_unix)
                 .await
                 .map_err(link_error)?,
             None => lock_user(&mut tx, &record.user_id)
