@@ -134,6 +134,22 @@ impl Inner {
 }
 
 impl InMemoryStore {
+    /// Hold membership and parent bot state through the scope-dependent operation.
+    pub(crate) fn with_routine_bot<T>(
+        &self,
+        actor: &Actor,
+        bot_id: &str,
+        archived: bool,
+        use_bot: impl FnOnce(&Bot) -> T,
+    ) -> StoreResult<T> {
+        let inner = self.lock();
+        if !inner.is_member(actor) {
+            return Err(StoreError::NotFound);
+        }
+        let record = get_bot_record(&inner, actor.space_id.as_str(), bot_id, archived)?;
+        Ok(use_bot(&record.bot))
+    }
+
     pub(super) fn bot_for_actor(
         inner: &mut Inner,
         actor: &Actor,

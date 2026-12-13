@@ -636,6 +636,15 @@ fn author_of(actor: &Actor) -> MessageAuthor {
 /// One `messages` row as the PG pins procedures read it (blocks still
 /// in stored text form; opened per row through the store's located
 /// reader so sealed rows unwrap exactly like thread reads).
+/// What a pinned row means to the list and to the pin limit.
+enum PgPin {
+    Preview(PinnedMessage),
+    /// Hidden or damaged for good: its slot can be reused.
+    Invisible,
+    /// Sealed with a key this server cannot open now. The pin stays.
+    Locked,
+}
+
 #[derive(Clone)]
 #[allow(dead_code)] // seq rides along for TS ordering parity/debugging
 struct PgPinRow {
@@ -1214,8 +1223,13 @@ impl Threads2Store {
         space_id: &str,
         thread_id: &str,
         row: &PgPinRow,
-    ) -> StoreResult<Option<PinnedMessage>> {
-        let opened = pg.open_json_value(
+    ) -> StoreResult<PgPin> {
+        use rakazo_db::content_read::ContentReadError;
+        let unreadable = || {
+            tracing::warn!(message_id = %row.id, "skipping unreadable pinned message");
+            Ok(PgPin::Invisible)
+        };
+        let opened = match pg.open_json_value(
             source,
             space_id,
             &rakazo_auth::content_crypto::ContentLocation {
@@ -1225,9 +1239,21 @@ impl Threads2Store {
                 owner: thread_id.to_owned(),
             },
             row.blocks.clone(),
-        )
-        .await
-        .map_err(|_| pg_pin_storage_error())?;
+        ).await {
+            Ok(value) => value,
+            Err(ContentReadError::Unreadable) => return unreadable(),
+            Err(ContentReadError::MissingKeyRing) => {
+                tracing::warn!(message_id = %row.id, "pinned message key is unavailable");
+                return Ok(PgPin::Locked);
+            }
+            Err(ContentReadError::Storage) => return Err(pg_pin_storage_error()),
+        };
+        let Ok(blocks) = <Vec<MessageBlock> as serde::Deserialize>::deserialize(&opened) else {
+            return unreadable();
+        };
+        let Ok(role) = serde_json::from_value(Value::String(row.role.clone())) else {
+            return unreadable();
+        };
         let kinds = opened.as_array().into_iter().flatten()
             .filter_map(|block| block.get("kind").and_then(Value::as_str));
         if let Some(trigger) = row.trigger.as_deref() {
@@ -1240,13 +1266,10 @@ impl Threads2Store {
                 &[]
             };
             if !allowed.is_empty() && !kinds.into_iter().any(|kind| allowed.contains(&kind)) {
-                return Ok(None);
+                return Ok(PgPin::Invisible);
             }
         }
-        let blocks: Vec<MessageBlock> = serde_json::from_value(opened).map_err(|_| pg_pin_storage_error())?;
-        let role = serde_json::from_value(serde_json::Value::String(row.role.clone()))
-            .map_err(|_| pg_pin_storage_error())?;
-        Ok(pin_preview_parts(&row.id, &role, &blocks))
+        Ok(pin_preview_parts(&row.id, &role, &blocks).map_or(PgPin::Invisible, PgPin::Preview))
     }
 
     async fn pg_load_pin_rows<'e>(
@@ -1289,7 +1312,7 @@ impl Threads2Store {
         let mut out = Vec::new();
         for row in &rows {
             let source = rakazo_db::content_read::ContentSource::Pool(pg.pool());
-            if let Some(preview) = Self::pg_pin_preview(pg, source, space_id, &thread_id, row).await? {
+            if let PgPin::Preview(preview) = Self::pg_pin_preview(pg, source, space_id, &thread_id, row).await? {
                 out.push(preview);
             }
         }
@@ -1338,10 +1361,12 @@ impl Threads2Store {
                 .pop()
                 .ok_or(StoreError::NotFound)?;
         use rakazo_db::content_read::ContentSource;
-        if Self::pg_pin_preview(pg, ContentSource::Transaction(&mut tx), space_id, &thread_id, &pin_row)
-            .await?.is_none()
+        match Self::pg_pin_preview(pg, ContentSource::Transaction(&mut tx), space_id, &thread_id, &pin_row)
+            .await?
         {
-            return Err(StoreError::NotFound);
+            PgPin::Preview(_) => {}
+            PgPin::Invisible => return Err(StoreError::NotFound),
+            PgPin::Locked => return Err(pg_pin_storage_error()),
         }
         if pin_row.pinned {
             tx.commit().await.map_err(storage)?;
@@ -1351,9 +1376,10 @@ impl Threads2Store {
         if pins.len() >= MAX_PINS {
             let mut invisible_ids = Vec::new();
             for row in &pins {
-                if Self::pg_pin_preview(pg, ContentSource::Transaction(&mut tx), space_id, &thread_id, row)
-                    .await?.is_none()
-                {
+                if matches!(
+                    Self::pg_pin_preview(pg, ContentSource::Transaction(&mut tx), space_id, &thread_id, row).await?,
+                    PgPin::Invisible
+                ) {
                     invisible_ids.push(row.id.as_str());
                 }
             }

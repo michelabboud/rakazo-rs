@@ -30,6 +30,7 @@ pub mod public_tasks;
 pub mod queue;
 pub mod queue_pg;
 pub mod routines;
+pub mod run_cancellation;
 pub mod row_security;
 pub mod schema_export;
 pub mod space_keys;

@@ -5,10 +5,12 @@ use rakazo_auth::content_rows::{ContentKeyRing, open_json_located};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum ContentReadError {
+    /// No keyring, or its master keys cannot unwrap this key. Configuration can restore it.
     #[error("stored content encryption is unavailable")]
     MissingKeyRing,
+    /// The content is damaged, or the key it names no longer exists.
     #[error("stored content could not be opened")]
     Unreadable,
     #[error("stored content key lookup failed")]
@@ -97,7 +99,7 @@ async fn load_key(
         .map_err(|_| ContentReadError::Storage)?;
     ring.register_record(id, space_id, i64::from(version), master, wrapped)
         .map(|_| ())
-        .map_err(|_| ContentReadError::Unreadable)
+        .map_err(|_| ContentReadError::MissingKeyRing)
 }
 
 /// Open a text column sealed by the canonical content codec.

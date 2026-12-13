@@ -646,7 +646,7 @@ fn build_router(
         ),
         std::sync::Arc::new(auth_store.clone()),
     );
-    // Postgres routines run under the requesting user and space.
+    // Routines use the same actor and bot store as conversations.
     let rrsm_router = match &bts_store {
         rpc_bts::BtsStore::Postgres(pg_store) => {
             let pool = pg_store.pool().clone();
@@ -659,7 +659,11 @@ fn build_router(
             );
             crate::rpc_rrsm::router_with_store(store)
         }
-        rpc_bts::BtsStore::Memory(_) => crate::rpc_rrsm::router(),
+        rpc_bts::BtsStore::Memory(memory) => {
+            crate::rpc_rrsm::router_with_store(std::sync::Arc::new(
+                crate::rpc_rrsm::RrsmStore::new_seeded().with_memory(memory.clone()),
+            ))
+        }
     };
     let threads_store = crate::rpc_threads2::Threads2Store::new();
     let threads_store = match &bts_store {
