@@ -1,5 +1,19 @@
 # Changelog
 
+## checkpoint/0.2.53 — Public API tasks are stored in PostgreSQL and survive restarts
+
+- **Public tasks (`crates/db/src/public_tasks.rs`, `bins/api/src/public_api.rs`):** in PostgreSQL mode a task sent to `/api/v1` is written together with its run and its job, and the worker carries it out. Reading, waiting, streaming and follow-ups work from any API instance and after a restart.
+- **Access:** every read checks the key, its owner, the space membership and whether the space is paused. The public API lists and runs shared bots only; private and archived bots answer 404.
+- **Other work is left alone:** a public send cancels nothing. An app send cancels only the same member's own queued runs in that space.
+- **Follow-ups:** a later turn of a task waits until the earlier one has ended.
+- **Streams:** a healthy stream has no time limit. The deadline starts at the first storage failure. One key, and one user, may hold 20 open streams.
+- **Outages:** a database failure during the key check or a send answers 503 instead of trying the keys held in memory.
+- **Stuck runs (`bins/worker/src/run_failure.rs`):** a run whose job is gone is failed after 5 minutes, so its task ends and later turns proceed.
+- **Check before upgrading:** after the first start, the worker fails old runs left active without a job, up to 100 every 30 seconds.
+- **Known limit:** a worker crash at the moment a routine is started can still lose that occurrence. The fix comes with the worker conversation.
+- **Verified gates:** clean build of all 14 crates at `4144080`: 1,423 passed, 0 failed, 83 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 82 passed, 0 failed, 1 not run (the backup drill needs its own database URL).
+- **Review:** independent deep review (Claude Opus 5.5) of every round up to `22491b7`; no blocking finding is open. The merge with the home space was checked by the coordinator and the gate, not by a separate review.
+
 ## checkpoint/0.2.52 — Every account has a home space; sessions pick a space
 
 - **Home space (`bins/api/src/auth_home_pg.rs`):** password, emailed-code, social, single sign-on and directory sign-up create the account together with its personal organization, space, membership, memory page and notification settings, in one transaction, with the same ids and names as TypeScript.
