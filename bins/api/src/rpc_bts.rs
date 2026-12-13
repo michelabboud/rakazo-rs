@@ -162,6 +162,11 @@ pub fn router_with_guard_and_events_pg(
     )
 }
 
+/// Mount routes with the shared event source under the app-wide guard.
+pub(crate) fn router_with_state(state: BtsState) -> Router {
+    build_router(state, None)
+}
+
 fn build_router(state: BtsState, guard: Option<SignedInGuard>) -> Router {
     let mut router = Router::new();
     proc_route!(router, state, "/rpc/bots/list", bots_list);

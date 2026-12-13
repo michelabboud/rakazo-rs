@@ -1,15 +1,12 @@
-//! TS sources: ~/projects/rakazo/apps/api/src/app.ts (`createApp` wiring:
-//! request logging, body limits) and http/rpc-route.ts (the `/rpc/*` mount).
-//! This wave wires only `/health`, `/ready` and `/rpc/<domain>/<procedure>`.
-//! TODO(wave-5+): auth routes, webhooks and the remaining raw HTTP routes
-//! from `app.ts` mount here as their subsystems land.
+//! Served routes and shared stores. TypeScript references: apps/api/src/app.ts
+//! and http/rpc-route.ts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::{
         Request, StatusCode,
         header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER},
@@ -21,7 +18,10 @@ use axum::{
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
-use crate::{health, public_api, rpc, rpc_bts, threads_stream};
+use crate::{
+    auth_guard::{AuthGuardError, require_product_session},
+    health, public_api, rpc, rpc_bts, threads_stream,
+};
 
 /// TS `MAX_RPC_REQUEST_BYTES` (http/request-body-limit.ts): 16 MiB.
 pub const MAX_RPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -54,17 +54,8 @@ impl AppState {
     }
 }
 
-/// Store backend selected by `RAKAZO_STORE` (Wave 8): `memory`
-/// (default, unchanged behavior) or `postgres`, which resolves the
-/// [`crate::store_pg::PgStore`] / [`crate::auth_store_pg::PgAuthStore`]
-/// twins over the state's pool via [`selected_pg_stores`]. When
-/// selected, [`live_router`] serves auth sessions (incl. OTP/reset/
-/// passkey persistence), bots/threads, the bots2 archive/import/
-/// template class, and subscribe resolution from Postgres
-/// (`rpc_bts::BtsStore::Postgres`, `rpc_bots2::Bots2Store::Postgres`,
-/// the PG-delegating `AuthStore`); bots update/remove/reorder,
-/// spaces.*, and the `bots.setComputer` mode-switch have full PG
-/// twins — never a silent split-brain for create/list/send.
+/// Backend selected by `RAKAZO_STORE`. Postgres mode shares a database
+/// across auth sessions, space membership, bots, threads, and replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreKind {
     Memory,
@@ -124,10 +115,7 @@ pub fn router(state: AppState) -> Router {
     )
 }
 
-/// [`router`] plus the bots/threads/spaces procedures (`rpc_bts`) over a
-/// caller-owned store. Pass `Some(guard)` to mount the `signedIn` auth
-/// guard over those routes; `None` keeps the legacy unguarded behavior
-/// (`bots.list` fixture fallback, typed 401 elsewhere — see `rpc_bts`).
+/// Router over a caller-owned bots/threads/spaces store and optional session guard.
 pub fn router_with_bts(
     state: AppState,
     store: std::sync::Arc<crate::store::InMemoryStore>,
@@ -148,14 +136,8 @@ pub fn router_with_bts(
     )
 }
 
-/// The router the served binary mounts (`main.rs`): one shared auth
-/// store, one shared bots/threads/spaces store, and one shared thread
-/// event source behind the `signedIn` guard, so a session issued by
-/// sign-up/sign-in actually authorizes RPC (`bots.create`,
-/// `threads.send`) and `threads.send` publishes the
-/// `thread.message.created` event `threads.subscribe` replays — the
-/// TS single-database wiring (`http/rpc-route.ts` builds the actor
-/// from the same session store the auth routes issue).
+/// The served binary shares its auth store with the signed-in guard
+/// and its thread event source with subscribers.
 pub fn live_router(state: AppState) -> Router {
     // H1: memory-mode appends derive search tokens when a content keyring
     // is configured (PG mode seals through `PgStore`'s own ring).
@@ -284,11 +266,6 @@ pub fn live_router(state: AppState) -> Router {
     )
 }
 
-/// The live actor resolver: presented session cookie/bearer -> user
-/// (the shared `AuthStore`, signature-checked against its secret),
-/// space from `x-rakazo-space-id` or the user's deterministic default
-/// space, refused when the named space exists and the user is not a
-/// member (TS `actorFromMembership`: a membership miss is "no actor").
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -385,12 +362,8 @@ pub fn session_actor_resolver(
     session_actor_resolver_with_pg(auth, store, None)
 }
 
-/// [`session_actor_resolver`] with the Postgres twins installed: when
-/// `pg` is `Some`, session resolution still goes through `auth` (which
-/// delegates to its PG backend when one is installed — see
-/// `AuthStore::with_pg_backend`) and space membership reads
-/// `PgStore::space_membership` over `spaces`/`space_members`;
-/// otherwise both reads stay in-memory.
+/// Resolve the session and selected space before dispatch. Postgres reads
+/// membership and pause state together.
 pub fn session_actor_resolver_with_pg(
     auth: crate::auth_routes::AuthStore,
     store: std::sync::Arc<crate::store::InMemoryStore>,
@@ -404,8 +377,10 @@ pub fn session_actor_resolver_with_pg(
         let store = store.clone();
         let pg = pg.clone();
         async move {
-            let secret = auth.secret();
-            let Some(raw) = shape.presented_raw_token(secret.as_deref()) else {
+            let Some(credential) = shape.presented_credential() else {
+                return Ok(None);
+            };
+            let Some(raw) = credential.raw_token(auth.secret().as_deref()) else {
                 return Ok(None);
             };
             let now_unix = std::time::SystemTime::now()
@@ -415,32 +390,43 @@ pub fn session_actor_resolver_with_pg(
             let resolved = auth
                 .resolve_session_token(&raw, now_unix)
                 .await
-                .map_err(|e| crate::auth_guard::AuthGuardError::Internal(e.message.clone()))?;
+                .map_err(|_| AuthGuardError::Internal)?;
             let Some((user, session)) = resolved else {
                 return Ok(None);
             };
-            let space_id = shape
+            let requested_space = shape
                 .space_id_header
                 .as_deref()
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("space_{}", user.id));
-            let refused = match &pg {
-                Some((pg_store, _)) => match pg_store.space_membership(&space_id, &user.id).await {
-                    Ok(membership) => membership == Some(false),
-                    Err(err) => {
-                        return Err(crate::auth_guard::AuthGuardError::Internal(err.to_string()));
-                    }
-                },
-                None => store.space_membership(&space_id, &user.id) == Some(false),
+                .filter(|value| !value.is_empty());
+            let default_space = format!("space_{}", user.id);
+            let space_id = requested_space.unwrap_or(&default_space);
+            let membership = match &pg {
+                Some((pg_store, _)) => sqlx::query_as::<_, (bool, bool)>(
+                    r#"SELECT EXISTS (
+                               SELECT 1 FROM "space_members" AS m
+                               WHERE m."spaceId" = s."id" AND m."userId" = $2
+                           ), s."pausedAt" IS NOT NULL
+                           FROM "spaces" AS s WHERE s."id" = $1"#,
+                )
+                .bind(space_id)
+                .bind(&user.id)
+                .fetch_optional(pg_store.pool())
+                .await
+                .map_err(|_| AuthGuardError::Internal)?,
+                None => store
+                    .space_membership(space_id, &user.id)
+                    .map(|member| (member, false)),
             };
-            if refused {
-                return Ok(None);
-            }
+            let space_paused = match membership {
+                Some((true, paused)) => paused,
+                // The caller's home can be provisioned on first use.
+                None if space_id == default_space.as_str() => false,
+                _ => return Ok(None),
+            };
             let (Ok(user_id), Ok(space_id)) = (
                 rakazo_contracts::ids::Id::new(user.id.clone()),
-                rakazo_contracts::ids::Id::new(space_id),
+                rakazo_contracts::ids::Id::new(space_id.to_owned()),
             ) else {
                 return Ok(None);
             };
@@ -452,7 +438,7 @@ pub fn session_actor_resolver_with_pg(
                     is_deployment_owner: false,
                 },
                 session_id: Some(session.id.clone()),
-                space_paused: Some(false),
+                space_paused: Some(space_paused),
                 user_labs: vec![],
                 browser_session_cookie: None,
                 native_session_id: None,
@@ -500,9 +486,7 @@ fn thread_search_provider(
 #[allow(clippy::too_many_arguments)]
 fn build_router(
     state: AppState,
-    // Memory store for the registry-fill procedures; the bots2 and
-    // bots/threads/spaces procedures run over `bots2_store` /
-    // `bts_store` instead.
+    // The fill procedures use the memory store in both modes.
     store: std::sync::Arc<crate::store::InMemoryStore>,
     bts_store: rpc_bts::BtsStore,
     bots2_store: crate::rpc_bots2::Bots2Store,
@@ -512,73 +496,24 @@ fn build_router(
     threads_state: threads_stream::ThreadsStreamState,
     public_state: public_api::PublicApiState,
 ) -> Router {
-    let bots2_router = match (&bots2_store, &guard) {
-        (crate::rpc_bots2::Bots2Store::Postgres(pg_bots2), Some(guard)) => {
-            crate::rpc_bots2::router_with_guard_pg(
-                pg_bots2.clone(),
-                guard.clone(),
-                auth_store.clone(),
-            )
-        }
-        (crate::rpc_bots2::Bots2Store::Postgres(pg_bots2), None) => {
-            crate::rpc_bots2::router_pg(pg_bots2.clone())
-        }
-        (crate::rpc_bots2::Bots2Store::Memory(_), Some(guard)) => {
-            crate::rpc_bots2::router_with_guard(store.clone(), guard.clone(), auth_store.clone())
-        }
-        (crate::rpc_bots2::Bots2Store::Memory(_), None) => crate::rpc_bots2::router(store.clone()),
-    };
-    // One meetings store shared with the fill router so `meetings.ask`
-    // reads transcripts the meetings router wrote.
+    let bots2_router = crate::rpc_bots2::router_with_auth(bots2_store, auth_store.clone());
+    let bts_router = rpc_bts::router_with_state(rpc_bts::BtsState {
+        store: bts_store.clone(),
+        event_source,
+    });
+    // meetings.ask reads transcripts from the same store as the meetings router.
     let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
-    let fill_router = match &guard {
-        Some(guard) => crate::rpc_registry_fill::router_with_guard_and_store_and_auth(
-            store.clone(),
-            std::sync::Arc::new(
-                crate::rpc_registry_fill::FillStore::new()
-                    .with_meetings_store(std::sync::Arc::clone(&meetings_store)),
-            ),
-            guard.clone(),
-            std::sync::Arc::new(auth_store.clone()),
+    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth(
+        store,
+        std::sync::Arc::new(
+            crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone()),
         ),
-        None => crate::rpc_registry_fill::router_with_store(
-            store.clone(),
-            std::sync::Arc::new(
-                crate::rpc_registry_fill::FillStore::new()
-                    .with_meetings_store(std::sync::Arc::clone(&meetings_store)),
-            ),
-        ),
-    };
-    let bts_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(pg_store) => match (&guard, &event_source) {
-            (Some(guard), Some(source)) => rpc_bts::router_with_guard_and_events_pg(
-                pg_store.clone(),
-                guard.clone(),
-                source.clone(),
-            ),
-            (Some(guard), None) => rpc_bts::router_with_guard_pg(pg_store.clone(), guard.clone()),
-            (None, _) => rpc_bts::router_pg(pg_store.clone()),
-        },
-        rpc_bts::BtsStore::Memory(_) => match (&guard, &event_source) {
-            (Some(guard), Some(source)) => {
-                rpc_bts::router_with_guard_and_events(store.clone(), guard.clone(), source.clone())
-            }
-            (Some(guard), None) => rpc_bts::router_with_guard(store.clone(), guard.clone()),
-            (None, _) => rpc_bts::router(store.clone()),
-        },
-    };
-    // The subscribe router carries its own state, so merge only after both
-    // routers are fully built (Router<()>), then layer the shared middleware.
-    // One shared billing store: account preference writes feed its
-    // spending-window timezone (review M4).
-    // Routines: Postgres-backed under the signed-in actor when the PG store
-    // is selected (H7 slice 1); the seeded memory fixtures otherwise.
+        std::sync::Arc::new(auth_store.clone()),
+    );
+    // Postgres routines run under the requesting user and space.
     let rrsm_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(_) => {
-            let pool = state
-                .pool
-                .clone()
-                .expect("Postgres bts store implies a pool");
+        rpc_bts::BtsStore::Postgres(pg_store) => {
+            let pool = pg_store.pool().clone();
             let mut routine_repo = rakazo_db::RoutineRepository::new(pool.clone());
             if let Some(ring) = rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
                 routine_repo = routine_repo.with_keyring(std::sync::Arc::new(ring));
@@ -587,66 +522,27 @@ fn build_router(
                 routine_repo,
                 std::sync::Arc::new(rakazo_db::PgJobQueue::new(pool)),
             ));
-            match &guard {
-                Some(guard) => crate::rpc_rrsm::router_with_guard(store, guard.clone()),
-                None => crate::rpc_rrsm::router_with_store(store),
-            }
+            crate::rpc_rrsm::router_with_store(store)
         }
         rpc_bts::BtsStore::Memory(_) => crate::rpc_rrsm::router(),
     };
-    // Threads2 pins (H8): Postgres-backed when the PG store is selected.
-    let threads2_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(pg_store) => {
-            let store = std::sync::Arc::new(
-                crate::rpc_threads2::Threads2Store::new().with_pg(pg_store.clone()),
-            );
-            match &guard {
-                Some(guard) => crate::rpc_threads2::router_with_guard(store, guard.clone()),
-                None => crate::rpc_threads2::router(store),
-            }
-        }
-        rpc_bts::BtsStore::Memory(_) => crate::rpc_threads2::router(std::sync::Arc::new(
-            crate::rpc_threads2::Threads2Store::new(),
-        )),
+    let threads_store = crate::rpc_threads2::Threads2Store::new();
+    let threads_store = match &bts_store {
+        rpc_bts::BtsStore::Postgres(pg_store) => threads_store.with_pg(pg_store.clone()),
+        rpc_bts::BtsStore::Memory(_) => threads_store,
     };
+    // Account preferences and billing share the spending-window timezone.
     let billing_store = std::sync::Arc::new(crate::rpc_billing2::Billing2Store::new_seeded());
-    let account_store = std::sync::Arc::new(
-        crate::rpc_account::AccountStore::new_seeded()
-            .with_billing_timezones(std::sync::Arc::clone(&billing_store)),
-    );
-    // API keys (H9a): one Postgres store behind account issuance and
-    // public verification when the PG store is selected.
-    let account_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(_) => {
-            let pool = state
-                .pool
-                .clone()
-                .expect("Postgres bts store implies a pool");
-            let store = std::sync::Arc::new(
-                crate::rpc_account::AccountStore::new_seeded()
-                    .with_billing_timezones(std::sync::Arc::clone(&billing_store))
-                    .with_pg_keys(rakazo_db::ApiKeyRepository::new(pool)),
-            );
-            match &guard {
-                Some(guard) => crate::rpc_account::router_with_guard(store, guard.clone()),
-                None => crate::rpc_account::router_with_store(store),
-            }
+    let account_store = crate::rpc_account::AccountStore::new_seeded()
+        .with_billing_timezones(billing_store.clone());
+    let account_store = match &bts_store {
+        rpc_bts::BtsStore::Postgres(pg_store) => {
+            account_store.with_pg_keys(rakazo_db::ApiKeyRepository::new(pg_store.pool().clone()))
         }
-        rpc_bts::BtsStore::Memory(_) => crate::rpc_account::router_with_store(account_store),
+        rpc_bts::BtsStore::Memory(_) => account_store,
     };
-    // H13: Postgres mode serves computers from PgComputerStore
-    // (reserved rows + control leases + computer_runs); memory mode
-    // keeps the seeded store.
-    let computer_router = match (&state.pool, &guard) {
-        (Some(pool), Some(guard)) => {
-            let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
-                match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
-                    Some(supervisor) => std::sync::Arc::new(supervisor),
-                    None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
-                };
-            crate::rpc_computer2::router_with_guard_pg(pool.clone(), supervisor, guard.clone())
-        }
-        (Some(pool), None) => {
+    let computer_router = match &state.pool {
+        Some(pool) => {
             let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
                 match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
                     Some(supervisor) => std::sync::Arc::new(supervisor),
@@ -654,34 +550,39 @@ fn build_router(
                 };
             crate::rpc_computer2::router_pg(pool.clone(), supervisor)
         }
-        (None, _) => crate::rpc_computer2::router(),
+        None => crate::rpc_computer2::router(),
     };
     let artifacts_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(_) => {
-            let pool = state
-                .pool
-                .clone()
-                .expect("Postgres bts store implies a pool");
-            match &guard {
-                Some(guard) => crate::rpc_artifacts2::router_with_guard_pg(pool, guard.clone()),
-                None => crate::rpc_artifacts2::router_pg(pool),
-            }
+        rpc_bts::BtsStore::Postgres(pg_store) => {
+            crate::rpc_artifacts2::router_pg(pg_store.pool().clone())
         }
         rpc_bts::BtsStore::Memory(_) => crate::rpc_artifacts2::router(),
+    };
+    let subscribe_router = match &guard {
+        Some(guard) => threads_stream::threads_subscribe_router_with_session(
+            threads_state,
+            guard.resolver.clone(),
+        ),
+        None => threads_stream::threads_subscribe_router(threads_state),
     };
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
         .route("/rpc/{domain}/{procedure}", post(rpc::handle_rpc))
         .with_state(state);
-    main.merge(threads_stream::threads_subscribe_router(threads_state))
+    let router = main
+        .merge(subscribe_router)
         .merge(public_api::public_api_router(public_state))
         .merge(Router::new().nest("/api/auth", crate::auth_routes::auth_router(auth_store)))
-        .merge(account_router)
+        .merge(crate::rpc_account::router_with_store(std::sync::Arc::new(
+            account_store,
+        )))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router())
-        .merge(threads2_router)
+        .merge(crate::rpc_threads2::router(std::sync::Arc::new(
+            threads_store,
+        )))
         .merge(computer_router)
         .merge(crate::rpc_orgs::router())
         .merge(crate::rpc_models2::router())
@@ -704,7 +605,16 @@ fn build_router(
         ))
         .merge(bts_router)
         .merge(bots2_router)
-        .merge(fill_router)
+        .merge(fill_router);
+    // Layer once after all mounts so new routes require an actor by default.
+    let router = match guard {
+        Some(guard) => router.route_layer(middleware::from_fn_with_state(
+            guard,
+            require_product_session,
+        )),
+        None => router,
+    };
+    router
         .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
         .layer(middleware::from_fn(request_id_and_tracing))
         .layer(middleware::from_fn(wrap_rpc_error_envelope))
@@ -726,7 +636,12 @@ async fn request_id_and_tracing(req: Request<Body>, next: Next) -> Response {
             format!("req-{}-{n}", std::process::id())
         });
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("<unmatched>")
+        .to_owned();
     let mut response = next.run(req).await;
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
@@ -741,8 +656,7 @@ async fn request_id_and_tracing(req: Request<Body>, next: Next) -> Response {
 const DATABASE_RETRY_AFTER_SECONDS: &str = "5";
 
 /// True when a client-visible message embeds serde/parse detail instead
-/// of TS's generic validation text (wave7 F5). The detail is logged
-/// server-side by the wrapper and replaced with
+/// of TS's generic validation text (wave7 F5). Replace it with
 /// [`crate::rpc::VALIDATION_FAILED_MESSAGE`].
 fn is_validation_leak(message: &str) -> bool {
     message.starts_with("Input validation failed:")
@@ -754,15 +668,13 @@ fn is_validation_leak(message: &str) -> bool {
 /// generic validation message, and `status` equal to the HTTP status
 /// actually answered (web reads the body status, mobile the HTTP one).
 /// Returns whether anything changed.
-fn normalize_error_object(obj: &mut Map<String, Value>, http_status: u16, path: &str) -> bool {
+fn normalize_error_object(obj: &mut Map<String, Value>, http_status: u16) -> bool {
     let mut changed = false;
-    if let Some(message) = obj
+    if obj
         .get("message")
         .and_then(Value::as_str)
-        .map(str::to_owned)
-        && is_validation_leak(&message)
+        .is_some_and(is_validation_leak)
     {
-        tracing::warn!(rpc_path = %path, detail = %message, "rpc validation message normalized");
         obj.insert(
             "message".to_owned(),
             Value::String(crate::rpc::VALIDATION_FAILED_MESSAGE.to_owned()),
@@ -776,18 +688,8 @@ fn normalize_error_object(obj: &mut Map<String, Value>, http_status: u16, path: 
     changed
 }
 
-/// Wave7 F1/F4/F5 central normalization for the merged router: every
-/// `/rpc/*` error answers `{"json": {code, message, status[, data]}}`
-/// at its HTTP status — the shape the TS oRPC server emits
-/// (`router.test.ts` error assertions, `client-build.ts` 426 body) and
-/// both clients parse (web RPCLink, mobile `api.ts` `parsed.json`).
-/// Domain modules still emit bare `{code, message, status}` bodies;
-/// this outermost layer wraps them (preserving `data` and any extra
-/// keys), normalizes validation messages, synthesizes the typed
-/// `NOT_FOUND`/`METHOD_NOT_SUPPORTED` envelope for axum's empty
-/// 404/405 on unmatched `/rpc/*` paths, and adds `Retry-After: 5` to
-/// 503s. Non-RPC surfaces (`/api/auth/*`, `/api/v1/*`, monitoring,
-/// health) and all success/streaming responses pass through untouched.
+/// Normalize RPC errors at the served boundary while preserving error data
+/// and passing successful and streaming responses through.
 async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let response = next.run(req).await;
@@ -800,8 +702,8 @@ async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
     let (mut parts, body) = response.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_RPC_REQUEST_BYTES).await {
         Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(rpc_path = %path, error = %err, "rpc error body unreadable");
+        Err(_) => {
+            tracing::warn!("rpc error body unreadable");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"json": {"code": "INTERNAL_SERVER_ERROR", "message": "Internal Server Error", "status": 500}})),
@@ -819,7 +721,7 @@ async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
     let rebuilt: Option<Value> = match &parsed {
         Some(Value::Object(obj)) if obj.contains_key("code") => {
             let mut inner = obj.clone();
-            normalize_error_object(&mut inner, status.as_u16(), &path);
+            normalize_error_object(&mut inner, status.as_u16());
             if !inner.contains_key("message") {
                 inner.insert(
                     "message".to_owned(),
@@ -836,7 +738,7 @@ async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
         }
         Some(Value::Object(obj)) => match obj.get("json").and_then(Value::as_object).cloned() {
             Some(mut inner) if inner.contains_key("code") => {
-                if normalize_error_object(&mut inner, status.as_u16(), &path) {
+                if normalize_error_object(&mut inner, status.as_u16()) {
                     let mut outer = obj.clone();
                     outer.insert("json".to_owned(), Value::Object(inner));
                     Some(Value::Object(outer))

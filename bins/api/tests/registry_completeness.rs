@@ -21,9 +21,9 @@
 
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    http::{Method, Request, StatusCode},
 };
-use rakazo_api::app::AppState;
+use rakazo_api::{app::AppState, auth_guard::session_exemption};
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -567,6 +567,71 @@ async fn every_contract_procedure_resolves_non_404() {
         "unresolved (404) contract procedures ({}): {}",
         gaps.len(),
         gaps.join(", ")
+    );
+}
+
+#[tokio::test]
+async fn served_rpc_requires_session_before_parsing() {
+    // Additional Rust procedures outside the TypeScript contract inventory.
+    let rust_procedures = [
+        "bots/delete",
+        "routines/pause",
+        "routines/resume",
+        "runs/cancel",
+        "runs/get",
+        "runs/history",
+        "spaces/get",
+    ];
+    let app = rakazo_api::app::live_router(AppState::without_database());
+    let mut failures = Vec::new();
+    let mut public_procedures = 0;
+    for (method, path) in PROCEDURES
+        .iter()
+        .map(|&(path, _)| (Method::POST, path))
+        .chain(rust_procedures.into_iter().map(|path| (Method::POST, path)))
+        .chain([(Method::GET, "threads/subscribe")])
+    {
+        let uri = format!("/rpc/{path}");
+        if session_exemption(&method, &uri).is_some() {
+            public_procedures += 1;
+            continue;
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(&method)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{"))
+                    .unwrap(),
+            )
+            .await
+            .expect("router oneshot");
+        let status = response.status();
+        if status != StatusCode::UNAUTHORIZED {
+            failures.push(format!("{method} {uri} returned {}", status.as_u16()));
+            continue;
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("read authentication error");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error");
+        if body["json"]["code"] != "UNAUTHORIZED" || body["json"]["status"] != 401 {
+            failures.push(format!(
+                "{method} {uri} returned the wrong authentication envelope"
+            ));
+        }
+    }
+    assert_eq!(
+        public_procedures, 1,
+        "TypeScript exposes one sessionless RPC"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} session regressions:\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }
 

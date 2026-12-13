@@ -18,17 +18,14 @@
 //! - A resolver database failure is an internal error, never a 401
 //!   (`actorFromMembership` in TS: only a missing membership is "no actor").
 //!
-//! Deferred (evidence-named, owned by the API binary integrator): the real
-//! Better Auth session read + membership/space-pause SQL behind
-//! `ActorResolver`. This module owns only the presented-credential shape,
-//! the guard decision, and the Axum middleware. The in-memory `static_map`
-//! resolver exists for tests and local scripted runs.
+//! The live resolver in app.rs reads the same sessions the auth router issues.
+//! The static resolver supplies actor contexts for tests and scripted runs.
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use axum::{
     Json,
-    extract::{Request, State},
+    extract::{MatchedPath, Request, State},
     http::{HeaderMap, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -36,6 +33,7 @@ use axum::{
 use rakazo_auth::{raw_token_from_bearer, raw_token_from_cookie};
 use rakazo_contracts::ids::Actor;
 use serde::Serialize;
+use serde_json::json;
 
 /// Header naming the space the actor acts in (web client sets it from the
 /// selected space; TS `request-session.ts:63`, `rpc.ts` `withSpaceHeaders`).
@@ -191,8 +189,8 @@ pub enum AuthGuardError {
     SpacePaused,
     /// Resolver/membership lookup failed. TS keeps this a server error so a
     /// database blip never looks like a rejected session.
-    #[error("authentication lookup failed: {0}")]
-    Internal(String),
+    #[error("Authentication lookup failed")]
+    Internal,
 }
 
 impl AuthGuardError {
@@ -200,7 +198,7 @@ impl AuthGuardError {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::SpacePaused => StatusCode::FORBIDDEN,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -209,15 +207,19 @@ impl AuthGuardError {
         match self {
             Self::Unauthorized => "UNAUTHORIZED",
             Self::SpacePaused => "SPACE_PAUSED",
-            Self::Internal(_) => "INTERNAL",
+            Self::Internal => "INTERNAL",
         }
     }
 
     pub fn message(&self) -> String {
-        match self {
-            Self::Unauthorized => "Unauthorized".to_owned(),
-            Self::SpacePaused => "This space is paused".to_owned(),
-            Self::Internal(detail) => detail.clone(),
+        self.to_string()
+    }
+
+    fn body(&self) -> AuthGuardErrorBody<'_> {
+        AuthGuardErrorBody {
+            code: self.code(),
+            message: self.message(),
+            status: self.status().as_u16(),
         }
     }
 }
@@ -231,13 +233,7 @@ struct AuthGuardErrorBody<'a> {
 
 impl IntoResponse for AuthGuardError {
     fn into_response(self) -> Response {
-        let status = self.status();
-        let body = AuthGuardErrorBody {
-            code: self.code(),
-            message: self.message(),
-            status: status.as_u16(),
-        };
-        (status, Json(body)).into_response()
+        (self.status(), Json(self.body())).into_response()
     }
 }
 
@@ -325,24 +321,10 @@ impl ActorResolver {
 /// paused: scripted runs and unit tests only.
 pub type SpacePausedLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// The dotted procedure path for a request URI: `/rpc/spaces/list` ->
-/// `spaces.list` (TS oRPC `path.join(".")`). Only the first two segments
-/// name a procedure; anything deeper still maps to that procedure.
+/// The dotted procedure path used by the TypeScript signed-in middleware.
 pub fn procedure_path_from_uri(uri: &Uri) -> String {
-    let segments: Vec<&str> = uri
-        .path()
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    let procedure: &[&str] = if segments.first() == Some(&"rpc") && segments.len() > 2 {
-        &segments[1..3]
-    } else if segments.first() == Some(&"rpc") {
-        &segments[1..]
-    } else {
-        &segments[..]
-    };
-    procedure.join(".")
+    let path = uri.path().trim_start_matches('/');
+    path.strip_prefix("rpc/").unwrap_or(path).replace('/', ".")
 }
 
 /// The `signedIn` decision itself (TS context.ts:695-704), without I/O
@@ -436,6 +418,53 @@ pub async fn signed_in_guard(
     let context = resolved.expect("actor present after signedIn check");
     request.extensions_mut().insert(context);
     Ok(next.run(request).await)
+}
+
+/// Session exemptions for mounted routes, keyed by Axum's route pattern.
+pub fn session_exemption(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    match (method.as_str(), path) {
+        // TypeScript http/health.ts and routes/account.ts (os.health).
+        ("GET" | "HEAD", "/health" | "/ready") => Some("Service probes run before sign-in"),
+        ("POST", "/rpc/health") => Some("Public RPC liveness procedure"),
+        // TypeScript app.ts delegates this namespace to the auth subsystem.
+        ("GET" | "HEAD" | "POST", "/api/auth/callback/{id}") => {
+            Some("Provider callbacks authenticate through the OAuth flow")
+        }
+        (_, path) if path.starts_with("/api/auth/") => {
+            Some("The auth subsystem handles its own credentials and session checks")
+        }
+        // TypeScript bot-access/public-api-routes.ts.
+        ("GET" | "HEAD", "/api/v1/openapi.json") => Some("Public API specification"),
+        ("GET" | "HEAD", "/api/v1/models" | "/api/v1/tasks/{id}" | "/api/v1/tasks/{id}/events")
+        | ("POST", "/api/v1/chat/completions" | "/api/v1/tasks" | "/api/v1/tasks/{id}/messages") => {
+            Some("Public API handlers validate their own API keys")
+        }
+        // TypeScript telemetry/monitoring.ts accepts reports before sign-in.
+        ("GET" | "HEAD", "/api/monitoring/config") => Some("Pre-sign-in browser monitoring setup"),
+        ("POST", crate::monitoring::MONITORING_TUNNEL_PATH) => {
+            Some("Telemetry tunnel validates the destination against its configured collector")
+        }
+        _ => None,
+    }
+}
+
+/// Apply the signed-in guard to the assembled router before any handler extracts its body.
+pub(crate) async fn require_product_session(
+    state: State<SignedInGuard>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| session_exemption(request.method(), path.as_str()).is_some())
+    {
+        return next.run(request).await;
+    }
+    match signed_in_guard(state, request, next).await {
+        Ok(response) => response,
+        Err(error) => (error.status(), Json(json!({ "json": error.body() }))).into_response(),
+    }
 }
 
 /// Builds a still-authorized probe for long-lived streams (TS rpc-route.ts
@@ -550,7 +579,7 @@ mod tests {
         );
         assert_eq!(
             procedure_path_from_uri(&"/rpc/spaces/list/extra".parse().unwrap()),
-            "spaces.list"
+            "spaces.list.extra"
         );
     }
 
@@ -785,9 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolver_failure_is_internal_not_unauthorized() {
-        let resolver = ActorResolver::from_fn(|_shape| async {
-            Err(AuthGuardError::Internal("db down".to_owned()))
-        });
+        let resolver = ActorResolver::from_fn(|_shape| async { Err(AuthGuardError::Internal) });
         let app = guarded_app(SignedInGuard::new(resolver));
         let response = app
             .oneshot(request("/rpc/threads/subscribe", None, None))

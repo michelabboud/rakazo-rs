@@ -35,7 +35,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::State,
     http::{StatusCode, header},
@@ -60,7 +60,10 @@ use rakazo_contracts::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
+use crate::{
+    auth_guard::ActorContext,
+    rpc::{ClientErrorKind, RpcError, client_error_status},
+};
 
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
 const FIXTURE_USER: &str = "user_fixture";
@@ -2388,7 +2391,9 @@ fn procedure_route(
     procedure: &'static str,
 ) -> MethodRouter<Arc<Pages2Store>> {
     post(
-        move |State(store): State<Arc<Pages2Store>>, body: Bytes| async move {
+        move |State(store): State<Arc<Pages2Store>>,
+              actor: Option<Extension<ActorContext>>,
+              body: Bytes| async move {
             let input: Value = if body.is_empty() {
                 Value::Null
             } else {
@@ -2402,7 +2407,10 @@ fn procedure_route(
                 }
             };
             let is_stream = procedure == "ask" || procedure == "followSource";
-            match store.dispatch(domain, procedure, &input) {
+            let actor = actor
+                .map(|Extension(ctx)| ctx.actor)
+                .unwrap_or_else(fixture_actor);
+            match store.dispatch_as(&actor, domain, procedure, &input) {
                 Ok(output) => {
                     if is_stream {
                         let events = output.as_array().cloned().unwrap_or_default();

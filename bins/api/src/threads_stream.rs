@@ -1,37 +1,9 @@
-//! TS source: ~/projects/rakazo/apps/api/src/routes/threads.ts
-//! (`subscribe`, lines 266-302), ~/projects/rakazo/apps/api/src/routes/
-//! shared.ts (`withHeartbeats`, lines 246-310; `HEARTBEAT_MS` 20s and
-//! `SESSION_RECHECK_MS` 10s at lines 226-229), and
-//! ~/projects/rakazo/packages/db/src/threads/event-stream.ts
-//! (`followThreadEvents`: replay `seq > cursor` in batches, then live
-//! catch-up re-reads). Contract: `packages/contracts/src/threads/
-//! threads-rpc.ts:97-99` (`threads.subscribe` input
-//! `threadTarget + cursor >= -1`, output `eventIterator(ProductEvent)`).
-//! Sister template: hermes-agent-rs `hermes-daemon`
-//! `dashboard_api_chat.rs` Axum `Sse` + unfold + `: heartbeat` comment
-//! shape (adapted; Rakazo heartbeat is a data frame, see below).
-//!
-//! Wire trace (oRPC eventIterator over fetch): the TS generator yields one
-//! `ProductEvent` JSON object per step — stored events from
-//! `events.follow`, plus a synthetic heartbeat event after 20s of silence
-//! (`id: "heartbeat"`, `seq: 0`, `type: "heartbeat"`, `payload: {}`,
-//! `createdAt: now`, bot id = target bot, or the thread id for groups).
-//! Heartbeats are liveness only: never persisted, never advance the
-//! cursor. Before any frame (event or heartbeat) is yielded, the session
-//! is re-checked when 10s have passed; a revoked session ends the stream
-//! with UNAUTHORIZED. Dropped frames (peer/background classification in
-//! TS) still re-check the session but do not restart the silence window.
-//!
-//! This port serves the same frames as Axum SSE (`data:` lines of
-//! `{"json": <ProductEvent>}`, the oRPC eventIterator envelope the TS
-//! clients parse) at `POST /rpc/threads/subscribe` (GET with query
-//! params also accepted):
-//! heartbeat frames carry an SSE `: heartbeat` comment line as well, and
-//! non-heartbeat frames carry `id: <seq>`. Cursor comes from the body,
-//! then `?cursor=`, then `Last-Event-ID`, defaulting to -1 (replay all).
-//! Events come from [`InMemoryEventSource`]; the Postgres follow and the
-//! run classifier are evidence-named TODOs for the integrator (TS
-//! `followThreadEvents` + `createThreadRunClassifier`).
+//! Thread replay and live events over oRPC server-sent events.
+//! TypeScript references: routes/threads.ts, routes/shared.ts, and
+//! packages/db/src/threads/event-stream.ts. Heartbeats indicate liveness
+//! without advancing the replay cursor. The app mounts the stream behind
+//! the session guard, and the stream rechecks that session before sending
+//! a frame when the recheck interval has elapsed.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -43,7 +15,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response, Sse, sse::Event},
@@ -53,6 +25,8 @@ use futures_util::stream;
 use rakazo_contracts::threads_events::{ProductEvent, ProductEventType};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
+
+use crate::auth_guard::{ActorContext, ActorResolver, RequestAuthShape, still_authorized_probe};
 
 /// Silence longer than this on a thread stream is indistinguishable from a
 /// dead socket (TS `HEARTBEAT_MS`).
@@ -870,7 +844,9 @@ fn last_event_id_cursor(headers: &HeaderMap) -> Option<i64> {
 /// header, then -1. Mount behind the `signedIn` guard; an unknown target
 /// answers 404 before the stream opens.
 pub async fn subscribe(
-    State(state): State<ThreadsStreamState>,
+    State(mut state): State<ThreadsStreamState>,
+    actor: Option<Extension<ActorContext>>,
+    session_resolver: Option<Extension<ActorResolver>>,
     Query(query): Query<SubscribeQuery>,
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
@@ -903,7 +879,20 @@ pub async fn subscribe(
     }
     let resolved = (state.resolve_thread)(target)
         .await
+        .filter(|thread| {
+            actor
+                .as_ref()
+                .is_none_or(|ctx| thread.space_id == ctx.actor.space_id.as_str())
+        })
         .ok_or(SubscribeError::ThreadNotFound)?;
+    if let (Some(Extension(ctx)), Some(Extension(resolver))) = (actor, session_resolver) {
+        let probe = still_authorized_probe(
+            resolver,
+            RequestAuthShape::from_headers(&headers),
+            ctx.actor,
+        );
+        state.still_authorized = Some(Arc::new(probe));
+    }
     let stream = follow_stream(state, resolved, cursor).await;
     // Manual heartbeat frames carry the liveness signal (TS heartbeat
     // ProductEvent), so Axum's own keep-alive comment timer stays off.
@@ -916,6 +905,14 @@ pub fn threads_subscribe_router(state: ThreadsStreamState) -> Router {
     Router::new()
         .route(THREADS_SUBSCRIBE_PATH, post(subscribe).get(subscribe))
         .with_state(state)
+}
+
+/// Serve subscriptions with a per-request session recheck.
+pub(crate) fn threads_subscribe_router_with_session(
+    state: ThreadsStreamState,
+    resolver: ActorResolver,
+) -> Router {
+    threads_subscribe_router(state).layer(Extension(resolver))
 }
 
 #[cfg(test)]

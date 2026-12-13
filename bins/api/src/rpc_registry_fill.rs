@@ -151,6 +151,18 @@ pub fn router_with_guard_and_store_and_auth(
     )
 }
 
+/// Mount the shared stores and identity checks under the app-wide guard.
+pub(crate) fn router_with_store_and_auth(
+    bts: Arc<InMemoryStore>,
+    fill: Arc<FillStore>,
+    auth: Arc<crate::auth_routes::AuthStore>,
+) -> Router {
+    build_router(
+        FillState::fresh().with_stores(bts, fill).with_auth(auth),
+        None,
+    )
+}
+
 /// Router with the `signedIn` guard over caller-supplied stores.
 pub fn router_with_guard_and_store(
     bts: Arc<InMemoryStore>,
