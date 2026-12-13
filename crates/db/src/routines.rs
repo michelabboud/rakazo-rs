@@ -175,10 +175,16 @@ fn record_from_row(row: &sqlx::postgres::PgRow) -> RoutineRecord {
 /// TS converts wall clocks through `Intl` zone offsets; the named-zone UTC
 /// fallback matches the core scheduler's own `valid_timezone_or_utc`.
 pub fn zone_offset_ms(timezone: &str, instant_ms: i64) -> i64 {
-    let zone = jiff::tz::TimeZone::get(timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-    let stamp =
-        jiff::Timestamp::from_millisecond(instant_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-    i64::from(zone.to_offset(stamp).seconds()) * 1000
+    i64::from(checked_zone_offset_seconds(timezone, instant_ms)
+        .or_else(|| checked_zone_offset_seconds(timezone, 0))
+        .unwrap_or(0)) * 1000
+}
+
+/// IANA offset at this instant, or none when the timezone or instant is unusable.
+pub fn checked_zone_offset_seconds(timezone: &str, instant_ms: i64) -> Option<i32> {
+    let zone = jiff::tz::TimeZone::get(timezone).ok()?;
+    let stamp = jiff::Timestamp::from_millisecond(instant_ms).ok()?;
+    Some(zone.to_offset(stamp).seconds())
 }
 
 /// TS `nextRoutineRunDateAcross` for a named zone; `None` for one-shot-only
@@ -204,11 +210,16 @@ pub fn next_run_at_ms(
 pub struct RoutineRepository {
     pool: PgPool,
     ring: Option<crate::space_keys::SharedKeyRing>,
+    runs_schema: std::sync::Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl RoutineRepository {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool, ring: None }
+        Self {
+            pool,
+            ring: None,
+            runs_schema: std::sync::Arc::default(),
+        }
     }
 
     pub fn with_keyring(mut self, ring: crate::space_keys::SharedKeyRing) -> Self {
@@ -218,6 +229,54 @@ impl RoutineRepository {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    async fn ensure_runs_schema(&self) -> Result<()> {
+        self.runs_schema
+            .get_or_try_init(|| crate::public_tasks::ensure_run_schema(&self.pool))
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_run_mirror(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        run_id: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        let row = sqlx::query(r#"SELECT "spaceId", "threadId" FROM runs WHERE id = $1"#)
+            .bind(run_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        let space_id: String = row.try_get("spaceId")?;
+        let thread_id: String = row.try_get("threadId")?;
+        let prompt = match self.sealing_key(&space_id).await? {
+            Some(key) => rakazo_auth::content_rows::seal_mirror_prompt(
+                &key,
+                &rakazo_auth::content_crypto::ContentLocation {
+                    table: "rakazo_runs".to_owned(),
+                    column: "prompt".to_owned(),
+                    row_id: run_id.to_owned(),
+                    owner: thread_id,
+                },
+                prompt,
+            ),
+            None => prompt.to_owned(),
+        };
+        sqlx::query(
+            r#"INSERT INTO public.rakazo_runs
+               (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history,
+                task_id, space_id, user_id, created_at, updated_at, trigger)
+               SELECT id, "botId", "threadId", $2, "modelProvider", "modelId", status,
+                      jsonb_build_array(status), "taskId", "spaceId", "userId", "createdAt", "updatedAt", trigger
+               FROM runs WHERE id = $1
+               ON CONFLICT (run_id) DO NOTHING"#,
+        )
+        .bind(run_id)
+        .bind(prompt)
+        .execute(conn)
+        .await?;
+        Ok(())
     }
 
     /// Space key for sealing writes (loads/mints on demand); `None` in
@@ -578,6 +637,7 @@ impl RoutineRepository {
         {
             return Ok((existing, group, false));
         }
+        self.ensure_runs_schema().await?;
         // Seal before the transaction (key minting commits independently).
         let sealed_prompt = self
             .seal_task_prompt(space_id, task_id, thread_id, prompt)
@@ -633,6 +693,7 @@ impl RoutineRepository {
             }
             return Err(DbError::from(sqlx::Error::RowNotFound));
         }
+        self.insert_run_mirror(&mut tx, run_id, prompt).await?;
         tx.commit().await.map_err(DbError::from)?;
         let group = sqlx::query(r#"SELECT "groupId" FROM threads WHERE id = $1"#)
             .bind(thread_id)
@@ -648,7 +709,7 @@ impl RoutineRepository {
     /// `FOR UPDATE SKIP LOCKED` (due first, then id), advance each schedule
     /// to its successor occurrence, stamp `lastRunAt`, and commit the
     /// occurrence's task + run (timer nonce `routine-timer:<id>:<slot>`)
-    /// plus the worker's `rakazo_runs` mirror when that table exists. The
+    /// plus the worker's `rakazo_runs` mirror and queue wake. The
     /// row lock is the fence TS gets from its `updateMany` predicate
     /// (active + `nextRunAt` still naming the slot + ends unchanged),
     /// extended with its bot-not-archived and space-not-paused guards.
@@ -657,32 +718,9 @@ impl RoutineRepository {
     /// next fire (TS `routineEnded` terminal shape), while a spent
     /// one-shot deactivates. Rows without any thread are skipped in place.
     pub async fn claim_due(&self, now_ms: i64, limit: i64) -> Result<RoutineClaimOutcome> {
+        self.ensure_runs_schema().await?;
         let mut tx = self.pool.begin().await.map_err(DbError::from)?;
-        let has_runs_mirror: bool = sqlx::query(
-            "SELECT to_regclass('public.rakazo_runs') IS NOT NULL AS present",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(DbError::from)?
-        .try_get("present")
-        .unwrap_or(false);
-        let rows = sqlx::query(
-            r#"SELECT r.id, r."spaceId", r."botId", r."userId", r.prompt, r.crons, r.timezone,
-                 r."endsAt", r."nextRunAt", r."modelProvider", r."modelId",
-                 r."thinkingLevel", r.watch,
-                 COALESCE(r."threadId", (
-                   SELECT t.id FROM threads t
-                   WHERE t."botId" = r."botId" AND t."groupId" IS NULL
-                   ORDER BY t."createdAt" ASC, t.id ASC LIMIT 1
-                 )) AS thread_id
-               FROM routines r
-               WHERE r.active AND r."nextRunAt" IS NOT NULL AND r."nextRunAt" <= $1
-                 AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r."botId" AND b."archivedAt" IS NULL)
-                 AND NOT EXISTS (SELECT 1 FROM spaces s WHERE s.id = r."spaceId" AND s."pausedAt" IS NOT NULL)
-               ORDER BY r."nextRunAt" ASC, r.id ASC
-               LIMIT $2
-               FOR UPDATE OF r SKIP LOCKED"#,
-        )
+        let rows = sqlx::query(include_str!("routine_claim.sql"))
         .bind(ts_to_dt(now_ms))
         .bind(limit)
         .fetch_all(&mut *tx)
@@ -708,8 +746,12 @@ impl RoutineRepository {
                 outcome.skipped_past_end += 1;
                 continue;
             }
-            let Some(thread_id) = row.try_get::<Option<String>, _>("thread_id").ok().flatten()
-            else {
+            let user_id: String = row.try_get("userId").map_err(DbError::from)?;
+            let mut thread_id: Option<String> = row.try_get("thread_id").map_err(DbError::from)?;
+            if thread_id.is_none() && row.try_get::<bool, _>("member_home").map_err(DbError::from)? {
+                thread_id = ensure_routine_member_thread(&mut tx, &space_id, &bot_id, &user_id).await?;
+            }
+            let Some(thread_id) = thread_id else {
                 outcome.skipped_no_thread += 1;
                 continue;
             };
@@ -760,7 +802,7 @@ impl RoutineRepository {
             .bind(&space_id)
             .bind(&bot_id)
             .bind(&thread_id)
-            .bind(row.try_get::<String, _>("userId").unwrap_or_default())
+            .bind(&user_id)
             .bind(&sealed_task_prompt)
             .bind(now_dt)
             .bind(now_dt)
@@ -779,7 +821,7 @@ impl RoutineRepository {
             .bind(&bot_id)
             .bind(&thread_id)
             .bind(&task_id)
-            .bind(row.try_get::<String, _>("userId").unwrap_or_default())
+            .bind(&user_id)
             .bind(&model_provider)
             .bind(&model_id)
             .bind(&thinking_level)
@@ -804,36 +846,20 @@ impl RoutineRepository {
                     .and_then(|r| r.try_get::<String, _>("id").ok())
                     .unwrap_or(run_id.clone())
             };
-            if has_runs_mirror {
-                let sealed_mirror_prompt = match self.sealing_key(&space_id).await? {
-                    Some(key) => rakazo_auth::content_rows::seal_mirror_prompt(
-                        &key,
-                        &rakazo_auth::content_crypto::ContentLocation {
-                            table: "rakazo_runs".to_string(),
-                            column: "prompt".to_string(),
-                            row_id: fired_run_id.clone(),
-                            owner: thread_id.clone(),
-                        },
-                        &prompt,
-                    ),
-                    None => prompt.clone(),
-                };
-                sqlx::query(
-                    r#"INSERT INTO public.rakazo_runs
-                       (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events)
-                       VALUES ($1,$2,$3,$4,$5,$6,'queued','["queued"]'::jsonb,0,'[]'::jsonb)
-                       ON CONFLICT (run_id) DO NOTHING"#,
-                )
-                .bind(&fired_run_id)
-                .bind(&bot_id)
-                .bind(&thread_id)
-                .bind(&sealed_mirror_prompt)
-                .bind(&model_provider)
-                .bind(&model_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(DbError::from)?;
-            }
+            self.insert_run_mirror(&mut tx, &fired_run_id, &prompt)
+                .await?;
+            crate::PgJobQueue::enqueue_in(
+                &mut tx,
+                &crate::Job {
+                    name: "run.continue".to_owned(),
+                    payload: serde_json::json!({"runId": fired_run_id}),
+                    queue_name: None,
+                    available_at: None,
+                    max_attempts: None,
+                    replace_key: Some(format!("run:{fired_run_id}")),
+                },
+            )
+            .await?;
             outcome.fires.push(DueFire {
                 routine_id,
                 run_id: fired_run_id,
@@ -841,6 +867,9 @@ impl RoutineRepository {
                 next_run_at_ms: successor,
             });
         }
+        outcome.fires.sort_by(|a, b| {
+            (a.scheduled_for_ms, &a.routine_id).cmp(&(b.scheduled_for_ms, &b.routine_id))
+        });
         tx.commit().await.map_err(DbError::from)?;
         Ok(outcome)
     }
@@ -881,6 +910,33 @@ impl RoutineRepository {
             })
             .collect())
     }
+}
+
+async fn ensure_routine_member_thread(
+    conn: &mut sqlx::PgConnection,
+    space_id: &str,
+    bot_id: &str,
+    user_id: &str,
+) -> Result<Option<String>> {
+    sqlx::query(
+        r#"INSERT INTO threads (id, "spaceId", "memberBotId", "memberUserId", "userId")
+           SELECT 'thread-' || gen_random_uuid(), $1, $2, $3, $3
+           WHERE EXISTS (
+               SELECT FROM space_members m JOIN "user" u ON u.id = m."userId"
+               WHERE m."spaceId" = $1 AND u.id = $3 AND u."deactivatedAt" IS NULL
+           )
+           ON CONFLICT ("memberBotId", "memberUserId") DO NOTHING"#,
+    )
+    .bind(space_id).bind(bot_id).bind(user_id)
+    .execute(&mut *conn).await.map_err(DbError::from)?;
+    // A send or another routine may have created the chat first.
+    sqlx::query_scalar(
+        r#"SELECT id FROM threads WHERE "spaceId" = $1 AND "memberBotId" = $2
+             AND "memberUserId" = $3 AND "botId" IS NULL AND "groupId" IS NULL
+             AND "externalConversationId" IS NULL"#,
+    )
+    .bind(space_id).bind(bot_id).bind(user_id)
+    .fetch_optional(conn).await.map_err(DbError::from)
 }
 
 /// TS `routineTestRunNonce`: the caller's id keeps another member from ever

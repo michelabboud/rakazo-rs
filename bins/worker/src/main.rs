@@ -18,10 +18,10 @@
 //! - Background handlers (`routine.wakeup`, `secret.cleanup`,
 //!   `approval.expire`, `jobs.prune`) run over in-memory stores
 //!   (`routines.rs` tick with fenced claims; `cleanup.rs`); the tick
-//!   loop below claims due routines on an interval. No
-//!   reconciler/leadership loop or realtime `runs:ready` handoff yet
-//!   (index.ts `createRunReconciler`, `RunWorkerHost`): unregistered
-//!   jobs are acked with a warning instead of failing the queue.
+//!   loop below claims due routines on an interval. A separate sweep
+//!   fails abandoned Postgres runs. Broader reconciliation and realtime
+//!   `runs:ready` handoff are deferred (index.ts `createRunReconciler`,
+//!   `RunWorkerHost`).
 //! - Run store: Postgres (`rakazo_runs`, see run_store.rs) when
 //!   `DATABASE_URL` is set, in-memory otherwise — the same selection
 //!   rule and loud fallback as the queue above.
@@ -43,6 +43,7 @@ use rakazo_worker::drain;
 use rakazo_worker::health;
 use rakazo_worker::messaging_delivery;
 use rakazo_worker::routines;
+use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
 use rakazo_worker::telemetry;
 
@@ -196,9 +197,12 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         signal_stop.abort();
     });
 
-    // Routine tick: claim due routines (fenced) and fire each once.
-    // The `routine.wakeup` jobs the tick enqueues are the durable-form
-    // path; this loop is the in-memory safety net between wakeups.
+    let reconciler = job_queue
+        .pool()
+        .map(|pool| tokio::spawn(run_reconciliation_loop(pool, stopping.clone())));
+
+    // The PG scan commits each occurrence with its run wake. In-memory
+    // routines use the local scan and wakeup handler.
     {
         let tick_queue = Arc::clone(&job_queue);
         let tick_runs = Arc::clone(&store);
@@ -253,6 +257,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Second stop path (TS stopNow): end the drain window at once, then
     // stop the heartbeat (unlinks the health file) and exit.
     drain.end();
+    if let Some(reconciler) = reconciler {
+        reconciler.abort();
+        if let Err(error) = reconciler.await
+            && !error.is_cancelled()
+        {
+            error!("abandoned run sweep task panicked");
+        }
+    }
     worker_health.stop().await;
     drain.shutdown();
     span_exporter.shutdown();

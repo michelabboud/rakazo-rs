@@ -371,12 +371,8 @@ pub async fn wake_claimed(
 
 /// One Postgres scheduler tick (H7 slice 2): the repository claims due
 /// rows under `FOR UPDATE SKIP LOCKED` and commits each occurrence's
-/// task+run with its schedule advance in one transaction; this tick only
-/// enqueues the wakeups (`run.continue` keyed by run, `routine.wakeup`
-/// for the successor). The enqueued `routine.wakeup` still lands on the
-/// in-memory handler, which acks it as unknown — the PG scan, not the
-/// wakeup job, is the durable driver here (the PG wakeup-handler twin is
-/// deferred). Returns the run ids fired.
+/// task, run and `run.continue` wake with its schedule advance in one
+/// transaction. The PG scan remains the durable driver for the next slot.
 pub async fn tick_routines_pg(
     queue: &WorkerQueue,
     repo: &rakazo_db::RoutineRepository,
@@ -385,39 +381,20 @@ pub async fn tick_routines_pg(
 ) -> Vec<String> {
     let outcome = match repo.claim_due(now, limit).await {
         Ok(outcome) => outcome,
-        Err(error) => {
-            tracing::warn!(%error, "PG routine claim failed; retrying next tick");
+        Err(_) => {
+            tracing::warn!(class = "routine_claim_storage", "PG routine claim failed; retrying next tick");
             return Vec::new();
         }
     };
-    if outcome.skipped_past_end > 0 || outcome.skipped_no_thread > 0 {
+    if outcome.skipped_no_thread > 0 {
         tracing::warn!(
-            skipped_past_end = outcome.skipped_past_end,
             skipped_no_thread = outcome.skipped_no_thread,
-            "routine claim skipped rows without firing"
+            class = "routine_destination_unavailable",
+            "leaving occurrences without an eligible conversation unclaimed"
         );
     }
     let mut fired = Vec::new();
     for fire in &outcome.fires {
-        let enqueued = queue
-            .enqueue(&Job {
-                name: crate::dispatch::RUN_CONTINUE_TASK.to_string(),
-                payload: serde_json::json!({"runId": fire.run_id}),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: Some(format!("run:{}", fire.run_id)),
-            })
-            .await;
-        if let Err(error) = enqueued {
-            // The occurrence is committed; the run row stays queued and a
-            // later manual wake or rescan of queued runs can still fire it.
-            tracing::error!(
-                routine_id = %fire.routine_id, run_id = %fire.run_id, %error,
-                "run.continue enqueue failed after PG routine claim commit"
-            );
-            continue;
-        }
         if let Some(next) = fire.next_run_at_ms
             && let Err(error) = queue.enqueue(&routine_wakeup_job(&fire.routine_id, next)).await
         {

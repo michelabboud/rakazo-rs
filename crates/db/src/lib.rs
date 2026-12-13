@@ -15,6 +15,7 @@
 pub mod api_keys;
 pub mod branch_db;
 pub mod content_migration;
+pub mod content_read;
 pub mod deferred;
 pub mod effect_receipts;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod memory_queue;
 pub mod messaging_outbound;
 pub mod migrate;
 pub mod pool;
+pub mod public_tasks;
 pub mod queue;
 pub mod queue_pg;
 pub mod routines;

@@ -112,7 +112,38 @@ async fn pg_routine_claim_fires_once_and_advances() {
     seed_routine(&pool, &past_end, &space, &bot, &user, &["0 9 * * *"], Some(NOW - 10_000), Some(NOW - 20_000)).await;
     seed_routine(&pool, &future, &space, &bot, &user, &["0 9 * * *"], Some(NOW + 3_600_000), None).await;
 
+    rakazo_db::PgJobQueue::new(pool.clone())
+        .migrate()
+        .await
+        .unwrap();
     let repo = RoutineRepository::new(pool.clone());
+    let scheduled_at = NOW - 60_000;
+    let expected_run = format!("run-routine-{recurring}-{scheduled_at}");
+    let constraint = format!("fixture_routine_wake_{}", run.replace('-', "_"));
+    // Refuse only this fixture's wake while checking what survives the failed claim.
+    let add_constraint = format!(
+        "ALTER TABLE public.rakazo_jobs ADD CONSTRAINT {constraint} CHECK ((payload->>'runId') IS DISTINCT FROM '{expected_run}') NOT VALID"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(add_constraint.as_str()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = repo.claim_due(NOW, 25).await;
+    let drop_constraint = format!("ALTER TABLE public.rakazo_jobs DROP CONSTRAINT {constraint}");
+    sqlx::query(sqlx::AssertSqlSafe(drop_constraint.as_str()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after_refusal: (Option<chrono::DateTime<chrono::Utc>>, i64, i64) = sqlx::query_as(
+        r#"SELECT "nextRunAt", (SELECT count(*) FROM runs WHERE id = $2),
+                  (SELECT count(*) FROM public.rakazo_runs WHERE run_id = $2)
+           FROM routines WHERE id = $1"#,
+    )
+    .bind(&recurring)
+    .bind(&expected_run)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let outcome = repo.claim_due(NOW, 25).await.expect("claim due routines");
     assert_eq!(outcome.skipped_past_end, 1, "past-end slot deactivated: {outcome:?}");
     assert_eq!(outcome.skipped_no_thread, 0);
@@ -176,6 +207,15 @@ async fn pg_routine_claim_fires_once_and_advances() {
         .get("n");
     assert_eq!(mirror_count, 1, "rakazo_runs mirror committed");
 
+    let wake_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.rakazo_jobs WHERE key = $1 AND task = 'run.continue' AND payload->>'runId' = $2",
+    )
+    .bind(format!("run:{}", fire.run_id))
+    .bind(&fire.run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
     // One-shot: spent and deactivated, no nonce.
     let row = sqlx::query(r#"SELECT active, "nextRunAt" FROM routines WHERE id = $1"#)
         .bind(&once)
@@ -207,6 +247,7 @@ async fn pg_routine_claim_fires_once_and_advances() {
     assert!(again.fires.is_empty(), "no double fire: {again:?}");
 
     for sql in [
+        "DELETE FROM public.rakazo_jobs WHERE key IN (SELECT 'run:' || id FROM runs WHERE \"spaceId\" = $1)",
         "DELETE FROM rakazo_runs WHERE run_id IN (SELECT id FROM runs WHERE \"spaceId\" = $1)",
         "DELETE FROM runs WHERE \"spaceId\" = $1",
         "DELETE FROM tasks WHERE \"spaceId\" = $1",
@@ -218,4 +259,11 @@ async fn pg_routine_claim_fires_once_and_advances() {
         let _ = sqlx::query(sql).bind(&space).execute(&pool).await;
     }
     pool.close().await;
+    assert!(refused.is_err(), "a failed wake must fail the claim");
+    assert_eq!(
+        after_refusal,
+        (Some(dt(scheduled_at)), 0, 0),
+        "the schedule and run share the queue transaction"
+    );
+    assert_eq!(wake_count, 1, "occurrence wake committed with the run");
 }

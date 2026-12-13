@@ -156,9 +156,7 @@ fn parse_payload(payload: &str) -> Vec<SseChunk> {
     }
     if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
         for choice in choices {
-            let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
-                continue;
-            };
+            let delta = choice.get("delta").unwrap_or(&Value::Null);
             if let Some(reasoning) = delta
                 .get("reasoning_content")
                 .and_then(Value::as_str)
@@ -273,6 +271,15 @@ mod tests {
         assert_eq!(events[3], SseChunk::Finish("tool_calls".to_string()));
         assert!(matches!(events[4], SseChunk::Usage(_)));
         assert_eq!(events[5], SseChunk::Done);
+    }
+
+    #[test]
+    fn a_stop_frame_needs_no_delta() {
+        let mut acc = SseAccumulator::new();
+        assert_eq!(
+            acc.push_bytes(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"),
+            vec![SseChunk::Finish("stop".into())],
+        );
     }
 
     #[test]

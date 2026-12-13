@@ -1,5 +1,47 @@
 # Changelog
 
+## checkpoint/0.2.54 — Bots know their conversation and their instructions
+
+- **Instructions (`bins/worker/src/run_context/`):** a run in PostgreSQL mode gives the model the bot's identity, its owner's instructions, and the time, speaker and trust rules, in the wording of the TypeScript server.
+- **Conversation:** the model gets the earlier messages of the thread, with speaker labels, quoted replies, partial replies and the saved summary of a long conversation, up to the model's window. Before, a bot saw only the newest message.
+- **Boundaries:** space, bot, member, conversation mode and external chat are checked in the query that loads the messages. The API and the worker share one reader for sealed content; content that cannot be opened fails the run.
+- **Output limits:** a reply cut at the model's output limit is continued instead of being stored as complete. Saved model limits are applied per provider.
+- **Failures:** provider errors are stored as fixed messages with the HTTP status. Losing a run's lease no longer stores "stopped" as the bot's reply. A run cancelled by the worker shows in the chat.
+- **Routines:** an occurrence and its job are committed together, so a crash in between no longer loses it.
+- **Check before upgrading:** a routine occurrence created just before the upgrade, whose job was not yet written, is failed after about 5 minutes.
+- **Not included yet:** memory recall, scratchpad, tickets, images, computer and browser context, and writing new summaries.
+- **Verified gates:** clean build of all 14 crates at `c132f51`: 1,460 passed, 0 failed, 99 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 97 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure, `enqueue_claim_ack_and_lease_reclaim`, waited 1.3 seconds for a 1-second lease while this host's clock steps back by 0.65 seconds every 32 seconds. `55731cc` changes only that test, which now ages the lease in the database; it then passed 71 of 71 runs over two minutes. The whole gate was not repeated.
+- **Review:** independent deep reviews (Claude Opus 5.5) up to `ba3b336`; their last request is fixed in `936942b`, and no blocking finding is open.
+
+## checkpoint/0.2.53 — Public API tasks are stored in PostgreSQL and survive restarts
+
+- **Public tasks (`crates/db/src/public_tasks.rs`, `bins/api/src/public_api.rs`):** in PostgreSQL mode a task sent to `/api/v1` is written together with its run and its job, and the worker carries it out. Reading, waiting, streaming and follow-ups work from any API instance and after a restart.
+- **Access:** every read checks the key, its owner, the space membership and whether the space is paused. The public API lists and runs shared bots only; private and archived bots answer 404.
+- **Other work is left alone:** a public send cancels nothing. An app send cancels only the same member's own queued runs in that space.
+- **Follow-ups:** a later turn of a task waits until the earlier one has ended.
+- **Streams:** a healthy stream has no time limit. The deadline starts at the first storage failure. One key, and one user, may hold 20 open streams.
+- **Outages:** a database failure during the key check or a send answers 503 instead of trying the keys held in memory.
+- **Stuck runs (`bins/worker/src/run_failure.rs`):** a run whose job is gone is failed after 5 minutes, so its task ends and later turns proceed.
+- **Check before upgrading:** after the first start, the worker fails old runs left active without a job, up to 100 every 30 seconds.
+- **Known limit:** a worker crash at the moment a routine is started can still lose that occurrence. The fix comes with the worker conversation.
+- **Verified gates:** clean build of all 14 crates at `4144080`: 1,423 passed, 0 failed, 83 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 82 passed, 0 failed, 1 not run (the backup drill needs its own database URL).
+- **Review:** independent deep review (Claude Opus 5.5) of every round up to `22491b7`; no blocking finding is open. The merge with the home space was checked by the coordinator and the gate, not by a separate review.
+
+## checkpoint/0.2.52 — Every account has a home space; sessions pick a space
+
+- **Home space (`bins/api/src/auth_home_pg.rs`):** password, emailed-code, social, single sign-on and directory sign-up create the account together with its personal organization, space, membership, memory page and notification settings, in one transaction, with the same ids and names as TypeScript.
+- **Existing accounts:** before it listens, the server creates missing homes. An account that cannot get one is logged and skipped; lock timeouts and lost connections are retried within bounds.
+- **Active space (`auth_session_space_pg.rs`):** a session keeps its organization and chooses its space as TypeScript does. A request reaches only spaces the person is a member of.
+- **Public API:** lists and runs bots in every space the key's owner belongs to, and refuses keys of deactivated owners.
+- **Directory accounts:** the account's own empty home does not count as use, so the first single sign-on still works; a bot in it does count.
+- **Timestamps (`pg_timestamp.rs`):** the API reads timestamp columns with and without a time zone, so it can read a database created by the TypeScript app. One-time codes are consumed only when their row could be read. `crates/db` follows in its own change.
+- **Check before upgrading:**
+  - In PostgreSQL mode the server no longer starts while the database is unreachable or not migrated, or while `ENCRYPTION_KEY` or `ENCRYPTION_MASTER_KEYS` is invalid.
+  - During a rolling upgrade an old server can still create accounts without a home. Restart one upgraded instance afterwards.
+  - Look for `skipped personal space backfill` in the first start-up log; `RUNBOOK.md` says what to do.
+- **Verified gates:** clean build of all 14 crates at `d538480`: 1,409 passed, 0 failed, 76 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 75 passed, 0 failed, 1 not run (the backup drill needs its own database URL). The end-to-end test with the real server, worker and command-line program passes for the first time.
+- **Review:** independent deep review (Claude Opus 5.5) of `c003b93` and a follow-up of its fixes; no blocking finding is open.
+
 ## checkpoint/0.2.51 — One sign-up policy on every path that creates an account; mailbox proof
 
 - **Sign-up policy (`bins/api/src/auth_*registration*.rs`):** `SIGNUPS_ENABLED`, `SIGNUP_ALLOWLIST` and `AUTH_PASSWORD_ENABLED` now apply to password, emailed-code, social, single sign-on (OIDC) and directory (SCIM) sign-up. A server with an allowlist gives a session only to a verified address; an open server signs people in at once, as TypeScript does.

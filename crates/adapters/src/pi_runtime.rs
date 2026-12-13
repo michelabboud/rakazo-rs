@@ -26,6 +26,8 @@
 //! against the configured endpoint; tests use a local TCP stub (offline).
 
 use std::collections::HashMap;
+use std::error::Error;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use futures_channel::mpsc;
@@ -34,7 +36,7 @@ use serde_json::{Value, json};
 
 use crate::agent_runtime::{
     AgentRunModel, AgentRunRequest, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeError,
-    AgentRuntimeEvent, AgentToolCompletion, AgentUsage, HistoryRole,
+    AgentRuntimeEvent, AgentToolCompletion, AgentUsage,
 };
 use crate::pi_sse::{SseAccumulator, SseChunk};
 use crate::types::{AbortSignal, AdapterDescriptor, BoxFuture, PartialAdapterContext};
@@ -54,10 +56,26 @@ const WRAP_UP_STOPPED_NOTE: &str = "I stopped here because this task used all it
 /// spin on provider tool calls forever.
 const MAX_TOOL_CALLS_HARD: u64 = 100;
 
-/// TS `MODEL_OUTPUT_LIMIT_ERROR` (core runs/run-error.ts), surfaced when a
-/// `length` finish produced no text (pi-runtime-errors.ts `providerFailureText`).
+/// TS pi-runtime-fallback.ts bounds self-recovery across a run.
+const MAX_OUTPUT_RECOVERIES: u8 = 3;
+const CONTINUATION_ANCHOR_CHARS: usize = 80;
+const RETRY_TOOL_CALL: &str = "[Automated message from Rakazo, not from the user] Your previous tool call hit the output limit and did not run. Issue the complete call again.";
+
 pub const MODEL_OUTPUT_LIMIT_ERROR: &str =
-    "The model hit its output limit before writing a response.";
+    "The model hit its output limit before writing a response. Increase the model's output token limit or ask for a shorter answer.";
+pub const MODEL_OUTPUT_CUT_ERROR: &str =
+    "The model hit its output limit before finishing its reply. Increase the model's output token limit or ask for a shorter answer.";
+pub const MODEL_BASE_URL_ERROR: &str =
+    "Set a valid HTTP or HTTPS base URL without credentials on the model connection.";
+pub const LOCAL_MODEL_BASE_URL_ERROR: &str =
+    "Set RAKAZO_LOCAL_MODELS_URL to an HTTP or HTTPS URL without credentials.";
+pub const MODEL_KEY_MISSING_ERROR: &str =
+    "Configure the model provider API key in Settings or on the server, then retry.";
+pub const LOCAL_MODEL_LIMIT_ERROR: &str =
+    "Set RAKAZO_LOCAL_CONTEXT_WINDOW and RAKAZO_LOCAL_MAX_TOKENS to positive integers.";
+pub const MODEL_CONNECTION_ERROR: &str = "Check the model provider connection, then retry.";
+pub const MODEL_PROVIDER_ERROR: &str =
+    "The model provider could not finish the response. Retry or choose another model.";
 
 /// Typed configuration failure, raised before any request is sent
 /// (paperclip pi.rs `AdapterError::Config` discipline). The stream surface
@@ -134,8 +152,15 @@ fn normalize_base_url(raw: &str) -> Result<String, PiConfigError> {
         .strip_prefix("https://")
         .or_else(|| value.strip_prefix("http://"))
         .ok_or_else(invalid)?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    if url.host().is_none() || rest.is_empty() || rest.starts_with('/')
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    if rest.split('/').next().is_some_and(|authority| authority.contains('@'))
+        || !url.username().is_empty() || url.password().is_some()
+    {
         return Err(PiConfigError::InvalidBaseUrl(
             "RAKAZO_LOCAL_MODELS_URL must not contain credentials; set RAKAZO_LOCAL_MODELS_API_KEY instead"
                 .to_string(),
@@ -186,9 +211,7 @@ impl PiRuntimeConfig {
         } else if let Some(default) = default_base_url(&provider) {
             default.to_string()
         } else {
-            return Err(PiConfigError::InvalidBaseUrl(format!(
-                "provider {provider} requires a base URL on the model connection"
-            )));
+            return Err(PiConfigError::InvalidBaseUrl(MODEL_BASE_URL_ERROR.to_owned()));
         };
 
         let api_key = if let Some(key) = model
@@ -269,13 +292,31 @@ impl PiRunErrorKind {
             Self::Output => "output",
         }
     }
+
+    pub const ALL: [Self; 9] = [
+        Self::Key, Self::Credit, Self::Spending, Self::Rate, Self::Auth,
+        Self::Access, Self::Model, Self::Context, Self::Output,
+    ];
+
+    /// Fixed wording safe to show or store, regardless of the provider response.
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::Key | Self::Auth => "Update the model provider API key in Settings, then retry.",
+            Self::Credit => "Add credits or update billing on the model provider, then retry.",
+            Self::Spending => "Raise the model spending limit or choose a different connection.",
+            Self::Rate => "Wait for the model provider's rate limit to reset, then retry.",
+            Self::Access => "Check the model provider permissions or choose a different connection.",
+            Self::Model => "Choose a model that is available on this connection, then retry.",
+            Self::Context => "Shorten the request or choose a model with a larger context window.",
+            Self::Output => "Increase the model's output token limit or ask for a shorter answer.",
+        }
+    }
 }
 
-/// A classified provider failure: sanitized message plus the
-/// `normalizeRunError` kind signal (subset port, see module docs).
+/// Transient diagnostics for classifying a provider failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PiFailure {
-    /// Sanitized, truncated provider message (no `401:` prefix).
+    /// Provider diagnostic used for classification.
     pub message: String,
     /// HTTP status when the provider reported one.
     pub status: Option<u16>,
@@ -284,15 +325,52 @@ pub struct PiFailure {
 }
 
 impl PiFailure {
-    /// Stream-item shape: `"{status}: {message}"` when a status exists
-    /// (the scripted runtime's `401: {...}` shape), else the message,
-    /// matching how TS provider errors reach the run surface.
+    /// The fixed message that can leave the runtime.
     pub fn stream_text(&self) -> String {
-        match self.status {
-            Some(status) => format!("{status}: {}", self.message),
-            None => self.message.clone(),
+        self.message_for(self.classified_kind())
+    }
+
+    fn classified_kind(&self) -> Option<PiRunErrorKind> {
+        self.kind.or_else(|| classify_failure(self.status, &self.message))
+    }
+
+    fn message_for(&self, kind: Option<PiRunErrorKind>) -> String {
+        match (kind, self.status) {
+            (Some(kind), _) => kind.user_message().into(),
+            (None, Some(status)) => format!("The model provider returned HTTP {status}."),
+            (None, None) => MODEL_PROVIDER_ERROR.into(),
         }
     }
+}
+
+fn transport_stage(error: &reqwest::Error, reading_body: bool) -> Option<&'static str> {
+    if error.is_timeout() {
+        return Some("timeout");
+    }
+    if reading_body || error.is_body() || error.is_decode() {
+        return Some("body");
+    }
+    if error.is_dns() {
+        return Some("dns");
+    }
+    if error.is_connect() {
+        let mut source = error.source();
+        while let Some(cause) = source {
+            // Rustls reports handshake protocol failures and early EOF as I/O errors.
+            if let Some(error) = cause.downcast_ref::<io::Error>() {
+                if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+                    return Some("tls");
+                }
+                if let Some(inner) = error.get_ref() {
+                    source = Some(inner);
+                    continue;
+                }
+            }
+            source = cause.source();
+        }
+        return Some("connect");
+    }
+    (!error.is_builder() && !error.is_redirect()).then_some("response_headers")
 }
 
 /// Classify by status + message signals, porting the signal order of TS
@@ -314,13 +392,8 @@ pub fn classify_failure(status: Option<u16>, message: &str) -> Option<PiRunError
     {
         return Some(PiRunErrorKind::Context);
     }
-    if status == Some(429) || has("rate_limit") || has("rate limit") || has("too many requests") {
-        let quota = has("quota") || has("credits") || has("insufficient");
-        return Some(if quota && status == Some(402) {
-            PiRunErrorKind::Credit
-        } else {
-            PiRunErrorKind::Rate
-        });
+    if has("openrouter_key_limit") || has("key_limit") {
+        return Some(PiRunErrorKind::Key);
     }
     if status == Some(402)
         || has("insufficient_quota")
@@ -328,8 +401,13 @@ pub fn classify_failure(status: Option<u16>, message: &str) -> Option<PiRunError
         || has("no credits")
         || has("out of credits")
         || has("credit balance")
-        || has("billing")
     {
+        return Some(PiRunErrorKind::Credit);
+    }
+    if status == Some(429) || has("rate_limit") || has("rate limit") || has("too many requests") {
+        return Some(PiRunErrorKind::Rate);
+    }
+    if has("billing") {
         return Some(PiRunErrorKind::Credit);
     }
     if status == Some(401) || status == Some(403) {
@@ -538,65 +616,60 @@ impl Default for PiAgentRuntime {
     }
 }
 
-/// Wire messages for one completion: system instructions, history rows,
-/// then the current prompt (speaker-labelled when TS supplies one).
-fn build_messages(request: &AgentRunRequest) -> Vec<Value> {
-    let mut messages = Vec::new();
-    if !request.instructions.trim().is_empty() {
-        messages.push(json!({ "role": "system", "content": request.instructions }));
-    }
-    for row in &request.history {
-        let role = match row.role {
-            HistoryRole::User => "user",
-            HistoryRole::Assistant => "assistant",
-            HistoryRole::System => "system",
-        };
-        let content = match &row.speaker {
-            Some(speaker) if row.role == HistoryRole::User => {
-                format!("[{speaker}]: {}", row.content)
+fn wire_tools(request: &AgentRunRequest) -> Value {
+    Value::Array(request.tools.iter().map(|tool| {
+        json!({
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
             }
-            _ => row.content.clone(),
-        };
-        messages.push(json!({ "role": role, "content": content }));
-    }
-    let prompt = match &request.prompt_speaker {
-        Some(speaker) => format!("[{speaker}]: {}", request.prompt),
-        None => request.prompt.clone(),
-    };
-    messages.push(json!({ "role": "user", "content": prompt }));
-    messages
+        })
+    }).collect())
 }
 
 /// Request body for the OpenAI-compatible streaming completions call.
-fn build_body(request: &AgentRunRequest, config: &PiRuntimeConfig, messages: &[Value]) -> Value {
+fn build_body(config: &PiRuntimeConfig, messages: &[Value], tools: &Value, max_tokens: Option<u32>) -> Value {
     let mut body = json!({
         "model": config.model_id,
         "messages": Value::Array(messages.to_vec()),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
-    if let Some(max_tokens) = request.model.max_tokens {
-        body["max_tokens"] = json!(max_tokens);
+    if let Some(max_tokens) = max_tokens {
+        let field = if config.provider == "openai" { "max_completion_tokens" } else { "max_tokens" };
+        body[field] = json!(max_tokens);
     }
-    if !request.tools.is_empty() {
-        body["tools"] = Value::Array(
-            request
-                .tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                        },
-                    })
-                })
-                .collect(),
-        );
+    if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
+        body["tools"] = tools.clone();
     }
     body
+}
+
+fn reply_anchor(text: &str) -> &str {
+    let text = text.trim_end();
+    let start = text.char_indices().rev().nth(CONTINUATION_ANCHOR_CHARS - 1)
+        .map_or(0, |(offset, _)| offset);
+    &text[start..]
+}
+
+fn continuation_delta(anchor: &mut Option<&str>, held: &mut String, echoed: &mut bool, text: String) -> String {
+    let Some(expected) = *anchor else {
+        return text;
+    };
+    held.push_str(&text);
+    let prefix = held.trim_start();
+    if let Some(tail) = prefix.strip_prefix(expected) {
+        *anchor = None;
+        *echoed = true;
+        tail.to_owned()
+    } else if expected.starts_with(prefix) {
+        String::new()
+    } else {
+        *anchor = None;
+        std::mem::take(held)
+    }
 }
 
 type Sender = mpsc::UnboundedSender<Result<AgentRuntimeEvent, AgentRuntimeError>>;
@@ -613,13 +686,7 @@ fn cleanup(
         .remove(run_id);
 }
 
-/// The TS async-generator body: resolve config, then loop POSTs — stream
-/// deltas into events, emit per-response usage, execute accumulated tool
-/// calls through the request hook and append their results — until a
-/// tool-free response, the wrap-up budget, or abort. A length
-/// finish with no text fails with `MODEL_OUTPUT_LIMIT_ERROR`
-/// (pi-runtime-errors.ts `providerFailureText`); stream errors and HTTP
-/// failures surface sanitized with their status prefix.
+/// Stream a turn, executing complete tool calls and resuming replies cut at the output limit.
 #[allow(clippy::too_many_arguments)]
 async fn run_pi(
     client: reqwest::Client,
@@ -645,17 +712,27 @@ async fn run_pi(
         .cloned()
         .chain(request.model.api_key.iter().cloned())
         .collect();
-    let fail = |sender: &Sender,
-                running: &Arc<Mutex<HashMap<String, AbortSignal>>>,
-                request: &AgentRunRequest,
-                controller: &AbortSignal,
-                failure: PiFailure| {
-        let sanitized = PiFailure {
-            message: truncate_error(&sanitize_provider_text(&failure.message, &secrets)),
-            ..failure
-        };
-        let _ = sender.unbounded_send(Err(AgentRuntimeError::Failed(sanitized.stream_text())));
-        cleanup(running, &request.run_id, controller);
+    let provider = if request.model.provider == "scripted" { "openrouter" } else { &request.model.provider };
+    let fail = |message: String, error_kind: &str, http_status: Option<u16>, connection_stage: Option<&str>| {
+        tracing::warn!(
+            run_id = request.run_id.as_str(), provider, model = request.model.id.as_str(),
+            http_status, error_kind, connection_stage, "model request failed"
+        );
+        let _ = sender.unbounded_send(Err(AgentRuntimeError::Failed(message)));
+        cleanup(&running, &request.run_id, &controller);
+    };
+    let fail_transport = |error: reqwest::Error, status: Option<u16>| {
+        let stage = transport_stage(&error, status.is_some());
+        let kind = if stage.is_some() { "connection" } else { "request" };
+        fail(MODEL_CONNECTION_ERROR.into(), kind, status, stage);
+    };
+    let fail_provider = |failure: PiFailure, status| {
+        let kind = failure.classified_kind();
+        let class = kind.as_ref().map_or_else(
+            || if failure.status.is_some() { "http" } else { "provider" },
+            PiRunErrorKind::as_str,
+        );
+        fail(failure.message_for(kind), class, Some(status), None);
     };
 
     if aborted() {
@@ -667,29 +744,43 @@ async fn run_pi(
     let config = match PiRuntimeConfig::resolve(&request.model, &env) {
         Ok(config) => config,
         Err(error) => {
-            fail(
-                &sender,
-                &running,
-                &request,
-                &controller,
-                PiFailure {
-                    message: error.to_string(),
-                    status: None,
-                    kind: Some(PiRunErrorKind::Key),
-                },
-            );
+            let message = match error {
+                PiConfigError::MissingKey { .. } => MODEL_KEY_MISSING_ERROR,
+                PiConfigError::InvalidBaseUrl(_)
+                    if request.model.provider == LOCAL_PROVIDER_ID
+                        && request.model.base_url.as_deref().is_none_or(|url| url.trim().is_empty()) =>
+                {
+                    LOCAL_MODEL_BASE_URL_ERROR
+                }
+                PiConfigError::InvalidBaseUrl(_) => MODEL_BASE_URL_ERROR,
+            };
+            let kind = if matches!(error, PiConfigError::MissingKey { .. }) { "key" } else { "configuration" };
+            fail(message.into(), kind, None, None);
             return;
         }
     };
     let provider_name = config.provider.clone();
     let model_name = config.model_id.clone();
-    let _secrets: Vec<String> = secrets
-        .iter()
-        .cloned()
-        .chain(std::iter::once(config.api_key.clone()))
-        .collect();
+    let mut secrets = secrets;
+    secrets.push(config.api_key.clone());
 
-    let mut messages = build_messages(&request);
+    let wire_tools = wire_tools(&request);
+    let (mut messages, limits) =
+        match crate::pi_history::initial_messages(&request, wire_tools.clone(), &env) {
+            Ok(assembled) => assembled,
+            Err(error) => {
+                use crate::pi_history::HistoryBudgetError;
+                let (message, kind) = match error {
+                    HistoryBudgetError::InvalidLocalLimit => (LOCAL_MODEL_LIMIT_ERROR.into(), "configuration"),
+                    HistoryBudgetError::Selection(error) => (error.to_string(), "context"),
+                };
+                fail(message, kind, None, None);
+                return;
+            }
+        };
+    let mut max_tokens = limits.send;
+    let mut output_recoveries = 0;
+    let mut continuation = None::<String>;
     let mut all_text = String::new();
     let mut tool_call_count: u64 = 0;
     let mut wrap_up_sent = false;
@@ -705,7 +796,7 @@ async fn run_pi(
         .post(config.completions_url())
         .bearer_auth(&config.api_key)
         .header("accept", "text/event-stream")
-        .json(&build_body(&request, &config, &messages));
+        .json(&build_body(&config, &messages, &wire_tools, max_tokens));
     for (name, value) in &config.headers {
         builder = builder.header(name, value);
     }
@@ -718,42 +809,25 @@ async fn run_pi(
                 cleanup(&running, &request.run_id, &controller);
                 return;
             }
-            fail(
-                &sender,
-                &running,
-                &request,
-                &controller,
-                PiFailure {
-                    message: format!("Connection error: {error}"),
-                    status: None,
-                    kind: None,
-                },
-            );
+            fail_transport(error, None);
             return;
         }
     };
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
+        // The status alone still classifies a reply whose body cannot be read.
         let body = response.text().await.unwrap_or_default();
-        let message = extract_error_message(&body).unwrap_or_else(|| body.clone());
-        fail(
-            &sender,
-            &running,
-            &request,
-            &controller,
-            PiFailure {
-                message,
-                status: Some(code),
-                kind: classify_failure(Some(code), &body),
-            },
-        );
+        fail_provider(PiFailure { message: body, status: Some(code), kind: None }, code);
         return;
     }
 
     let mut acc = SseAccumulator::new();
     let mut stream = response.bytes_stream();
     let mut response_text = String::new();
+    let mut expected_echo = continuation.as_deref();
+    let mut held_echo = String::new();
+    let mut echoed = false;
     let mut thinking_active = false;
     let mut tools: HashMap<u64, PendingToolCall> = HashMap::new();
     let mut tool_order: Vec<u64> = Vec::new();
@@ -770,17 +844,7 @@ async fn run_pi(
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(error) => {
-                fail(
-                    &sender,
-                    &running,
-                    &request,
-                    &controller,
-                    PiFailure {
-                        message: format!("Connection error: {error}"),
-                        status: None,
-                        kind: None,
-                    },
-                );
+                fail_transport(error, Some(status.as_u16()));
                 return;
             }
         };
@@ -799,9 +863,12 @@ async fn run_pi(
                         let _ = sender
                             .unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
                     }
-                    response_text.push_str(&fragment);
-                    all_text.push_str(&fragment);
-                    let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Text { text: fragment }));
+                    let text = continuation_delta(&mut expected_echo, &mut held_echo, &mut echoed, fragment);
+                    if !text.is_empty() {
+                        response_text.push_str(&text);
+                        all_text.push_str(&text);
+                        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Text { text }));
+                    }
                 }
                 SseChunk::ToolDelta {
                     index,
@@ -853,35 +920,11 @@ async fn run_pi(
         if thinking_active {
             let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
         }
-        fail(
-            &sender,
-            &running,
-            &request,
-            &controller,
-            PiFailure {
-                kind: classify_failure(None, &message),
-                message,
-                status: None,
-            },
-        );
+        fail_provider(PiFailure { message, status: None, kind: None }, status.as_u16());
         return;
     }
     if thinking_active {
         let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Thinking { active: false }));
-    }
-    if finish_reason.as_deref() == Some("length") && response_text.trim().is_empty() && tools.is_empty() {
-        fail(
-            &sender,
-            &running,
-            &request,
-            &controller,
-            PiFailure {
-                message: MODEL_OUTPUT_LIMIT_ERROR.to_string(),
-                status: None,
-                kind: Some(PiRunErrorKind::Output),
-            },
-        );
-        return;
     }
     if let Some(raw) = &usage {
         let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Usage {
@@ -895,6 +938,54 @@ async fn run_pi(
             usage: map_usage(raw),
         }));
     }
+    let cut = finish_reason.as_deref() == Some("length");
+    let visible = !response_text.trim().is_empty();
+    let blank_continuation = continuation.is_some() && !visible && tools.is_empty()
+        && !(echoed && finish_reason.as_deref() == Some("stop"));
+    if cut || blank_continuation {
+        let previous_cap = max_tokens;
+        let widened = max_tokens.map(|cap| cap.saturating_mul(2).min(limits.recovery_ceiling));
+        let can_retry = visible || !tools.is_empty() || blank_continuation || widened > max_tokens;
+        if output_recoveries == MAX_OUTPUT_RECOVERIES || !can_retry {
+            let message = if visible || continuation.is_some() {
+                MODEL_OUTPUT_CUT_ERROR
+            } else {
+                MODEL_OUTPUT_LIMIT_ERROR
+            };
+            fail(message.into(), "output", Some(status.as_u16()), None);
+            return;
+        }
+        output_recoveries += 1;
+        if visible {
+            messages.push(json!({"role": "assistant", "content": response_text}));
+        }
+        if !tools.is_empty() {
+            messages.push(json!({"role": "user", "content": RETRY_TOOL_CALL}));
+        } else if visible {
+            let tail = reply_anchor(&all_text);
+            let steer = format!(
+                "[Automated message from Rakazo, not from the user] Your previous reply hit the output limit. It ended with {tail:?}. Repeat that ending exactly, then carry on without repeating anything else."
+            );
+            messages.push(json!({"role": "user", "content": steer}));
+            continuation = Some(tail.to_owned());
+        }
+        let input = messages.iter().map(|message| crate::context::estimate_context_tokens(message, None))
+            .sum::<i64>() + crate::context::estimate_context_tokens(&wire_tools, None);
+        let headroom = limits.window.saturating_sub(input);
+        if headroom < i64::from(limits.reserve) {
+            fail(MODEL_OUTPUT_CUT_ERROR.into(), "output", Some(status.as_u16()), None);
+            return;
+        }
+        max_tokens = widened.map(|cap| cap.min(u32::try_from(headroom).unwrap_or(u32::MAX)));
+        if !visible && tools.is_empty() && !blank_continuation && max_tokens <= previous_cap {
+            fail(MODEL_OUTPUT_LIMIT_ERROR.into(), "output", Some(status.as_u16()), None);
+            return;
+        }
+        continue;
+    }
+    continuation = None;
+    max_tokens = limits.send;
+
     for (seq, index) in tool_order.iter().enumerate() {
         let call = tools.get(index).expect("tool slot recorded above");
         let args = serde_json::from_str::<Value>(&call.arguments)
@@ -1072,29 +1163,6 @@ async fn run_pi(
     }
 }
 
-/// Provider error body → message: `error.message`, top-level `message`,
-/// or the raw body (paperclip pi.rs terminal-message rule, HTTP edition).
-fn extract_error_message(body: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    value
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            value
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            value
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-}
-
 impl AgentRuntime for PiAgentRuntime {
     fn describe(&self) -> AdapterDescriptor<AgentRuntimeCapabilities> {
         AdapterDescriptor {
@@ -1141,20 +1209,23 @@ impl AgentRuntime for PiAgentRuntime {
 }
 
 #[cfg(test)]
+mod failure_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::PartialAdapterContext;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pub(super) fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     }
 
-    fn model(provider: &str, id: &str) -> AgentRunModel {
+    pub(super) fn model(provider: &str, id: &str) -> AgentRunModel {
         AgentRunModel {
             provider: provider.to_string(),
             id: id.to_string(),
@@ -1162,7 +1233,7 @@ mod tests {
         }
     }
 
-    fn request(run_id: &str, model: AgentRunModel) -> AgentRunRequest {
+    pub(super) fn request(run_id: &str, model: AgentRunModel) -> AgentRunRequest {
         AgentRunRequest {
             run_id: run_id.to_string(),
             bot_id: "bot-1".to_string(),
@@ -1176,7 +1247,7 @@ mod tests {
 
     /// One-shot HTTP stub: captures the request head+body, replies with
     /// `response` verbatim, then closes. Returns (port, request receiver).
-    async fn stub_server(response: String) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+    pub(super) async fn stub_server(response: String) -> (u16, tokio::sync::oneshot::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1293,14 +1364,14 @@ mod tests {
         )
     }
 
-    fn sse_response(body: &str) -> String {
+    pub(super) fn sse_response(body: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
     }
 
-    async fn collect(
+    pub(super) async fn collect(
         runtime: &PiAgentRuntime,
         request: AgentRunRequest,
     ) -> Vec<Result<AgentRuntimeEvent, AgentRuntimeError>> {
@@ -1603,7 +1674,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_failure_is_classified_and_sanitized() {
+    async fn http_failure_returns_only_the_classified_message() {
         let body = "{\"error\":{\"message\":\"Incorrect API key provided: sk-secret123\"}}";
         let response = format!(
             "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1614,20 +1685,210 @@ mod tests {
         let mut m = model("openai-compatible", "test-model");
         m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
         let events = collect(&runtime, request("run-3", m)).await;
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            Err(AgentRuntimeError::Failed(text)) => {
-                assert!(text.starts_with("401: "), "got: {text}");
-                assert!(text.contains("[redacted]"), "got: {text}");
-                assert!(!text.contains("sk-secret123"), "leaked key: {text}");
-            }
-            other => panic!("expected terminal failure, got {other:?}"),
-        }
+        assert_eq!(events, vec![Err(AgentRuntimeError::Failed(
+            PiRunErrorKind::Auth.user_message().into(),
+        ))]);
         assert_eq!(
             classify_failure(Some(401), "Incorrect API key provided"),
             Some(PiRunErrorKind::Auth)
         );
         assert_eq!(PiRunErrorKind::Auth.as_str(), "auth");
+    }
+
+    struct CompletionCase {
+        provider: &'static str,
+        reasoning: Option<bool>,
+        limit: Option<u32>,
+        window: Option<u64>,
+        env: HashMap<String, String>,
+        expected: Option<(&'static str, u32)>,
+    }
+
+    fn completion_cases() -> Vec<CompletionCase> {
+        [
+            ("openai", None, Some(123), None, Some(("max_completion_tokens", 123))),
+            ("openai", None, None, None, None),
+            ("openrouter", None, None, None, Some(("max_tokens", 32_768))),
+            ("openrouter", Some(false), None, None, Some(("max_tokens", 4_096))),
+            ("openrouter", Some(true), None, None, Some(("max_tokens", 32_768))),
+            ("openrouter", Some(true), None, Some(8_000), Some(("max_tokens", 2_000))),
+            ("openrouter", Some(true), Some(456), None, Some(("max_tokens", 456))),
+            ("openai-compatible", None, None, None, None),
+            ("openai-compatible", None, Some(789), None, Some(("max_tokens", 789))),
+            ("deepseek", None, None, None, None),
+            ("local", None, None, None, Some(("max_tokens", 4_096))),
+            ("local", Some(true), None, None, Some(("max_tokens", 4_096))),
+        ].into_iter().map(|(provider, reasoning, limit, window, expected)| CompletionCase {
+            provider, reasoning, limit, window, expected, env: HashMap::new(),
+        }).chain([CompletionCase {
+            provider: "local", reasoning: None, limit: None, window: None, expected: Some(("max_tokens", 512)),
+            env: env(&[("RAKAZO_LOCAL_CONTEXT_WINDOW", "2048"), ("RAKAZO_LOCAL_MAX_TOKENS", "600")]),
+        }]).collect()
+    }
+
+    fn request_for_case(case: &CompletionCase, url: &str) -> AgentRunRequest {
+        let mut m = model(case.provider, "test-model");
+        m.base_url = Some(url.into());
+        m.api_key = Some("fixture".into());
+        m.reasoning = case.reasoning;
+        m.max_tokens = case.limit;
+        m.context_window = case.window;
+        request("token-policy", m)
+    }
+
+    fn assert_completion_fields(body: &Value, case: &CompletionCase) {
+        let fields: Vec<_> = ["max_tokens", "max_completion_tokens"].into_iter()
+            .filter_map(|key| body.get(key).map(|value| (key, value.as_u64().unwrap() as u32)))
+            .collect();
+        assert_eq!(fields, case.expected.into_iter().collect::<Vec<_>>(), "{}", case.provider);
+    }
+
+    #[test]
+    fn completion_body_uses_each_providers_token_policy() {
+        for case in completion_cases() {
+            let request = request_for_case(&case, "https://model.example.invalid/v1");
+            let config = PiRuntimeConfig::resolve(&request.model, &case.env).unwrap();
+            let tools = json!([]);
+            let (messages, limits) = crate::pi_history::initial_messages(&request, tools.clone(), &case.env).unwrap();
+            assert_completion_fields(&build_body(&config, &messages, &tools, limits.send), &case);
+        }
+    }
+
+    #[tokio::test]
+    async fn model_server_receives_provider_specific_completion_fields() {
+        for case in completion_cases() {
+            let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+            let (port, captured) = stub_server(sse_response(reply)).await;
+            let runtime = PiAgentRuntime::with_env(case.env.clone());
+            let mut request = request_for_case(&case, &format!("http://127.0.0.1:{port}/v1"));
+            if case.provider == "openai" {
+                request.prompt = "x".repeat(100_000);
+            }
+            let events = collect(&runtime, request).await;
+            assert_eq!(events.last(), Some(&Ok(AgentRuntimeEvent::done(Some("ok".into())))));
+            let captured = captured.await.unwrap();
+            let body: Value = serde_json::from_str(captured.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_completion_fields(&body, &case);
+            if case.provider == "openai" {
+                assert_eq!(body["messages"][1]["content"].as_str().unwrap().len(), 100_000);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_refuses_unusable_model_configuration_before_transport() {
+        let runtime = PiAgentRuntime::with_env(env(&[("RAKAZO_LOCAL_MAX_TOKENS", "bad")]));
+        for (provider, base_url, expected) in [
+            ("local", None, LOCAL_MODEL_LIMIT_ERROR),
+            ("openai-compatible", Some("http://model.invalid:bad"), MODEL_BASE_URL_ERROR),
+            ("openai", None, MODEL_KEY_MISSING_ERROR),
+        ] {
+            let mut m = model(provider, "test-model");
+            m.base_url = base_url.map(str::to_owned);
+            assert_eq!(collect(&runtime, request("config-error", m)).await,
+                vec![Err(AgentRuntimeError::Failed(expected.into()))]);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_local_url_points_to_the_environment_setting() {
+        let runtime = PiAgentRuntime::with_env(env(&[("RAKAZO_LOCAL_MODELS_URL", "bad")]));
+        let events = collect(&runtime, request("local-config", model("local", "test-model"))).await;
+        assert_eq!(events, vec![Err(AgentRuntimeError::Failed(LOCAL_MODEL_BASE_URL_ERROR.into()))]);
+    }
+
+    #[test]
+    fn limit_continuation_strips_a_repeated_anchor_across_chunks() {
+        let mut anchor = Some("the latest answer");
+        let mut held = String::new();
+        let mut echoed = false;
+        assert_eq!(continuation_delta(&mut anchor, &mut held, &mut echoed, "the latest".into()), "");
+        assert!(!echoed);
+        assert_eq!(continuation_delta(&mut anchor, &mut held, &mut echoed, " answer continues".into()), " continues");
+        assert!(echoed);
+        assert_eq!(continuation_delta(&mut anchor, &mut held, &mut echoed, " here".into()), " here");
+    }
+
+    #[tokio::test]
+    async fn length_finish_with_text_continues_the_answer() {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"first \"},\"finish_reason\":\"length\"}]}\n\n";
+        let last = "data: {\"choices\":[{\"delta\":{\"content\":\"last\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (port, captured) = stub_server_seq(vec![sse_response(first), sse_response(last)]).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+        let events = collect(&runtime, request("cut-reply", m)).await;
+        assert_eq!(events.last(), Some(&Ok(AgentRuntimeEvent::done(Some("first last".into())))));
+        let captured = captured.await.unwrap();
+        let next: Value = serde_json::from_str(captured[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(next["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "assistant" && message["content"] == "first "
+        }));
+    }
+
+    fn cut_answer_body() -> &'static str {
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Answer ends here.\"},\"finish_reason\":\"length\"}]}\n\n"
+    }
+
+    #[tokio::test]
+    async fn echoed_ending_with_stop_finishes_but_blank_continuation_fails() {
+        for (reply, expected) in [
+            ("Answer ends here.", Ok(AgentRuntimeEvent::done(Some("Answer ends here.".into())))),
+            ("", Err(AgentRuntimeError::Failed(MODEL_OUTPUT_CUT_ERROR.into()))),
+        ] {
+            let mut responses = vec![sse_response(cut_answer_body())];
+            let count = if reply.is_empty() { MAX_OUTPUT_RECOVERIES } else { 1 };
+            responses.extend(vec![sse_response(&text_body(reply)); usize::from(count)]);
+            let (port, captured) = stub_server_seq(responses).await;
+            let runtime = PiAgentRuntime::with_env(env(&[]));
+            let mut m = model("openai-compatible", "test-model");
+            m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            let events = collect(&runtime, request("echo-stop", m)).await;
+            assert_eq!(events.first(), Some(&Ok(AgentRuntimeEvent::Text { text: "Answer ends here.".into() })));
+            assert_eq!(events.iter().filter(|event| matches!(event, Ok(AgentRuntimeEvent::Text { .. }))).count(), 1);
+            assert_eq!(events.last(), Some(&expected));
+            assert_eq!(captured.await.unwrap().len(), usize::from(count) + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_response_ends_the_continuation_before_the_next_reply() {
+        for (reply, expected) in [
+            ("", "Answer ends here."),
+            ("Answer ends here. Again.", "Answer ends here.Answer ends here. Again."),
+        ] {
+            let (port, captured) = stub_server_seq(vec![
+                sse_response(cut_answer_body()),
+                sse_response(&tool_call_body("{}")),
+                sse_response(&text_body(reply)),
+            ]).await;
+            let runtime = PiAgentRuntime::with_env(env(&[]));
+            let mut m = model("openai-compatible", "test-model");
+            m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+            let mut request = request("echo-tool", m);
+            request.tools = vec![file_read_tool()];
+            request.execute_tool = Some(Arc::new(|_, _, _, _, _| Box::pin(async { Ok(json!("ready")) })));
+            let events = collect(&runtime, request).await;
+            assert_eq!(events.last(), Some(&Ok(AgentRuntimeEvent::done(Some(expected.into())))));
+            let captured = captured.await.unwrap();
+            let last: Value = serde_json::from_str(captured[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(last["messages"].as_array().unwrap().last().unwrap()["content"], "ready");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_length_finishes_fail_without_publishing_a_completed_answer() {
+        let cut = "data: {\"choices\":[{\"delta\":{\"content\":\"continued \"},\"finish_reason\":\"length\"}]}\n\n";
+        let responses = vec![sse_response(cut); usize::from(MAX_OUTPUT_RECOVERIES) + 1];
+        let (port, captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+        m.max_tokens = Some(100);
+        let events = collect(&runtime, request("repeated-cut", m)).await;
+        assert_eq!(events.last(), Some(&Err(AgentRuntimeError::Failed(MODEL_OUTPUT_CUT_ERROR.into()))));
+        assert!(!events.iter().any(|event| matches!(event, Ok(AgentRuntimeEvent::Done { .. }))));
+        assert_eq!(captured.await.unwrap().len(), usize::from(MAX_OUTPUT_RECOVERIES) + 1);
     }
 
     #[tokio::test]

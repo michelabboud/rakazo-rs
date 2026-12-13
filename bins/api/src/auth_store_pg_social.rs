@@ -72,7 +72,9 @@ impl PgAuthStore {
         if oauth_account_on(&mut tx, oauth).await?.is_some() {
             return Err(AuthError::user_already_exists());
         }
-        insert_external_user(&mut tx, &user).await?;
+        if !insert_registered_user(&mut tx, &user).await? {
+            return Err(AuthError::user_already_exists());
+        }
         self.save_oauth_account(&mut tx, oauth, None).await?;
         let (token, session) = self
             .insert_session_on(&mut tx, &user, Some(&oauth.provider_id), now)

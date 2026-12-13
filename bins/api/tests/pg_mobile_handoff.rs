@@ -7,10 +7,13 @@
 
 use rakazo_auth::{mobile_challenge_of, seal_ts_oauth_token};
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
 
-async fn serve(url: &str) -> String {
-    let state = rakazo_api::app::AppState::new(Some(url.to_owned()));
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
+async fn serve(url: &str, pool: &PgPool) -> String {
+    let state = rakazo_api::app::AppState { database_url: Some(url.to_owned()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -62,15 +65,15 @@ async fn pg_mobile_handoff_exchange_across_restart_and_race() {
         std::env::set_var("RAKAZO_STORE", "postgres");
         std::env::set_var("BETTER_AUTH_SECRET", SECRET);
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
+    pg_test_schema::with_schema(async |pool| exercise(pool, url).await).await;
+    // SAFETY: this test owns its process environment.
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("BETTER_AUTH_SECRET");
+    }
+}
 
+async fn exercise(pool: PgPool, url: String) {
     let run = format!(
         "{}-{}",
         std::process::id(),
@@ -84,13 +87,25 @@ async fn pg_mobile_handoff_exchange_across_restart_and_race() {
     let code_spent = format!("spent-{run}");
     let code_race = format!("race-{run}");
     let code_expired = format!("expired-{run}");
-    for code in [&code_restart, &code_spent, &code_race] {
-        seed_code(&pool, &format!("ver_{code}"), code, verifier, "signed.token.value", 300_000).await;
-    }
-    seed_code(&pool, &format!("ver_{code_expired}"), &code_expired, verifier, "signed.token.value", -60_000).await;
-
-    let base = serve(&url).await;
+    let base = serve(&url, &pool).await;
     let client = reqwest::Client::new();
+    let signup = client
+        .post(format!("{base}/api/auth/sign-up/email"))
+        .json(&json!({"email": "mobile@example.test", "password": "mobile fixture password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signup.status(), 200);
+    let signup: Value = signup.json().await.unwrap();
+    let token = signup["token"].as_str().expect("issued session token");
+    let user_id = signup["user"]["id"].as_str().expect("created user id");
+    let space_id = format!("space_{user_id}");
+
+    for code in [&code_restart, &code_spent, &code_race] {
+        seed_code(&pool, &format!("ver_{code}"), code, verifier, token, 300_000).await;
+    }
+    seed_code(&pool, &format!("ver_{code_expired}"), &code_expired, verifier, token, -60_000).await;
+
     let exchange = |base: String, code: String, verifier: &'static str| {
         let client = client.clone();
         async move {
@@ -126,21 +141,27 @@ async fn pg_mobile_handoff_exchange_across_restart_and_race() {
     );
 
     // Restart: a fresh router on the same database still exchanges.
-    let base2 = serve(&url).await;
+    let base2 = serve(&url, &pool).await;
     let restarted = exchange(base2, code_restart.clone(), verifier).await;
     assert_eq!(restarted.status(), 200, "exchange after restart");
     let body = restarted.json::<Value>().await.unwrap();
-    assert_eq!(body["token"], "signed.token.value", "sealed token opened: {body}");
-
-    for code in [&code_restart, &code_spent, &code_race, &code_expired] {
-        let _ = sqlx::query("DELETE FROM verification WHERE identifier LIKE $1")
-            .bind(format!("%{code}%"))
-            .execute(&pool)
-            .await;
-    }
-    unsafe {
-        std::env::remove_var("RAKAZO_STORE");
-        std::env::remove_var("BETTER_AUTH_SECRET");
-    }
-    pool.close().await;
+    assert!(body["token"].as_str() == Some(token), "handoff returned the existing session");
+    let resolved = client
+        .get(format!("{base}/api/auth/get-session"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolved.status(), 200);
+    let resolved: Value = resolved.json().await.unwrap();
+    assert_eq!(resolved["user"]["id"], user_id);
+    let counts: (i64, i64) = sqlx::query_as(r#"SELECT
+        (SELECT count(*) FROM "user"), (SELECT count(*) FROM "space_members"
+            WHERE "spaceId" = $1 AND "userId" = $2 AND "role" = 'owner')"#)
+        .bind(&space_id)
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 1), "mobile handoff reuses the account and its home");
 }

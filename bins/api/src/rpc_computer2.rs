@@ -1782,8 +1782,7 @@ impl PgComputerStore {
             control_bot_id: get("controlBotId").map(|v| id(&v)),
             control_user_id: get("controlUserId"),
             control_lease_id: get("controlLeaseId").map(|v| id(&v)),
-            control_lease_expires_at: row
-                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("controlLeaseExpiresAt")
+            control_lease_expires_at: crate::pg_timestamp::optional_utc_timestamp(row, "controlLeaseExpiresAt")
                 .map_err(pg_db_err)?
                 .map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
             home_revision: row.try_get::<Option<String>, _>("homeRevision").ok().flatten(),
