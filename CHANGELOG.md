@@ -1,5 +1,22 @@
 # Changelog
 
+## checkpoint/0.2.47 — Batch A: strict Clippy clean, H3/H4 startup hardening, L1 honest PG18 test gates
+
+- **Clippy clean:** Fixed pre-existing `-D warnings` lints in `bins/worker/tests/pg_messaging_delivery.rs` (`ScriptedReplies` alias for `clippy::type-complexity`) and `bins/worker/src/messaging_delivery.rs` (`empty-line-after-outer-attr` and `redundant-pattern-matching`).
+- **H3 / H4 startup hardening:**
+  - `bins/worker/src/config.rs`: removed runtime `TEST_DATABASE_URL` fallback (`DATABASE_URL` only), added strict `resolve_storage_mode` validation rejecting unknown `RAKAZO_STORE`/`WAKEUP_DRIVER` values, conflicting store/driver pairs, and explicit Postgres without `DATABASE_URL`; added OS-random hex incarnation suffix to `worker_id` (`rakazo-worker-<pid>-<16hex>`).
+  - `bins/api/src/{app,main}.rs`: added strict `parse_store_kind` and pre-bind validation in `run()` so unknown `RAKAZO_STORE` or `RAKAZO_STORE=postgres` without a valid `DATABASE_URL` returns `InvalidInput` cleanly before `TcpListener::bind`.
+- **L1 honest test gates:** Converted all silent early-return `TEST_DATABASE_URL`, `RAKAZO_BACKUP_DRILL_URL`, and `RAKAZO_LIVE_BINARIES` tests across 29 files into explicit `#[ignore = "..."]` gates that panic if explicitly invoked without their prerequisite.
+- **PG18 test isolation fixes:** Fixed `crates/memory/tests/postgres_memory.rs` (drop fresh stub tables after run + support real `space_members` columns), `bins/worker/tests/live_runtime.rs` (migrate + seed thread/bot/space for `0.2.43` completion persistence and check `claim_supported` for `run.continue`), and `bins/worker/tests/pg_content_migration.rs` (run in an isolated per-test schema).
+- **Verified gates:** `cargo test --workspace --locked` (67 suites: 1,324 passed, 0 failed, 35 ignored); `cargo clippy --workspace --locked --all-targets -- -D warnings` clean; all 32 `TEST_DATABASE_URL` tests passed sequentially on a single fresh PG18 database (`rakazo_test`).
+
+## checkpoint/0.2.15 – checkpoint/0.2.46 — Catch-up summary (recorded from git log)
+
+- **0.2.15 – 0.2.20:** `H4` lease fences and coalescing wakes, `C2` zero-based message seq, `H11` claim-time task filter, `H10` webhook confirmation, `M6` bounded shutdown, `M4` `jiff` billing timezone windows, `M2` live SMTP via `lettre`, `M3` updater runtime image/pin verification, `H5a` strict `AGENT_RUNTIME` selection and premature-EOF failure.
+- **0.2.21 – 0.2.30:** `H5b` Pi tool loop, `M5` all eight RPC fill procedures (`updater/*`, `releaseFreshness`, `skillDirectorySearch`, `createPairing`, `meetings.ask`, `pluginPreview`, `marketplace.catalog`), `H13` Docker supervisor HTTP client and async supervisor seam.
+- **0.2.31 – 0.2.40:** `H1a`/`H1b` content codec (`messages`, `events`, `tasks`, `rakazo_runs` mirror) + search tokens + backfill, `H2` send-side attachments & multi-quote resolution, `H5` executor hooks + approval pause + `tool_effect_receipts`, `H7` PG routines & scheduler claims, `H9` shared PG API keys & mobile passkey handoff, `H8` PG thread pins & `LISTEN`/`NOTIFY` SSE replay, `H10` v2 scrypt webhook secret sealing.
+- **0.2.41 – 0.2.46:** `H11` `messaging.send` + `messaging.reply` terminal 1:1 delivery, `M1` concurrent client-nonce replay recovery, `H8` worker bot-message persistence on completion, `H13` factory qualification + `PgComputerStore` lifecycle and control leases.
+
 ## checkpoint/0.2.14 — L1 worker single compilation
 
 - `bins/worker/src/main.rs` consumes the library facade (`rakazo_worker::…`) instead of redeclaring all ten modules privately. The binary and lib previously compiled every module twice: 45 tests ran twice and warning surfaces split. Workspace test count drops 1291 → 1246 with zero behavior change; the count is now the unique-test count. `lib.rs` doc updated to match.

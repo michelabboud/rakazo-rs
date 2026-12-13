@@ -11,7 +11,31 @@ use rakazo_auth::content_rows::{
 };
 use rakazo_db::{ContentMigrationMode, RoutineRepository, migrate_content};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgPoolOptions};
+
+fn with_search_path(url: &str, schema: &str) -> String {
+    let token = format!("-c+search_path%3D{schema}");
+    let (base, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, format!("#{f}")),
+        None => (url, String::new()),
+    };
+    let Some((head, query)) = base.split_once('?') else {
+        return format!("{base}?options={token}{fragment}");
+    };
+    let mut parts: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match parts.iter_mut().find(|p| p.starts_with("options=")) {
+        Some(p) => {
+            p.push('+');
+            p.push_str(&token);
+        }
+        None => parts.push(format!("options={token}")),
+    }
+    format!("{head}?{}{fragment}", parts.join("&"))
+}
 
 fn location(table: &str, column: &str, row_id: &str, owner: &str) -> ContentLocation {
     ContentLocation {
@@ -23,29 +47,17 @@ fn location(table: &str, column: &str, row_id: &str, owner: &str) -> ContentLoca
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_content_migration_seals_and_restores() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: gated test owns the process env; set before ring derivation.
     unsafe {
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
-    let ring = ContentKeyRing::from_process_env().expect("ring from ENCRYPTION_KEY");
-
     let run = format!(
         "{}-{}",
         std::process::id(),
@@ -54,6 +66,26 @@ async fn pg_content_migration_seals_and_restores() {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
+    let schema = format!("rakazo_cmig_{}", run.replace('-', "_"));
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect TEST_DATABASE_URL");
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .expect("create isolated schema");
+    let scoped_url = with_search_path(&url, &schema);
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&scoped_url)
+        .await
+        .expect("connect scoped TEST_DATABASE_URL");
+    rakazo_db::migrate::migrate_all(&pool)
+        .await
+        .expect("apply exported base schema");
+    let ring = ContentKeyRing::from_process_env().expect("ring from ENCRYPTION_KEY");
     let space = format!("space_mig_{run}");
     let bot = format!("bot_mig_{run}");
     let user = format!("user_mig_{run}");
@@ -318,6 +350,11 @@ async fn pg_content_migration_seals_and_restores() {
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .expect("drop isolated schema");
+    admin.close().await;
 }
 
 fn _unused(_: &PgPool) {}

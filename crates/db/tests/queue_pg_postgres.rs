@@ -38,15 +38,13 @@ fn job(queue: &str, key: &str, run_id: &str) -> Job {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn enqueue_claim_ack_and_lease_reclaim() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&url)

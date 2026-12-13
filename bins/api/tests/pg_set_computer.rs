@@ -71,15 +71,13 @@ async fn bot_row(pool: &PgPool, bot_id: &str) -> (Option<String>, DateTime<Utc>,
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_set_computer_switch_both_ways_over_postgres() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // Single test in this binary: the env selection cannot leak into
     // sibling test binaries (separate processes).
     // SAFETY: single-threaded access within this test binary.

@@ -121,15 +121,13 @@ async fn seed_bot(pool: &sqlx::PgPool, tag: &str, bot: &str, user: &str, space: 
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_computer_lifecycle_runs_and_control() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: gated test owns the process env for its duration.
     unsafe {
         std::env::set_var("SANDBOX_MAX_COMPUTERS_PER_USER", "1");

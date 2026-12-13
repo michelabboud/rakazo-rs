@@ -1401,7 +1401,6 @@ pub fn messaging_reply_handler(delivery: Arc<MessagingDelivery>) -> JobHandler {
 }
 
 #[cfg(test)]
-
 mod tests {
     use super::*;
     use std::collections::VecDeque;
@@ -1535,7 +1534,7 @@ mod tests {
         };
         match execute_spec(&fake, &spec).await {
             Err(SendOutcome::Error { permanent: false, .. }) => {}
-            other => panic!("503 must be transient, got {}", matches!(other, Ok(_))),
+            other => panic!("503 must be transient, got {}", other.is_ok()),
         }
         let (handle, _) = execute_spec(&fake, &spec).await.unwrap();
         assert_eq!(handle, "777");

@@ -62,20 +62,24 @@ fn commit(
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn postgres_markdown_store_roundtrip_and_locked_bot() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(&url)
         .await
         .expect("connect TEST_DATABASE_URL");
+    let existed_before: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.memory_documents') IS NOT NULL OR to_regclass('public.bots') IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check existing public tables");
     let store = PostgresMemoryStore::new(pool.clone());
     store.migrate().await.expect("install memory tables");
 
@@ -144,16 +148,39 @@ async fn postgres_markdown_store_roundtrip_and_locked_bot() {
         .await
         .expect("insert private bot");
     }
-    sqlx::query(
-        "INSERT INTO public.space_members (\"spaceId\", \"userId\", role) \
-         VALUES ($1, $2, 'member, owner') \
-         ON CONFLICT (\"spaceId\", \"userId\") DO UPDATE SET role = EXCLUDED.role",
+    let has_real_member_columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'space_members' \
+           AND column_name IN ('id', 'organizationId', 'createdAt')",
     )
-    .bind(&space)
-    .bind(owner)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
-    .expect("insert space owner");
+    .expect("inspect space_members columns");
+    if has_real_member_columns == 3 {
+        sqlx::query(
+            "INSERT INTO public.space_members (id, \"spaceId\", \"organizationId\", \"userId\", role, \"createdAt\") \
+             VALUES ($1, $2, $3, $4, 'member, owner', now()) \
+             ON CONFLICT (\"spaceId\", \"userId\") DO UPDATE SET role = EXCLUDED.role",
+        )
+        .bind(format!("mem-{n}"))
+        .bind(&space)
+        .bind(format!("org-{n}"))
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("insert space owner (real schema)");
+    } else {
+        sqlx::query(
+            "INSERT INTO public.space_members (\"spaceId\", \"userId\", role) \
+             VALUES ($1, $2, 'member, owner') \
+             ON CONFLICT (\"spaceId\", \"userId\") DO UPDATE SET role = EXCLUDED.role",
+        )
+        .bind(&space)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("insert space owner");
+    }
 
     // Commit (revision 1) then commit again (revision 2) with history.
     let first = store
@@ -453,5 +480,14 @@ async fn postgres_markdown_store_roundtrip_and_locked_bot() {
         .execute(&pool)
         .await
         .expect("cleanup member rows");
+    if !existed_before {
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS public.member_memory_revisions, public.member_memory_documents, \
+             public.memory_revisions, public.memory_documents, public.space_members, public.bots;",
+        )
+        .execute(&pool)
+        .await
+        .expect("drop stub tables created on fresh db");
+    }
     pool.close().await;
 }

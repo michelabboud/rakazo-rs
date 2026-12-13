@@ -416,11 +416,12 @@ fn assert_sibling_binaries() -> (std::path::PathBuf, std::path::PathBuf) {
 }
 
 #[test]
+#[ignore = "requires RAKAZO_LIVE_BINARIES=1"]
 fn real_binaries_memory_api_worker_cli_lifecycle() {
-    if !live_binaries_enabled() {
-        eprintln!("skipping real-binary lifecycle: RAKAZO_LIVE_BINARIES != 1");
-        return;
-    }
+    assert!(
+        live_binaries_enabled(),
+        "RAKAZO_LIVE_BINARIES=1 must be set to run this test"
+    );
     let (api_bin, worker_bin) = assert_sibling_binaries();
     let fake_model = start_fake_model();
     let port = free_port();
@@ -487,18 +488,17 @@ fn real_binaries_memory_api_worker_cli_lifecycle() {
 }
 
 #[test]
+#[ignore = "requires RAKAZO_LIVE_BINARIES=1 and TEST_DATABASE_URL"]
 fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
-    if !live_binaries_enabled() {
-        eprintln!("skipping PG real-binary lifecycle: RAKAZO_LIVE_BINARIES != 1");
-        return;
-    }
-    let Some(db_url) = std::env::var("TEST_DATABASE_URL")
+    assert!(
+        live_binaries_enabled(),
+        "RAKAZO_LIVE_BINARIES=1 must be set to run this test"
+    );
+    let db_url = std::env::var("TEST_DATABASE_URL")
         .ok()
-        .filter(|v| !v.trim().is_empty())
-    else {
-        eprintln!("skipping PG real-binary lifecycle: TEST_DATABASE_URL unset");
-        return;
-    };
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let (api_bin, worker_bin) = assert_sibling_binaries();
     let fake_model = start_fake_model();
     let port = free_port();

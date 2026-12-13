@@ -368,35 +368,80 @@ fn worker_binary_boots_memory_scripted_and_shuts_down() {
 /// restart-survival property the in-memory twin cannot give). Rows use
 /// pid+time-unique ids and are left in the disposable test database.
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_run_store_lifecycle_persists_across_store_instances() {
-    let Some(url) = std::env::var("TEST_DATABASE_URL")
+    let url = std::env::var("TEST_DATABASE_URL")
         .ok()
-        .filter(|v| !v.trim().is_empty())
-    else {
-        eprintln!("skipping PG run-store test: TEST_DATABASE_URL unset");
-        return;
-    };
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let pg_queue = rakazo_worker::queue::connect_pg(&url, 4)
         .await
         .expect("connect PG queue");
+    rakazo_db::migrate::migrate_all(pg_queue.pool())
+        .await
+        .expect("apply base schema");
     pg_queue.migrate().await.expect("install jobs schema");
     ensure_run_schema(pg_queue.pool())
         .await
         .expect("install runs schema");
 
-    let run_id = format!(
-        "run-pg-{}-{}",
+    let run_tag = format!(
+        "{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
+    let run_id = format!("run-pg-{run_tag}");
+    let space_id = format!("space-lr-{run_tag}");
+    let org_id = format!("org-lr-{run_tag}");
+    let user_id = format!("user-lr-{run_tag}");
+    let member_id = format!("member-lr-{run_tag}");
+    let bot_id = format!("bot-lr-{run_tag}");
+    let thread_id = format!("thread-lr-{run_tag}");
     let pool = pg_queue.pool().clone();
+    sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $2, 'LR') ON CONFLICT (id) DO NOTHING"#)
+        .bind(&space_id)
+        .bind(&org_id)
+        .execute(&pool)
+        .await
+        .expect("seed space");
+    sqlx::query(r#"INSERT INTO "user" ("id", "name", "email", "updatedAt") VALUES ($1, 'LR', $2, now()) ON CONFLICT (id) DO NOTHING"#)
+        .bind(&user_id)
+        .bind(format!("{user_id}@example.test"))
+        .execute(&pool)
+        .await
+        .expect("seed user");
+    sqlx::query(r#"INSERT INTO space_members ("id", "spaceId", "organizationId", "userId", "role", "createdAt") VALUES ($1, $2, $3, $4, 'owner', now()) ON CONFLICT ("id") DO NOTHING"#)
+        .bind(&member_id)
+        .bind(&space_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .expect("seed member");
+    sqlx::query(r#"INSERT INTO bots ("id", "spaceId", "userId", "name", "color", "updatedAt") VALUES ($1, $2, $3, 'LR', 'blue', now()) ON CONFLICT (id) DO NOTHING"#)
+        .bind(&bot_id)
+        .bind(&space_id)
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .expect("seed bot");
+    sqlx::query(r#"INSERT INTO threads ("id", "spaceId", "botId", "userId") VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING"#)
+        .bind(&thread_id)
+        .bind(&space_id)
+        .bind(&bot_id)
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .expect("seed thread");
+
     let queue = Arc::new(WorkerQueue::pg(pg_queue));
     let store = Arc::new(RunStore::Pg(PgRunStore::new(pool)));
     let registry = default_registry(Arc::clone(&store), WorkerRuntime::scripted());
-    let record = RunRecord::new(&run_id, "bot-1", "thread-1", "say hello").with_script(vec![
+    let record = RunRecord::new(&run_id, &bot_id, &thread_id, "say hello").with_script(vec![
         rakazo_adapters::ScriptedTurn {
             assistant: Some("hello back".to_string()),
             complete: true,
@@ -444,7 +489,15 @@ async fn pg_run_store_lifecycle_persists_across_store_instances() {
         .collect();
     assert_eq!(texts, vec!["hello back"]);
     assert!(
-        queue.claim("pg-test-worker").await.unwrap().is_none(),
-        "PG job acked after completion"
+        queue
+            .claim_supported("pg-test-worker", &["run.continue".to_string()])
+            .await
+            .unwrap()
+            .is_none(),
+        "run.continue PG job acked after completion"
     );
+    let _ = sqlx::query("DELETE FROM rakazo_jobs WHERE key = $1")
+        .bind(format!("messaging.reply:{run_id}"))
+        .execute(pg2.pool())
+        .await;
 }

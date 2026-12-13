@@ -4724,15 +4724,13 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
     async fn pg_webhook_reveal_requires_confirmation_and_records_audit() {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-            eprintln!("skipping: TEST_DATABASE_URL unset");
-            return;
-        };
-        if url.trim().is_empty() {
-            eprintln!("skipping: TEST_DATABASE_URL empty");
-            return;
-        }
+        let url = std::env::var("TEST_DATABASE_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
         let pool = PgPool::connect(&url).await.unwrap();
         rakazo_db::migrate::migrate_all(&pool).await.unwrap();
         exercise_webhook_confirmation(Some(pool)).await;

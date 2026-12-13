@@ -27,9 +27,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Canned provider: scripted statuses, auto message ids on 200s.
+type ScriptedReplies =
+    Arc<tokio::sync::Mutex<std::collections::VecDeque<(u16, Option<String>)>>>;
+
 struct LoopbackProvider {
     base: String,
-    script: Arc<tokio::sync::Mutex<std::collections::VecDeque<(u16, Option<String>)>>>,
+    script: ScriptedReplies,
     posts: Arc<tokio::sync::Mutex<Vec<Value>>>,
     accept: tokio::task::JoinHandle<()>,
 }
@@ -38,7 +41,7 @@ impl LoopbackProvider {
     async fn start(script: Vec<(u16, Option<String>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let script: Arc<tokio::sync::Mutex<std::collections::VecDeque<(u16, Option<String>)>>> =
+        let script: ScriptedReplies =
             Arc::new(tokio::sync::Mutex::new(script.into()));
         let posts = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let counter = Arc::new(AtomicUsize::new(800));
@@ -262,15 +265,13 @@ async fn row_state(pool: &PgPool, id: &str) -> (String, Option<String>, Option<S
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let pool = PgPool::connect(&url).await.unwrap();
     rakazo_db::migrate::migrate_all(&pool).await.unwrap();
     // rakazo_jobs must exist before cleanup touches it.
@@ -490,15 +491,13 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
 /// split per platform limit), stamps the run mirrored, drains now,
 /// and never re-records on a second delivery.
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_deliver_run_materializes_reply_lanes() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let pool = PgPool::connect(&url).await.unwrap();
     rakazo_db::migrate::migrate_all(&pool).await.unwrap();
     rakazo_worker::run_store::ensure_run_schema(&pool).await.unwrap();

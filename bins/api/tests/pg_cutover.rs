@@ -29,16 +29,14 @@ fn nonce() -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_cutover_http_flow_over_postgres() {
     let _guard = SERIAL.lock().await;
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // This integration-test binary is its own process with this one
     // test, so the env selection cannot leak into sibling binaries
     // (and no other thread here reads the variable concurrently).
@@ -238,16 +236,14 @@ async fn pg_cutover_http_flow_over_postgres() {
 /// must cancel the superseded queued run. Before the fix the receipt
 /// carried a minted run id with no row and no job behind it.
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_threads_send_creates_durable_run_and_job() {
     let _guard = SERIAL.lock().await;
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: single-threaded access within this test binary.
     unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
 
@@ -396,16 +392,14 @@ async fn pg_threads_send_creates_durable_run_and_job() {
 /// backed by the same Postgres pool — the durable `rakazo_runs` row
 /// is the source of truth, ownership via space membership.
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_task_lookup_from_fresh_state() {
     let _guard = SERIAL.lock().await;
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: single-threaded access within this test binary.
     unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
 
@@ -580,16 +574,14 @@ async fn cleanup(pool: &PgPool, space_id: &str, user_id: &str) {
 /// at rest (`rkz1:` + `$sealed`), write search tokens, mint a `space_keys`
 /// row, and reads open back to plaintext.
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_content_codec_seals_blocks_and_tokens() {
     let _guard = SERIAL.lock().await;
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: SERIAL-guarded; this binary's tests share process env.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");

@@ -62,15 +62,13 @@ async fn base_table_count(pool: &sqlx::PgPool, schema: &str) -> i64 {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn migrate_all_fresh_then_noop() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
 
     let schema = format!("rakazo_migtest_{}", nonce().replace('-', "_"));
     let admin = PgPoolOptions::new()

@@ -109,6 +109,18 @@ async fn run() -> io::Result<()> {
     let env = AppEnv::from_process();
     let addr = env.socket_addr();
     let state = app::AppState::new(env.database_url.clone());
+    match app::parse_store_kind(std::env::var("RAKAZO_STORE").ok().as_deref()) {
+        Ok(app::StoreKind::Postgres) if state.pool.is_none() => {
+            let msg = "RAKAZO_STORE=postgres requires a valid DATABASE_URL";
+            tracing::error!("{msg}");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        Ok(_) => {}
+        Err(msg) => {
+            tracing::error!("{msg}");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+    }
     let application = app::live_router(state);
 
     let listener = TcpListener::bind(addr).await.inspect_err(|err| {

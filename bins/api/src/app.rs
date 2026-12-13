@@ -71,13 +71,26 @@ pub enum StoreKind {
     Postgres,
 }
 
+/// Parse a `RAKAZO_STORE` value strictly: `None`, empty, or `memory` selects
+/// `StoreKind::Memory`; `postgres` selects `StoreKind::Postgres`; anything
+/// else is rejected so misconfigured deployments fail fast at boot.
+pub fn parse_store_kind(value: Option<&str>) -> Result<StoreKind, String> {
+    let trimmed = value.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("memory") {
+        return Ok(StoreKind::Memory);
+    }
+    if trimmed.eq_ignore_ascii_case("postgres") {
+        return Ok(StoreKind::Postgres);
+    }
+    Err(format!(
+        "unknown RAKAZO_STORE value: {trimmed:?} (expected postgres or memory)"
+    ))
+}
+
 /// Parse a `RAKAZO_STORE` value: `postgres` selects Postgres, anything
 /// else (including unset/empty) keeps the in-memory default.
 pub fn store_kind(value: Option<&str>) -> StoreKind {
-    match value.map(str::trim) {
-        Some("postgres") => StoreKind::Postgres,
-        _ => StoreKind::Memory,
-    }
+    parse_store_kind(value).unwrap_or(StoreKind::Memory)
 }
 
 /// [`store_kind`] over the live process environment (`RAKAZO_STORE`).
@@ -1057,5 +1070,14 @@ mod tests {
             body,
             json!({"json": {"code": "NOT_FOUND", "message": "Procedure nope/deep/path not found", "status": 404}})
         );
+    }
+
+    #[test]
+    fn parse_store_kind_rejects_unknown_values() {
+        assert_eq!(parse_store_kind(None), Ok(StoreKind::Memory));
+        assert_eq!(parse_store_kind(Some("")), Ok(StoreKind::Memory));
+        assert_eq!(parse_store_kind(Some("Memory")), Ok(StoreKind::Memory));
+        assert_eq!(parse_store_kind(Some("POSTGRES")), Ok(StoreKind::Postgres));
+        assert!(parse_store_kind(Some("sqlite")).is_err());
     }
 }

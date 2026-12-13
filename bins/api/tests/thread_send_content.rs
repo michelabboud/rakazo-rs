@@ -258,16 +258,14 @@ async fn send_content_attachments_quotes_and_rejections() {
 /// Gated PG twin: artifact-only send persists an image block, a
 /// two-quote send persists sealed `replyQuotes`, and reads open both.
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_send_content_artifacts_and_quotes() {
     use sqlx::{Row, postgres::PgPoolOptions};
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: this gated test shares the test binary process env; set
     // before the router builds its PG stores.
     unsafe {

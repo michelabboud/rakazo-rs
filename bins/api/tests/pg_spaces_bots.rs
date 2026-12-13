@@ -55,15 +55,13 @@ async fn count_where(pool: &PgPool, sql: &'static str, bind: &str) -> i64 {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_spaces_bots_http_flow_over_postgres() {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping: TEST_DATABASE_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: TEST_DATABASE_URL empty");
-        return;
-    }
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // Single test in this binary: the env selection cannot leak into
     // sibling test binaries (separate processes).
     // SAFETY: single-threaded access within this test binary.

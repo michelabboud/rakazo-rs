@@ -87,15 +87,13 @@ fn restore_refuses_unverified_snapshot() {
 /// and prove the pre-backup state is back in the database and the
 /// data tree (extra file gone, previous tree preserved beside it).
 #[tokio::test]
+#[ignore = "requires RAKAZO_BACKUP_DRILL_URL"]
 async fn backup_restore_drill_round_trips_database_and_data() {
-    let Ok(url) = std::env::var("RAKAZO_BACKUP_DRILL_URL") else {
-        eprintln!("skipping: RAKAZO_BACKUP_DRILL_URL unset");
-        return;
-    };
-    if url.trim().is_empty() {
-        eprintln!("skipping: RAKAZO_BACKUP_DRILL_URL empty");
-        return;
-    }
+    let url = std::env::var("RAKAZO_BACKUP_DRILL_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("RAKAZO_BACKUP_DRILL_URL must be set and non-empty to run this test");
     let pool = sqlx::PgPool::connect(&url)
         .await
         .expect("connect drill database");
