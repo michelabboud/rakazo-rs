@@ -26,6 +26,9 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 
+#[path = "public_task_cases/mod.rs"]
+mod review_cases;
+
 const INPUT: &str = "synthetic first message";
 const FIRST_REPLY: &str = "synthetic first reply";
 const NEXT_REPLY: &str = "synthetic next reply";
@@ -847,6 +850,11 @@ async fn pg_public_tasks_durable_scoped_and_atomic() {
         read_and_continue(&f, &url, &ring).await;
         legacy_task_and_wait(&f, &ring).await;
         app_send_and_manual_fire(&f, &ring).await;
+        review_cases::concurrent_creates_and_queued_followup(&f, &ring).await;
+        review_cases::superseding_is_scoped(&f, &ring).await;
+        review_cases::wait_and_stream_recover_after_dispatch(&f, &ring).await;
+        review_cases::unchanged_poll_checks_each_grant(&f, &ring).await;
+        review_cases::unavailable_bot_or_thread(&f, &ring).await;
     })
     .await;
     let trigger_cleanup = remove_rejection(&f).await;

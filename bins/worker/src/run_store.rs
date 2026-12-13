@@ -102,6 +102,8 @@ pub enum StoreError {
     Illegal(#[from] IllegalRunTransition),
     #[error("run store database error: {0}")]
     Db(String),
+    #[error("run changed during transition")]
+    ConcurrentTransition,
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -486,9 +488,9 @@ impl PgRunStore {
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         assert_transition(record.status, to)?;
-        record.status = to;
+        let from = record.status;
+        let expected_fence = record.fence;
         record.status_history.push(to);
-        record.fence = next_fence(record.fence);
         let history = serde_json::json!(
             record
                 .status_history
@@ -496,17 +498,22 @@ impl PgRunStore {
                 .map(|s| status_str(*s))
                 .collect::<Vec<_>>()
         );
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, updated_at=now() \
-             WHERE run_id=$1",
+             WHERE run_id=$1 AND status=$5 AND fence=$6",
         )
         .bind(run_id)
         .bind(status_str(to))
         .bind(&history)
-        .bind(record.fence)
+        .bind(next_fence(expected_fence))
+        .bind(status_str(from))
+        .bind(expected_fence)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::ConcurrentTransition);
+        }
         Ok(())
     }
 
@@ -717,12 +724,15 @@ impl PgRunStore {
         }
         let new_fence = next_fence(record.fence);
         let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET fence=$3, updated_at=now() \
+            "UPDATE public.rakazo_runs SET fence=$3, updated_at=now(),
+                events=events || jsonb_build_array(jsonb_build_object(
+                    'seq', jsonb_array_length(events), 'kind', $4::text, 'payload', '{}'::jsonb))
              WHERE run_id=$1 AND fence=$2",
         )
         .bind(run_id)
         .bind(expected_fence)
         .bind(new_fence)
+        .bind(rakazo_db::public_tasks::RUN_ATTEMPT_RESET_EVENT)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

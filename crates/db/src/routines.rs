@@ -260,9 +260,9 @@ impl RoutineRepository {
         sqlx::query(
             r#"INSERT INTO public.rakazo_runs
                (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history,
-                task_id, space_id, user_id, created_at, updated_at)
+                task_id, space_id, user_id, created_at, updated_at, trigger)
                SELECT id, "botId", "threadId", $2, "modelProvider", "modelId", status,
-                      jsonb_build_array(status), "taskId", "spaceId", "userId", "createdAt", "updatedAt"
+                      jsonb_build_array(status), "taskId", "spaceId", "userId", "createdAt", "updatedAt", trigger
                FROM runs WHERE id = $1
                ON CONFLICT (run_id) DO NOTHING"#,
         )

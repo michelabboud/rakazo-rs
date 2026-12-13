@@ -29,7 +29,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     sync::{
-        Arc,
+        Arc, Mutex as SyncMutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -49,14 +49,19 @@ use rakazo_auth::{
     API_KEY_RATE_LIMIT, SlidingWindowRateLimiter, StoredApiKey, VerifiedApiKey, create_api_key,
     hash_api_key, verify_api_key_record,
 };
-use rakazo_contracts::threads::{THREAD_MESSAGE_TEXT_MAX_LENGTH, ThreadSendInput, ThreadTarget};
-use rakazo_db::public_tasks::{PublicTaskStatus, TASK_FAILURE_MESSAGE, TaskRead, TaskSnapshot};
+use rakazo_contracts::{
+    ids::ConversationMode,
+    threads::{THREAD_MESSAGE_TEXT_MAX_LENGTH, ThreadSendInput, ThreadTarget},
+};
+use rakazo_db::public_tasks::{
+    PublicTaskStatus, TASK_FAILURE_MESSAGE, TaskAccess, TaskRead, TaskSnapshot, TaskViewer,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Digest as _;
 use tokio::sync::{Mutex, broadcast};
 
-use crate::store_pg::{PgStore, PublicDispatch};
+use crate::store_pg::{PgStore, PublicDispatch, public_storage_failure};
 
 /// TS `MAX_PUBLIC_API_BODY_BYTES`: 1 MiB, applied to chat/task writes.
 pub const MAX_PUBLIC_API_BODY_BYTES: usize = 1024 * 1024;
@@ -65,6 +70,7 @@ pub use rakazo_db::public_tasks::CREATE_RUNS_TABLE_SQL;
 pub const NON_STREAMING_WAIT_MS: u64 = 15 * 60_000;
 /// TS `MAX_OPEN_FOLLOWS_PER_KEY`: live task streams one key may hold.
 pub const MAX_OPEN_FOLLOWS_PER_KEY: usize = 20;
+const MAX_OPEN_FOLLOWS_PER_USER: usize = MAX_OPEN_FOLLOWS_PER_KEY;
 /// How often a task stream with nothing new says so (TS heartbeat ping).
 const FOLLOW_PING_INTERVAL: Duration = Duration::from_secs(15);
 const DURABLE_TASK_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -297,6 +303,18 @@ pub fn unsent_text(sent: &str, answer: &str) -> String {
     }
 }
 
+fn chat_content_delta(sent: &mut String, answer: String) -> ChatDelta {
+    let content = unsent_text(sent, &answer);
+    // A restarted run may rebuild text that this connection already sent.
+    if !sent.starts_with(&answer) {
+        *sent = answer;
+    }
+    ChatDelta {
+        role: None,
+        content: (!content.is_empty()).then_some(content),
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChatCompletion {
     pub id: String,
@@ -524,6 +542,10 @@ impl PublicFailure {
         Self::not_found("No task with that id")
     }
 
+    pub(crate) fn bot_not_found() -> Self {
+        Self::not_found("No bot with that id or name")
+    }
+
     pub(crate) fn space_paused() -> Self {
         Self::forbidden("This space is paused")
     }
@@ -678,6 +700,9 @@ fn shared_bots(shared: &SharedStores, caller: &KeyCaller) -> Vec<SeedBot> {
     let mut bots = Vec::new();
     for space in &navigation.spaces {
         for bot in &space.bots {
+            if bot.conversation_mode != ConversationMode::Shared {
+                continue;
+            }
             bots.push(SeedBot {
                 id: bot.id.as_str().to_owned(),
                 name: bot.name.clone(),
@@ -776,7 +801,8 @@ struct Core {
     tasks: Mutex<HashMap<String, Arc<TaskCell>>>,
     runtime: Arc<ScriptedAgentRuntime>,
 
-    open_follows: Mutex<HashMap<String, usize>>,
+    open_follows: SyncMutex<FollowCounts>,
+    task_pollers: SyncMutex<HashMap<String, Arc<TaskPoller>>>,
     requests_per_minute: u32,
     wait_timeout_ms: AtomicU64,
     ping_interval: Duration,
@@ -825,7 +851,8 @@ impl PublicApiState {
                 tasks: Mutex::new(HashMap::new()),
                 runtime: Arc::new(ScriptedAgentRuntime::new()),
 
-                open_follows: Mutex::new(HashMap::new()),
+                open_follows: SyncMutex::default(),
+                task_pollers: SyncMutex::default(),
                 requests_per_minute: API_KEY_RATE_LIMIT.max_requests,
                 wait_timeout_ms: AtomicU64::new(NON_STREAMING_WAIT_MS),
                 ping_interval: FOLLOW_PING_INTERVAL,
@@ -941,8 +968,7 @@ impl PublicApiState {
         self.core.bots.lock().await.push(bot);
     }
 
-    /// Sets the non-streaming chat wait (`NON_STREAMING_WAIT_MS` by
-    /// default) and returns this state for chaining.
+    /// Sets the chat wait deadline (`NON_STREAMING_WAIT_MS` by default).
     pub fn with_wait_timeout(&self, timeout: Duration) -> Self {
         self.set_wait_timeout(timeout);
         self.clone()
@@ -988,7 +1014,7 @@ impl PublicApiState {
             let record = repo
                 .find_by_hashes(&[hash_api_key(&key), hex])
                 .await
-                .map_err(|_| PublicFailure::storage_unavailable())?;
+                .map_err(|_| public_storage_failure("authenticate", "database"))?;
             if let Some(record) = record {
                 let now = now_ms();
                 let result = {
@@ -998,7 +1024,7 @@ impl PublicApiState {
                 if matches!(result, VerifiedApiKey::Ok { .. }) {
                     let count = record.request_count.unwrap_or(0) as i64 + 1;
                     if repo.touch(&record.id, count, now, now).await.is_err() {
-                        tracing::warn!("api key touch failed");
+                        tracing::warn!(class = "database", "api key touch failed");
                     }
                 }
                 verified = Some(result);
@@ -1051,7 +1077,7 @@ impl PublicApiState {
             let user = auth
                 .get_user_by_id(&user_id)
                 .await
-                .map_err(|_| PublicFailure::storage_unavailable())?;
+                .map_err(|_| public_storage_failure("authenticate", "user_store"))?;
             if let Some(record) = user.filter(|record| !record.is_deactivated()) {
                 return Ok(KeyCaller {
                     user_id,
@@ -1077,7 +1103,7 @@ impl PublicApiState {
             return store
                 .list_public_bots(&caller.user_id)
                 .await
-                .map_err(|_| PublicFailure::storage_unavailable());
+                .map_err(|_| public_storage_failure("list_bots", "database"));
         }
         let mut bots: Vec<SeedBot> = self
             .core
@@ -1137,7 +1163,7 @@ impl PublicApiState {
         {
             return Err(PublicFailure::space_paused());
         }
-        Err(PublicFailure::not_found("No bot with that id or name"))
+        Err(PublicFailure::bot_not_found())
     }
 
     async fn own_memory_task(
@@ -1157,6 +1183,15 @@ impl PublicApiState {
         if cell.space_paused {
             return Err(PublicFailure::space_paused());
         }
+        if let Some(shared) = &self.core.shared
+            && let Some(actor) = actor_for(caller, &cell.space_id)
+            && shared
+                .store
+                .get_bot_including_archived(&actor, &cell.bot_id)
+                .is_ok_and(|bot| bot.conversation_mode == ConversationMode::Private)
+        {
+            return Err(PublicFailure::task_not_found());
+        }
         Ok(cell)
     }
 
@@ -1174,35 +1209,15 @@ impl PublicApiState {
         }
     }
 
-    async fn assert_can_follow(&self, caller: &KeyCaller) -> Result<(), PublicFailure> {
-        let count = self
-            .core
-            .open_follows
-            .lock()
-            .await
-            .get(&caller.key_id)
-            .copied()
-            .unwrap_or(0);
-        if count >= MAX_OPEN_FOLLOWS_PER_KEY {
-            return Err(PublicFailure::too_many_requests(
-                "Too many open streams for this API key",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn acquire_follow(&self, caller: &KeyCaller) -> Result<FollowGuard, PublicFailure> {
-        self.assert_can_follow(caller).await?;
-        *self
-            .core
-            .open_follows
-            .lock()
-            .await
-            .entry(caller.key_id.clone())
-            .or_default() += 1;
+    fn acquire_follow(&self, caller: &KeyCaller) -> Result<FollowGuard, PublicFailure> {
+        let mut follows = self.core.open_follows.lock().expect("follow counts");
+        follows.check(caller)?;
+        *follows.keys.entry(caller.key_id.clone()).or_default() += 1;
+        *follows.users.entry(caller.user_id.clone()).or_default() += 1;
         Ok(FollowGuard {
             core: Arc::clone(&self.core),
             key_id: caller.key_id.clone(),
+            user_id: caller.user_id.clone(),
         })
     }
 
@@ -1324,6 +1339,15 @@ impl PublicApiState {
                 "clientNonce": format!("api:{task_id}"),
             }))
             .ok()?;
+        if shared
+            .store
+            .get_bot(&actor, &bot.id)
+            .ok()?
+            .conversation_mode
+            != ConversationMode::Shared
+        {
+            return None;
+        }
         if shared.store.send_message(&actor, &input).is_err() {
             tracing::debug!(bot_id = %bot.id, "public task: thread append skipped");
             return None;
@@ -1509,16 +1533,24 @@ impl PublicApiState {
 
     /// The task once it settles, or as it reads when the wait runs out
     /// (`waitForTask`); `wait` is the non-streaming chat wait.
-    async fn wait_for_task(&self, source: TaskSource) -> Result<PublicTask, PublicFailure> {
-        let mut updates = TaskUpdates::new(source);
-        let deadline = tokio::time::sleep(self.wait_timeout());
-        tokio::pin!(deadline);
-        let mut task = updates.source.read().await?;
+    async fn wait_for_task(&self, started: StartedTask) -> Result<Arc<PublicTask>, PublicFailure> {
+        let deadline = tokio::time::Instant::now() + self.wait_timeout();
+        let mut updates = TaskUpdates::new(&self.core, started.source);
+        let committed = Arc::new(started.task);
+        let mut task = updates.starting_snapshot(&committed).await;
+        let mut storage_unavailable = false;
         while !task_settled(task.status) {
-            task = tokio::select! {
-                next = updates.next() => next?,
-                _ = &mut deadline => return updates.source.read().await,
-            };
+            match tokio::time::timeout_at(deadline, updates.next()).await {
+                Ok(Ok(next)) => {
+                    task = next;
+                    storage_unavailable = false;
+                }
+                Ok(Err(failure)) if failure.status == StatusCode::SERVICE_UNAVAILABLE.as_u16() => {
+                    storage_unavailable = true
+                }
+                Ok(Err(failure)) => return Err(failure),
+                Err(_) => return Ok(if storage_unavailable { committed } else { task }),
+            }
         }
         Ok(task)
     }
@@ -1585,35 +1617,214 @@ impl TaskSource {
     }
 }
 
-struct TaskUpdates {
-    source: TaskSource,
-    memory_events: Option<broadcast::Receiver<()>>,
-    next_poll: tokio::time::Instant,
+enum TaskUpdates {
+    Memory {
+        cell: Arc<TaskCell>,
+        events: broadcast::Receiver<()>,
+    },
+    Postgres(PgTaskFollow),
 }
 
 impl TaskUpdates {
-    fn new(source: TaskSource) -> Self {
-        let memory_events = match &source {
-            TaskSource::Memory(cell) => Some(cell.subscribe()),
-            TaskSource::Postgres { .. } => None,
-        };
-        Self {
-            source,
-            memory_events,
-            next_poll: tokio::time::Instant::now(),
+    fn new(core: &Arc<Core>, source: TaskSource) -> Self {
+        match source {
+            TaskSource::Memory(cell) => Self::Memory {
+                events: cell.subscribe(),
+                cell,
+            },
+            TaskSource::Postgres {
+                store,
+                user_id,
+                key_id,
+                task_id,
+            } => Self::Postgres(PgTaskFollow::subscribe(
+                core,
+                store,
+                task_id,
+                (user_id, key_id),
+            )),
         }
     }
 
-    async fn next(&mut self) -> Result<PublicTask, PublicFailure> {
-        if let Some(events) = &mut self.memory_events {
-            // A lagged receiver can still read the current snapshot.
-            let _ = events.recv().await;
-        } else {
-            tokio::time::sleep_until(self.next_poll).await;
+    async fn starting_snapshot(&self, committed: &Arc<PublicTask>) -> Arc<PublicTask> {
+        match self {
+            Self::Memory { cell, .. } => Arc::new(cell.snapshot().await),
+            Self::Postgres(_) => Arc::clone(committed),
         }
-        let result = self.source.read().await;
-        self.next_poll = tokio::time::Instant::now() + DURABLE_TASK_POLL_INTERVAL;
-        result
+    }
+
+    fn pool_closed(&self) -> bool {
+        matches!(self, Self::Postgres(follow) if follow.poller.store.pool().is_closed())
+    }
+
+    async fn next(&mut self) -> Result<Arc<PublicTask>, PublicFailure> {
+        match self {
+            Self::Memory { cell, events } => {
+                // A lagged receiver can still read the current snapshot.
+                let _ = events.recv().await;
+                Ok(Arc::new(cell.snapshot().await))
+            }
+            Self::Postgres(follow) => follow.next().await,
+        }
+    }
+}
+
+type TaskGrants = HashMap<u64, TaskAccess>;
+
+struct TaskPollState {
+    generation: u64,
+    next_poll: tokio::time::Instant,
+    grants: Result<TaskGrants, PublicFailure>,
+    version: Option<serde_json::Value>,
+    snapshot: Option<Arc<PublicTask>>,
+}
+
+struct TaskPoller {
+    store: Arc<PgStore>,
+    task_id: String,
+    viewers: SyncMutex<HashMap<u64, (String, Option<String>)>>,
+    next_slot: AtomicU64,
+    state: Mutex<TaskPollState>,
+}
+
+impl TaskPoller {
+    fn new(store: Arc<PgStore>, task_id: String) -> Self {
+        Self {
+            store,
+            task_id,
+            viewers: SyncMutex::default(),
+            next_slot: AtomicU64::new(0),
+            state: Mutex::new(TaskPollState {
+                generation: 0,
+                next_poll: tokio::time::Instant::now(),
+                grants: Ok(TaskGrants::new()),
+                version: None,
+                snapshot: None,
+            }),
+        }
+    }
+
+    async fn refresh(&self, state: &mut TaskPollState) {
+        let viewers: Vec<_> = self
+            .viewers
+            .lock()
+            .expect("task viewers")
+            .iter()
+            .map(|(&slot, identity)| (slot, identity.clone()))
+            .collect();
+        let identities: Vec<_> = viewers
+            .iter()
+            .map(|(_, (user_id, key_id))| TaskViewer {
+                user_id,
+                key_id: key_id.as_deref(),
+            })
+            .collect();
+        state.grants = match self
+            .store
+            .poll_public_task(&self.task_id, &identities, state.version.as_ref())
+            .await
+        {
+            Ok(poll) if poll.access.len() == viewers.len() => {
+                if let Some(snapshot) = poll.snapshot {
+                    state.version = poll.version;
+                    state.snapshot = Some(Arc::new(snapshot.into()));
+                } else if !poll.access.contains(&TaskAccess::Allowed) {
+                    state.version = None;
+                    state.snapshot = None;
+                }
+                Ok(viewers
+                    .iter()
+                    .map(|(slot, _)| *slot)
+                    .zip(poll.access)
+                    .collect())
+            }
+            Ok(_) => Err(public_storage_failure("poll", "invalid_grant_count")),
+            Err(failure) => Err(failure),
+        };
+        state.generation += 1;
+        let interval = if state.grants.is_ok() {
+            DURABLE_TASK_POLL_INTERVAL
+        } else {
+            Duration::from_secs(TASK_STORAGE_RETRY_AFTER_SECONDS)
+        };
+        state.next_poll = tokio::time::Instant::now() + interval;
+    }
+}
+
+/// Followers drive a single read per task per interval. Each result carries
+/// grants for the followers registered when that read began.
+struct PgTaskFollow {
+    core: Arc<Core>,
+    poller: Arc<TaskPoller>,
+    slot: u64,
+    generation: u64,
+}
+
+impl PgTaskFollow {
+    fn subscribe(
+        core: &Arc<Core>,
+        store: Arc<PgStore>,
+        task_id: String,
+        viewer: (String, Option<String>),
+    ) -> Self {
+        let mut tasks = core.task_pollers.lock().expect("task pollers");
+        let poller = Arc::clone(
+            tasks
+                .entry(task_id.clone())
+                .or_insert_with(|| Arc::new(TaskPoller::new(store, task_id))),
+        );
+        let slot = poller.next_slot.fetch_add(1, Ordering::Relaxed);
+        poller
+            .viewers
+            .lock()
+            .expect("task viewers")
+            .insert(slot, viewer);
+        Self {
+            core: Arc::clone(core),
+            poller,
+            slot,
+            generation: 0,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Arc<PublicTask>, PublicFailure> {
+        loop {
+            let mut state = self.poller.state.lock().await;
+            if state.next_poll <= tokio::time::Instant::now() {
+                self.poller.refresh(&mut state).await;
+            }
+            if self.generation < state.generation {
+                self.generation = state.generation;
+                match state.grants.as_ref().map_err(Clone::clone)?.get(&self.slot) {
+                    Some(TaskAccess::Allowed) => {
+                        return state
+                            .snapshot
+                            .clone()
+                            .ok_or_else(|| public_storage_failure("poll", "missing_snapshot"));
+                    }
+                    Some(TaskAccess::Missing) => return Err(PublicFailure::task_not_found()),
+                    Some(TaskAccess::Paused) => return Err(PublicFailure::space_paused()),
+                    Some(TaskAccess::Revoked) => {
+                        return Err(PublicFailure::unauthorized("Access has expired"));
+                    }
+                    None => {}
+                }
+            }
+            let next_poll = state.next_poll;
+            drop(state);
+            tokio::time::sleep_until(next_poll).await;
+        }
+    }
+}
+
+impl Drop for PgTaskFollow {
+    fn drop(&mut self) {
+        let mut tasks = self.core.task_pollers.lock().expect("task pollers");
+        let mut viewers = self.poller.viewers.lock().expect("task viewers");
+        viewers.remove(&self.slot);
+        if viewers.is_empty() {
+            tasks.remove(&self.poller.task_id);
+        }
     }
 }
 
@@ -1623,25 +1834,48 @@ pub(crate) struct StartedTask {
     pub callback_secret: Option<String>,
 }
 
-/// Counts one open follow stream against its key until dropped.
+#[derive(Default)]
+struct FollowCounts {
+    keys: HashMap<String, usize>,
+    users: HashMap<String, usize>,
+}
+
+impl FollowCounts {
+    fn check(&self, caller: &KeyCaller) -> Result<(), PublicFailure> {
+        if self.keys.get(&caller.key_id).copied().unwrap_or(0) >= MAX_OPEN_FOLLOWS_PER_KEY {
+            return Err(PublicFailure::too_many_requests(
+                "Too many open streams for this API key",
+            ));
+        }
+        if self.users.get(&caller.user_id).copied().unwrap_or(0) >= MAX_OPEN_FOLLOWS_PER_USER {
+            return Err(PublicFailure::too_many_requests(
+                "Too many open streams for this user",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Releases both quotas even when the response body is dropped before polling.
 pub struct FollowGuard {
     core: Arc<Core>,
     key_id: String,
+    user_id: String,
 }
 
 impl Drop for FollowGuard {
     fn drop(&mut self) {
-        let core = Arc::clone(&self.core);
-        let key_id = self.key_id.clone();
-        tokio::spawn(async move {
-            let mut follows = core.open_follows.lock().await;
-            if let Some(count) = follows.get_mut(&key_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    follows.remove(&key_id);
-                }
+        fn release(counts: &mut HashMap<String, usize>, id: &str) {
+            let count = counts.get_mut(id).expect("registered follow");
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(id);
             }
-        });
+        }
+
+        let mut follows = self.core.open_follows.lock().expect("follow counts");
+        release(&mut follows.keys, &self.key_id);
+        release(&mut follows.users, &self.user_id);
     }
 }
 
@@ -1663,9 +1897,14 @@ where
                 .insert(axum::http::HeaderName::from_static(name), header_value);
         }
     }
-    if let Some(task_id) = task_id
-        && let Ok(value) = axum::http::HeaderValue::from_str(task_id)
-    {
+    if let Some(task_id) = task_id {
+        return with_task_id(response, task_id);
+    }
+    response
+}
+
+fn with_task_id(mut response: Response, task_id: &str) -> Response {
+    if let Ok(value) = header::HeaderValue::from_str(task_id) {
         response.headers_mut().insert("x-rakazo-task-id", value);
     }
     response
@@ -1880,7 +2119,7 @@ async fn send_message_handler(
 
 struct TaskFollowState {
     updates: TaskUpdates,
-    last: PublicTask,
+    last: Arc<PublicTask>,
     ping_interval: Duration,
     ping_due: tokio::time::Instant,
     _guard: FollowGuard,
@@ -1907,13 +2146,17 @@ async fn get_task_events_handler(
         Ok(source) => source,
         Err(failure) => return failure.task_response(),
     };
-    let updates = TaskUpdates::new(source);
-    let last = match updates.source.read().await {
-        Ok(task) => task,
+    let guard = match state.acquire_follow(&caller) {
+        Ok(guard) => guard,
         Err(failure) => return failure.task_response(),
     };
-    let guard = match state.acquire_follow(&caller).await {
-        Ok(guard) => guard,
+    let mut updates = TaskUpdates::new(&state.core, source);
+    let initial = match &updates {
+        TaskUpdates::Memory { cell, .. } => Ok(Arc::new(cell.snapshot().await)),
+        TaskUpdates::Postgres(_) => updates.next().await,
+    };
+    let last = match initial {
+        Ok(task) => task,
         Err(failure) => return failure.task_response(),
     };
     let ping_interval = state.core.ping_interval;
@@ -1944,6 +2187,7 @@ async fn get_task_events_handler(
                         return Some((Ok(task_event(&follow.last)), follow));
                     }
                     Ok(_) => {}
+                    Err(failure) if failure.status == StatusCode::SERVICE_UNAVAILABLE.as_u16() && !follow.updates.pool_closed() => {}
                     Err(failure) => {
                         follow.ended = true;
                         let event = Event::default().event("error")
@@ -1976,12 +2220,13 @@ struct ChatFollowState {
     model: String,
     created: i64,
     earlier_output: String,
-    last: PublicTask,
+    last: Arc<PublicTask>,
     sent_answer: String,
     phase: ChatPhase,
+    deadline: Option<tokio::time::Instant>,
     ping_interval: Duration,
     ping_due: tokio::time::Instant,
-    _guard: Option<FollowGuard>,
+    _guard: FollowGuard,
 }
 
 impl ChatFollowState {
@@ -1995,17 +2240,8 @@ impl ChatFollowState {
             return Some(self.terminal_event());
         }
         let answer = task_answer(&self.last, &self.earlier_output);
-        let content = unsent_text(&self.sent_answer, &answer);
-        self.sent_answer = answer;
-        (!content.is_empty()).then(|| {
-            self.chunk(
-                ChatDelta {
-                    role: None,
-                    content: Some(content),
-                },
-                None,
-            )
-        })
+        let delta = chat_content_delta(&mut self.sent_answer, answer);
+        delta.content.is_some().then(|| self.chunk(delta, None))
     }
 
     fn terminal_event(&mut self) -> Event {
@@ -2022,16 +2258,7 @@ impl ChatFollowState {
         } else {
             self.phase = ChatPhase::Done;
             let answer = task_answer(&self.last, &self.earlier_output);
-            let content = unsent_text(&self.sent_answer, &answer);
-            self.sent_answer = answer;
-            let delta = if content.is_empty() {
-                ChatDelta::default()
-            } else {
-                ChatDelta {
-                    role: None,
-                    content: Some(content),
-                }
-            };
+            let delta = chat_content_delta(&mut self.sent_answer, answer);
             self.chunk(delta, Some(finish_reason(&self.last)))
         }
     }
@@ -2057,20 +2284,9 @@ async fn chat_completions_handler(
         Ok(text) => text,
         Err(failure) => return failure.open_ai_response(),
     };
-    let durable = match state.pg_store() {
-        Ok(store) => store.is_some(),
+    let guard = match state.acquire_follow(&caller) {
+        Ok(guard) => guard,
         Err(failure) => return failure.open_ai_response(),
-    };
-    let guard = if request.stream == Some(true) || durable {
-        match state.acquire_follow(&caller).await {
-            Ok(guard) => Some(guard),
-            Err(failure) => return failure.open_ai_response(),
-        }
-    } else {
-        if let Err(failure) = state.assert_can_follow(&caller).await {
-            return failure.open_ai_response();
-        }
-        None
     };
     let started = match state.create_task(&caller, &request.model, text, None).await {
         Ok(started) => started,
@@ -2081,11 +2297,11 @@ async fn chat_completions_handler(
 
     let earlier_output = started.source.earlier_output().await;
     if request.stream != Some(true) {
-        let task = match state.wait_for_task(started.source).await {
+        let task = match state.wait_for_task(started).await {
             Ok(task) => task,
-            Err(failure) => return failure.open_ai_response(),
+            Err(failure) => return with_task_id(failure.open_ai_response(), &task_id),
         };
-        let mut response = if matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+        let response = if matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
             let message = task
                 .error
                 .clone()
@@ -2100,17 +2316,13 @@ async fn chat_completions_handler(
             ))
             .into_response()
         };
-        if let Ok(value) = axum::http::HeaderValue::from_str(&task_id) {
-            response.headers_mut().insert("x-rakazo-task-id", value);
-        }
-        return response;
+        return with_task_id(response, &task_id);
     }
 
-    let updates = TaskUpdates::new(started.source);
-    let last = match updates.source.read().await {
-        Ok(task) => task,
-        Err(failure) => return failure.open_ai_response(),
-    };
+    let updates = TaskUpdates::new(&state.core, started.source);
+    let last = updates.starting_snapshot(&Arc::new(started.task)).await;
+    let deadline = matches!(updates, TaskUpdates::Postgres(_))
+        .then(|| tokio::time::Instant::now() + state.wait_timeout());
     let follow = ChatFollowState {
         updates,
         model: request.model.clone(),
@@ -2119,6 +2331,7 @@ async fn chat_completions_handler(
         last,
         sent_answer: String::new(),
         phase: ChatPhase::Role,
+        deadline,
         ping_interval: state.core.ping_interval,
         ping_due: tokio::time::Instant::now() + state.core.ping_interval,
         _guard: guard,
@@ -2151,6 +2364,7 @@ async fn chat_completions_handler(
                                 }
                             }
                             Ok(_) => {}
+                            Err(failure) if failure.status == StatusCode::SERVICE_UNAVAILABLE.as_u16() => {}
                             Err(failure) => {
                                 follow.phase = ChatPhase::Done;
                                 let body = open_ai_error(failure.status, &failure.message);
@@ -2158,6 +2372,16 @@ async fn chat_completions_handler(
                                 return Some((Ok(event), follow));
                             }
                         },
+                        _ = async {
+                            match follow.deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            follow.phase = ChatPhase::Done;
+                            let event = follow.chunk(ChatDelta::default(), Some(finish_reason(&follow.last)));
+                            return Some((Ok(event), follow));
+                        }
                         _ = tokio::time::sleep_until(follow.ping_due) => {
                             follow.ping_due = tokio::time::Instant::now() + follow.ping_interval;
                             return Some((Ok(ping_event()), follow));
@@ -2975,6 +3199,130 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["error"]["type"], "api_error");
         assert!(!body["error"]["message"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn chat_stream_does_not_repeat_replayed_prefix() {
+        let mut sent = String::new();
+        let mut delta = |answer: &str| chat_content_delta(&mut sent, answer.to_owned()).content;
+        assert_eq!(delta("first"), Some("first".to_owned()));
+        assert_eq!(delta(""), None);
+        assert_eq!(delta("fir"), None);
+        assert_eq!(delta("first"), None);
+        assert_eq!(delta("first and second"), Some(" and second".to_owned()));
+    }
+
+    #[test]
+    fn follow_limit_counts_keys_and_users_and_releases_both() {
+        let state = PublicApiState::empty();
+        let mut caller = KeyCaller {
+            user_id: "member".to_owned(),
+            key_id: "primary".to_owned(),
+            email: String::new(),
+            persisted_key: false,
+        };
+        let mut guards = (0..MAX_OPEN_FOLLOWS_PER_KEY)
+            .map(|_| state.acquire_follow(&caller).unwrap())
+            .collect::<Vec<_>>();
+        let key_limit = state.acquire_follow(&caller).err().unwrap();
+        assert_eq!(key_limit.status, 429);
+        assert_eq!(key_limit.message, "Too many open streams for this API key");
+        caller.key_id = "secondary".to_owned();
+        let user_limit = state.acquire_follow(&caller).err().unwrap();
+        assert_eq!(user_limit.status, 429);
+        assert_eq!(user_limit.message, "Too many open streams for this user");
+        caller.user_id = "other_member".to_owned();
+        assert!(state.acquire_follow(&caller).is_ok());
+        caller.user_id = "member".to_owned();
+        drop(guards.pop());
+        assert!(state.acquire_follow(&caller).is_ok());
+    }
+
+    #[test]
+    fn memory_bot_list_omits_private_bots() {
+        let store = Arc::new(crate::store::InMemoryStore::new());
+        let caller = KeyCaller {
+            user_id: "fixture_member".to_owned(),
+            key_id: "fixture_key".to_owned(),
+            email: "member@example.test".to_owned(),
+            persisted_key: false,
+        };
+        let space_id = format!("space_{}", caller.user_id);
+        store.seed_space(&space_id, "Home", &[caller.user_id.as_str()], true);
+        store
+            .create_bot(
+                &actor_for(&caller, &space_id).unwrap(),
+                &rakazo_contracts::bots::CreateBotInput {
+                    name: "Private Bot".to_owned(),
+                    conversation_mode: Some(ConversationMode::Private),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let shared = SharedStores {
+            store,
+            auth: None,
+            pg_store: None,
+            pg_pool: None,
+        };
+        assert!(shared_bots(&shared, &caller).is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_returns_committed_receipt_when_storage_is_unavailable() {
+        let pool = sqlx::PgPool::connect_lazy("postgresql:///unused").unwrap();
+        pool.close().await;
+        let state = PublicApiState::empty().with_wait_timeout(Duration::from_millis(20));
+        let task = PublicTask {
+            id: "fixture_task".to_owned(),
+            object: "task".to_owned(),
+            bot_id: "fixture_bot".to_owned(),
+            status: TaskStatus::Working,
+            output: String::new(),
+            question: None,
+            error: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        let result = state
+            .wait_for_task(StartedTask {
+                source: TaskSource::Postgres {
+                    store: Arc::new(PgStore::new(pool)),
+                    user_id: "fixture_member".to_owned(),
+                    key_id: Some("fixture_key".to_owned()),
+                    task_id: task.id.clone(),
+                },
+                task: task.clone(),
+                callback_secret: None,
+            })
+            .await
+            .expect("a committed task remains acknowledged");
+        assert_eq!(*result, task);
+    }
+
+    #[tokio::test]
+    async fn durable_followers_share_one_poller_until_last_drop() {
+        let pool = sqlx::PgPool::connect_lazy("postgresql:///unused").unwrap();
+        let store = Arc::new(PgStore::new(pool));
+        let state = PublicApiState::empty();
+        let first = PgTaskFollow::subscribe(
+            &state.core,
+            Arc::clone(&store),
+            "task".to_owned(),
+            ("member".to_owned(), Some("first_key".to_owned())),
+        );
+        let second = PgTaskFollow::subscribe(
+            &state.core,
+            store,
+            "task".to_owned(),
+            ("member".to_owned(), Some("second_key".to_owned())),
+        );
+        assert!(Arc::ptr_eq(&first.poller, &second.poller));
+        assert_ne!(first.slot, second.slot);
+        drop(first);
+        assert!(state.core.task_pollers.lock().unwrap().contains_key("task"));
+        drop(second);
+        assert!(state.core.task_pollers.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
