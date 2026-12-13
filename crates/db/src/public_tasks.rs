@@ -39,6 +39,8 @@ ALTER TABLE rakazo_runs \
   ADD COLUMN IF NOT EXISTS created_at timestamptz; \
 CREATE INDEX IF NOT EXISTS rakazo_runs_task_id_idx ON rakazo_runs (task_id) \
   WHERE task_id IS NOT NULL; \
+CREATE INDEX IF NOT EXISTS rakazo_runs_working_idx ON rakazo_runs (run_id) \
+  WHERE status IN ('queued', 'leased', 'running'); \
 CREATE INDEX IF NOT EXISTS rakazo_runs_queued_conversation_idx \
   ON rakazo_runs (thread_id, bot_id, space_id, user_id) \
   WHERE status = 'queued' AND trigger IN ('user', 'reaction');";
@@ -46,6 +48,7 @@ CREATE INDEX IF NOT EXISTS rakazo_runs_queued_conversation_idx \
 // Extend the readiness check together with the DDL on every schema change.
 const RUN_SCHEMA_READY_SQL: &str = r#"
     SELECT to_regclass(format('%I.rakazo_runs_task_id_idx', $1::text)) IS NOT NULL
+       AND to_regclass(format('%I.rakazo_runs_working_idx', $1::text)) IS NOT NULL
        AND to_regclass(format('%I.rakazo_runs_queued_conversation_idx', $1::text)) IS NOT NULL
        AND NOT EXISTS (
            SELECT unnest(ARRAY['checkpoint', 'messaging_mirrored_at', 'task_id',
@@ -99,12 +102,13 @@ pub const RUN_ATTEMPT_RESET_EVENT: &str = "attempt_reset";
 const FOLLOW_UP_DELAY_SECONDS: i32 = 1;
 
 /// Send order survives an earlier job's lease expiry or retry delay. A worker
-/// that finds a predecessor still working releases its claim without an attempt.
+/// that finds a predecessor still working releases the keyed job without an attempt.
 pub async fn defer_public_follow_up(
     pool: &PgPool,
     job: &ClaimedJob,
     run_id: &str,
 ) -> Result<bool, sqlx::Error> {
+    // A successor can detach the job, so inspect the key under the claim lock.
     sqlx::query_scalar(
         r#"WITH blocked AS (
                SELECT 1 FROM public.rakazo_runs r
@@ -119,12 +123,19 @@ pub async fn defer_public_follow_up(
                  AND (COALESCE(p.created_at, p.updated_at), p.run_id)
                       < (COALESCE(r.created_at, r.updated_at), r.run_id)
                  AND p.status NOT IN ('waiting_input', 'waiting_takeover', 'completed', 'failed', 'cancelled')
+           ), claim AS (
+               SELECT j.id, j.key FROM public.rakazo_jobs j
+               WHERE j.id = $1 AND j.locked_by = $2 AND EXISTS (SELECT FROM blocked)
+               FOR UPDATE OF j
+           ), removed AS (
+               DELETE FROM public.rakazo_jobs j USING claim c
+               WHERE j.id = c.id AND c.key IS NULL
            ), released AS (
                UPDATE public.rakazo_jobs j
                SET locked_at = NULL, locked_by = NULL, attempts = j.attempts - 1,
                    run_at = statement_timestamp() + make_interval(secs => $4::int),
                    updated_at = statement_timestamp()
-               WHERE j.id = $1 AND j.locked_by = $2 AND EXISTS (SELECT FROM blocked)
+               FROM claim c WHERE j.id = c.id AND c.key IS NOT NULL
            )
            SELECT EXISTS (SELECT FROM blocked)"#,
     )
