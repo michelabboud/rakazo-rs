@@ -54,7 +54,9 @@ impl Fixture {
             name: self.task.clone(),
             payload: serde_json::json!({}),
             queue_name: Some(format!("{}-{queue}", self.task)),
-            available_at: None,
+            // Due in the past: a job that becomes due "now" is not claimable yet when the
+            // host steps its clock back right after the insert.
+            available_at: Some(chrono::DateTime::UNIX_EPOCH),
             max_attempts: None,
             replace_key: Some(format!("{}-{key}", self.task)),
         }
