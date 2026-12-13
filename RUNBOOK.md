@@ -88,8 +88,13 @@ client address it observed. Each trusted proxy inside that boundary
 should append its observed peer. Set `CLIENT_IP_HEADER` if the proxies
 use another header with the same address-list format. Container defaults
 trust all attached networks, so configure an explicit list when any of
-those networks are shared with other workloads. Hostname lookups refresh
-on requests after 30 seconds and retain the last answer when a lookup fails.
+those networks are shared with other workloads. Hostnames resolve at
+startup and refresh every 30 seconds. A failed refresh keeps the last
+answer, and an unresolved name grants no trust until it resolves.
+
+When publishing the API port directly from a container, set
+`TRUSTED_PROXIES=none`. The API then uses the connection's peer address
+and ignores forwarding headers supplied by clients.
 
 Authentication limits return 429 with a retry delay in seconds in both
 `Retry-After` and `X-Retry-After`. An unavailable limit store returns 503.

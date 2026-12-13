@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const RESET: &str = "/api/auth/request-password-reset";
+const COMPLETE_RESET: &str = "/api/auth/reset-password";
 const OTP_ISSUE: &str = "/api/auth/email-otp/send-verification-otp";
 const OTP_SIGN_IN: &str = "/api/auth/sign-in/email-otp";
 const PASSWORD_SIGN_IN: &str = "/api/auth/sign-in/email";
@@ -44,9 +45,25 @@ async fn post(app: &Router, path: &str, body: Value, client: u8) -> Response {
 }
 
 async fn auth_fixture_post(app: &Router, path: &str, body: Value, client: u8) -> Response {
+    browser_post(app, path, body, client, None).await
+}
+
+async fn browser_post(
+    app: &Router, path: &str, body: Value, client: u8, cookie: Option<&str>,
+) -> Response {
     let mut request = request(Method::POST, path, body, client);
     request.extensions_mut().insert(ClientIp(Some(Ipv4Addr::new(203, 0, 113, client).into())));
+    if let Some(cookie) = cookie {
+        request.headers_mut().insert(header::COOKIE, cookie.parse().unwrap());
+    }
     app.clone().oneshot(request).await.unwrap()
+}
+
+fn browser_cookie(response: &Response) -> Option<&str> {
+    response.headers().get_all(header::SET_COOKIE).iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .find(|pair| pair.starts_with("rakazo.auth-browser=") || pair.starts_with("__Host-rakazo.auth-browser="))
 }
 
 async fn response_body(response: Response) -> Value {
@@ -71,6 +88,21 @@ async fn password_reset_address_reaches_its_mail_limit() {
         assert_eq!(response.status(), StatusCode::OK);
     }
     limited(post(&app, RESET, json!({"email": " Guest@Example.Test "}), 6).await).await;
+}
+
+#[tokio::test]
+async fn password_reset_completion_has_a_client_limit() {
+    let app = live_router(AppState::without_database());
+    let body = json!({"token": "invalid-fixture-token", "newPassword": PASSWORD});
+    for _ in 0..10 {
+        let response = post(&app, COMPLETE_RESET, body.clone(), 1).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    limited(post(&app, COMPLETE_RESET, body.clone(), 1).await).await;
+    assert_eq!(
+        post(&app, COMPLETE_RESET, body, 2).await.status(),
+        StatusCode::BAD_REQUEST,
+    );
 }
 
 #[tokio::test]
@@ -208,6 +240,7 @@ async fn password_limit_is_address_wide_and_email_code_sign_in_stays_available()
     }).expect("delivery contains a code");
     let signed_in = auth_fixture_post(&app, OTP_SIGN_IN, json!({"email": KNOWN, "otp": code}), 21).await;
     assert_eq!(signed_in.status(), StatusCode::OK);
+    assert!(browser_cookie(&signed_in).is_some());
 }
 
 #[tokio::test]
@@ -249,6 +282,107 @@ async fn password_signup_and_resend_share_the_verification_mail_quota() {
     limited(auth_fixture_post(&app, SIGN_UP, body, 7).await).await;
     queue.drain().await;
     assert_eq!(mailer.sent().len(), 5);
+}
+
+#[tokio::test]
+async fn returning_browsers_have_independent_password_and_mail_allowances() {
+    let queue = AuthMailQueue::new(Arc::new(EmulatorEmail::new()));
+    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]);
+    store.sign_up(KNOWN, PASSWORD, None, chrono::Utc::now().timestamp()).await.unwrap();
+    let app = queue.build_router(|| Router::new().nest("/api/auth", auth_router(store)));
+    let credentials = json!({"email": KNOWN, "password": PASSWORD});
+    let first = auth_fixture_post(&app, PASSWORD_SIGN_IN, credentials.clone(), 1).await;
+    let second = auth_fixture_post(&app, PASSWORD_SIGN_IN, credentials.clone(), 2).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let first = browser_cookie(&first).unwrap();
+    let second = browser_cookie(&second).unwrap();
+    assert_ne!(first, second);
+
+    for client in 1..=20 {
+        let wrong = json!({"email": KNOWN, "password": WRONG_PASSWORD});
+        assert_eq!(
+            auth_fixture_post(&app, PASSWORD_SIGN_IN, wrong, client).await.status(),
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+    let changed = format!("{first}x");
+    limited(browser_post(&app, PASSWORD_SIGN_IN, credentials.clone(), 21, Some(&changed)).await).await;
+    assert_eq!(
+        browser_post(&app, PASSWORD_SIGN_IN, credentials, 22, Some(first)).await.status(),
+        StatusCode::OK,
+    );
+
+    let body = json!({"email": KNOWN});
+    for cookie in [None, Some(first)] {
+        for client in 1..=5 {
+            assert_eq!(browser_post(&app, RESET, body.clone(), client, cookie).await.status(), StatusCode::OK);
+        }
+        limited(browser_post(&app, RESET, body.clone(), 6, cookie).await).await;
+    }
+    assert_eq!(browser_post(&app, RESET, body, 7, Some(second)).await.status(), StatusCode::OK);
+
+    for client in 1..=5 {
+        let foreign = json!({"email": UNKNOWN});
+        assert_eq!(auth_fixture_post(&app, RESET, foreign, client).await.status(), StatusCode::OK);
+    }
+    limited(browser_post(&app, RESET, json!({"email": UNKNOWN}), 8, Some(second)).await).await;
+
+    let session = app.oneshot(Request::get("/api/auth/get-session")
+        .header(header::COOKIE, first).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response_body(session).await, Value::Null);
+    queue.drain().await;
+}
+
+#[tokio::test]
+async fn successful_password_reset_clears_anonymous_failures_and_consumes_its_token() {
+    let queue = AuthMailQueue::new(Arc::new(EmulatorEmail::new()));
+    let store = AuthStore::new_in_memory().with_signup_policy(true, vec![]);
+    let now = chrono::Utc::now().timestamp();
+    store.sign_up(KNOWN, PASSWORD, None, now).await.unwrap();
+    let token = store.request_password_reset(KNOWN, now).await.unwrap().unwrap();
+    let app = queue.build_router(|| Router::new().nest("/api/auth", auth_router(store)));
+    let wrong = json!({"email": KNOWN, "password": WRONG_PASSWORD});
+    for client in 1..=20 {
+        assert_eq!(
+            auth_fixture_post(&app, PASSWORD_SIGN_IN, wrong.clone(), client).await.status(),
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+    let invalid = json!({"token": "invalid-fixture-token", "newPassword": PASSWORD});
+    assert_eq!(auth_fixture_post(&app, COMPLETE_RESET, invalid, 21).await.status(), StatusCode::BAD_REQUEST);
+    limited(auth_fixture_post(&app, PASSWORD_SIGN_IN, wrong, 21).await).await;
+
+    let reset = json!({"token": token, "newPassword": "new-test-password"});
+    let (first, second) = tokio::join!(
+        auth_fixture_post(&app, COMPLETE_RESET, reset.clone(), 22),
+        auth_fixture_post(&app, COMPLETE_RESET, reset, 23),
+    );
+    let mut statuses = [first.status(), second.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
+    let credentials = json!({"email": KNOWN, "password": "new-test-password"});
+    assert_eq!(
+        auth_fixture_post(&app, PASSWORD_SIGN_IN, credentials, 24).await.status(),
+        StatusCode::OK,
+    );
+}
+
+#[tokio::test]
+async fn postgres_startup_requires_the_shared_auth_secret_when_limits_are_enabled() {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rakazo-api"));
+    command.env_clear()
+        .env("RAKAZO_STORE", "postgres")
+        .env("DATABASE_URL", "postgres://localhost/rate_limit_test")
+        .env("AUTH_RATE_LIMIT_ENABLED", "true")
+        .env("API_PORT", "0")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        .await.unwrap().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("BETTER_AUTH_SECRET is required for shared authentication rate limits"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("api bind failed") && !stdout.contains("rakazo-api listening"));
 }
 
 #[tokio::test]

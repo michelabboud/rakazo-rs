@@ -11,7 +11,7 @@ use std::{
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderValue, Method, header},
+    http::{HeaderMap, HeaderValue, Method, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -27,6 +27,9 @@ use crate::{
     client_ip::ClientIp,
 };
 
+#[path = "auth_rate_limit_browser.rs"]
+mod browser;
+
 #[path = "auth_rate_limit_pg.rs"]
 mod pg;
 
@@ -38,7 +41,8 @@ const MS_PER_SECOND: i64 = 1000;
 const SIGN_IN_WINDOW_MS: i64 = 15 * 60 * MS_PER_SECOND;
 const IDENTITY_CODE_WINDOW_MS: i64 = 10 * 60 * MS_PER_SECOND;
 const CHALLENGE_WINDOW_MS: i64 = 60 * MS_PER_SECOND;
-const MAX_MEMORY_KEYS: usize = 65_536;
+const MAX_MEMORY_CLIENT_KEYS: usize = 65_536;
+const MAX_MEMORY_ADDRESS_KEYS: usize = 65_536;
 const MEMORY_SWEEP_MS: i64 = 30 * MS_PER_SECOND;
 const IPV6_CLIENT_PREFIX: u32 = 64;
 const EMAIL_KEY_BYTES: usize = 32;
@@ -47,6 +51,7 @@ const MAIL_LIMIT: Rule = Rule {
     window_ms: SIGN_IN_WINDOW_MS,
     max: 5,
 };
+const PASSWORD_SCOPE: &str = "password";
 const PASSWORD_LIMIT: Rule = Rule {
     window_ms: SIGN_IN_WINDOW_MS,
     max: 20,
@@ -65,12 +70,12 @@ const CHALLENGE_LIMIT: Rule = Rule {
 };
 
 #[derive(Clone, Copy)]
-struct Rule {
+pub(super) struct Rule {
     window_ms: i64,
     max: i32,
 }
 
-fn route_rule<'a>(method: &Method, path: &'a str) -> Option<(&'a str, Rule)> {
+pub(super) fn route_rule<'a>(method: &Method, path: &'a str) -> Option<(&'a str, Rule)> {
     let path = path.strip_prefix("/api/auth").unwrap_or(path);
     if path == "/passkey/generate-authenticate-options"
         && matches!(*method, Method::GET | Method::HEAD)
@@ -81,7 +86,7 @@ fn route_rule<'a>(method: &Method, path: &'a str) -> Option<(&'a str, Rule)> {
         return None;
     }
     let rule = match path {
-        "/sign-in/email" | "/sign-up/email" | "/request-password-reset"
+        "/sign-in/email" | "/sign-up/email" | "/request-password-reset" | "/reset-password"
         | "/email-otp/send-verification-otp" | "/sign-in/email-otp"
         | "/confirm-identity" | "/passkey/verify-authentication"
         | "/passkey/verify-registration" | "/mobile-passkey/exchange" => CREDENTIAL_LIMIT,
@@ -159,21 +164,13 @@ impl IntoResponse for LimitError {
                 let seconds = (ms.max(1) - 1) / MS_PER_SECOND + 1;
                 let seconds =
                     HeaderValue::try_from(seconds.to_string()).expect("decimal header value");
-                let mut response = AuthError::new(
-                    "TOO_MANY_REQUESTS",
-                    "Too many requests. Please try again later.",
-                    429,
-                )
-                .into_response();
+                let mut response = rate_limited_error().into_response();
                 response.headers_mut().insert(header::RETRY_AFTER, seconds.clone());
                 response.headers_mut().insert(X_RETRY_AFTER, seconds);
                 response
             }
             Self::Unavailable => {
-                let error = AuthGuardError::StorageUnavailable;
-                let mut response =
-                    AuthError::new(error.code(), error.message(), error.status().as_u16())
-                        .into_response();
+                let mut response = unavailable_error().into_response();
                 set_database_retry_after(response.headers_mut());
                 response
             }
@@ -198,6 +195,25 @@ impl From<LimitError> for AuthRouteError {
     }
 }
 
+impl AuthRouteError {
+    pub(crate) fn into_auth_error(self) -> AuthError {
+        match self {
+            Self::Auth(error) => error,
+            Self::Limit(LimitError::Unavailable) => unavailable_error(),
+            Self::Limit(LimitError::RetryAfter(_)) => rate_limited_error(),
+        }
+    }
+}
+
+fn unavailable_error() -> AuthError {
+    let error = AuthGuardError::StorageUnavailable;
+    AuthError::new(error.code(), error.message(), error.status().as_u16())
+}
+
+fn rate_limited_error() -> AuthError {
+    AuthError::new("TOO_MANY_REQUESTS", "Too many requests. Please try again later.", 429)
+}
+
 impl IntoResponse for AuthRouteError {
     fn into_response(self) -> Response {
         match self {
@@ -214,17 +230,21 @@ impl From<sqlx::Error> for LimitError {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct AuthRateLimits(Option<Arc<Limits>>);
 
 struct Limits {
     backend: Backend,
     email_key: hmac::Key,
+    browser: browser::BrowserKey,
     clock: Clock,
 }
 
 enum Backend {
-    Memory(Mutex<Memory>),
+    Memory {
+        clients: Mutex<Memory>,
+        addresses: Mutex<Memory>,
+    },
     Postgres(pg::PgLimits),
 }
 
@@ -253,6 +273,11 @@ impl Clock {
 }
 
 pub(crate) struct PasswordAttempt {
+    limits: Arc<Limits>,
+    reservation: Option<Reservation>,
+}
+
+struct Reservation {
     key: String,
     generation: String,
 }
@@ -268,13 +293,28 @@ impl AuthRateLimits {
     pub(crate) fn from_process(store: &AuthStore) -> io::Result<Self> {
         let enabled = parse_enabled(env::var(SWITCH))?;
         let pool = store.pg_backend().map(|pg| pg.pool().clone());
-        Self::new(enabled, pool, store.secret().as_deref())
+        Self::new_configured(
+            enabled,
+            pool,
+            store.secret().as_deref(),
+            !crate::auth_routes::secure_cookie_suffix(store).is_empty(),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         enabled: bool,
         pool: Option<PgPool>,
         secret: Option<&str>,
+    ) -> io::Result<Self> {
+        Self::new_configured(enabled, pool, secret, false)
+    }
+
+    fn new_configured(
+        enabled: bool,
+        pool: Option<PgPool>,
+        secret: Option<&str>,
+        secure_cookie: bool,
     ) -> io::Result<Self> {
         if !enabled {
             return Ok(Self(None));
@@ -299,11 +339,15 @@ impl AuthRateLimits {
         };
         let backend = match pool {
             Some(pool) => Backend::Postgres(pg::PgLimits::new(pool)),
-            None => Backend::Memory(Mutex::new(Memory::new(MAX_MEMORY_KEYS))),
+            None => Backend::Memory {
+                clients: Mutex::new(Memory::new(MAX_MEMORY_CLIENT_KEYS)),
+                addresses: Mutex::new(Memory::new(MAX_MEMORY_ADDRESS_KEYS)),
+            },
         };
         Ok(Self(Some(Arc::new(Limits {
             backend,
             email_key: hmac::Key::new(hmac::HMAC_SHA256, secret),
+            browser: browser::BrowserKey::new(secret, secure_cookie)?,
             clock: Clock::Live(Instant::now()),
         }))))
     }
@@ -326,17 +370,20 @@ impl AuthRateLimits {
             };
             let digest = Sha256::digest(identity);
             let key = format!("{KEY_NAMESPACE}client:{route}:{}", URL_SAFE_NO_PAD.encode(digest));
-            return limits.check(&key, rule).await;
+            return limits.check(&key, rule, true).await;
         }
         Ok(())
     }
 
-    pub(crate) async fn check_mail(&self, kind: MailKind, email: &str) -> Result<(), LimitError> {
+    pub(crate) async fn check_mail(
+        &self,
+        kind: MailKind,
+        email: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), LimitError> {
         if let Some(limits) = &self.0 {
-            // Five sign-in codes with three attempts each allow at most 15 guesses per issuance window.
-            return limits
-                .check(&limits.email_key(kind.scope(), email), MAIL_LIMIT)
-                .await;
+            let key = limits.browser_counter_key(kind.scope(), email, headers);
+            return limits.check(&key, MAIL_LIMIT, false).await;
         }
         Ok(())
     }
@@ -344,21 +391,31 @@ impl AuthRateLimits {
     pub(crate) async fn reserve_password(
         &self,
         email: &str,
+        headers: &HeaderMap,
     ) -> Result<Option<PasswordAttempt>, LimitError> {
         let Some(limits) = &self.0 else {
             return Ok(None);
         };
-        let key = limits.email_key("password", email);
-        let generation = match &limits.backend {
-            Backend::Memory(memory) => memory
-                .lock()
-                .map_err(|_| LimitError::Unavailable)?
-                .reserve_password(&key, limits.clock.memory_ms())?,
-            Backend::Postgres(store) => {
-                store.reserve_password(&key, limits.clock.database_override()).await?
+        let key = limits.browser_counter_key(PASSWORD_SCOPE, email, headers);
+        let limits = limits.clone();
+        let attempt = match &limits.backend {
+            Backend::Memory { addresses, .. } => {
+                let generation = addresses
+                    .lock()
+                    .map_err(|_| LimitError::Unavailable)?
+                    .reserve_password(&key, limits.clock.memory_ms())?;
+                PasswordAttempt::new(limits, key, generation)
+            }
+            Backend::Postgres(_) => {
+                // A committed reservation must have an owner even if the caller stops waiting.
+                wait_for_counter(tokio::spawn(async move {
+                    let Backend::Postgres(store) = &limits.backend else { unreachable!() };
+                    let generation = store.reserve_password(&key, limits.clock.database_override()).await?;
+                    Ok(PasswordAttempt::new(limits, key, generation))
+                })).await?
             }
         };
-        Ok(Some(PasswordAttempt { key, generation }))
+        Ok(Some(attempt))
     }
 
     pub(crate) async fn finish_password(
@@ -366,38 +423,135 @@ impl AuthRateLimits {
         attempt: Option<PasswordAttempt>,
         outcome: PasswordOutcome,
     ) -> Result<(), LimitError> {
-        if let (Some(limits), Some(attempt)) = (&self.0, attempt) {
-            match &limits.backend {
-                Backend::Memory(memory) => memory
+        if let Some(mut attempt) = attempt {
+            let reservation = attempt.reservation.take().expect("a live password reservation");
+            match &attempt.limits.backend {
+                Backend::Memory { addresses, .. } => addresses
                     .lock()
                     .map_err(|_| LimitError::Unavailable)?
-                    .finish_password(attempt, outcome),
-                Backend::Postgres(store) => store.finish_password(attempt, outcome).await?,
+                    .finish_password(reservation, outcome),
+                Backend::Postgres(_) => {
+                    wait_for_counter(attempt.settle_in_postgres(reservation, outcome)).await?;
+                }
             }
         }
         Ok(())
     }
+
+    pub(crate) fn clear_memory_password(&self, email: &str) -> Result<(), LimitError> {
+        if let Some(limits) = &self.0
+            && let Backend::Memory { addresses, .. } = &limits.backend
+        {
+            addresses.lock().map_err(|_| LimitError::Unavailable)?
+                .entries.remove(&limits.anonymous_password_key(email));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn clear_postgres_password(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        email: &str,
+    ) -> Result<(), LimitError> {
+        if let Some(limits) = &self.0
+            && matches!(limits.backend, Backend::Postgres(_))
+        {
+            pg::clear_password(tx, &limits.anonymous_password_key(email)).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget_password_refusal(&self, email: &str) {
+        if let Some(limits) = &self.0
+            && let Backend::Postgres(store) = &limits.backend
+        {
+            store.forget_refusal(&limits.anonymous_password_key(email));
+        }
+    }
+}
+
+impl PasswordAttempt {
+    fn new(limits: Arc<Limits>, key: String, generation: String) -> Self {
+        Self { limits, reservation: Some(Reservation { key, generation }) }
+    }
+
+    fn settle_in_postgres(
+        &self,
+        reservation: Reservation,
+        outcome: PasswordOutcome,
+    ) -> tokio::task::JoinHandle<Result<(), LimitError>> {
+        let limits = self.limits.clone();
+        tokio::spawn(async move {
+            let Backend::Postgres(store) = &limits.backend else { unreachable!() };
+            store.finish_password(reservation, outcome).await
+        })
+    }
+}
+
+impl Drop for PasswordAttempt {
+    fn drop(&mut self) {
+        let Some(reservation) = self.reservation.take() else { return };
+        // A dropped request receives no password verdict. Return its pending slot.
+        match &self.limits.backend {
+            Backend::Memory { addresses, .. } => match addresses.lock() {
+                Ok(mut memory) => memory.finish_password(reservation, PasswordOutcome::Unchecked),
+                Err(_) => tracing::warn!("could not release a password reservation"),
+            },
+            Backend::Postgres(_) => {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    self.settle_in_postgres(reservation, PasswordOutcome::Unchecked);
+                } else {
+                    tracing::warn!("could not release a password reservation during shutdown");
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_counter<T>(
+    task: tokio::task::JoinHandle<Result<T, LimitError>>,
+) -> Result<T, LimitError> {
+    task.await.map_err(|_| {
+        tracing::warn!("authentication rate limit task failed");
+        LimitError::Unavailable
+    })?
 }
 
 impl Limits {
-    fn email_key(&self, scope: &str, email: &str) -> String {
+    fn address_digest(&self, scope: &str, email: &str) -> String {
         let mut mac = hmac::Context::with_key(&self.email_key);
         mac.update(KEY_NAMESPACE.as_bytes());
         mac.update(scope.as_bytes());
         mac.update(b"\0");
         mac.update(email.as_bytes());
-        format!(
-            "{KEY_NAMESPACE}email:{scope}:{}",
-            URL_SAFE_NO_PAD.encode(mac.sign().as_ref()),
-        )
+        URL_SAFE_NO_PAD.encode(mac.sign().as_ref())
     }
 
-    async fn check(&self, key: &str, rule: Rule) -> Result<(), LimitError> {
+    fn email_key(&self, scope: &str, email: &str) -> String {
+        format!("{KEY_NAMESPACE}email:{scope}:{}", self.address_digest(scope, email))
+    }
+
+    fn anonymous_password_key(&self, email: &str) -> String {
+        self.email_key(PASSWORD_SCOPE, &email.trim().to_lowercase())
+    }
+
+    fn browser_counter_key(&self, scope: &str, email: &str, headers: &HeaderMap) -> String {
+        let mut key = self.email_key(scope, email);
+        let digest = self.address_digest(browser::ADDRESS_SCOPE, email);
+        if let Some(device) = self.browser.device(headers, &digest, crate::auth_routes::now_unix()) {
+            key.push(':');
+            key.push_str(&device);
+        }
+        key
+    }
+
+    async fn check(&self, key: &str, rule: Rule, client: bool) -> Result<(), LimitError> {
         match &self.backend {
-            Backend::Memory(memory) => memory
-                .lock()
-                .map_err(|_| LimitError::Unavailable)?
-                .check(key, rule, self.clock.memory_ms()),
+            Backend::Memory { clients, addresses } => {
+                let memory = if client { clients } else { addresses };
+                memory.lock().map_err(|_| LimitError::Unavailable)?
+                    .check(key, rule, self.clock.memory_ms())
+            }
             Backend::Postgres(store) => {
                 store.check(key, rule, self.clock.database_override()).await
             }
@@ -414,6 +568,7 @@ fn random_id() -> Result<String, LimitError> {
 
 fn expired(last_ms: i64, rule: Rule, now: i64) -> bool {
     now.saturating_sub(last_ms) >= rule.window_ms
+        || last_ms.saturating_sub(now) > rule.window_ms
 }
 
 fn retry(last_ms: i64, rule: Rule, now: i64) -> LimitError {
@@ -444,7 +599,7 @@ impl Memory {
     }
 
     fn entry(&mut self, key: &str, rule: Rule, now: i64) -> Result<&mut Entry, LimitError> {
-        if now >= self.sweep_at {
+        if now >= self.sweep_at || self.sweep_at.saturating_sub(now) > MEMORY_SWEEP_MS {
             self.entries.retain(|_, row| !expired(row.last_ms, row.rule, now));
             self.sweep_at = now.saturating_add(MEMORY_SWEEP_MS);
         }
@@ -460,6 +615,7 @@ impl Memory {
             generation: String::new(),
         });
         if expired(row.last_ms, rule, now) {
+            row.last_ms = now;
             row.count = 0;
             row.pending = 0;
             row.generation.clear();
@@ -490,7 +646,7 @@ impl Memory {
         Ok(row.generation.clone())
     }
 
-    fn finish_password(&mut self, attempt: PasswordAttempt, outcome: PasswordOutcome) {
+    fn finish_password(&mut self, attempt: Reservation, outcome: PasswordOutcome) {
         let Some(row) = self.entries.get_mut(&attempt.key) else {
             return;
         };

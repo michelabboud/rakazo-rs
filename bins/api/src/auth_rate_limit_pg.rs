@@ -1,21 +1,21 @@
 use std::{
-    sync::{Arc, Mutex},
+    collections::HashMap,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{
-    KEY_NAMESPACE, KEY_NAMESPACE_END, LimitError, PASSWORD_LIMIT, PasswordAttempt, PasswordOutcome,
-    Rule, SIGN_IN_WINDOW_MS, random_id,
+    KEY_NAMESPACE, KEY_NAMESPACE_END, LimitError, PASSWORD_LIMIT, PasswordOutcome, Reservation,
+    Rule, SIGN_IN_WINDOW_MS, expired, random_id,
 };
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const PRUNE_TIMEOUT: Duration = Duration::from_secs(2);
-const PRUNE_EVERY_CHECKS: usize = 256;
 const PRUNE_BATCH: i64 = 512;
+const MAX_CACHED_REFUSALS: usize = 4096;
 
-// A count of max + 1 denotes a denied check. Denials leave the window unchanged.
 const CHECK_SQL: &str = r#"
 WITH tick AS (
     SELECT COALESCE($3::bigint, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS ms
@@ -24,15 +24,18 @@ INSERT INTO "rateLimit" AS counter ("key", id, count, "lastRequest")
 SELECT $1::text, $2::text, 1, ms FROM tick
 ON CONFLICT ("key") DO UPDATE SET
     count = CASE WHEN counter."lastRequest" <= EXCLUDED."lastRequest" - $4
-        THEN 1 ELSE LEAST(counter.count + 1, $5 + 1) END,
-    "lastRequest" = CASE WHEN counter."lastRequest" <= EXCLUDED."lastRequest" - $4
-        OR counter.count < $5 THEN GREATEST(counter."lastRequest", EXCLUDED."lastRequest")
-        ELSE counter."lastRequest" END
-RETURNING count <= $5 AS allowed, "lastRequest" + $4 - (SELECT ms FROM tick) AS retry_ms
+        OR counter."lastRequest" > EXCLUDED."lastRequest" + $4
+        THEN 1 ELSE counter.count + 1 END,
+    "lastRequest" = CASE WHEN counter."lastRequest" > EXCLUDED."lastRequest" + $4
+        THEN EXCLUDED."lastRequest" ELSE GREATEST(counter."lastRequest", EXCLUDED."lastRequest") END
+WHERE counter."lastRequest" <= EXCLUDED."lastRequest" - $4
+    OR counter."lastRequest" > EXCLUDED."lastRequest" + $4
+    OR counter.count < $5
+RETURNING id
 "#;
 
-// Store pending reservations and failures in separate digits of count. A low bit
-// records denial so RETURNING can report it without leaving the atomic upsert.
+// Store pending reservations and failures separately in count. The low bit
+// from earlier versions is ignored while reading and cleared on writes.
 const FAILURE_UNIT: i32 = 2;
 const PENDING_UNIT: i32 = FAILURE_UNIT * (PASSWORD_LIMIT.max + 1);
 const RESERVE_PASSWORD_SQL: &str = r#"
@@ -43,17 +46,26 @@ INSERT INTO "rateLimit" AS counter ("key", id, count, "lastRequest")
 SELECT $1::text, $2::text, $6::integer, ms FROM tick
 ON CONFLICT ("key") DO UPDATE SET
     id = CASE WHEN counter."lastRequest" <= EXCLUDED."lastRequest" - $4
+        OR counter."lastRequest" > EXCLUDED."lastRequest" + $4
         THEN EXCLUDED.id ELSE counter.id END,
     count = CASE WHEN counter."lastRequest" <= EXCLUDED."lastRequest" - $4
-        THEN $6
-        WHEN counter.count / $6 + (counter.count % $6) / $7 < $5
-        THEN (counter.count / $7) * $7 + $6
-        ELSE (counter.count / $7) * $7 + 1 END,
-    "lastRequest" = CASE WHEN counter."lastRequest" <= EXCLUDED."lastRequest" - $4
-        OR counter.count / $6 + (counter.count % $6) / $7 < $5
-        THEN GREATEST(counter."lastRequest", EXCLUDED."lastRequest")
-        ELSE counter."lastRequest" END
-RETURNING count % $7 = 0 AS allowed, "lastRequest" + $4 - (SELECT ms FROM tick) AS retry_ms, id
+        OR counter."lastRequest" > EXCLUDED."lastRequest" + $4
+        THEN $6 ELSE (counter.count / $7) * $7 + $6 END,
+    "lastRequest" = CASE WHEN counter."lastRequest" > EXCLUDED."lastRequest" + $4
+        THEN EXCLUDED."lastRequest" ELSE GREATEST(counter."lastRequest", EXCLUDED."lastRequest") END
+WHERE counter."lastRequest" <= EXCLUDED."lastRequest" - $4
+    OR counter."lastRequest" > EXCLUDED."lastRequest" + $4
+    OR counter.count / $6 + (counter.count % $6) / $7 < $5
+RETURNING id
+"#;
+
+const READ_REFUSAL_SQL: &str = r#"
+WITH tick AS (
+    SELECT COALESCE($2::bigint, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS ms
+)
+SELECT "lastRequest", ms FROM "rateLimit" CROSS JOIN tick
+WHERE "key" = $1 AND "lastRequest" > ms - $3 AND "lastRequest" <= ms + $3
+  AND count / $5 + (count % $5) / $6 >= $4
 "#;
 
 const FINISH_PASSWORD_SQL: &str = r#"
@@ -64,11 +76,12 @@ WHERE "key" = $1 AND id = $2 AND count >= $3
 "#;
 
 const PRUNE_SQL: &str = r#"
-WITH expired AS (
-    SELECT "key" FROM "rateLimit"
+WITH tick AS (
+    SELECT COALESCE($3::bigint, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) AS ms
+), expired AS (
+    SELECT "key" FROM "rateLimit" CROSS JOIN tick
     WHERE "key" >= $1 AND "key" < $2 AND starts_with("key", $1)
-      AND "lastRequest" <=
-        COALESCE($3::bigint, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) - $4
+      AND ("lastRequest" <= ms - $4 OR "lastRequest" > ms + $4)
     LIMIT $5
     FOR UPDATE SKIP LOCKED
 )
@@ -77,24 +90,47 @@ DELETE FROM "rateLimit" AS counter USING expired WHERE counter."key" = expired."
 
 pub(super) struct PgLimits {
     pool: PgPool,
-    sweep: Arc<Mutex<Sweep>>,
+    last_prune: Mutex<Instant>,
+    refusals: Mutex<Refusals>,
 }
 
-struct Sweep {
-    last: Instant,
-    checks: usize,
-    running: bool,
+#[derive(Default)]
+struct Refusals {
+    entries: HashMap<String, Refusal>,
+    revision: u64,
+}
+
+struct Refusal {
+    database_ms: i64,
+    last_ms: i64,
+    wall_ms: i64,
+    at: Instant,
+    rule: Rule,
+}
+
+impl Refusal {
+    fn retry(&self, now: Option<i64>) -> Option<LimitError> {
+        let estimate = now.unwrap_or_else(|| {
+            let shift = chrono::Utc::now().timestamp_millis().saturating_sub(self.wall_ms);
+            self.database_ms.saturating_add(shift)
+        });
+        if expired(self.last_ms, self.rule, estimate) {
+            return None;
+        }
+        let now = now.unwrap_or_else(|| {
+            let elapsed = i64::try_from(self.at.elapsed().as_millis()).unwrap_or(i64::MAX);
+            self.database_ms.saturating_add(elapsed)
+        });
+        (!expired(self.last_ms, self.rule, now)).then(|| super::retry(self.last_ms, self.rule, now))
+    }
 }
 
 impl PgLimits {
     pub(super) fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            sweep: Arc::new(Mutex::new(Sweep {
-                last: Instant::now(),
-                checks: 0,
-                running: false,
-            })),
+            last_prune: Mutex::new(Instant::now()),
+            refusals: Mutex::new(Refusals::default()),
         }
     }
 
@@ -104,20 +140,7 @@ impl PgLimits {
         rule: Rule,
         now: Option<i64>,
     ) -> Result<(), LimitError> {
-        let (allowed, retry_ms): (bool, i64) = sqlx::query_as(CHECK_SQL)
-            .bind(key)
-            .bind(random_id()?)
-            .bind(now)
-            .bind(rule.window_ms)
-            .bind(rule.max)
-            .fetch_one(&self.pool)
-            .await?;
-        self.schedule_prune(now);
-        if allowed {
-            Ok(())
-        } else {
-            Err(LimitError::RetryAfter(retry_ms))
-        }
+        self.increment(key, rule, now, false).await.map(|_| ())
     }
 
     pub(super) async fn reserve_password(
@@ -125,36 +148,81 @@ impl PgLimits {
         key: &str,
         now: Option<i64>,
     ) -> Result<String, LimitError> {
-        let (allowed, retry_ms, generation): (bool, i64, String) = sqlx::query_as(RESERVE_PASSWORD_SQL)
-            .bind(key)
-            .bind(random_id()?)
-            .bind(now)
-            .bind(PASSWORD_LIMIT.window_ms)
-            .bind(PASSWORD_LIMIT.max)
-            .bind(PENDING_UNIT)
-            .bind(FAILURE_UNIT)
-            .fetch_one(&self.pool)
-            .await?;
+        self.increment(key, PASSWORD_LIMIT, now, true).await
+    }
+
+    async fn increment(
+        &self,
+        key: &str,
+        rule: Rule,
+        now: Option<i64>,
+        password: bool,
+    ) -> Result<String, LimitError> {
         self.schedule_prune(now);
-        if allowed {
-            Ok(generation)
-        } else {
-            Err(LimitError::RetryAfter(retry_ms))
+        loop {
+            let revision = {
+                let mut cache = self.refusals.lock().map_err(|_| LimitError::Unavailable)?;
+                if let Some(refusal) = cache.entries.get(key) {
+                    if let Some(error) = refusal.retry(now) {
+                        return Err(error);
+                    }
+                    cache.entries.remove(key);
+                }
+                cache.revision
+            };
+            let sql = if password { RESERVE_PASSWORD_SQL } else { CHECK_SQL };
+            let query = sqlx::query_scalar(sql)
+                .bind(key)
+                .bind(random_id()?)
+                .bind(now)
+                .bind(rule.window_ms)
+                .bind(rule.max);
+            let query = if password { query.bind(PENDING_UNIT).bind(FAILURE_UNIT) } else { query };
+            let mut connection = self.pool.acquire().await?;
+            if let Some(id) = query.fetch_optional(&mut *connection).await? {
+                return Ok(id);
+            }
+
+            // The conditional upsert leaves a refused row untouched. Read with a
+            // fresh snapshot so a concurrent reset or expiry can open the slot.
+            let (pending_unit, failure_unit) = if password { (PENDING_UNIT, FAILURE_UNIT) } else { (1, 1) };
+            let at = Instant::now();
+            let wall_ms = chrono::Utc::now().timestamp_millis();
+            let refusal: Option<(i64, i64)> = sqlx::query_as(READ_REFUSAL_SQL)
+                .bind(key)
+                .bind(now)
+                .bind(rule.window_ms)
+                .bind(rule.max)
+                .bind(pending_unit)
+                .bind(failure_unit)
+                .fetch_optional(&mut *connection)
+                .await?;
+            drop(connection);
+            let Some((last_ms, database_ms)) = refusal else { continue };
+            let refusal = Refusal { database_ms, last_ms, wall_ms, at, rule };
+            let Some(error) = refusal.retry(now) else { continue };
+            let mut cache = self.refusals.lock().map_err(|_| LimitError::Unavailable)?;
+            if cache.revision == revision {
+                if cache.entries.len() == MAX_CACHED_REFUSALS
+                    && !cache.entries.contains_key(key)
+                    && let Some(old) = cache.entries.keys().next().cloned()
+                {
+                    cache.entries.remove(&old);
+                }
+                cache.entries.insert(key.to_owned(), refusal);
+            }
+            return Err(error);
         }
     }
 
     pub(super) async fn finish_password(
         &self,
-        attempt: PasswordAttempt,
+        attempt: Reservation,
         outcome: PasswordOutcome,
     ) -> Result<(), LimitError> {
-        let failures = if matches!(outcome, PasswordOutcome::Failure) {
-            FAILURE_UNIT
-        } else {
-            0
-        };
-        sqlx::query(FINISH_PASSWORD_SQL)
-            .bind(attempt.key)
+        let failures = if matches!(outcome, PasswordOutcome::Failure) { FAILURE_UNIT } else { 0 };
+        let result = sqlx::query(FINISH_PASSWORD_SQL)
+            .bind(&attempt.key)
             .bind(attempt.generation)
             .bind(PENDING_UNIT)
             .bind(FAILURE_UNIT)
@@ -162,35 +230,49 @@ impl PgLimits {
             .bind(failures)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() != 0 && !matches!(outcome, PasswordOutcome::Failure) {
+            self.forget_refusal(&attempt.key);
+        }
         Ok(())
     }
 
+    pub(super) fn forget_refusal(&self, key: &str) {
+        // Other instances keep their cached refusal until its retry time.
+        let Ok(mut cache) = self.refusals.lock() else {
+            tracing::warn!("could not clear authentication limit refusal");
+            return;
+        };
+        cache.entries.remove(key);
+        cache.revision = cache.revision.wrapping_add(1);
+    }
+
     fn schedule_prune(&self, now: Option<i64>) {
-        let Ok(mut sweep) = self.sweep.lock() else {
+        let Ok(mut last) = self.last_prune.lock() else {
             tracing::warn!("authentication rate limit cleanup unavailable");
             return;
         };
-        sweep.checks = sweep.checks.saturating_add(1);
-        if sweep.running
-            || (sweep.checks < PRUNE_EVERY_CHECKS && sweep.last.elapsed() < PRUNE_INTERVAL)
-        {
+        if last.elapsed() < PRUNE_INTERVAL {
             return;
         }
-        sweep.checks = 0;
-        sweep.last = Instant::now();
-        sweep.running = true;
+        *last = Instant::now();
         let pool = self.pool.clone();
-        let state = self.sweep.clone();
         tokio::spawn(async move {
-            match tokio::time::timeout(PRUNE_TIMEOUT, prune(&pool, now)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) | Err(_) => tracing::warn!("authentication rate limit cleanup failed"),
-            }
-            if let Ok(mut sweep) = state.lock() {
-                sweep.running = false;
+            if !matches!(tokio::time::timeout(PRUNE_TIMEOUT, prune(&pool, now)).await, Ok(Ok(_))) {
+                tracing::warn!("authentication rate limit cleanup failed");
             }
         });
     }
+}
+
+pub(super) async fn clear_password(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+) -> Result<(), LimitError> {
+    sqlx::query(r#"DELETE FROM "rateLimit" WHERE "key" = $1"#)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn prune(pool: &PgPool, now: Option<i64>) -> Result<u64, sqlx::Error> {
@@ -203,4 +285,32 @@ pub(super) async fn prune(pool: &PgPool, now: Option<i64>) -> Result<u64, sqlx::
         .execute(pool)
         .await
         .map(|done| done.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pruning_waits_for_the_time_interval_during_a_burst() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/rate_limit_test")
+            .unwrap();
+        pool.close().await;
+        let limits = PgLimits::new(pool);
+        let initial = *limits.last_prune.lock().unwrap();
+        for _ in 0..1024 {
+            limits.schedule_prune(None);
+        }
+        assert_eq!(*limits.last_prune.lock().unwrap(), initial);
+
+        *limits.last_prune.lock().unwrap() = initial - PRUNE_INTERVAL;
+        limits.schedule_prune(None);
+        let refreshed = *limits.last_prune.lock().unwrap();
+        assert!(refreshed >= initial);
+        for _ in 0..1024 {
+            limits.schedule_prune(None);
+        }
+        assert_eq!(*limits.last_prune.lock().unwrap(), refreshed);
+    }
 }

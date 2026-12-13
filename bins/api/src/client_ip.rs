@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -16,7 +16,7 @@ use axum::{
     response::Response,
 };
 use futures_util::future::join_all;
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, watch};
 
 #[path = "client_ip_interfaces.rs"]
 mod interfaces;
@@ -64,49 +64,81 @@ impl Network {
     }
 }
 
-struct Host {
-    name: String,
-    addresses: Vec<IpAddr>,
+pub(crate) struct HostRefresh {
+    names: Vec<String>,
+    updates: watch::Sender<Arc<[IpAddr]>>,
 }
 
-#[derive(Default)]
-struct HostCache {
-    refreshed_at: Option<Instant>,
-    hosts: Vec<Host>,
-}
+impl HostRefresh {
+    pub(crate) fn start(self) -> io::Result<Option<oneshot::Receiver<()>>> {
+        if self.names.is_empty() {
+            return Ok(None);
+        }
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| io::Error::other("trusted proxy refresh requires an asynchronous runtime"))?;
+        let (ready, started) = oneshot::channel();
+        runtime.spawn(async move {
+            let mut ticks = tokio::time::interval_at(
+                tokio::time::Instant::now() + HOST_TTL, HOST_TTL,
+            );
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            self.run(async move || { ticks.tick().await; }, lookup_hostname, ready).await;
+        });
+        Ok(Some(started))
+    }
 
-impl HostCache {
-    async fn refresh<L, F>(&mut self, now: impl Fn() -> Instant, lookup: L)
+    async fn run<L, F>(self, mut tick: impl AsyncFnMut(), lookup: L, ready: oneshot::Sender<()>)
     where
         L: Fn(String) -> F,
         F: Future<Output = io::Result<Vec<IpAddr>>>,
     {
-        if self.hosts.is_empty()
-            || self.refreshed_at.is_some_and(|last| now().duration_since(last) < HOST_TTL)
-        {
-            return;
+        let refresh = async {
+            let mut answers = vec![Vec::new(); self.names.len()];
+            self.refresh(&mut answers, &lookup).await;
+            let _ = ready.send(());
+            loop {
+                tick().await;
+                self.refresh(&mut answers, &lookup).await;
+            }
+        };
+        tokio::select! {
+            () = self.updates.closed() => {}
+            () = refresh => {}
         }
-        let answers = join_all(self.hosts.iter().map(|host| lookup(host.name.clone()))).await;
-        for (host, answer) in self.hosts.iter_mut().zip(answers) {
+    }
+
+    async fn refresh<L, F>(&self, answers: &mut [Vec<IpAddr>], lookup: &L)
+    where
+        L: Fn(String) -> F,
+        F: Future<Output = io::Result<Vec<IpAddr>>>,
+    {
+        let lookups = self.names.iter().map(|name| {
+            tokio::time::timeout(HOST_LOOKUP_TIMEOUT, lookup(name.clone()))
+        });
+        for ((name, previous), answer) in self.names.iter().zip(answers.iter_mut()).zip(join_all(lookups).await) {
             match answer {
-                Ok(ips) => host.addresses = ips.into_iter().map(normalize).collect(),
-                // Keep the previous addresses across a temporary lookup failure.
-                Err(_) => tracing::warn!("trusted proxy hostname lookup failed"),
+                Ok(Ok(ips)) if !ips.is_empty() => *previous = ips.into_iter().map(normalize).collect(),
+                _ => tracing::warn!(hostname = %name, "trusted proxy hostname lookup failed"),
             }
         }
-        self.refreshed_at = Some(now());
+        self.updates.send_replace(answers.iter().flatten().copied().collect());
     }
+}
+
+async fn lookup_hostname(name: String) -> io::Result<Vec<IpAddr>> {
+    let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
+    Ok(addresses.map(|address| address.ip()).collect())
 }
 
 #[derive(Clone)]
 pub(crate) struct ClientIpResolver {
     header: HeaderName,
-    networks: Vec<Network>,
-    hosts: Arc<Mutex<HostCache>>,
+    networks: Arc<[Network]>,
+    hosts: watch::Receiver<Arc<[IpAddr]>>,
 }
 
 impl ClientIpResolver {
-    pub(crate) fn from_process() -> io::Result<Self> {
+    pub(crate) fn from_process() -> io::Result<(Self, HostRefresh)> {
         let in_container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
         Self::from_vars(|name| env::var(name), in_container, interfaces::local_networks)
     }
@@ -115,7 +147,7 @@ impl ClientIpResolver {
         get: impl Fn(&str) -> Result<String, VarError>,
         in_container: bool,
         local_networks: impl FnOnce() -> io::Result<Vec<Network>>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, HostRefresh)> {
         let proxies = read_setting("TRUSTED_PROXIES", &get)?;
         let header = read_setting("CLIENT_IP_HEADER", &get)?;
         let header = header.as_deref().map(str::trim).filter(|value| !value.is_empty());
@@ -129,7 +161,7 @@ impl ClientIpResolver {
             entries
         };
         let mut networks = Vec::new();
-        let mut hosts = HostCache::default();
+        let mut names = Vec::new();
         if entries.contains(&LOCAL_NETWORKS) {
             networks.extend(local_networks()?);
         }
@@ -140,11 +172,9 @@ impl ClientIpResolver {
                     if let Some(network) = parse_network(entry) {
                         networks.push(network);
                     } else if valid_hostname(entry) {
-                        if !hosts.hosts.iter().any(|host| host.name.eq_ignore_ascii_case(entry)) {
-                            hosts.hosts.push(Host {
-                                name: entry.to_ascii_lowercase(),
-                                addresses: Vec::new(),
-                            });
+                        let name = entry.to_ascii_lowercase();
+                        if !names.contains(&name) {
+                            names.push(name);
                         }
                     } else {
                         return Err(invalid("TRUSTED_PROXIES entries must be IPs, CIDR ranges, hostnames, none or local-networks"));
@@ -152,31 +182,20 @@ impl ClientIpResolver {
                 }
             }
         }
-        Ok(Self {
-            header,
-            networks,
-            hosts: Arc::new(Mutex::new(hosts)),
-        })
+        let (updates, hosts) = watch::channel(Arc::from([]));
+        let resolver = Self { header, networks: networks.into(), hosts };
+        Ok((resolver, HostRefresh { names, updates }))
     }
 
-    async fn resolve(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> ClientIp {
+    fn resolve(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> ClientIp {
         let Some(peer) = peer.map(normalize) else {
             return ClientIp(None);
         };
         if !headers.contains_key(&self.header) {
             return ClientIp(Some(peer));
         }
-        let mut hosts = self.hosts.lock().await;
-        hosts.refresh(Instant::now, |name| async move {
-            let addresses = tokio::time::timeout(
-                HOST_LOOKUP_TIMEOUT,
-                tokio::net::lookup_host((name.as_str(), 0)),
-            )
-            .await??;
-            Ok(addresses.map(|address| address.ip()).collect())
-        }).await;
-        let trusted = |ip| self.networks.iter().any(|range| range.contains(ip))
-            || hosts.hosts.iter().any(|host| host.addresses.contains(&ip));
+        let hosts = self.hosts.borrow().clone();
+        let trusted = |ip| self.networks.iter().any(|range| range.contains(ip)) || hosts.contains(&ip);
         if !trusted(peer) {
             return ClientIp(Some(peer));
         }
@@ -279,7 +298,7 @@ pub(crate) async fn resolve_client_ip(
     next: Next,
 ) -> Response {
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip());
-    let ip = resolver.resolve(peer, request.headers()).await;
+    let ip = resolver.resolve(peer, request.headers());
     request.extensions_mut().insert(ip);
     next.run(request).await
 }

@@ -49,7 +49,7 @@ use chrono::{DateTime, Utc};
 use rakazo_auth::{
     Ceremony, CredentialRecord, DataKey, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
     OTP_ALLOWED_ATTEMPTS, StoredChallenge, StoredOtp, decode_stored_otp, encode_stored_otp,
-    generate_otp, generate_session_token, hash_identifier_b64url, hash_password,
+    generate_otp, generate_session_token, hash_identifier_b64url,
     hash_session_token, oauth_token_key_from_env, oauth_token_needs_sealing, oidc_from_env_vars,
     otp_is_expired, reset_password_identifier, seal_oauth_tokens, sign_in_otp_identifier,
 };

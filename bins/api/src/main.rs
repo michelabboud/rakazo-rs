@@ -144,8 +144,8 @@ async fn run() -> io::Result<()> {
         }
     }
     let mail = AuthMailQueue::from_process();
-    let application = mail
-        .build_router(|| app::try_live_router(state))
+    let application = app::try_live_router_ready(state, &mail)
+        .await
         .inspect_err(|error| {
             tracing::error!(%error, "invalid API startup configuration");
         })?;

@@ -157,8 +157,30 @@ pub fn live_router(state: AppState) -> Router {
 
 /// Build the live router with validated origin, proxy and rate limit settings.
 pub fn try_live_router(state: AppState) -> io::Result<Router> {
+    let (client_ip, refresh) = crate::client_ip::ClientIpResolver::from_process()?;
+    let router = live_router_with_client_ip(state, client_ip)?;
+    refresh.start()?;
+    Ok(router)
+}
+
+/// Build the served router and wait for the bounded initial proxy lookup.
+pub async fn try_live_router_ready(
+    state: AppState,
+    mail: &crate::auth_routes::AuthMailQueue,
+) -> io::Result<Router> {
+    let (client_ip, refresh) = crate::client_ip::ClientIpResolver::from_process()?;
+    let router = mail.build_router(|| live_router_with_client_ip(state, client_ip))?;
+    if let Some(ready) = refresh.start()? {
+        ready.await.map_err(|_| io::Error::other("trusted proxy refresh stopped during startup"))?;
+    }
+    Ok(router)
+}
+
+fn live_router_with_client_ip(
+    state: AppState,
+    client_ip: crate::client_ip::ClientIpResolver,
+) -> io::Result<Router> {
     let trusted_origins = TrustedOrigins::from_process()?;
-    let client_ip = crate::client_ip::ClientIpResolver::from_process()?;
     // H1: memory-mode appends derive search tokens when a content keyring
     // is configured (PG mode seals through `PgStore`'s own ring).
     let store = match rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
