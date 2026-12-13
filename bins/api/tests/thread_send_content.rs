@@ -270,6 +270,7 @@ async fn pg_send_content_artifacts_and_quotes() {
     // before the router builds its PG stores.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
     let pool = PgPoolOptions::new()
@@ -439,6 +440,7 @@ async fn pg_send_content_artifacts_and_quotes() {
     // SAFETY: same env access as above.
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;

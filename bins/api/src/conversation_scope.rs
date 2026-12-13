@@ -1,7 +1,9 @@
 use rakazo_contracts::ids::Actor;
 use sqlx::{PgConnection, Row};
 
-pub(crate) use rakazo_db::{ensure_member_threads, space_member_sql};
+pub(crate) use rakazo_db::{
+    ensure_archived_member_threads, ensure_member_threads, space_member_sql,
+};
 
 pub(crate) use rakazo_db::bot_chat_sql;
 

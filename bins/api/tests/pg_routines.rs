@@ -33,6 +33,7 @@ async fn pg_routines_crud_next_run_and_test_run_nonce() {
     // the router builds its PG stores.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
     }
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -274,6 +275,7 @@ async fn pg_routines_crud_next_run_and_test_run_nonce() {
     }
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
     }
     pool.close().await;
 }

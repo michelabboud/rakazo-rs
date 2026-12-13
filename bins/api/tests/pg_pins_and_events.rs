@@ -64,6 +64,7 @@ async fn pg_pins_and_event_replay_across_restart() {
     // SAFETY: gated test owns the process env; set before routers build.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
     let pool = PgPoolOptions::new()
@@ -250,6 +251,7 @@ async fn pg_pins_and_event_replay_across_restart() {
     }
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;

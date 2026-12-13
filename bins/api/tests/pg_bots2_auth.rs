@@ -67,6 +67,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
     // SAFETY: single-threaded access within this test binary.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("INBOUND_EMAIL_DOMAIN", "mail.example.com");
     }
     let run = nonce();

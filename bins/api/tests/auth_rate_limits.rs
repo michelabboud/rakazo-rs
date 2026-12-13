@@ -371,6 +371,7 @@ async fn postgres_startup_requires_the_shared_auth_secret_when_limits_are_enable
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rakazo-api"));
     command.env_clear()
         .env("RAKAZO_STORE", "postgres")
+        .env("NODE_ENV", "test")
         .env("DATABASE_URL", "postgres://localhost/rate_limit_test")
         .env("AUTH_RATE_LIMIT_ENABLED", "true")
         .env("API_PORT", "0")

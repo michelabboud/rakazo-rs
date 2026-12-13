@@ -48,7 +48,7 @@ pub use deferred::{
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
 };
 pub use api_keys::ApiKeyRepository;
-pub use conversation_scope::ensure_member_threads;
+pub use conversation_scope::{ensure_archived_member_threads, ensure_member_threads};
 pub use content_migration::{
     ContentMigrationMode, TableProgress, migrate_content,
 };

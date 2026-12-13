@@ -30,6 +30,7 @@ async fn pg_account_issued_key_authenticates_public_api() {
     // SAFETY: gated test owns the process env; set before routers build.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
     }
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -154,6 +155,7 @@ async fn pg_account_issued_key_authenticates_public_api() {
         .await;
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
     }
     pool.close().await;
 }

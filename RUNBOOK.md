@@ -58,7 +58,7 @@ DATABASE_URL=postgres://rakazo_app:...@127.0.0.1:5432/rakazo \
 | `BETTER_AUTH_URL` | Effective web origin for browser checks. `http://127.0.0.1:3100` for OAuth callbacks | Configures the authentication service's base URL and adds its origin for browser session requests. Blank uses the defaults. An invalid HTTP(S) URL stops startup |
 | `API_URL` | `http://127.0.0.1:3100` when unset | Adds the API's origin for browser session requests. Blank adds no origin. A malformed or non-HTTP(S) URL is ignored with a warning |
 | `RAKAZO_EXTRA_AUTH_ORIGINS` | none | Extra browser origins separated by commas or whitespace. Use bare HTTPS origins or bare HTTP origins on loopback or private networks. Invalid entries are ignored with a warning |
-| `NODE_ENV` | unset | Exactly `production` omits the built-in Expo web development origins on loopback ports `8081` and `19006`. An unset or misspelled value keeps those origins enabled |
+| `NODE_ENV` | unset | Exactly `production` omits the built-in Expo web development origins on loopback ports `8081` and `19006`. An unset or misspelled value keeps those origins enabled. With `RAKAZO_STORE=postgres`, every value except `development` and `test` requires `ENCRYPTION_KEY` and `BETTER_AUTH_SECRET` |
 | `RUST_LOG` | `info` | Log filter |
 | `SIGNUPS_ENABLED` | `true` | Set to `false` to close public registration. Existing accounts and accounts provisioned through the directory can still sign in. |
 | `SIGNUP_ALLOWLIST` | unset | Comma-separated exact email addresses and domains prefixed with `@`. A domain entry matches that domain only. A nonempty list requires verified addresses for sessions, subject to the configured OpenID Connect (OIDC) bypass. Password sign-up with an allowlist requires outbound mail. |
@@ -66,7 +66,10 @@ DATABASE_URL=postgres://rakazo_app:...@127.0.0.1:5432/rakazo \
 | `AUTH_RATE_LIMIT_ENABLED` | `true` | Enables client and email limits in every environment. Accepts `true`, `false`, `1`, or `0`, ignoring case and surrounding whitespace. Blank uses the default. Invalid or unreadable values stop startup. |
 | `TRUSTED_PROXIES` | Loopback IPs on a host and `local-networks` in a container | Proxy IPs, CIDR ranges or hostnames, separated by commas or whitespace. `local-networks` expands to the API's attached interface networks. Use `none` alone to disable forwarding trust. Invalid entries stop startup. |
 | `CLIENT_IP_HEADER` | `x-forwarded-for` | Header used for the forwarding chain reported by trusted proxies. Blank uses the default. Invalid names stop startup. |
-| `BETTER_AUTH_SECRET` | unset | Session signing secret. Required when request limits are enabled with `RAKAZO_STORE=postgres`. All API instances that share a database need the same value for email quotas. |
+| `ENCRYPTION_KEY` | unset | Key material for stored credentials and content. The API does not start without it, or with the development placeholder, when `NODE_ENV=production` or when `RAKAZO_STORE=postgres` runs without `NODE_ENV=development`, `NODE_ENV=test` or `RAKAZO_ALLOW_DEV_SECRETS=1`. Use the value of the existing installation: another key cannot read what is already stored |
+| `ENCRYPTION_MASTER_KEYS` | unset | Optional ring of content keys. An invalid value stops startup wherever `ENCRYPTION_KEY` is required |
+| `RAKAZO_ALLOW_DEV_SECRETS` | unset | `1` lets a PostgreSQL server start without the two secrets on a development machine. It has no effect with `NODE_ENV=production` |
+| `BETTER_AUTH_SECRET` | unset | Session signing secret. Required wherever `ENCRYPTION_KEY` is, and when request limits are enabled with `RAKAZO_STORE=postgres`. All API instances that share a database need the same value for email quotas. |
 
 For a closed server, temporarily set `SIGNUPS_ENABLED=true` and restart
 the API to create the first account. To restrict that opening, also set

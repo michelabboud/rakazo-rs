@@ -34,6 +34,7 @@ pub async fn with_area(deployment_board: bool, exercise: impl AsyncFnOnce(Area))
             .args(["--ignored", "--exact", test_name])
             .env(TEST_PROCESS, test_name)
             .env("RAKAZO_STORE", "postgres")
+            .env("NODE_ENV", "test")
             .env("SIGNUPS_ENABLED", "true")
             .env_remove("SIGNUP_ALLOWLIST")
             .env(

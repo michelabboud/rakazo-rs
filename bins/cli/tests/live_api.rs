@@ -609,6 +609,7 @@ fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
             ("RAKAZO_SEED_USER_EMAIL", &fixture.email),
             ("DATABASE_URL", &fixture.url),
             ("RAKAZO_STORE", "postgres"),
+            ("NODE_ENV", "test"),
             ("MODEL_PROVIDER", "local"),
             ("MODEL_ID", "fake-model-1"),
         ],
