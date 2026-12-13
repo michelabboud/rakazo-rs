@@ -30,8 +30,8 @@ use crate::{
 /// TS `MAX_RPC_REQUEST_BYTES` (http/request-body-limit.ts): 16 MiB.
 pub const MAX_RPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
-// Give short queries time to release a connection and leave room for a fresh handshake.
-const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+// Same wait as the TypeScript pool. A shorter one ends live streams when the small pool is only busy.
+const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct AppState {

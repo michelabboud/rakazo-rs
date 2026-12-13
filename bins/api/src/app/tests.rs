@@ -215,11 +215,7 @@ async fn live_pool_bounds_the_wait_for_a_connection() {
     let pool = state.pool.unwrap();
     let timeout = pool.options().get_acquire_timeout();
     pool.close().await;
-    assert!(timeout > Duration::from_secs(1));
-    assert!(
-        timeout <= Duration::from_secs(5),
-        "acquire timeout: {timeout:?}"
-    );
+    assert_eq!(timeout, DATABASE_ACQUIRE_TIMEOUT);
 }
 
 async fn subscribe_target_response(pool: PgPool) -> (StatusCode, HeaderMap, Value) {
