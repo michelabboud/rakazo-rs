@@ -1,5 +1,18 @@
 # Changelog
 
+## checkpoint/0.2.57 — Members see only the conversations that are theirs
+
+- **Who sees what:** with PostgreSQL, bots, messages, pins, search, read marks, files, routines, the live stream and public tasks check that the caller is a member of the space now, and which chat is theirs. A shared bot has one common chat; a private bot has one chat per member. Something the caller may not see gets the same answer as something that does not exist. The signed-in memory mode follows the same rules.
+- **Sending** to a private bot uses the caller's own chat and creates it when needed. A message written for a chat that has moved answers `CHAT_MOVED`.
+- **Live stream:** the conversation is rechecked while the stream is open, and the stream closes when access is lost. A damaged event is skipped. When storage or an encryption key is unavailable, the client is told to retry.
+- **Routines:** only the owner changes a routine's configuration, and only the bot's creator adds a webhook, GitHub or email trigger. Every member who sees a routine can switch it on or off.
+- **Stopping a routine run** settles the run, its attempts and its task together with the event, also when the worker holds it. A run that has already finished keeps its result.
+- **Bot settings:** every member changes a shared bot. A private bot, and the choice between shared and private, belong to the creator or a space owner.
+- **Pins:** one damaged message no longer fails the list, and a pinned message whose key is unavailable keeps its place.
+- **Known gap, fixed next:** the worker records a finished run only in its own table, so the main run table still shows it as waiting.
+- **Verified gates:** clean build of all 14 crates at `c161dd8`: 1519 passed, 0 failed, 130 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 129 passed, 0 failed, 1 not run (the backup drill needs its own database URL). One earlier run failed `unix_signals_close_listener_and_bound_stream_drain`; 60 repeats and all later runs passed, and the cause is not known.
+- **Review:** independent deep review (Claude Opus 5.5) of `8cc0807`, then of the corrections in `53ddb38` and `c161dd8`: nothing blocks.
+
 ## checkpoint/0.2.56 — Stored rows are read correctly or reported as unreadable
 
 - **Timestamps:** API keys, routines, messaging, public tasks and the worker conversation now read both column types: the zone-less UTC columns of a database created by the TypeScript app and the `timestamptz` columns of the schema exported here. One decoder in `crates/db` serves the API, the worker and the database crate. API key expiry is enforced on both.

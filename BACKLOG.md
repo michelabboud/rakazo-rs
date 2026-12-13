@@ -7,13 +7,11 @@
 - 2026-12-13 · C1 review · no test proves that `safe_http` refuses an untrusted certificate. · decide in C3
 - 2026-12-13 · sign-in review · the session store drops the database error class, so the guard probes the database to classify an outage and can answer 500 for a short one; carry the class in the auth store error and remove the probe. · after the registration-policy lane (same file)
 - 2026-12-13 · sign-in review · a live stream ends when its session recheck cannot get a database connection, and a failed first replay is only logged; tell a busy pool from a refusal and retry. · open
-- 2026-12-13 · sign-in review · the subscribe lookup exists twice (`app.rs`, `PgStore::resolve_subscribe_thread`); keep one that returns `sqlx::Error`. · with the tenant work, which changes it
 - 2026-12-13 · registration review · test the sign-in transactions once with the real runtime database role; the test container connects as a superuser, so row-level security is never exercised there. Include the public-task lookups (`list_public_bots`, `read_public_task`): they set no system context and would find nothing under the restricted role. · before any deployment
 - 2026-12-13 · worker review · the server has no model cards, so every hosted model without a stored limit uses the default context window and output limit; port the catalog lookup of `resolveRuntimeModel`. · open
 - 2026-12-13 · worker review · a routine reply posted after a queued message is missing from that message's run. · open
 - 2026-12-13 · registration review · the web sign-in page does not explain `verification=email-code`; only the mail does. · with the web client work
 - 2026-12-13 · registration review · a directory-created account whose owner sets a password before the first single sign-on cannot use that first sign-on; on a server with passwords turned off this locks the person out. TypeScript allows it. Decide with the directory work. · open
-- 2026-12-13 · worker review · the signed-in send path picks a bot's shared thread without checking `conversationMode`, so a message to a bot since made private is accepted and its run then fails. · with the data-separation work
 - 2026-12-13 · worker review · stored model limits are read only from the chosen connection: another `openai-compatible` connection that enables the model, and provider aliases, are not considered as in TypeScript. · with the model catalog
 - 2026-12-13 · worker review · a member's main model pinned to a connection whose secret row is gone falls back to the operator key; TypeScript fails the run (`requireStoredSecret`). · when runs use saved keys
 - 2026-12-13 · worker review · an invalid per-model limit hides a valid connection-level one (`models.X.maxTokens: 0` beside `maxTokens: 400`); TypeScript drops the invalid entry and uses the outer value. · with the model catalog
@@ -27,3 +25,16 @@
 - 2026-12-13 · sign-in limits lane · some sign-in id helpers outside the counters return only their prefix when the system random source fails; they must return an error. · open
 - 2026-12-13 · database reading lane · an unreadable outgoing message that has been repaired waits until the next message in its conversation is sent; enqueue it on repair or at start-up. · open
 - 2026-12-13 · database reading lane · provider responses still fall back to defaults when fields are missing, and a delivery receipt can fail after the provider accepted the message; check each in `bins/worker`. · open
+- 2026-12-13 · conversation access lane · public tasks reach shared bots only; TypeScript also lets a key use its owner's private bots. · open
+- 2026-12-13 · conversation access lane · the live stream does not apply all of TypeScript's filters for background and bot-to-bot events. · open
+- 2026-12-13 · conversation access lane · a message sent to a group is stored without scheduling a durable run. · open
+- 2026-12-13 · conversation access lane · `artifacts.markUp` copies the file without drawing the marks. · open
+- 2026-12-13 · conversation access lane · changing a bot between shared and private does not check first that it is idle, as TypeScript does. · open
+- 2026-12-13 · conversation access lane · stopping a run does not release computer leases, pending approvals and run secrets. · open
+- 2026-12-13 · conversation access lane · sending a message can cancel a queued run in the worker's table without settling the main run table. · with T5
+- 2026-12-13 · conversation access lane · a live stream that misses a wake-up waits for the next event; add a slow periodic recheck. · open
+- 2026-12-13 · full checks · `unix_signals_close_listener_and_bound_stream_drain` in `bins/api/src/main.rs` failed once in about 100 runs ("the stream is still draining"); the cause is not known. Its margin is the one-second drain of the child process. · open
+- 2026-12-13 · migration status check · the worker registers no bot tools (`build_run_tools` in `bins/worker/src/dispatch.rs` returns an empty registry), so a bot can chat but not act. · areas plan, step 4
+- 2026-12-13 · migration status check · about 275 of the 388 client-called procedures answer from sample data in memory, also in PostgreSQL mode. · areas plan
+- 2026-12-13 · migration status check · the worker handles 6 of the 39 TypeScript job types; `secret.cleanup` and `approval.expire` keep their records only in memory. · areas plan
+- 2026-12-13 · computers review · computer usage can be under-counted: `lastSeenAt` is refreshed only by a status request; TypeScript's idle job refreshes it (`computer-idle.ts`). · with the worker's computer jobs
