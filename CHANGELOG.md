@@ -1,5 +1,22 @@
 # Changelog
 
+## checkpoint/0.2.51 — One sign-up policy on every path that creates an account; mailbox proof
+
+- **Sign-up policy (`bins/api/src/auth_*registration*.rs`):** `SIGNUPS_ENABLED`, `SIGNUP_ALLOWLIST` and `AUTH_PASSWORD_ENABLED` now apply to password, emailed-code, social, single sign-on (OIDC) and directory (SCIM) sign-up. A server with an allowlist gives a session only to a verified address; an open server signs people in at once, as TypeScript does.
+- **Mailbox proof ([ADR 0001](docs/adr/0001-mailbox-proof-and-existing-credentials.md)):** on an account whose address was never verified, the first emailed code or password reset removes what was added before it: passkeys, linked providers, API keys and other sessions, and the password as well when a code is used. A verification link keeps the password only in the browser that signed up; elsewhere the person signs in with an emailed code.
+- **Reset and verification mail:** links go only to configured web origins. Mail leaves through one bounded queue with a limit on waiting messages.
+- **API keys:** creation locks the account, rechecks the session, counts and inserts in one transaction.
+- **Sessions and passkeys:** refresh, rename and registration recheck the session under the account lock.
+- **Check before upgrading:**
+  - Set `WEB_ORIGIN`. With only `BETTER_AUTH_URL`, mail links return to `http://127.0.0.1:5173`.
+  - `AUTH_PASSWORD_ENABLED=false` also turns off emailed codes and passkeys, and needs a complete OIDC configuration to start.
+  - A nonempty `SIGNUP_ALLOWLIST` requires verified addresses: people who never verified theirs must do so before they can sign in.
+  - Use the same `BETTER_AUTH_SECRET` on every API instance, and allow 25 seconds for shutdown.
+  - `RAKAZO_FIRST_ACCOUNT_SETUP=true` has no effect; `RUNBOOK.md` describes how to create the first account on a closed server.
+- **Different from TypeScript:** a directory-created account whose owner sets a password before the first single sign-on must link the provider from account settings.
+- **Verified gates:** clean build of all 14 crates at `c10d6c1`: 1,406 passed, 0 failed, 62 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 60 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure is the known `real_binaries_pg_api_worker_cli_fake_model_lifecycle`, see `BACKLOG.md`. `c31528c` adds three PostgreSQL tests and one in-memory test and changes no product code; `rakazo-api` then passed completely from a clean build, with 28 sign-in tests on PostgreSQL, 0 failed.
+- **Review:** four independent deep reviews (Claude Opus 5.5), the last of `23fe57b`; no blocking finding is open.
+
 ## checkpoint/0.2.50 — One sign-in guard over every served product route; clock-tolerant tests
 
 - **Sign-in (`bins/api/src/{app,auth_guard}.rs`):** every served product route now requires a signed-in member by default. The guard wraps the assembled router once, and the exempt routes are listed and pinned by a test, so a new route is protected unless it is exempted on purpose.

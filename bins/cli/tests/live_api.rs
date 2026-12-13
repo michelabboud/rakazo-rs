@@ -16,7 +16,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 const KEY: &str = "rkz_live_test";
@@ -487,8 +487,103 @@ fn real_binaries_memory_api_worker_cli_lifecycle() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+struct PostgresFixture {
+    url: String,
+    user_id: String,
+    email: String,
+    space_id: String,
+    cleanup_pending: bool,
+}
+
+impl PostgresFixture {
+    fn new(url: String) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after the Unix epoch")
+            .as_nanos();
+        let user_id = format!("cli-live-{}-{nanos}", std::process::id());
+        let mut fixture = Self {
+            url,
+            email: format!("{user_id}@example.test"),
+            space_id: format!("space_{user_id}"),
+            user_id,
+            cleanup_pending: false,
+        };
+        let rows = fixture.sql(r#"SELECT count(*) FROM "user"
+            WHERE "id" = :'user_id' OR "email" = :'email';"#).expect("verify unused PostgreSQL fixture identity");
+        assert_eq!(rows, b"0\n");
+        fixture.cleanup_pending = true;
+        fixture
+    }
+
+    fn sql(&self, sql: &str) -> std::io::Result<Vec<u8>> {
+        let mut child = Command::new("psql")
+            .args(["-X", "-qAt", "-v", "ON_ERROR_STOP=1"])
+            .arg("-v").arg(format!("user_id={}", self.user_id))
+            .arg("-v").arg(format!("email={}", self.email))
+            .arg("-v").arg(format!("space_id={}", self.space_id))
+            .arg("--dbname").arg(&self.url)
+            .env("PGCONNECT_TIMEOUT", "10")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let written = child.stdin.take().expect("psql stdin").write_all(sql.as_bytes());
+        let output = child.wait_with_output()?;
+        written?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!("fixture SQL exited with {}", output.status)));
+        }
+        Ok(output.stdout)
+    }
+
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        self.sql(r#"BEGIN;
+            SET LOCAL lock_timeout = '5s';
+            SET LOCAL statement_timeout = '30s';
+            SELECT to_regclass('public.rakazo_runs') IS NOT NULL AS runs,
+                   to_regclass('public.rakazo_jobs') IS NOT NULL AS jobs \gset
+            \if :runs
+                \if :jobs
+                    DELETE FROM public.rakazo_jobs WHERE key IN (
+                        SELECT 'run:' || run_id FROM public.rakazo_runs
+                        WHERE bot_id IN (SELECT "id" FROM "bots" WHERE "spaceId" = :'space_id'));
+                \endif
+                DELETE FROM public.rakazo_runs
+                WHERE bot_id IN (SELECT "id" FROM "bots" WHERE "spaceId" = :'space_id');
+            \endif
+            DELETE FROM "events" WHERE "spaceId" = :'space_id';
+            DELETE FROM "messages" WHERE "threadId" IN
+                (SELECT "id" FROM "threads" WHERE "spaceId" = :'space_id');
+            DELETE FROM "thread_reads" WHERE "spaceId" = :'space_id';
+            DELETE FROM "runs" WHERE "spaceId" = :'space_id';
+            DELETE FROM "tasks" WHERE "spaceId" = :'space_id';
+            DELETE FROM "threads" WHERE "spaceId" = :'space_id';
+            DELETE FROM "bots" WHERE "spaceId" = :'space_id';
+            DELETE FROM "memory_documents" WHERE "spaceId" = :'space_id';
+            DELETE FROM "notification_preferences" WHERE "spaceId" = :'space_id';
+            DELETE FROM "space_keys" WHERE "spaceId" = :'space_id';
+            DELETE FROM "space_members" WHERE "spaceId" = :'space_id';
+            DELETE FROM "spaces" WHERE "id" = :'space_id';
+            DELETE FROM "member" WHERE "organizationId" = :'space_id';
+            DELETE FROM "organization" WHERE "id" = :'space_id';
+            DELETE FROM "user" WHERE "id" = :'user_id' AND "email" = :'email';
+            COMMIT;"#)?;
+        self.cleanup_pending = false;
+        Ok(())
+    }
+}
+
+impl Drop for PostgresFixture {
+    fn drop(&mut self) {
+        if self.cleanup_pending && let Err(error) = self.cleanup() {
+            eprintln!("could not clean the PostgreSQL CLI fixture: {error}");
+        }
+    }
+}
+
 #[test]
-#[ignore = "requires RAKAZO_LIVE_BINARIES=1 and TEST_DATABASE_URL"]
+#[ignore = "requires RAKAZO_LIVE_BINARIES=1, TEST_DATABASE_URL, and psql"]
 fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
     assert!(
         live_binaries_enabled(),
@@ -500,6 +595,7 @@ fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
         .filter(|v| !v.is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let (api_bin, worker_bin) = assert_sibling_binaries();
+    let mut fixture = PostgresFixture::new(db_url);
     let fake_model = start_fake_model();
     let port = free_port();
     let port_s = port.to_string();
@@ -509,7 +605,9 @@ fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
             ("API_HOST", "127.0.0.1"),
             ("API_PORT", &port_s),
             ("RAKAZO_SEED_API_KEY", SEED_KEY),
-            ("DATABASE_URL", &db_url),
+            ("RAKAZO_SEED_USER_ID", &fixture.user_id),
+            ("RAKAZO_SEED_USER_EMAIL", &fixture.email),
+            ("DATABASE_URL", &fixture.url),
             ("RAKAZO_STORE", "postgres"),
             ("MODEL_PROVIDER", "local"),
             ("MODEL_ID", "fake-model-1"),
@@ -520,7 +618,7 @@ fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
     let (mut worker, worker_log) = spawn_logged(
         &worker_bin,
         &[
-            ("DATABASE_URL", &db_url),
+            ("DATABASE_URL", &fixture.url),
             ("MODEL_PROVIDER", "local"),
             ("MODEL_ID", "fake-model-1"),
             ("RAKAZO_LOCAL_MODELS_URL", &fake_model),
@@ -538,38 +636,39 @@ fn real_binaries_pg_api_worker_cli_fake_model_lifecycle() {
         "Pi runtime selected via local model:\n{worker_out}"
     );
     wait_for_port(port);
+    let rows = fixture.sql(r#"SELECT count(*) FROM "user" u
+        JOIN "member" m ON m."userId" = u."id" AND m."role" = 'owner'
+        JOIN "organization" o ON o."id" = m."organizationId"
+        JOIN "spaces" s ON s."organizationId" = o."id" AND s."isDefault"
+        JOIN "space_members" sm ON sm."spaceId" = s."id" AND sm."userId" = u."id"
+        JOIN "bots" b ON b."spaceId" = s."id" AND b."userId" = u."id"
+        WHERE u."id" = :'user_id' AND s."id" = :'space_id' AND sm."role" = 'owner'
+            AND b."name" = 'Chief';"#).expect("inspect the PostgreSQL CLI fixture");
+    assert_eq!(rows, b"1\n", "the CLI fixture has a real home and bot");
     let base_url = format!("http://127.0.0.1:{port}");
     let home = temp_home("pg-binaries");
 
     let login = run_cli(&["login", "--url", &base_url, "--key", SEED_KEY], &home);
-    let login_out = stdout(&login);
-    assert!(
-        login.status.success(),
-        "login:\n{login_out}\n{}",
-        String::from_utf8_lossy(&login.stderr)
-    );
+    assert!(login.status.success(), "CLI login failed");
 
     let created = run_cli(
         &["task", "create", "--wait", "Chief", "say", "hello"],
         &home,
     );
     let created_out = stdout(&created);
-    assert!(
-        created.status.success(),
-        "task create --wait:\n{created_out}\n{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "CLI task creation failed");
     assert!(
         created_out.contains("completed"),
-        "task settled: {created_out}"
+        "task settled"
     );
     assert!(
         created_out.contains("hello from fake"),
-        "fake-model reply through the worker: {created_out}"
+        "fake-model reply through the worker"
     );
 
     worker.kill();
     api.kill();
+    fixture.cleanup().expect("clean the PostgreSQL CLI fixture");
     let _ = std::fs::remove_file(&api_log);
     let _ = std::fs::remove_file(&worker_log);
     let _ = std::fs::remove_dir_all(&home);

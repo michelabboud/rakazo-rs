@@ -432,10 +432,8 @@ fn forward_analytics_event(event: Value) {
 /// In-memory account store (see the module doc for the Postgres swap seam).
 pub struct AccountStore {
     inner: Mutex<Inner>,
-    /// Postgres api-key repository (H9a): when attached, `apiKeys.*`
-    /// procedures read/write the shared `api_keys` table the public API
-    /// verifies against, instead of this store's in-memory rows.
-    pg_keys: Option<rakazo_db::ApiKeyRepository>,
+    /// The live auth store owns the session and serializes key writes with mailbox proof.
+    key_auth: Option<crate::auth_routes::AuthStore>,
     /// Optional billing store whose spending-window timezone follows
     /// this store's preference writes (review M4): the served router
     /// attaches it so a preference change is live for spending reads
@@ -642,7 +640,7 @@ impl AccountStore {
                 next_counter: 1,
             }),
             billing_timezones: None,
-            pg_keys: None,
+            key_auth: None,
         }
     }
 
@@ -657,14 +655,9 @@ impl AccountStore {
         self
     }
 
-    /// Attach the Postgres api-key repository (H9a). Builder style.
-    pub fn with_pg_keys(mut self, repo: rakazo_db::ApiKeyRepository) -> Self {
-        self.pg_keys = Some(repo);
+    pub(crate) fn with_api_key_auth(mut self, auth: crate::auth_routes::AuthStore) -> Self {
+        self.key_auth = Some(auth);
         self
-    }
-
-    pub fn has_pg_keys(&self) -> bool {
-        self.pg_keys.is_some()
     }
 
     /// Push the authoritative preference timezone into billing (called
@@ -1290,7 +1283,7 @@ impl AccountStore {
         }
     }
 
-    fn api_keys_create(&self, actor: &Actor, input: &Value) -> Result<CreatedApiKeyDto, RpcError> {
+    fn api_key_name(input: &Value) -> Result<String, RpcError> {
         let parsed: rakazo_contracts::account::ApiKeyCreateInput = parse(input, "apiKeys.create")?;
         let name = parsed.name.trim();
         if name.is_empty() || name.chars().count() > API_KEY_NAME_LIMIT {
@@ -1298,29 +1291,49 @@ impl AccountStore {
                 "apiKeys.create name must hold between 1 and 64 characters",
             ));
         }
+        Ok(name.to_owned())
+    }
+
+    fn with_memory_api_keys<T>(
+        &self,
+        inner: &mut Inner,
+        actor: &Actor,
+        session_id: Option<&str>,
+        use_keys: impl FnOnce(&mut Vec<rakazo_auth::api_keys::StoredApiKey>) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        match &self.key_auth {
+            Some(auth) => auth
+                .with_session_api_keys(
+                    actor.user_id.as_str(),
+                    session_id.ok_or_else(RpcError::unauthorized)?,
+                    use_keys,
+                )
+                .map_err(api_key_session_error)?,
+            None => use_keys(&mut inner.api_keys),
+        }
+    }
+
+    fn api_keys_create(
+        &self,
+        actor: &Actor,
+        session_id: Option<&str>,
+        input: &Value,
+    ) -> Result<CreatedApiKeyDto, RpcError> {
+        let name = Self::api_key_name(input)?;
         let mut inner = self.lock();
         ensure_user_locked(&mut inner, actor);
         Self::require_identity(&inner, actor)?;
-        let mine = inner
-            .api_keys
-            .iter()
-            .filter(|k| k.reference_id == actor.user_id.as_str())
-            .count();
-        if mine >= MAX_API_KEYS_PER_ACCOUNT {
-            return Err(conflict("Delete a key before adding another"));
-        }
-        // Real BA-form key (H9a): hash-only record, plaintext shown once.
-        match Self::mint_api_key(actor.user_id.as_str(), name) {
-            Ok(created) => {
-                let dto = Self::api_key_dto(&created.record);
-                inner.api_keys.push(created.record);
-                Ok(CreatedApiKeyDto {
-                    key_row: dto,
-                    key: created.plaintext,
-                })
+        self.with_memory_api_keys(&mut inner, actor, session_id, |keys| {
+            let user_id = actor.user_id.as_str();
+            let mine = keys.iter().filter(|key| key.reference_id == user_id).count();
+            if mine >= MAX_API_KEYS_PER_ACCOUNT {
+                return Err(conflict("Delete a key before adding another"));
             }
-            Err(message) => Err(RpcError::bad_request(message)),
-        }
+            let created = Self::mint_api_key(user_id, &name).map_err(RpcError::bad_request)?;
+            let key_row = Self::api_key_dto(&created.record);
+            keys.push(created.record);
+            Ok(CreatedApiKeyDto { key_row, key: created.plaintext })
+        })
     }
 
     /// Mint one BA-form api key for `user_id` (shared by the memory and
@@ -1350,51 +1363,56 @@ impl AccountStore {
     /// verifies against. The identity gate mirrors the memory path when
     /// the user is known to this store; PG-provisioned users are gated
     /// by the signed-in guard that fronts this router in live wiring.
-    pub async fn dispatch_api_keys_pg(
+    async fn dispatch_api_keys_pg(
         &self,
+        auth: &crate::auth_store_pg::PgAuthStore,
         actor: &Actor,
+        session_id: Option<&str>,
         procedure: &str,
         input: &Value,
     ) -> Result<Value, RpcError> {
-        let repo = self.pg_keys.clone().expect("pg keys dispatch requires repo");
+        let repo = rakazo_db::ApiKeyRepository::new(auth.pool().clone());
         let user_id = actor.user_id.as_str();
-        let storage = |_e: rakazo_db::DbError| RpcError {
-            code: "INTERNAL_SERVER_ERROR",
-            message: "API key storage failed".to_string(),
-            status: 500,
-        };
+        let storage = |_: rakazo_db::DbError| api_key_storage_error();
+        let database = |error: sqlx::Error| storage(error.into());
         match procedure {
             "create" => {
-                let parsed: rakazo_contracts::account::ApiKeyCreateInput =
-                    parse(input, "apiKeys.create")?;
-                let name = parsed.name.trim();
-                if name.is_empty() || name.chars().count() > API_KEY_NAME_LIMIT {
-                    return Err(RpcError::bad_request(
-                        "apiKeys.create name must hold between 1 and 64 characters",
-                    ));
-                }
+                let session_id = session_id.ok_or_else(RpcError::unauthorized)?;
+                let name = Self::api_key_name(input)?;
                 {
                     let inner = self.lock();
                     if inner.users.contains_key(user_id) {
                         Self::require_identity(&inner, actor)?;
                     }
                 }
-                let mine = repo
-                    .list_for_reference(user_id)
+                // Read the key count from a fresh snapshot after any account lock wait.
+                let mut tx = repo.pool().begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
                     .await
-                    .map_err(storage)?
-                    .len();
-                if mine >= MAX_API_KEYS_PER_ACCOUNT {
+                    .map_err(database)?;
+                auth.lock_session_owner(&mut tx, user_id, session_id, crate::auth_routes::now_unix)
+                    .await
+                    .map_err(api_key_session_error)?;
+                let mine: i64 = sqlx::query_scalar(
+                    r#"SELECT count(*) FROM api_keys WHERE "referenceId" = $1"#,
+                )
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(database)?;
+                if mine >= MAX_API_KEYS_PER_ACCOUNT as i64 {
                     return Err(conflict("Delete a key before adding another"));
                 }
-                let created = Self::mint_api_key(user_id, name)
+                let created = Self::mint_api_key(user_id, &name)
                     .map_err(RpcError::bad_request)?;
-                let record = repo.create(&created.record).await.map_err(storage)?;
-                Ok(serde_json::to_value(CreatedApiKeyDto {
+                let record = rakazo_db::ApiKeyRepository::create_on(&mut *tx, &created.record)
+                    .await
+                    .map_err(storage)?;
+                let output = out(CreatedApiKeyDto {
                     key_row: Self::api_key_dto(&record),
                     key: created.plaintext,
-                })
-                .unwrap_or(Value::Null))
+                })?;
+                tx.commit().await.map_err(database)?;
+                Ok(output)
             }
             "list" => {
                 let rows = repo
@@ -2089,6 +2107,17 @@ impl AccountStore {
         procedure: &str,
         input: &Value,
     ) -> Result<Value, RpcError> {
+        self.dispatch_with_session(actor, None, domain, procedure, input)
+    }
+
+    fn dispatch_with_session(
+        &self,
+        actor: &Actor,
+        session_id: Option<&str>,
+        domain: &str,
+        procedure: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
         let path = if domain.is_empty() {
             procedure.to_owned()
         } else {
@@ -2177,38 +2206,36 @@ impl AccountStore {
                 out(OkOutput { ok: true })
             }
             ("apiKeys", "list") => {
-                let inner = self.lock();
-                let mut mine: Vec<&rakazo_auth::api_keys::StoredApiKey> = inner
-                    .api_keys
-                    .iter()
-                    .filter(|k| k.reference_id == actor.user_id.as_str())
-                    .collect();
-                mine.sort_by(|a, b| {
-                    b.created_at_ms
-                        .cmp(&a.created_at_ms)
-                        .then(b.id.cmp(&a.id))
-                });
-                out(mine
-                    .iter()
-                    .map(|k| Self::api_key_dto(k))
-                    .collect::<Vec<_>>())
+                self.with_memory_api_keys(&mut self.lock(), actor, session_id, |keys| {
+                    let mut mine: Vec<_> = keys
+                        .iter()
+                        .filter(|k| k.reference_id == actor.user_id.as_str())
+                        .collect();
+                    mine.sort_by(|a, b| {
+                        b.created_at_ms
+                            .cmp(&a.created_at_ms)
+                            .then(b.id.cmp(&a.id))
+                    });
+                    out(mine.into_iter().map(Self::api_key_dto).collect::<Vec<_>>())
+                })
             }
-            ("apiKeys", "create") => out(self.api_keys_create(actor, input)?),
+            ("apiKeys", "create") => out(self.api_keys_create(actor, session_id, input)?),
             ("apiKeys", "revoke") => {
                 let parsed: IdInput = parse(input, "apiKeys.revoke")?;
-                let mut inner = self.lock();
-                let before = inner.api_keys.len();
-                inner.api_keys.retain(|k| {
-                    !(k.id == parsed.id.as_str() && k.reference_id == actor.user_id.as_str())
-                });
-                if inner.api_keys.len() == before {
-                    return Err(RpcError {
-                        code: "NOT_FOUND",
-                        message: "Not Found".into(),
-                        status: 404,
+                self.with_memory_api_keys(&mut self.lock(), actor, session_id, |keys| {
+                    let before = keys.len();
+                    keys.retain(|k| {
+                        !(k.id == parsed.id.as_str() && k.reference_id == actor.user_id.as_str())
                     });
-                }
-                out(OkOutput { ok: true })
+                    if keys.len() == before {
+                        return Err(RpcError {
+                            code: "NOT_FOUND",
+                            message: "Not Found".into(),
+                            status: 404,
+                        });
+                    }
+                    out(OkOutput { ok: true })
+                })
             }
             ("apiKeys", "settingsPage") => out(UrlOutput {
                 url: format!("{WEB_ORIGIN}{API_KEYS_PAGE_PATH}"),
@@ -2475,44 +2502,18 @@ fn procedure_route(procedure: &'static str, domain: &'static str) -> MethodRoute
         move |State(state): State<AccountState>,
               actor: Option<Extension<ActorContext>>,
               body: Bytes| async move {
-            let actor = actor
-                .map(|Extension(ctx)| ctx.actor)
-                .unwrap_or_else(fixture_actor);
-            if domain == "apiKeys" && state.store.has_pg_keys() {
-                return handle_envelope_pg_keys(&state.store, &actor, procedure, body).await;
-            }
-            handle_envelope(&state.store, &actor, domain, procedure, body)
+            let (actor, session_id) = actor
+                .map(|Extension(ctx)| (ctx.actor, ctx.session_id))
+                .unwrap_or_else(|| (fixture_actor(), None));
+            handle_envelope(&state.store, &actor, session_id.as_deref(), domain, procedure, body).await
         },
     )
 }
 
-async fn handle_envelope_pg_keys(
-    store: &Arc<AccountStore>,
+async fn handle_envelope(
+    store: &AccountStore,
     actor: &Actor,
-    procedure: &str,
-    body: Bytes,
-) -> Response {
-    let input: Value = if body.is_empty() {
-        Value::Null
-    } else {
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(value) => value.get("json").cloned().unwrap_or(value),
-            Err(err) => {
-                return error_response(RpcError::bad_request(format!(
-                    "Request body is not valid JSON: {err}"
-                )));
-            }
-        }
-    };
-    match store.dispatch_api_keys_pg(actor, procedure, &input).await {
-        Ok(output) => Json(json!({ "json": output })).into_response(),
-        Err(err) => error_response(err),
-    }
-}
-
-fn handle_envelope(
-    store: &Arc<AccountStore>,
-    actor: &Actor,
+    session_id: Option<&str>,
     domain: &str,
     procedure: &str,
     body: Bytes,
@@ -2529,9 +2530,33 @@ fn handle_envelope(
             }
         }
     };
-    match store.dispatch(actor, domain, procedure, &input) {
+    let result = if domain == "apiKeys"
+        && matches!(procedure, "create" | "list" | "revoke")
+        && let Some(auth) = store.key_auth.as_ref().and_then(|auth| auth.pg_backend())
+    {
+        store.dispatch_api_keys_pg(&auth, actor, session_id, procedure, &input).await
+    } else {
+        store.dispatch_with_session(actor, session_id, domain, procedure, &input)
+    };
+    match result {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => error_response(err),
+    }
+}
+
+fn api_key_storage_error() -> RpcError {
+    RpcError {
+        code: "INTERNAL_SERVER_ERROR",
+        message: "API key storage failed".to_string(),
+        status: 500,
+    }
+}
+
+fn api_key_session_error(error: crate::auth_routes::AuthError) -> RpcError {
+    if error.status == 401 {
+        RpcError::unauthorized()
+    } else {
+        api_key_storage_error()
     }
 }
 
