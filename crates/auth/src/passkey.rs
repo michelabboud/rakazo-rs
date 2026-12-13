@@ -368,6 +368,36 @@ impl PasskeyStore {
         inner.credentials_by_id.remove(&key).is_some()
     }
 
+    /// Update only the credential state used to verify this assertion.
+    pub fn advance_verified_counter(
+        &self,
+        checked: &CredentialRecord,
+        new_counter: u64,
+        now_unix: i64,
+    ) -> bool {
+        let mut inner = self.lock();
+        let Some(row) = inner
+            .credentials_by_id
+            .get_mut(&checked.credential_id)
+            .filter(|row| {
+                row.id == checked.id
+                    && row.user_id == checked.user_id
+                    && row.counter == checked.counter
+            })
+        else {
+            return false;
+        };
+        row.counter = new_counter;
+        row.updated_at_unix = now_unix;
+        true
+    }
+
+    pub fn delete_for_user(&self, user_id: &str) {
+        self.lock()
+            .credentials_by_id
+            .retain(|_, row| row.user_id != user_id);
+    }
+
     pub fn put_challenge(&self, token: String, challenge: StoredChallenge) {
         self.lock().challenges.insert(token, challenge);
     }

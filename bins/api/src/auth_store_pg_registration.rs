@@ -2,25 +2,25 @@ use axum::http::HeaderMap;
 
 use super::*;
 use crate::auth_routes::{
-    PasswordRegistration, PasswordSignIn, SignupPolicy, check_password, password_user,
+    EmailVerification, PasswordRegistration, PasswordSignIn, SignupPolicy, check_password,
+    password_user,
 };
 
-const OTP_USER_FOR_UPDATE_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
-  u."name" AS name, a."password" AS password_hash,
-  u."emailVerified" AS email_verified, u."createdAt" AS created_at,
-  u."updatedAt" AS updated_at, u."image" AS image,
-  u."deactivatedAt" AS deactivated_at
-  FROM "user" u
-  LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
-  WHERE u."email" = $1 FOR UPDATE OF u"#;
+const LOCK_USER_BY_EMAIL_SQL: &str = r#"SELECT "id" FROM "user" WHERE "email" = $1 FOR UPDATE"#;
+const LOCK_USER_BY_ID_SQL: &str = r#"SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE"#;
 
-const OTP_FOR_UPDATE_SQL: &str = r#"SELECT "id", "identifier", "value", "expiresAt"
-  FROM "verification" WHERE "identifier" IN ($1, $2)
-  ORDER BY ("identifier" = $1) DESC, "createdAt" DESC, "id" DESC
-  LIMIT 1 FOR UPDATE"#;
+const PROOF_FOR_UPDATE_SQL: &str = r#"SELECT "id", "identifier", "value", "createdAt", "expiresAt"
+    FROM "verification" WHERE "identifier" IN ($1, $2)
+    ORDER BY ("identifier" = $1) DESC, "createdAt" DESC, "id" DESC
+    LIMIT 1 FOR UPDATE"#;
 
-const MARK_ADDRESS_VERIFIED_SQL: &str = r#"UPDATE "user" SET "emailVerified" = true, "updatedAt" = $3
-  WHERE "id" = $1 AND "email" = $2 AND "deactivatedAt" IS NULL"#;
+const MARK_ADDRESS_VERIFIED_SQL: &str =
+    r#"UPDATE "user" SET "emailVerified" = true, "updatedAt" = $2 WHERE "id" = $1"#;
+
+const RESET_ADDRESS_PREFIX: &str = "reset-address:";
+const DIRECTORY_CLAIM_PREFIX: &str = "directory-first-sign-in:";
+// Use a finite value that the TypeScript database adapter can decode.
+const DIRECTORY_CLAIM_EXPIRY: i64 = 253_402_300_799; // 9999-12-31 23:59:59 UTC
 
 pub(super) fn registration_db_error(error: sqlx::Error) -> AuthError {
     tracing::error!(database_code = ?error.as_database_error().and_then(|error| error.code()), "authentication storage operation failed");
@@ -28,6 +28,50 @@ pub(super) fn registration_db_error(error: sqlx::Error) -> AuthError {
 }
 
 impl PgAuthStore {
+    pub(super) async fn set_registration_system_context(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> PgAuthResult<()> {
+        let context =
+            rakazo_db::DbContext::system("settle mailbox proof or first directory sign-in");
+        let settings = rakazo_db::settings_for(Some(&context), &self.registration_rls_key);
+        let [space, user, bypass, key] = settings.params();
+        sqlx::query(rakazo_db::LOCAL_SETTINGS_SQL)
+            .bind(space)
+            .bind(user)
+            .bind(bypass)
+            .bind(key)
+            .execute(&mut **tx)
+            .await
+            .map_err(registration_db_error)?;
+
+        // The exported Rust schema can also be used without the TypeScript policies.
+        let restricted = sqlx::query_scalar::<_, bool>(
+            r#"SELECT
+            (row_security_active('"page_apps"') OR row_security_active('"messaging_identities"')
+                OR row_security_active('"security_events"'))
+            AND to_regprocedure('app_rls_bypass()') IS NOT NULL"#,
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(registration_db_error)?;
+        if restricted
+            && !sqlx::query_scalar::<_, bool>("SELECT app_rls_bypass()")
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(registration_db_error)?
+        {
+            tracing::error!(
+                class = "registration_rls_denied",
+                "authentication storage operation failed"
+            );
+            return Err(AuthError::internal(
+                "Authentication storage operation failed",
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a password account with an immediate session when the policy permits it.
     pub async fn sign_up(
         &self,
@@ -84,7 +128,10 @@ impl PgAuthStore {
         let session = if policy.has_allowlist() {
             None
         } else {
-            Some(self.insert_session_on(&mut tx, &user.id, now_unix).await?)
+            Some(
+                self.insert_session_on(&mut tx, &user, None, now_unix)
+                    .await?,
+            )
         };
         tx.commit().await.map_err(registration_db_error)?;
         Ok(PasswordRegistration {
@@ -111,29 +158,279 @@ impl PgAuthStore {
         password: &str,
         now: i64,
     ) -> PgAuthResult<PasswordSignIn> {
+        self.signup_policy.require_password_auth()?;
         SignupPolicy::check_address(email)?;
-        let user = check_password(self.user_by_email(email).await?, password)?;
+        let checked = check_password(self.user_by_email(email).await?, password)?;
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let user = lock_user(&mut tx, &checked.id)
+            .await?
+            .filter(|user| {
+                user.email == checked.email && user.password_hash == checked.password_hash
+            })
+            .ok_or_else(AuthError::invalid_email_or_password)?;
+        if user.is_deactivated() {
+            return Err(AuthError::account_deactivated());
+        }
         if self.signup_policy.has_allowlist() && !user.email_verified {
+            tx.commit().await.map_err(registration_db_error)?;
             return Ok(PasswordSignIn::VerificationRequired(user));
         }
-        let (token, session) = self.create_session(&user.id, now).await?;
+        let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
+        tx.commit().await.map_err(registration_db_error)?;
         Ok(PasswordSignIn::SignedIn(user, token, session))
     }
 
-    pub(crate) async fn mark_email_verified(
+    pub(super) async fn lock_session_owner(
         &self,
+        conn: &mut sqlx::PgConnection,
         user_id: &str,
-        email: &str,
+        session_id: &str,
         now: i64,
-    ) -> PgAuthResult<bool> {
-        let result = sqlx::query(MARK_ADDRESS_VERIFIED_SQL)
+    ) -> PgAuthResult<UserRecord> {
+        let user = lock_user(conn, user_id)
+            .await?
+            .ok_or_else(AuthError::unauthorized)?;
+        let (live, bypass): (bool, bool) = sqlx::query_as(r#"SELECT
+            EXISTS (SELECT 1 FROM "session" WHERE "id" = $1 AND "userId" = $2 AND "expiresAt" > $3),
+            ($4 AND EXISTS (SELECT 1 FROM "account" WHERE "userId" = $2 AND "providerId" = 'oidc'))"#)
+            .bind(session_id)
             .bind(user_id)
-            .bind(email)
             .bind(unix_to_dt(now))
-            .execute(&self.pool)
+            .bind(self.oidc_signup_bypass.load(Ordering::Relaxed))
+            .fetch_one(conn)
             .await
             .map_err(registration_db_error)?;
-        Ok(result.rows_affected() == 1)
+        if !live || self.signup_policy.check_session(&user, bypass).is_err() {
+            return Err(AuthError::unauthorized());
+        }
+        Ok(user)
+    }
+
+    pub(crate) async fn register_session_passkey(
+        &self,
+        record: &CredentialRecord,
+        session_id: &str,
+        open_session: bool,
+        now: i64,
+    ) -> PgAuthResult<Option<(String, SessionRecord)>> {
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let user = self
+            .lock_session_owner(&mut tx, &record.user_id, session_id, now)
+            .await?;
+        if !Self::insert_passkey_on(&mut tx, record).await? {
+            return Err(AuthError::previously_registered());
+        }
+        let session = if open_session {
+            Some(self.insert_session_on(&mut tx, &user, None, now).await?)
+        } else {
+            None
+        };
+        tx.commit().await.map_err(registration_db_error)?;
+        Ok(session)
+    }
+
+    pub(crate) async fn sign_in_with_passkey(
+        &self,
+        record: &CredentialRecord,
+        new_counter: u64,
+        now: i64,
+    ) -> PgAuthResult<(UserRecord, String, SessionRecord)> {
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let user = lock_user(&mut tx, &record.user_id)
+            .await?
+            .ok_or_else(AuthError::passkey_not_found)?;
+        let updated = sqlx::query(
+            r#"UPDATE "passkey" SET "counter" = $5
+            WHERE "id" = $1 AND "userId" = $2 AND "credentialID" = $3 AND "counter" = $4"#,
+        )
+        .bind(&record.id)
+        .bind(&record.user_id)
+        .bind(&record.credential_id)
+        .bind(record.counter as i32)
+        .bind(new_counter as i32)
+        .execute(&mut *tx)
+        .await
+        .map_err(registration_db_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(AuthError::passkey_not_found());
+        }
+        let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
+        tx.commit().await.map_err(registration_db_error)?;
+        Ok((user, token, session))
+    }
+
+    pub(crate) async fn verify_mailbox_link(&self, identifier: &str, now: i64) -> PgAuthResult<()> {
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let row = sqlx::query(PROOF_FOR_UPDATE_SQL)
+            .bind(identifier)
+            .bind(identifier)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(registration_db_error)?
+            .ok_or_else(AuthError::invalid_token)?;
+        let expires: DateTime<Utc> = row.try_get("expiresAt").map_err(registration_db_error)?;
+        if expires <= unix_to_dt(now) {
+            let id: &str = row.try_get("id").map_err(registration_db_error)?;
+            sqlx::query(DELETE_VERIFICATION_BY_ID_SQL)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+            tx.commit().await.map_err(registration_db_error)?;
+            return Err(AuthError::invalid_token());
+        }
+        let mut proof =
+            EmailVerification::read(row.try_get("value").map_err(registration_db_error)?)?;
+        let mut user = lock_user(&mut tx, &proof.user_id)
+            .await?
+            .filter(|user| proof.matches(user))
+            .ok_or_else(AuthError::invalid_token)?;
+        if !user.email_verified {
+            self.set_registration_system_context(&mut tx).await?;
+            prove_mailbox(&mut tx, &mut user, now).await?;
+        }
+        if !proof.used {
+            proof.used = true;
+            let id: &str = row.try_get("id").map_err(registration_db_error)?;
+            sqlx::query(UPDATE_VERIFICATION_VALUE_SQL)
+                .bind(id)
+                .bind(proof.value()?)
+                .bind(unix_to_dt(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+        }
+        tx.commit().await.map_err(registration_db_error)
+    }
+
+    pub async fn request_password_reset(
+        &self,
+        email: &str,
+        now: i64,
+    ) -> PgAuthResult<Option<String>> {
+        self.signup_policy.require_password_auth()?;
+        SignupPolicy::check_address(email)?;
+        let email = normalize_email(email)?;
+        let Some(user) = self
+            .user_by_email(&email)
+            .await?
+            .filter(|user| !user.is_deactivated())
+        else {
+            return Ok(None);
+        };
+        let token = generate_session_token()
+            .map_err(|_| AuthError::internal("Could not issue password reset"))?;
+        let identifier = reset_password_identifier(&token);
+        let address = format!("{RESET_ADDRESS_PREFIX}{identifier}");
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        // Keep the primary reset row readable by both versions.
+        for (key, value) in [(&identifier, &user.id), (&address, &email)] {
+            sqlx::query(INSERT_VERIFICATION_SQL)
+                .bind(deterministic_verification_id(key))
+                .bind(key)
+                .bind(value)
+                .bind(unix_to_dt(now + RESET_TOKEN_EXPIRES_IN_SECONDS))
+                .bind(unix_to_dt(now))
+                .bind(unix_to_dt(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+        }
+        tx.commit().await.map_err(registration_db_error)?;
+        Ok(Some(token))
+    }
+
+    pub async fn reset_password(
+        &self,
+        token: &str,
+        new_password: &str,
+        now: i64,
+    ) -> PgAuthResult<()> {
+        self.signup_policy.require_password_auth()?;
+        validate_password(new_password)?;
+        let password_hash = hash_password(new_password)
+            .map_err(|_| AuthError::internal("Could not hash the password"))?;
+        let identifier = reset_password_identifier(token);
+        let legacy = format!("{RESET_IDENTIFIER_PREFIX}{}", hash_session_token(token));
+        let address = format!("{RESET_ADDRESS_PREFIX}{identifier}");
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let reset = sqlx::query(PROOF_FOR_UPDATE_SQL)
+            .bind(&identifier)
+            .bind(&legacy)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(registration_db_error)?
+            .ok_or_else(AuthError::invalid_token)?;
+        let expires: DateTime<Utc> = reset.try_get("expiresAt").map_err(registration_db_error)?;
+        let user_id: &str = reset.try_get("value").map_err(registration_db_error)?;
+        if expires <= unix_to_dt(now) {
+            consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
+            tx.commit().await.map_err(registration_db_error)?;
+            return Err(AuthError::invalid_token());
+        }
+        let mut user = lock_user(&mut tx, user_id)
+            .await?
+            .filter(|user| !user.is_deactivated() && !rakazo_auth::is_messaging_email(&user.email))
+            .ok_or_else(AuthError::invalid_token)?;
+        let bound_email: Option<String> =
+            sqlx::query_scalar(r#"SELECT "value" FROM "verification" WHERE "identifier" = $1"#)
+                .bind(&address)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+        let valid_address = match bound_email {
+            Some(email) => email == user.email,
+            // A legacy token has no address. Do not certify a profile changed since issuance.
+            None => {
+                let issued: Option<DateTime<Utc>> =
+                    reset.try_get("createdAt").map_err(registration_db_error)?;
+                sqlx::query_scalar(
+                    r#"SELECT COALESCE("updatedAt" <= $2, false) FROM "user" WHERE "id" = $1"#,
+                )
+                .bind(user_id)
+                .bind(issued)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(registration_db_error)?
+            }
+        };
+        if !valid_address {
+            return Err(AuthError::invalid_token());
+        }
+        self.set_registration_system_context(&mut tx).await?;
+        if !user.email_verified {
+            prove_mailbox(&mut tx, &mut user, now).await?;
+        } else {
+            for sql in [DELETE_USER_SESSIONS_SQL, DELETE_PAGE_APPS_SQL] {
+                sqlx::query(sql)
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(registration_db_error)?;
+            }
+            mark_address_verified(&mut tx, user_id, now).await?;
+        }
+        let updated = sqlx::query(UPDATE_ACCOUNT_PASSWORD_SQL)
+            .bind(user_id)
+            .bind(&password_hash)
+            .bind(unix_to_dt(now))
+            .execute(&mut *tx)
+            .await
+            .map_err(registration_db_error)?;
+        if updated.rows_affected() == 0 {
+            sqlx::query(INSERT_ACCOUNT_SQL)
+                .bind(new_id("account"))
+                .bind(user_id)
+                .bind(user_id)
+                .bind(&password_hash)
+                .bind(unix_to_dt(now))
+                .bind(unix_to_dt(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
+        }
+        consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
+        tx.commit().await.map_err(registration_db_error)
     }
 
     pub async fn issue_otp(&self, email: &str, now_unix: i64) -> PgAuthResult<String> {
@@ -148,6 +445,7 @@ impl PgAuthStore {
         now: i64,
         headers: Option<&HeaderMap>,
     ) -> PgAuthResult<Option<String>> {
+        self.signup_policy.require_password_auth()?;
         SignupPolicy::check_address(email)?;
         let email = normalize_email(email)?;
         if self.user_by_email(&email).await?.is_none()
@@ -195,25 +493,27 @@ impl PgAuthStore {
         now: i64,
         headers: Option<&HeaderMap>,
     ) -> PgAuthResult<(UserRecord, String, SessionRecord)> {
+        self.signup_policy.require_password_auth()?;
         SignupPolicy::check_address(email)?;
         let email = normalize_email(email)?;
         let identifier = sign_in_otp_identifier(&email);
         let legacy = legacy_otp_identifier(&email);
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
-        let existing = sqlx::query(OTP_USER_FOR_UPDATE_SQL)
+        let user_id = sqlx::query_scalar::<_, String>(LOCK_USER_BY_EMAIL_SQL)
             .bind(&email)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(registration_db_error)?
-            .as_ref()
-            .map(row_to_user)
-            .transpose()?;
+            .map_err(registration_db_error)?;
+        let existing = match user_id.as_deref() {
+            Some(id) => user_on(&mut tx, id).await?,
+            None => None,
+        };
         let admitted = if existing.is_none() {
             Some(self.signup_policy.admit_email_code(&email, headers)?)
         } else {
             None
         };
-        let row = sqlx::query(OTP_FOR_UPDATE_SQL)
+        let row = sqlx::query(PROOF_FOR_UPDATE_SQL)
             .bind(&identifier)
             .bind(&legacy)
             .fetch_optional(&mut *tx)
@@ -225,7 +525,7 @@ impl PgAuthStore {
         let expires: DateTime<Utc> = row.try_get("expiresAt").map_err(registration_db_error)?;
         let mut stored = otp_from_stored_value(row_identifier, value, dt_to_unix(expires))?;
         let failure = if stored.attempts_remaining == 0 {
-            Some(AuthError::otp_too_many_attempts())
+            Some(self.signup_policy.otp_attempts_exhausted(&email, headers))
         } else if otp_is_expired(stored.expires_at_unix, now) {
             Some(AuthError::otp_expired())
         } else if !stored.verifies(code, now) {
@@ -242,7 +542,7 @@ impl PgAuthStore {
                 tx.commit().await.map_err(registration_db_error)?;
                 return Err(AuthError::otp_invalid());
             }
-            Some(AuthError::otp_too_many_attempts())
+            Some(self.signup_policy.otp_attempts_exhausted(&email, headers))
         } else {
             None
         };
@@ -262,14 +562,18 @@ impl PgAuthStore {
             })?;
             user
         } else {
-            let user = existing.ok_or_else(AuthError::otp_invalid)?;
+            let mut user = existing.ok_or_else(AuthError::otp_invalid)?;
             if user.is_deactivated() {
                 tx.commit().await.map_err(registration_db_error)?;
                 return Err(AuthError::account_deactivated());
             }
+            if !user.email_verified {
+                self.set_registration_system_context(&mut tx).await?;
+                prove_mailbox(&mut tx, &mut user, now).await?;
+            }
             user
         };
-        let (token, session) = self.insert_session_on(&mut tx, &user.id, now).await?;
+        let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
         tx.commit().await.map_err(registration_db_error)?;
         Ok((user, token, session))
     }
@@ -289,6 +593,22 @@ async fn insert_user(conn: &mut sqlx::PgConnection, user: &UserRecord) -> Result
     Ok(())
 }
 
+async fn consume_reset_records(
+    conn: &mut sqlx::PgConnection,
+    identifier: &str,
+    legacy: &str,
+    address: &str,
+) -> PgAuthResult<()> {
+    sqlx::query(r#"DELETE FROM "verification" WHERE "identifier" IN ($1, $2, $3)"#)
+        .bind(identifier)
+        .bind(legacy)
+        .bind(address)
+        .execute(conn)
+        .await
+        .map_err(registration_db_error)?;
+    Ok(())
+}
+
 async fn delete_email_codes(
     conn: &mut sqlx::PgConnection,
     identifier: &str,
@@ -302,4 +622,140 @@ async fn delete_email_codes(
             .map_err(registration_db_error)?;
     }
     Ok(())
+}
+
+pub(super) async fn lock_user(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+) -> PgAuthResult<Option<UserRecord>> {
+    let locked = sqlx::query_scalar::<_, String>(LOCK_USER_BY_ID_SQL)
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(registration_db_error)?;
+    match locked {
+        Some(id) => user_on(conn, &id).await,
+        None => Ok(None),
+    }
+}
+
+async fn user_on(conn: &mut sqlx::PgConnection, id: &str) -> PgAuthResult<Option<UserRecord>> {
+    sqlx::query(USER_BY_ID_SQL)
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .map_err(registration_db_error)?
+        .as_ref()
+        .map(row_to_user)
+        .transpose()
+}
+
+const DELETE_PAGE_APPS_SQL: &str = r#"DELETE FROM "page_apps" WHERE "userId" = $1"#;
+
+async fn prove_mailbox(
+    conn: &mut sqlx::PgConnection,
+    user: &mut UserRecord,
+    now: i64,
+) -> PgAuthResult<()> {
+    for sql in [
+        DELETE_USER_SESSIONS_SQL,
+        r#"DELETE FROM "account" WHERE "userId" = $1"#,
+        r#"DELETE FROM "passkey" WHERE "userId" = $1"#,
+        r#"DELETE FROM "messaging_identities" WHERE "userId" = $1"#,
+        r#"DELETE FROM "messaging_link_codes" WHERE "userId" = $1"#,
+        DELETE_PAGE_APPS_SQL,
+    ] {
+        sqlx::query(sql)
+            .bind(&user.id)
+            .execute(&mut *conn)
+            .await
+            .map_err(registration_db_error)?;
+    }
+    sqlx::query(
+        r#"UPDATE "user_devices" SET "revokedAt" = $2
+        WHERE "userId" = $1 AND "revokedAt" IS NULL"#,
+    )
+    .bind(&user.id)
+    .bind(unix_to_dt(now))
+    .execute(&mut *conn)
+    .await
+    .map_err(registration_db_error)?;
+    mark_address_verified(conn, &user.id, now).await?;
+    user.email_verified = true;
+    user.password_hash = None;
+    user.updated_at_unix = now;
+    Ok(())
+}
+
+async fn mark_address_verified(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    now: i64,
+) -> PgAuthResult<()> {
+    sqlx::query(MARK_ADDRESS_VERIFIED_SQL)
+        .bind(user_id)
+        .bind(unix_to_dt(now))
+        .execute(conn)
+        .await
+        .map_err(registration_db_error)?;
+    Ok(())
+}
+
+fn directory_claim_key(user_id: &str) -> String {
+    format!("{DIRECTORY_CLAIM_PREFIX}{user_id}")
+}
+
+pub(super) async fn allow_initial_directory_claim(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    now: i64,
+) -> PgAuthResult<()> {
+    // Provisioning is the only point where we know the account has never signed in.
+    let key = directory_claim_key(user_id);
+    sqlx::query(
+        r#"INSERT INTO "verification"
+        ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt")
+        VALUES ($1, $2, $3, $4, $5, $5)"#,
+    )
+    .bind(deterministic_verification_id(&key))
+    .bind(key)
+    .bind(user_id)
+    .bind(unix_to_dt(DIRECTORY_CLAIM_EXPIRY))
+    .bind(unix_to_dt(now))
+    .execute(conn)
+    .await
+    .map_err(registration_db_error)?;
+    Ok(())
+}
+
+pub(super) async fn close_initial_directory_claim(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+) -> PgAuthResult<()> {
+    sqlx::query(DELETE_VERIFICATION_BY_ID_SQL)
+        .bind(deterministic_verification_id(&directory_claim_key(user_id)))
+        .execute(conn)
+        .await
+        .map_err(registration_db_error)?;
+    Ok(())
+}
+
+pub(super) async fn directory_claimable(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+) -> PgAuthResult<bool> {
+    let key = directory_claim_key(user_id);
+    sqlx::query_scalar(r#"SELECT
+        EXISTS (SELECT 1 FROM "scim_subjects" WHERE "userId" = $1 AND "profileSourceId" IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM "verification" WHERE "id" = $2)
+        AND NOT EXISTS (SELECT 1 FROM "session" WHERE "userId" = $1)
+        AND NOT EXISTS (SELECT 1 FROM "space_members" WHERE "userId" = $1)
+        AND NOT EXISTS (SELECT 1 FROM "security_events" WHERE "userId" = $1 AND "type" = 'auth.sign_in')
+        AND NOT EXISTS (SELECT 1 FROM "passkey" WHERE "userId" = $1)
+        AND NOT EXISTS (SELECT 1 FROM "account" WHERE "userId" = $1 AND "providerId" <> 'credential')"#)
+        .bind(user_id)
+        .bind(deterministic_verification_id(&key))
+        .fetch_one(conn)
+        .await
+        .map_err(registration_db_error)
 }

@@ -1,11 +1,11 @@
 use std::env::VarError;
 
 use axum::http::{HeaderMap, header};
-use rakazo_auth::is_messaging_email;
+use rakazo_auth::{is_messaging_email, oidc_from_env_vars};
 use ring::hmac;
 use sha2::{Digest, Sha256};
 
-use super::{AuthError, AuthResult, AuthStore, normalize_email};
+use super::{AuthError, AuthResult, AuthStore, UserRecord, normalize_email};
 
 const LOCAL_SIGNUP_COOKIE: &str = "rakazo_local_signup";
 const LOCAL_SIGNUP_CONTEXT: &[u8] = b"rakazo:local-signup";
@@ -13,6 +13,7 @@ const LOCAL_SIGNUP_CONTEXT: &[u8] = b"rakazo:local-signup";
 #[derive(Clone)]
 pub(crate) struct SignupPolicy {
     enabled: bool,
+    password_enabled: bool,
     allowlist: Vec<String>,
     desktop_key: Option<hmac::Key>,
 }
@@ -79,6 +80,7 @@ impl SignupPolicy {
                 tracing::error!(reason, "registration disabled due to configuration");
                 Self {
                     enabled: false,
+                    password_enabled: false,
                     allowlist: vec![],
                     desktop_key: None,
                 }
@@ -100,6 +102,16 @@ impl SignupPolicy {
             "false" | "0" => false,
             _ => return Err("SIGNUPS_ENABLED must be true or false"),
         };
+        let password_enabled = match read(
+            "AUTH_PASSWORD_ENABLED",
+            "AUTH_PASSWORD_ENABLED must be UTF-8",
+        )?
+        .as_str()
+        {
+            "" | "true" => true,
+            "false" => false,
+            _ => return Err("AUTH_PASSWORD_ENABLED must be true or false"),
+        };
         let allowlist = read("SIGNUP_ALLOWLIST", "SIGNUP_ALLOWLIST must be UTF-8")?;
         let desktop = read(
             "RAKAZO_DESKTOP_STACK_TOKEN",
@@ -108,6 +120,7 @@ impl SignupPolicy {
         let desktop = desktop.trim();
         Ok(Self {
             enabled,
+            password_enabled,
             allowlist: vec![],
             desktop_key: (!desktop.is_empty())
                 .then(|| hmac::Key::new(hmac::HMAC_SHA256, desktop.as_bytes())),
@@ -127,6 +140,73 @@ impl SignupPolicy {
             .filter(|entry| !entry.is_empty())
             .collect();
         self
+    }
+
+    pub(super) fn validate_startup(
+        get: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), &'static str> {
+        if get("RAKAZO_FIRST_ACCOUNT_SETUP").is_ok_and(|value| {
+            let value = value.trim();
+            !value.is_empty() && value != "false"
+        }) {
+            tracing::error!("RAKAZO_FIRST_ACCOUNT_SETUP has no effect in this server");
+        }
+        if !Self::read(&get)?.password_enabled {
+            let oidc = oidc_from_env_vars(|name| get(name).ok())
+                .ok_or("AUTH_PASSWORD_ENABLED=false requires OIDC configuration")?;
+            let valid_issuer = url::Url::parse(&oidc.issuer).is_ok_and(|issuer| {
+                issuer.scheme() == "https"
+                    && issuer.host().is_some()
+                    && issuer.username().is_empty()
+                    && issuer.password().is_none()
+                    && issuer.query().is_none()
+                    && issuer.fragment().is_none()
+            });
+            if !valid_issuer {
+                return Err("OIDC_ISSUER must be an HTTPS issuer URL");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn password_enabled(&self) -> bool {
+        self.password_enabled
+    }
+
+    pub(crate) fn require_password_auth(&self) -> AuthResult<()> {
+        if self.password_enabled {
+            Ok(())
+        } else {
+            Err(AuthError::new(
+                "PASSWORD_AUTH_DISABLED",
+                "Password authentication is disabled",
+                403,
+            ))
+        }
+    }
+
+    pub(crate) fn check_session(&self, user: &UserRecord, bypass: bool) -> AuthResult<()> {
+        if user.is_deactivated() {
+            return Err(AuthError::account_deactivated());
+        }
+        if is_messaging_email(&user.email)
+            || (self.has_allowlist() && !bypass && !user.email_verified)
+        {
+            return Err(AuthError::email_verification_required());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn otp_attempts_exhausted(
+        &self,
+        email: &str,
+        headers: Option<&HeaderMap>,
+    ) -> AuthError {
+        if self.admit_email_code(email, headers).is_ok() {
+            AuthError::otp_too_many_attempts()
+        } else {
+            AuthError::otp_invalid()
+        }
     }
 
     pub(crate) fn has_allowlist(&self) -> bool {
@@ -200,6 +280,7 @@ impl SignupPolicy {
         headers: Option<&HeaderMap>,
         email_delivery: bool,
     ) -> AuthResult<AdmittedEmail> {
+        self.require_password_auth()?;
         let admitted = self.admit_public(email, headers, false)?;
         if self.has_allowlist() && !email_delivery {
             return Err(AuthError::new(

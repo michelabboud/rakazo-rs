@@ -54,6 +54,25 @@ DATABASE_URL=postgres://rakazo_app:...@127.0.0.1:5432/rakazo \
 | `API_PORT` | `3100` | Bind port |
 | `DATABASE_URL` | unset (degraded) | App database login (RLS-enforced role). Without it `/ready` answers 503 degraded instead of crashing |
 | `RUST_LOG` | `info` | Log filter |
+| `SIGNUPS_ENABLED` | `true` | Set to `false` to close public registration. Existing accounts and accounts provisioned through the directory can still sign in. |
+| `SIGNUP_ALLOWLIST` | unset | Comma-separated exact email addresses and domains prefixed with `@`. A domain entry matches that domain only. A nonempty list requires verified addresses for sessions, subject to the configured OpenID Connect (OIDC) bypass. Password sign-up with an allowlist requires outbound mail. |
+| `AUTH_PASSWORD_ENABLED` | `true` | Set to `false` to turn off password sign-up, password sign-in, password reset, and email-code sign-in. Startup requires a complete OIDC configuration in this mode. |
+
+For a closed server, temporarily set `SIGNUPS_ENABLED=true` and restart
+the API to create the first account. To restrict that opening, also set
+`SIGNUP_ALLOWLIST` to the intended email address. With password sign-up,
+configure outbound mail and use the verification link. Then use an email
+sign-in code or set a password through the reset link. Once the account
+can sign in, restore `SIGNUPS_ENABLED=false` and restart the API. Operators
+who have configured OIDC can use it for the first sign-in instead.
+
+`RAKAZO_FIRST_ACCOUNT_SETUP=true` has no effect in this server. The API
+logs an error naming the setting at startup.
+
+A new directory-created account can use a matching, verified OIDC
+address for its first sign-in. For a directory account provisioned before
+the API tracked first sign-ins, use an email code to sign in and link the
+provider from account settings.
 
 Health checks: `GET /health` is liveness (`{"ok":true}`, always 200).
 `GET /ready` probes Postgres with a 1500 ms deadline: 200 when the

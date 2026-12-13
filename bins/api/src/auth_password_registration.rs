@@ -6,15 +6,15 @@ use axum::{
 };
 use rakazo_adapters::TransactionalEmail;
 use rakazo_auth::{hash_password, hash_session_token, random_b64url_token, verify_password};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
 use super::registration::SignupPolicy;
 use super::{
     AuthError, AuthResult, AuthState, AuthStore, SessionRecord, SignInEmailRequest,
-    SignUpEmailRequest, UserRecord, create_session, deliver_email, escape_html, new_id,
-    normalize_email, now_unix, signed_in_response, user_dto, validate_password,
+    SignUpEmailRequest, UserRecord, create_session, escape_html, new_id, normalize_email, now_unix,
+    signed_in_response, user_dto, validate_password,
 };
 
 const VERIFICATION_EXPIRES_IN_SECONDS: i64 = 60 * 60;
@@ -75,11 +75,14 @@ pub(crate) fn password_user(
 }
 
 pub(crate) fn check_password(user: Option<UserRecord>, password: &str) -> AuthResult<UserRecord> {
-    let user = user.ok_or_else(AuthError::invalid_email_or_password)?;
-    let stored = user
-        .password_hash
-        .as_deref()
-        .ok_or_else(AuthError::invalid_email_or_password)?;
+    let Some((user, stored)) = user
+        .as_ref()
+        .and_then(|user| user.password_hash.as_deref().map(|hash| (user, hash)))
+    else {
+        // Apply the configured hashing work even when no credential row exists.
+        hash_password(password).map_err(|_| AuthError::internal("Could not hash the password"))?;
+        return Err(AuthError::invalid_email_or_password());
+    };
     if !verify_password(password, stored)
         .map_err(|_| AuthError::internal("Could not verify the password"))?
     {
@@ -88,7 +91,7 @@ pub(crate) fn check_password(user: Option<UserRecord>, password: &str) -> AuthRe
     if user.is_deactivated() {
         return Err(AuthError::account_deactivated());
     }
-    Ok(user)
+    Ok(user.clone())
 }
 
 fn registration_requires_email() -> AuthError {
@@ -122,6 +125,7 @@ impl AuthStore {
         headers: Option<&HeaderMap>,
         email_delivery: bool,
     ) -> AuthResult<PasswordRegistration> {
+        self.signup_policy.require_password_auth()?;
         if let Some(pg) = &self.pg {
             return pg
                 .register_password(email, password, name, now_unix, headers, email_delivery)
@@ -146,7 +150,9 @@ impl AuthStore {
         let session = if policy.has_allowlist() {
             None
         } else {
-            Some(create_session(&mut inner, &user.id, now_unix)?)
+            let session = create_session(policy, &user, false, now_unix)?;
+            inner.insert_session(&session.1);
+            Some(session)
         };
         inner.insert_user(&user);
         Ok(PasswordRegistration {
@@ -173,34 +179,108 @@ impl AuthStore {
         password: &str,
         now: i64,
     ) -> AuthResult<PasswordSignIn> {
+        self.signup_policy.require_password_auth()?;
         SignupPolicy::check_address(email)?;
         if let Some(pg) = &self.pg {
             return pg.password_sign_in(email, password, now).await;
         }
         let email = normalize_email(email)?;
         let existing = self.lock().users_by_email.get(&email).cloned();
-        let user = check_password(existing, password)?;
+        let checked = check_password(existing, password)?;
+        let mut inner = self.lock();
+        let user = inner
+            .user_by_id(&checked.id)
+            .filter(|user| user.email == email && user.password_hash == checked.password_hash)
+            .cloned()
+            .ok_or_else(AuthError::invalid_email_or_password)?;
+        if user.is_deactivated() {
+            return Err(AuthError::account_deactivated());
+        }
         if self.signup_policy.has_allowlist() && !user.email_verified {
             return Ok(PasswordSignIn::VerificationRequired(user));
         }
-        let (token, session) = create_session(&mut self.lock(), &user.id, now)?;
+        let (token, session) = create_session(&self.signup_policy, &user, false, now)?;
+        inner.insert_session(&session);
         Ok(PasswordSignIn::SignedIn(user, token, session))
     }
 
-    async fn mark_email_verified(&self, user_id: &str, email: &str, now: i64) -> AuthResult<bool> {
+    async fn verify_mailbox_link(&self, identifier: &str, now: i64) -> AuthResult<()> {
         if let Some(pg) = &self.pg {
-            return pg.mark_email_verified(user_id, email, now).await;
+            return pg.verify_mailbox_link(identifier, now).await;
         }
         let mut inner = self.lock();
-        let Some(user) = inner.users_by_email.get_mut(email) else {
-            return Ok(false);
-        };
-        if user.id != user_id || user.is_deactivated() {
-            return Ok(false);
+        let record = inner
+            .verifications
+            .get(identifier)
+            .ok_or_else(AuthError::invalid_token)?;
+        if record.expires_at_ms <= now * 1000 {
+            inner.verifications.remove(identifier);
+            return Err(AuthError::invalid_token());
         }
-        user.email_verified = true;
-        user.updated_at_unix = now;
-        Ok(true)
+        let mut proof = EmailVerification::read(&record.value)?;
+        let expires_at_ms = record.expires_at_ms;
+        let mut user = inner
+            .user_by_id(&proof.user_id)
+            .filter(|user| proof.matches(user))
+            .cloned()
+            .ok_or_else(AuthError::invalid_token)?;
+        let used_value = if !proof.used {
+            proof.used = true;
+            Some(proof.value()?)
+        } else {
+            None
+        };
+        if !user.email_verified {
+            self.revoke_unproven_credentials(&mut inner, &mut user, now);
+            user.email_verified = true;
+            inner.insert_user(&user);
+        }
+        if let Some(value) = used_value {
+            inner.verifications.insert(
+                identifier.to_owned(),
+                super::VerificationRecord {
+                    value,
+                    expires_at_ms,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct EmailVerification {
+    pub(crate) user_id: String,
+    email: String,
+    pub(crate) used: bool,
+}
+
+impl EmailVerification {
+    pub(crate) fn read(value: &str) -> AuthResult<Self> {
+        if value.starts_with('[') {
+            let (user_id, email) = serde_json::from_str(value)
+                .map_err(|_| AuthError::internal("Invalid email verification record"))?;
+            Ok(Self {
+                user_id,
+                email,
+                used: false,
+            })
+        } else {
+            serde_json::from_str(value)
+                .map_err(|_| AuthError::internal("Invalid email verification record"))
+        }
+    }
+
+    pub(crate) fn value(&self) -> AuthResult<String> {
+        serde_json::to_string(self)
+            .map_err(|_| AuthError::internal("Could not write email verification record"))
+    }
+
+    pub(crate) fn matches(&self, user: &UserRecord) -> bool {
+        self.email == user.email
+            && !user.is_deactivated()
+            && (!self.used || user.email_verified)
+            && !rakazo_auth::is_messaging_email(&user.email)
     }
 }
 
@@ -211,6 +291,16 @@ pub(super) async fn sign_up(
 ) -> AuthResult<Response> {
     let now = now_unix();
     let delivery = state.store.email_enabled();
+    let mail = if delivery {
+        // Both new and existing addresses reserve space before touching the store.
+        state
+            .store
+            .signup_policy
+            .admit_password(&body.email, Some(&headers), true)?;
+        Some(state.mail.reserve()?)
+    } else {
+        None
+    };
     let registration = state
         .store
         .register_password(
@@ -222,8 +312,13 @@ pub(super) async fn sign_up(
             delivery,
         )
         .await?;
-    if delivery && registration.created {
-        send_verification(&state, &registration.user, now).await;
+    if let Some(mail) = mail {
+        let message = if registration.created {
+            Some(verification_email(&state.store, &registration.user, now).await?)
+        } else {
+            None
+        };
+        mail.submit(message);
     }
     match registration.session {
         Some((token, _)) => Ok(signed_in_response(&state.store, registration.user, token)),
@@ -248,7 +343,8 @@ pub(super) async fn sign_in(
         }
         PasswordSignIn::VerificationRequired(user) => {
             if state.store.email_enabled() {
-                send_verification(&state, &user, now).await;
+                let mail = state.mail.reserve()?;
+                mail.submit(Some(verification_email(&state.store, &user, now).await?));
             }
             Err(email_not_verified())
         }
@@ -286,7 +382,12 @@ async fn verification_link(store: &AuthStore, user: &UserRecord, now: i64) -> Au
     let callback = sign_in_url()?;
     let token = random_b64url_token()
         .map_err(|_| AuthError::internal("Could not issue email verification"))?;
-    let value = json!([user.id, user.email]).to_string();
+    let value = EmailVerification {
+        user_id: user.id.clone(),
+        email: user.email.clone(),
+        used: false,
+    }
+    .value()?;
     store
         .create_verification(
             &verification_identifier(&token),
@@ -301,14 +402,12 @@ async fn verification_link(store: &AuthStore, user: &UserRecord, now: i64) -> Au
     Ok(link)
 }
 
-async fn send_verification(state: &AuthState, user: &UserRecord, now: i64) {
-    let link = match verification_link(&state.store, user, now).await {
-        Ok(link) => link,
-        Err(_) => {
-            tracing::error!("could not issue email verification");
-            return;
-        }
-    };
+async fn verification_email(
+    store: &AuthStore,
+    user: &UserRecord,
+    now: i64,
+) -> AuthResult<TransactionalEmail> {
+    let link = verification_link(store, user, now).await?;
     let mut message = TransactionalEmail::new(
         &user.email,
         "Verify your Rakazo email",
@@ -320,7 +419,7 @@ async fn send_verification(state: &AuthState, user: &UserRecord, now: i64) {
         "<p><a href=\"{}\">Verify email</a></p><p>Then return to Rakazo to sign in. This link expires in one hour.</p>",
         escape_html(link.as_str()),
     ));
-    deliver_email(&state.mailer, message).await;
+    Ok(message)
 }
 
 #[derive(Deserialize)]
@@ -335,18 +434,7 @@ pub(super) async fn verify_email(
     let now = now_unix();
     let callback = sign_in_url()?;
     let key = verification_identifier(&query.token);
-    let proof = state
-        .store
-        .find_verification(&key)
-        .await?
-        .filter(|proof| proof.expires_at_ms > now * 1000)
-        .ok_or_else(AuthError::invalid_token)?;
-    let (id, email): (String, String) = serde_json::from_str(&proof.value)
-        .map_err(|_| AuthError::internal("Invalid email verification record"))?;
-    if !state.store.mark_email_verified(&id, &email, now).await? {
-        return Err(AuthError::invalid_token());
-    }
-    state.store.delete_verification(&key).await?;
+    state.store.verify_mailbox_link(&key, now).await?;
     let mut response = super::redirect_response(callback.as_str());
     response.headers_mut().insert(
         axum::http::header::REFERRER_POLICY,

@@ -8,7 +8,7 @@
 use std::{io, time::Duration};
 
 use axum::Router;
-use rakazo_api::{app, env::AppEnv};
+use rakazo_api::{app, auth_routes::AuthMailQueue, env::AppEnv};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -59,6 +59,7 @@ impl ShutdownSignals {
 async fn serve_until_shutdown(
     listener: TcpListener,
     application: Router,
+    mail: AuthMailQueue,
     mut signals: ShutdownSignals,
     drain_timeout: Duration,
 ) -> io::Result<()> {
@@ -72,7 +73,7 @@ async fn serve_until_shutdown(
     };
     tokio::pin!(server);
     let signal = tokio::select! {
-        result = &mut server => return result,
+        result = &mut server => return drain_server(std::future::ready(result), &mail, drain_timeout).await,
         signal = signals.wait() => signal?,
     };
 
@@ -80,10 +81,28 @@ async fn serve_until_shutdown(
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.
-    match timeout(drain_timeout, server).await {
+    drain_server(server, &mail, drain_timeout).await
+}
+
+async fn drain_server(
+    server: impl Future<Output = io::Result<()>>,
+    mail: &AuthMailQueue,
+    drain_timeout: Duration,
+) -> io::Result<()> {
+    match timeout(drain_timeout, async {
+        let result = server.await;
+        mail.drain().await;
+        result
+    })
+    .await
+    {
         Ok(result) => result,
         Err(_) => {
-            warn!(?drain_timeout, "API connection drain timed out");
+            mail.abort();
+            warn!(
+                ?drain_timeout,
+                "API connection or authentication mail drain timed out"
+            );
             Ok(())
         }
     }
@@ -123,13 +142,14 @@ async fn run() -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
     }
-    let application = app::live_router(state);
+    let mail = AuthMailQueue::from_process();
+    let application = mail.build_router(|| app::live_router(state));
 
     let listener = TcpListener::bind(addr).await.inspect_err(|err| {
         tracing::error!(%addr, error = %err, "api bind failed");
     })?;
     info!(addr = %listener.local_addr()?, "rakazo-api listening");
-    serve_until_shutdown(listener, application, signals, HTTP_DRAIN_TIMEOUT)
+    serve_until_shutdown(listener, application, mail, signals, HTTP_DRAIN_TIMEOUT)
         .await
         .inspect_err(|err| tracing::error!(error = %err, "api server error"))
 }
@@ -159,9 +179,15 @@ mod tests {
             "shutdown child listening {}",
             listener.local_addr().unwrap()
         );
-        serve_until_shutdown(listener, app, signals, Duration::from_secs(1))
-            .await
-            .unwrap();
+        serve_until_shutdown(
+            listener,
+            app,
+            AuthMailQueue::from_process(),
+            signals,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

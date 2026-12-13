@@ -68,6 +68,93 @@ fn postgres_store(pool: &sqlx::PgPool) -> AuthStore {
     )))
 }
 
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_password_disabled() {
+    with_registration_schema(async |pool| policy::password_disabled(postgres_store(&pool)).await)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_mailbox_proof_credentials() {
+    with_registration_schema(async |pool| {
+        policy::mailbox_proof_credentials(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_existing_accounts_follow_policy() {
+    with_registration_schema(async |pool| {
+        policy::existing_accounts_follow_policy(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_verification_link_is_bound_to_current_email() {
+    with_registration_schema(async |pool| {
+        policy::verification_link_is_bound_to_current_email(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_directory_claim_requires_unused_account() {
+    with_registration_schema(async |pool| {
+        policy::directory_claim_requires_unused_account(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_oidc_session_bypass() {
+    with_registration_schema(async |pool| {
+        policy::oidc_session_bypass(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_directory_claim_requires_first_sign_in_state() {
+    with_registration_schema(async |pool| {
+        let gateway = Arc::new(FixtureProvider::default());
+        let store = with_social(postgres_store(&pool), gateway.clone(), false)
+            .with_signup_policy(false, vec![])
+            .with_scim_token(Some(SCIM_TOKEN.into()));
+        let router = app(store.clone());
+        assert_eq!(
+            directory_post(&router, EMAIL, SCIM_TOKEN, true)
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let user = store.users_by_email_matches(EMAIL).await.unwrap().remove(0);
+        store
+            .delete_verification(&format!("directory-first-sign-in:{}", user.id))
+            .await
+            .unwrap();
+        let sso = social_callback(&router, &gateway, "oidc", "subject", EMAIL, true).await;
+        assert_social_result(&sso, Some("account_not_linked"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_oidc_verification_downgrade() {
+    with_registration_schema(async |pool| {
+        policy::oidc_verification_downgrade(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
 async fn persisted_users(pool: &sqlx::PgPool, email: &str) -> i64 {
     sqlx::query_scalar(r#"SELECT count(*) FROM "user" WHERE "email" = $1"#)
         .bind(email)

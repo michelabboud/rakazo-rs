@@ -21,7 +21,7 @@ use super::{
     AuthStore, OAuthTokens, ResolvedProvider, SignupPolicy, SocialGateway, now_unix,
     tests::{
         TEST_JWKS_N, app, app_with_mailer, body_json, get_cookie, mint_fake_id_token, post_json,
-        post_json_cookie,
+        post_json_cookie, wait_for_auth_mail,
     },
 };
 
@@ -151,6 +151,7 @@ async fn password_verification_flow(store: AuthStore, email: &str) {
     let first = body_json(first).await;
     assert_eq!(first["token"], Value::Null);
     assert_eq!(first["user"]["emailVerified"], false);
+    wait_for_auth_mail(&mailer, 1).await;
     assert_eq!(mailer.sent().len(), 1);
     if let Some(pg) = &store.pg {
         let sessions: i64 = sqlx::query_scalar(
@@ -177,6 +178,7 @@ async fn password_verification_flow(store: AuthStore, email: &str) {
     let refused = post_json(&router, PASSWORD_SIGNIN, signup_body(email)).await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_eq!(body_json(refused).await["code"], "EMAIL_NOT_VERIFIED");
+    wait_for_auth_mail(&mailer, 2).await;
     let messages = mailer.sent();
     assert_eq!(messages.len(), 2);
     let url = messages[1]
@@ -197,13 +199,16 @@ async fn password_verification_flow(store: AuthStore, email: &str) {
     assert!(!verified.headers().contains_key(header::SET_COOKIE));
     assert_eq!(
         get_cookie(&router, &path, None).await.status(),
-        StatusCode::BAD_REQUEST
+        StatusCode::FOUND
     );
 
     let signin = post_json(&router, PASSWORD_SIGNIN, signup_body(email)).await;
-    assert_eq!(signin.status(), StatusCode::OK);
-    assert!(signin.headers().contains_key(header::SET_COOKIE));
-    assert_eq!(body_json(signin).await["user"]["emailVerified"], true);
+    assert_eq!(signin.status(), StatusCode::UNAUTHORIZED);
+    let code = store.issue_otp(email, now_unix()).await.unwrap();
+    let signed_in = post_json(&router, OTP_SIGNIN, json!({ "email": email, "otp": code })).await;
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    assert!(signed_in.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(body_json(signed_in).await["user"]["emailVerified"], true);
     assert_eq!(store.users_by_email_matches(email).await.unwrap().len(), 1);
 }
 
@@ -268,7 +273,7 @@ async fn otp_signin_flow(store: AuthStore, email: &str) {
     let issued = post_json(&router, OTP_ISSUE, otp_request(email)).await;
     assert_eq!(issued.status(), StatusCode::OK);
     assert_eq!(body_json(issued).await, json!({ "success": true }));
-    super::tests::wait_for_sign_in_email(&mailer).await;
+    wait_for_auth_mail(&mailer, 1).await;
     assert_eq!(mailer.sent().len(), 1);
     let otp = mailed_code(&mailer);
     let response = post_json(&router, OTP_SIGNIN, json!({ "email": email, "otp": otp })).await;
@@ -330,6 +335,41 @@ fn registration_configuration_validation() {
             Some("SIGNUPS_ENABLED must be true or false")
         );
     }
+
+    let validate_oidc = |issuer: Option<&str>, credentials: bool| {
+        SignupPolicy::validate_startup(|name| match name {
+            "AUTH_PASSWORD_ENABLED" => Ok("false".into()),
+            "OIDC_ISSUER" => issuer.map(str::to_owned).ok_or(VarError::NotPresent),
+            "OIDC_CLIENT_ID" | "OIDC_CLIENT_SECRET" if credentials => Ok("fixture".into()),
+            _ => Err(VarError::NotPresent),
+        })
+    };
+    for (issuer, credentials) in [(None, false), (Some(OIDC_ISSUER), false), (None, true)] {
+        assert_eq!(
+            validate_oidc(issuer, credentials),
+            Err("AUTH_PASSWORD_ENABLED=false requires OIDC configuration")
+        );
+    }
+    assert!(validate_oidc(Some(OIDC_ISSUER), true).is_ok());
+    assert_eq!(
+        validate_oidc(Some("http://oidc.example.test"), true),
+        Err("OIDC_ISSUER must be an HTTPS issuer URL")
+    );
+    assert_eq!(
+        SignupPolicy::read(|key| match key {
+            "AUTH_PASSWORD_ENABLED" => Ok("flase".into()),
+            _ => Err(VarError::NotPresent),
+        })
+        .err(),
+        Some("AUTH_PASSWORD_ENABLED must be true or false")
+    );
+    assert!(
+        SignupPolicy::validate_startup(|key| match key {
+            "RAKAZO_FIRST_ACCOUNT_SETUP" => Ok("true".into()),
+            _ => Err(VarError::NotPresent),
+        })
+        .is_ok()
+    );
 
     #[cfg(unix)]
     for name in [
@@ -686,6 +726,9 @@ async fn directory_provisioning_policy() {
 
 #[path = "auth_registration_pg_tests.rs"]
 mod pg;
+
+#[path = "auth_registration_policy_tests.rs"]
+mod policy;
 
 #[tokio::test]
 async fn directory_provisioned_account_can_sign_in_when_closed() {
