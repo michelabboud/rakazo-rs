@@ -56,6 +56,7 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
     // SAFETY: single-test binary process; set before spawning routers.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("DATA_DIR", data_dir.to_str().unwrap());
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
@@ -335,6 +336,7 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
     let _ = std::fs::remove_dir_all(&data_dir);
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
         std::env::remove_var("DATA_DIR");
         std::env::remove_var("ENCRYPTION_KEY");
     }

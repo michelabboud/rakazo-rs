@@ -113,3 +113,42 @@ async fn production_rejects_configuration_that_would_leave_other_writes_unsealed
         }
     }
 }
+
+#[tokio::test]
+async fn postgres_requires_secrets_unless_development_is_declared() {
+    for (settings, refused) in [
+        (vec![], true),
+        (vec![("NODE_ENV", "prod")], true),
+        (vec![("RAKAZO_ALLOW_DEV_SECRETS", "0")], true),
+        (
+            vec![("NODE_ENV", "production"), ("RAKAZO_ALLOW_DEV_SECRETS", "1")],
+            true,
+        ),
+        (vec![("NODE_ENV", "development")], false),
+        (vec![("NODE_ENV", "test")], false),
+        (vec![("RAKAZO_ALLOW_DEV_SECRETS", "1")], false),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rakazo-api"));
+        command
+            .env_clear()
+            .env("API_PORT", "0")
+            .env("RAKAZO_STORE", "postgres")
+            // Nothing listens here; the pool connects lazily.
+            .env("DATABASE_URL", "postgres://nobody@127.0.0.1:9/none")
+            .env("WEB_ORIGIN", "not-an-origin")
+            .envs(settings.iter().copied())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+            .await
+            .expect("API exits before binding")
+            .expect("API process must start");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = if refused {
+            "ENCRYPTION_KEY is required in production"
+        } else {
+            "WEB_ORIGIN must be an absolute HTTP(S) URL"
+        };
+        assert!(stderr.contains(expected), "{settings:?}: {stderr}");
+    }
+}

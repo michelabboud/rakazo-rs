@@ -86,6 +86,7 @@ async fn pg_set_computer_switch_both_ways_over_postgres() {
     // SAFETY: single-threaded access within this test binary.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("SANDBOX_PROVIDER", "docker");
     }
 

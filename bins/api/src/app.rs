@@ -288,8 +288,21 @@ fn live_router_with_client_ip(
     )))
 }
 
+/// TypeScript `isDevSecretAllowed`. A server on PostgreSQL counts as production
+/// unless it says otherwise; the in-memory server keeps nothing, so only an
+/// explicit `NODE_ENV=production` asks it for secrets.
+fn runtime_secrets_required(store: StoreKind, read: impl Fn(&str) -> Option<String>) -> bool {
+    let node_env = read("NODE_ENV");
+    if node_env.as_deref() == Some("production") {
+        return true;
+    }
+    store == StoreKind::Postgres
+        && read("RAKAZO_ALLOW_DEV_SECRETS").as_deref() != Some("1")
+        && !matches!(node_env.as_deref(), Some("development" | "test"))
+}
+
 fn validate_production_encryption() -> io::Result<()> {
-    if std::env::var("NODE_ENV").as_deref() != Ok("production") {
+    if !runtime_secrets_required(store_kind_from_env(), |name| std::env::var(name).ok()) {
         return Ok(());
     }
     const DEV_KEY_PLACEHOLDER: &str = "dev-encryption-key";

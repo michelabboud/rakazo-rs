@@ -50,6 +50,7 @@ async fn pg_send_nonce_replay_returns_winner_receipt() {
     // SAFETY: gated test owns the process env; set before routers build.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
     let pool = PgPoolOptions::new()
