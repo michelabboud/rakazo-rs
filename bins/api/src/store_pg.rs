@@ -59,10 +59,12 @@
 //! binds) and parsed with serde in Rust, so this module needs no sqlx
 //! `json` feature.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
+use rakazo_auth::content_rows::{ContentKeyRing, master_keys_from_env};
 use rakazo_contracts::{
     bots::{
         Bot, ComputerMode, CreateBotInput, InstructionVersion, ReorderBotsInput, UpdateBotInput,
@@ -83,7 +85,13 @@ use rakazo_contracts::{
     threads_message_blocks::{MessageBlock, MessageRole},
     threads_rpc::{MarkReadInput, MarkReadOutput, MarkUnreadInput, OkOutput, ThreadMessagesInput},
 };
-use sqlx::{PgPool, Row};
+use rakazo_db::public_tasks::{
+    PublicTaskStatus, TaskPoll, TaskSnapshot, TaskViewer, poll_public_task, read_public_task,
+};
+use sqlx::{PgConnection, PgPool, Row};
+use tokio::sync::OnceCell;
+
+use crate::public_api::{PublicFailure, SeedBot};
 
 use crate::pg_timestamp::optional_utc_timestamp;
 use crate::store::{ReadAdvance, ReadState, THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance};
@@ -562,6 +570,12 @@ pub const RESOLVE_BOT_THREAD_SQL: &str = r#"SELECT t."id" FROM "threads" t
   JOIN "bots" b ON b."id" = t."botId"
   WHERE t."botId" = $1 AND b."spaceId" = $2 AND ($3 OR b."archivedAt" IS NULL)"#;
 
+const PUBLIC_SEND_THREAD_SCOPE_SQL: &str = r#"SELECT t.id
+  FROM threads t JOIN bots b ON t."botId" = b.id AND t."spaceId" = b."spaceId"
+  WHERE b.id = $1 AND b."spaceId" = $2 AND b."archivedAt" IS NULL
+    AND b."conversationMode" = 'shared'
+    AND t."memberUserId" IS NULL AND t."memberBotId" IS NULL"#;
+
 /// Group target -> thread id (same archived rule on `chat_groups`).
 pub const RESOLVE_GROUP_THREAD_SQL: &str = r#"SELECT t."id" FROM "threads" t
   JOIN "chat_groups" g ON g."id" = t."groupId"
@@ -706,23 +720,192 @@ pub const SPACE_MEMBER_EXISTS_SQL: &str = r#"SELECT EXISTS(
 // PgStore
 // ---------------------------------------------------------------------------
 
+pub(crate) struct PublicDispatch<'a> {
+    pub key_id: Option<&'a str>,
+    pub follow_task_id: Option<&'a str>,
+    pub model: (&'a str, &'a str),
+}
+
+enum SendFailure {
+    Store(PgStoreError),
+    Denied(PublicFailure),
+}
+
+impl From<PgStoreError> for SendFailure {
+    fn from(error: PgStoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<sqlx::Error> for SendFailure {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+// A grant or pause change waits for an admitted public send to commit.
+async fn lock_public_send_scope(conn: &mut PgConnection, actor: &Actor) -> Result<(), SendFailure> {
+    let paused: Option<bool> = sqlx::query_scalar(
+        r#"SELECT s."pausedAt" IS NOT NULL
+           FROM spaces s JOIN space_members m ON m."spaceId" = s.id
+           WHERE s.id = $1 AND m."userId" = $2 AND s."deletingAt" IS NULL
+           FOR SHARE OF s, m"#,
+    )
+    .bind(actor.space_id.as_str())
+    .bind(actor.user_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    match paused {
+        Some(false) => Ok(()),
+        Some(true) => Err(SendFailure::Denied(PublicFailure::space_paused())),
+        None => Err(SendFailure::Denied(PublicFailure::task_not_found())),
+    }
+}
+
+pub(crate) fn public_storage_failure(
+    operation: &'static str,
+    class: &'static str,
+) -> PublicFailure {
+    tracing::warn!(operation, class, "public task storage failure");
+    PublicFailure::storage_unavailable()
+}
+
+struct SentMessage {
+    receipt: ThreadSendOutput,
+    message: Option<ThreadMessage>,
+    task: Option<TaskSnapshot>,
+}
+
+impl SentMessage {
+    fn replay(receipt: ThreadSendOutput) -> Self {
+        Self {
+            receipt,
+            message: None,
+            task: None,
+        }
+    }
+}
+
+fn configured_send_keyring(
+    key: Option<OsString>,
+    masters: Option<OsString>,
+) -> Result<Option<Arc<ContentKeyRing>>, ()> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let key = key.into_string().map_err(|_| ())?;
+    if key.trim().is_empty() {
+        return Ok(None);
+    }
+    let masters = masters
+        .map(OsString::into_string)
+        .transpose()
+        .map_err(|_| ())?;
+    let keys = master_keys_from_env(&|name| match name {
+        "ENCRYPTION_KEY" => Some(key.clone()),
+        "ENCRYPTION_MASTER_KEYS" => masters.clone(),
+        _ => None,
+    })
+    .map_err(|_| ())?;
+    Ok(Some(Arc::new(ContentKeyRing::new(keys))))
+}
+
 /// Postgres-backed twin over the base-schema tables, mirroring the
 /// `InMemoryStore` hot-path method shapes (async, `PgStoreResult`).
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
-    /// Content key ring from env (`ENCRYPTION_KEY`); `None` is plaintext
-    /// mode (legacy rows read as-is, writes stay plaintext, tokens empty).
-    content_ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    runs_schema: Arc<OnceCell<()>>,
+    queue_schema: Arc<OnceCell<()>>,
+    /// The deployment's content key ring. Only an absent key enables plaintext sends.
+    content_ring: Option<Arc<ContentKeyRing>>,
+    bad_encryption_config: bool,
 }
 
 impl PgStore {
     pub fn new(pool: PgPool) -> Self {
+        let configured = configured_send_keyring(
+            std::env::var_os("ENCRYPTION_KEY"),
+            std::env::var_os("ENCRYPTION_MASTER_KEYS"),
+        );
         Self {
             pool,
-            content_ring: rakazo_auth::content_rows::ContentKeyRing::from_process_env()
-                .map(Arc::new),
+            runs_schema: Arc::default(),
+            queue_schema: Arc::default(),
+            bad_encryption_config: configured.is_err(),
+            content_ring: configured.ok().flatten(),
         }
+    }
+
+    async fn ensure_runs_schema(&self) -> PgStoreResult<()> {
+        self.runs_schema
+            .get_or_try_init(|| rakazo_db::public_tasks::ensure_run_schema(&self.pool))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn read_public_task(
+        &self,
+        user_id: &str,
+        task_id: &str,
+        key_id: Option<&str>,
+    ) -> Result<TaskSnapshot, PublicFailure> {
+        let read = tokio::time::timeout(rakazo_db::error::CHECKOUT_TIMEOUT, async {
+            self.ensure_runs_schema().await?;
+            read_public_task(&self.pool, task_id, user_id, key_id)
+                .await
+                .map_err(db_err)
+        })
+        .await
+        .map_err(|_| public_storage_failure("read", "timeout"))?
+        .map_err(|_| public_storage_failure("read", "database"))?;
+        PublicFailure::scoped_task(read)
+    }
+
+    pub(crate) async fn poll_public_task(
+        &self,
+        task_id: &str,
+        viewers: &[TaskViewer<'_>],
+        version: Option<&serde_json::Value>,
+    ) -> Result<TaskPoll, PublicFailure> {
+        tokio::time::timeout(rakazo_db::error::CHECKOUT_TIMEOUT, async {
+            self.ensure_runs_schema().await?;
+            poll_public_task(&self.pool, task_id, viewers, version)
+                .await
+                .map_err(db_err)
+        })
+        .await
+        .map_err(|_| public_storage_failure("poll", "timeout"))?
+        .map_err(|_| public_storage_failure("poll", "database"))
+    }
+
+    pub(crate) async fn list_public_bots(&self, user_id: &str) -> PgStoreResult<Vec<SeedBot>> {
+        let rows = sqlx::query(
+            r#"SELECT b.id, b.name, s.id AS space_id, s.name AS space_name,
+                      s."pausedAt" IS NOT NULL AS paused
+               FROM space_members m
+               JOIN spaces s ON s.id = m."spaceId"
+               JOIN bots b ON b."spaceId" = s.id
+               WHERE m."userId" = $1 AND s."deletingAt" IS NULL AND b."archivedAt" IS NULL
+                 AND b."conversationMode" = 'shared'
+               ORDER BY s."isDefault" DESC, m."createdAt", s.id,
+                        b.pinned DESC, b.position, b."createdAt", b.id"#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SeedBot {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    space_id: row.try_get("space_id")?,
+                    space_name: row.try_get("space_name")?,
+                    space_paused: row.try_get("paused")?,
+                    owner_user_id: user_id.to_owned(),
+                })
+            })
+            .collect()
     }
 
     /// Override the content key ring (tests inject a fixed master key).
@@ -731,6 +914,7 @@ impl PgStore {
         ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
     ) -> Self {
         self.content_ring = ring;
+        self.bad_encryption_config = false;
         self
     }
 
@@ -2333,39 +2517,108 @@ impl PgStore {
         actor: &Actor,
         input: &ThreadSendInput,
     ) -> PgStoreResult<(ThreadSendOutput, Option<ThreadMessage>)> {
+        let sent = self
+            .send_message(actor, input, None)
+            .await
+            .map_err(|error| match error {
+                SendFailure::Store(error) => error,
+                SendFailure::Denied(failure) => PgStoreError::BadRequest(failure.message),
+            })?;
+        Ok((sent.receipt, sent.message))
+    }
+
+    pub(crate) async fn send_public_message(
+        &self,
+        actor: &Actor,
+        input: &ThreadSendInput,
+        dispatch: PublicDispatch<'_>,
+    ) -> Result<TaskSnapshot, PublicFailure> {
+        match self.send_message(actor, input, Some(dispatch)).await {
+            Ok(sent) => sent
+                .task
+                .ok_or_else(|| public_storage_failure("dispatch", "missing_snapshot")),
+            Err(SendFailure::Denied(failure)) => Err(failure),
+            Err(SendFailure::Store(error)) => Err(match error {
+                PgStoreError::NotFound => PublicFailure::bot_not_found(),
+                PgStoreError::ChatMoved => PublicFailure::new(409, "The bot's chat moved"),
+                PgStoreError::BadRequest(_) => PublicFailure::bad_request("Invalid message"),
+                PgStoreError::Db(_) if self.bad_encryption_config => {
+                    public_storage_failure("dispatch", "invalid_encryption_configuration")
+                }
+                PgStoreError::Db(_) => public_storage_failure("dispatch", "database"),
+                PgStoreError::Conflict(_) => {
+                    public_storage_failure("dispatch", "database_conflict")
+                }
+            }),
+        }
+    }
+
+    async fn send_message(
+        &self,
+        actor: &Actor,
+        input: &ThreadSendInput,
+        public: Option<PublicDispatch<'_>>,
+    ) -> Result<SentMessage, SendFailure> {
+        if self.bad_encryption_config && public.is_none() {
+            return Err(PgStoreError::Db("Message encryption is unavailable".into()).into());
+        }
         if let Some(problem) = thread_target_problem(&input.target.bot_id, &input.target.group_id) {
-            return Err(PgStoreError::BadRequest(problem.into()));
+            return Err(PgStoreError::BadRequest(problem.into()).into());
         }
         if !send_has_content(input) {
             return Err(PgStoreError::BadRequest(
                 "Provide text, at least one attachment, or a quote".into(),
-            ));
+            )
+            .into());
         }
         if let Some(text) = &input.text {
             check_len("text", text, 0, 100_000)?;
         }
-        let thread_id = self
-            .resolve_thread_id(
+        let thread_id = if public.is_some() {
+            sqlx::query_scalar(PUBLIC_SEND_THREAD_SCOPE_SQL)
+                .bind(input.target.bot_id.as_deref())
+                .bind(actor.space_id.as_str())
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(PgStoreError::NotFound)?
+        } else {
+            self.resolve_thread_id(
                 actor,
                 input.target.bot_id.as_deref(),
                 input.target.group_id.as_deref(),
                 false,
             )
-            .await?;
+            .await?
+        };
+        if self.bad_encryption_config {
+            return Err(PgStoreError::Db("Message encryption is unavailable".into()).into());
+        }
         if let Some(expected) = &input.expected_thread_id
             && *expected != thread_id
         {
-            return Err(PgStoreError::ChatMoved);
+            return Err(PgStoreError::ChatMoved.into());
+        }
+        if input.target.bot_id.is_some() {
+            self.ensure_runs_schema().await?;
+            self.queue_schema
+                .get_or_try_init(|| async {
+                    sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
+                        .execute(&self.pool)
+                        .await
+                        .map(|_| ())
+                })
+                .await?;
         }
         // M1: fast replay via the winner-receipt loader (full TS
         // `replayExistingSend` semantics, not the raw message runId).
-        if let Some(nonce) = &input.client_nonce
+        if public.is_none()
+            && let Some(nonce) = &input.client_nonce
             && let Some((receipt, runs)) = self
                 .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
                 .await?
         {
             self.repair_receipt_wakes(&thread_id, &runs).await?;
-            return Ok((receipt, None));
+            return Ok(SentMessage::replay(receipt));
         }
         // H2: resolve attachments and quoted passages before writing.
         let artifacts = self.resolve_send_artifacts_pg(actor, input).await?;
@@ -2517,89 +2770,186 @@ impl PgStore {
         // on its own pool path, before this transaction begins.
         let blocks_value = serde_json::to_value(&blocks)
             .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?;
-        let (blocks_text, search_tokens): (String, Vec<i32>) =
-            match self.ensure_current_key(actor.space_id.as_str()).await? {
-                Some(key) => {
-                    let location = rakazo_auth::content_crypto::ContentLocation {
-                        table: "messages".to_string(),
-                        column: "blocks".to_string(),
-                        row_id: message_id.clone(),
-                        owner: thread_id.clone(),
-                    };
-                    let sealed = rakazo_auth::content_rows::seal_message_blocks(
-                        &key,
-                        &location,
-                        &blocks_value,
-                    );
-                    let quotes_value = picked_quotes
-                        .as_ref()
-                        .filter(|q| !q.is_empty())
-                        .and_then(|q| serde_json::to_value(q).ok());
-                    let tokens = rakazo_auth::content_rows::message_search_tokens(
-                        &key,
-                        &blocks_value,
-                        quotes_value.as_ref(),
-                    );
-                    (
-                        serde_json::to_string(&sealed)
-                            .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?,
-                        tokens,
-                    )
-                }
-                None => (
-                    serde_json::to_string(&blocks)
+        let content_key = self.ensure_current_key(actor.space_id.as_str()).await?;
+        let (blocks_text, search_tokens): (String, Vec<i32>) = match &content_key {
+            Some(key) => {
+                let location = rakazo_auth::content_crypto::ContentLocation {
+                    table: "messages".to_owned(),
+                    column: "blocks".to_owned(),
+                    row_id: message_id.clone(),
+                    owner: thread_id.clone(),
+                };
+                let sealed =
+                    rakazo_auth::content_rows::seal_message_blocks(key, &location, &blocks_value);
+                let quotes_value = picked_quotes
+                    .as_ref()
+                    .filter(|q| !q.is_empty())
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?;
+                let tokens = rakazo_auth::content_rows::message_search_tokens(
+                    key,
+                    &blocks_value,
+                    quotes_value.as_ref(),
+                );
+                (
+                    serde_json::to_string(&sealed)
                         .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?,
-                    Vec::new(),
-                ),
-            };
+                    tokens,
+                )
+            }
+            None => (
+                serde_json::to_string(&blocks)
+                    .map_err(|e| PgStoreError::Db(format!("message blocks: {e}")))?,
+                Vec::new(),
+            ),
+        };
         let reply_quotes_text: Option<String> = match &picked_quotes {
             Some(quotes) if !quotes.is_empty() => {
                 let quotes_value = serde_json::to_value(quotes)
                     .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?;
-                match self.ensure_current_key(actor.space_id.as_str()).await? {
+                let stored_quotes = match &content_key {
                     Some(key) => {
                         let location = rakazo_auth::content_crypto::ContentLocation {
-                            table: "messages".to_string(),
-                            column: "replyQuotes".to_string(),
+                            table: "messages".to_owned(),
+                            column: "replyQuotes".to_owned(),
                             row_id: message_id.clone(),
                             owner: thread_id.clone(),
                         };
-                        let sealed = rakazo_auth::content_rows::seal_reply_quotes(
-                            &key,
-                            &location,
-                            &quotes_value,
-                        );
-                        Some(
-                            serde_json::to_string(&sealed)
-                                .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?,
-                        )
+                        rakazo_auth::content_rows::seal_reply_quotes(key, &location, &quotes_value)
                     }
-                    None => Some(serde_json::to_string(&quotes_value).map_err(|e| {
-                        PgStoreError::Db(format!("replyQuotes: {e}"))
-                    })?),
-                }
+                    None => quotes_value,
+                };
+                Some(
+                    serde_json::to_string(&stored_quotes)
+                        .map_err(|e| PgStoreError::Db(format!("replyQuotes: {e}")))?,
+                )
             }
             _ => None,
         };
-        let run_id = new_id("run");
-        let now = Utc::now();
+        let mut run_id = new_id("run");
+        let mut joined_prompt = None;
         let appended_event_seq: Option<i32>;
         let mut tx = self.pool.begin().await?;
-        sqlx::query(LOCK_THREAD_SQL)
-            .bind(&thread_id)
-            .fetch_one(&mut *tx)
+        if public.is_some() {
+            lock_public_send_scope(&mut tx, actor).await?;
+            let thread = sqlx::query(LOCK_THREAD_SQL)
+                .bind(&thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if thread.is_none() {
+                return Err(SendFailure::Denied(PublicFailure::bot_not_found()));
+            }
+            let locked: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "{PUBLIC_SEND_THREAD_SCOPE_SQL} FOR NO KEY UPDATE OF b"
+            )))
+            .bind(input.target.bot_id.as_deref())
+            .bind(actor.space_id.as_str())
+            .fetch_optional(&mut *tx)
             .await?;
+            if locked.as_deref() != Some(thread_id.as_str()) {
+                return Err(SendFailure::Denied(PublicFailure::bot_not_found()));
+            }
+        } else {
+            sqlx::query(LOCK_THREAD_SQL)
+                .bind(&thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        }
         // M1: recheck the nonce under the thread lock — the pre-lock
         // probe above races a concurrent retry with the same nonce,
         // which would otherwise double-insert (review M1).
-        if let Some(nonce) = &input.client_nonce
+        if public.is_none()
+            && let Some(nonce) = &input.client_nonce
             && let Some((receipt, runs)) = self
                 .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
                 .await?
         {
             tx.commit().await?;
             self.repair_receipt_wakes(&thread_id, &runs).await?;
-            return Ok((receipt, None));
+            return Ok(SentMessage::replay(receipt));
+        }
+        let mut now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut task_id = run_id.clone();
+        if let Some(dispatch) = &public
+            && let Some(source_id) = dispatch.follow_task_id
+        {
+            let prior = PublicFailure::scoped_task(
+                read_public_task(&mut *tx, source_id, actor.user_id.as_str(), dispatch.key_id)
+                    .await?,
+            )
+            .map_err(SendFailure::Denied)?;
+            if prior.space_id != actor.space_id.as_str()
+                || input.target.bot_id.as_deref() != Some(prior.bot_id.as_str())
+            {
+                return Err(SendFailure::Denied(PublicFailure::task_not_found()));
+            }
+            let newest = sqlx::query(
+                "SELECT status, COALESCE(created_at, updated_at) AS created_at,
+                        CASE WHEN status = 'queued' AND trigger = 'api' THEN prompt END AS queued_prompt
+                 FROM public.rakazo_runs WHERE run_id = $1 FOR UPDATE",
+            )
+            .bind(&prior.latest_run_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| SendFailure::Denied(PublicFailure::task_not_found()))?;
+            let newest_status = PublicTaskStatus::from_run_status(newest.try_get("status")?);
+            let task_status = if !newest_status.accepts_follow_up()
+                && prior.status == PublicTaskStatus::Working
+            {
+                PublicFailure::scoped_task(
+                    read_public_task(&mut *tx, source_id, actor.user_id.as_str(), dispatch.key_id)
+                        .await?,
+                )
+                .map_err(SendFailure::Denied)?
+                .status
+            } else {
+                newest_status
+            };
+            if task_status.accepts_follow_up() {
+                if prior.thread_id != thread_id {
+                    return Err(SendFailure::Denied(PublicFailure::new(
+                        409,
+                        "The bot's chat moved",
+                    )));
+                }
+                // A legacy task adopts the first sender who extends it, so that
+                // new output does not inherit the legacy bot-wide grant.
+                sqlx::query(
+                    "UPDATE public.rakazo_runs
+                     SET user_id = $2, space_id = $3, created_at = COALESCE(created_at, updated_at)
+                     WHERE run_id = $1 AND user_id IS NULL AND (task_id IS NULL OR task_id = $1)",
+                )
+                .bind(source_id)
+                .bind(actor.user_id.as_str())
+                .bind(actor.space_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+                let prior_created_at: DateTime<Utc> = newest.try_get("created_at")?;
+                now = now.max(prior_created_at + chrono::TimeDelta::microseconds(1));
+                task_id = prior.id;
+                if let Some(queued_prompt) = newest.try_get::<Option<String>, _>("queued_prompt")? {
+                    // A claim must see either both prompts or just its original input.
+                    let idle = sqlx::query(
+                        "SELECT id FROM public.rakazo_jobs WHERE key = $1 AND task = 'run.continue'
+                           AND attempts = 0 AND locked_by IS NULL FOR UPDATE",
+                    )
+                    .bind(format!("run:{}", prior.latest_run_id))
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if idle.is_some() {
+                        run_id = prior.latest_run_id;
+                        now = now.max(
+                            sqlx::query_scalar("SELECT clock_timestamp()")
+                                .fetch_one(&mut *tx)
+                                .await?,
+                        );
+                        joined_prompt = Some(queued_prompt);
+                    }
+                }
+            }
         }
         let counter_row = sqlx::query(SEQ_COUNTER_SQL)
             .bind(&thread_id)
@@ -2644,6 +2994,7 @@ impl PgStore {
                         && db.constraint() == Some("messages_threadId_clientNonce_key")
             );
             if nonce_clash
+                && public.is_none()
                 && let Some(nonce) = &input.client_nonce
             {
                 drop(tx);
@@ -2652,10 +3003,10 @@ impl PgStore {
                     .await?
                 {
                     self.repair_receipt_wakes(&thread_id, &runs).await?;
-                    return Ok((receipt, None));
+                    return Ok(SentMessage::replay(receipt));
                 }
             }
-            return Err(db_err(err));
+            return Err(db_err(err).into());
         }
         sqlx::query(AUTHOR_READ_ADVANCE_SQL)
             .bind(&thread_id)
@@ -2670,75 +3021,96 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await?;
         }
-        // Durable run creation (review C2): TS creates task+run in the
-        // send transaction and wakes the worker after commit. The Rust
-        // worker consumes `rakazo_runs` + `run.continue` jobs, so a
-        // bot-targeted send must do the same here: insert the queued
-        // run row, cancel superseded queued runs for this thread/bot
-        // (thread-target.ts cancelSupersededQueuedRuns), and enqueue
-        // the wakeup — all in this transaction. Group sends (no single
-        // bot target) keep the previous receipt-only behavior.
+        // Keep the run and its wake atomic with the chat message.
         if let Some(bot_id) = &input.target.bot_id {
-            sqlx::raw_sql(crate::public_api::CREATE_RUNS_TABLE_SQL)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-            sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-            // H1b: the mirror prompt seals under the mirror scheme (the
-            // worker opens it by ciphertext key id; the space key was
-            // already ensured above for the message seal).
-            let sealed_mirror_prompt = match &self.content_ring
-                .as_ref()
-                .and_then(|ring| ring.current_for_space(actor.space_id.as_str()))
-            {
-                Some(key) => rakazo_auth::content_rows::seal_mirror_prompt(
-                    key,
-                    &rakazo_auth::content_crypto::ContentLocation {
-                        table: "rakazo_runs".to_string(),
-                        column: "prompt".to_string(),
-                        row_id: run_id.clone(),
-                        owner: thread_id.clone(),
-                    },
-                    &prompt,
-                ),
-                None => prompt.clone(),
+            let location = rakazo_auth::content_crypto::ContentLocation {
+                table: "rakazo_runs".to_owned(),
+                column: "prompt".to_owned(),
+                row_id: run_id.clone(),
+                owner: thread_id.clone(),
             };
-            sqlx::query(
-                "INSERT INTO public.rakazo_runs \
-                 (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history, fence, events) \
-                 VALUES ($1,$2,$3,$4,NULL,NULL,'queued','[\"queued\"]'::jsonb,0,'[]'::jsonb)",
-            )
-            .bind(&run_id)
-            .bind(bot_id)
-            .bind(&thread_id)
-            .bind(&sealed_mirror_prompt)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            sqlx::query(
-                "UPDATE public.rakazo_runs \
-                 SET status='cancelled', status_history = status_history || '\"cancelled\"'::jsonb, updated_at=now() \
-                 WHERE thread_id=$1 AND bot_id=$2 AND status='queued' AND run_id <> $3",
-            )
-            .bind(&thread_id)
-            .bind(bot_id)
-            .bind(&run_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
-                .bind("run.continue")
-                .bind(serde_json::json!({ "runId": run_id }))
-                .bind(None::<String>)
-                .bind(None::<chrono::DateTime<chrono::Utc>>)
-                .bind(None::<i32>)
-                .bind(Some(format!("run:{run_id}")))
+            let joining = joined_prompt.is_some();
+            let prompt = match joined_prompt {
+                Some(prior) => {
+                    let prior = match &self.content_ring {
+                        Some(ring) => {
+                            rakazo_auth::content_rows::open_mirror_prompt(ring, &location, &prior)
+                                .map_err(|_| {
+                                PgStoreError::Db("Queued prompt could not be opened".into())
+                            })?
+                        }
+                        None if rakazo_auth::content_crypto::is_ciphertext(&prior) => {
+                            return Err(PgStoreError::Db(
+                                "Queued prompt encryption is unavailable".into(),
+                            )
+                            .into());
+                        }
+                        None => prior,
+                    };
+                    format!("{prior}\n\n{prompt}")
+                }
+                None => prompt,
+            };
+            let sealed_prompt = match &content_key {
+                Some(key) => rakazo_auth::content_rows::seal_mirror_prompt(key, &location, &prompt),
+                None => prompt,
+            };
+            if joining {
+                sqlx::query(
+                    "UPDATE public.rakazo_runs SET prompt=$2, updated_at=GREATEST(updated_at, $3)
+                     WHERE run_id=$1",
+                )
+                .bind(&run_id)
+                .bind(&sealed_prompt)
+                .bind(now)
                 .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO public.rakazo_runs
+                     (run_id, bot_id, thread_id, prompt, model_provider, model_id, status, status_history,
+                      task_id, space_id, user_id, created_at, updated_at, trigger)
+                     VALUES ($1,$2,$3,$4,$5,$6,'queued','[\"queued\"]'::jsonb,$7,$8,$9,$10,$10,$11)",
+                )
+                .bind(&run_id)
+                .bind(bot_id)
+                .bind(&thread_id)
+                .bind(&sealed_prompt)
+                .bind(public.as_ref().map(|dispatch| dispatch.model.0))
+                .bind(public.as_ref().map(|dispatch| dispatch.model.1))
+                .bind(&task_id)
+                .bind(actor.space_id.as_str())
+                .bind(actor.user_id.as_str())
+                .bind(now)
+                .bind(if public.is_some() { "api" } else { "user" })
+                .execute(&mut *tx)
+                .await?;
+                if public.is_none() {
+                    sqlx::query(
+                        "UPDATE public.rakazo_runs
+                         SET status='cancelled', status_history = status_history || '\"cancelled\"'::jsonb,
+                             updated_at=GREATEST(updated_at, clock_timestamp())
+                         WHERE thread_id=$1 AND bot_id=$2 AND user_id=$3 AND space_id=$4
+                           AND status='queued' AND trigger IN ('user', 'reaction') AND run_id <> $5",
+                    )
+                    .bind(&thread_id)
+                    .bind(bot_id)
+                    .bind(actor.user_id.as_str())
+                    .bind(actor.space_id.as_str())
+                    .bind(&run_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
+                    .bind("run.continue")
+                    .bind(serde_json::json!({ "runId": run_id }))
+                    .bind(None::<String>)
+                    .bind(now)
+                    .bind(None::<i32>)
+                    .bind(Some(format!("run:{run_id}")))
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         // H8: durable thread event in the same transaction (TS
         // `appendEventInTransaction` on send). Seq allocates from the
@@ -2783,10 +3155,7 @@ impl PgStore {
             {
                 obj.insert("runIds".to_owned(), serde_json::json!([run_id]));
             }
-            let payload_value = match &self.content_ring
-                .as_ref()
-                .and_then(|ring| ring.current_for_space(actor.space_id.as_str()))
-            {
+            let payload_value = match &content_key {
                 Some(key) => rakazo_auth::content_rows::seal_event_payload(
                     key,
                     &rakazo_auth::content_crypto::ContentLocation {
@@ -2818,6 +3187,14 @@ impl PgStore {
             .execute(&mut *tx)
             .await?;
         }
+        let task = if let Some(dispatch) = public {
+            let snapshot =
+                read_public_task(&mut *tx, &task_id, actor.user_id.as_str(), dispatch.key_id)
+                    .await?;
+            Some(PublicFailure::scoped_task(snapshot).map_err(SendFailure::Denied)?)
+        } else {
+            None
+        };
         tx.commit().await?;
         // H8: wake subscribers after commit (TS `notifyRealtime`); a
         // lost notification is recoverable from the persisted cursor.
@@ -2827,12 +3204,25 @@ impl PgStore {
                 "payload": serde_json::json!({ "cursor": event_seq }).to_string(),
             })
             .to_string();
-            if let Err(error) = sqlx::query("SELECT pg_notify('rakazo_events', $1)")
-                .bind(&notify_payload)
-                .execute(&self.pool)
-                .await
-            {
-                tracing::warn!(error = %error, thread_id, "thread realtime notification failed");
+            let pool = self.pool.clone();
+            let notify = async move {
+                let query = sqlx::query("SELECT pg_notify('rakazo_events', $1)")
+                    .bind(&notify_payload)
+                    .execute(&pool);
+                if !matches!(
+                    tokio::time::timeout(rakazo_db::error::CHECKOUT_TIMEOUT, query).await,
+                    Ok(Ok(_))
+                ) {
+                    tracing::warn!(
+                        class = "notification",
+                        "thread realtime notification failed"
+                    );
+                }
+            };
+            if task.is_some() {
+                tokio::spawn(notify);
+            } else {
+                notify.await;
             }
         }
         let seq = i64::from(seq_i32);
@@ -2855,15 +3245,16 @@ impl PgStore {
             call_id: None,
             created_at: iso_of(now),
         };
-        Ok((
-            ThreadSendOutput {
-                task_id: run_id.clone(),
+        Ok(SentMessage {
+            receipt: ThreadSendOutput {
+                task_id,
                 run_id,
                 seq,
                 run_ids: None,
             },
-            Some(message),
-        ))
+            message: Some(message),
+            task,
+        })
     }
 
     /// `threads.markUnread`: with `messageId` the divider moves above
@@ -3452,6 +3843,20 @@ impl GroupDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_encryption_requires_valid_master_keys() {
+        let ring = configured_send_keyring(
+            Some("fixture encryption key".into()),
+            Some("invalid master key entry".into()),
+        );
+        assert!(
+            ring.is_err(),
+            "invalid material must not select plaintext mode"
+        );
+        let disabled = configured_send_keyring(None, None);
+        assert!(matches!(disabled, Ok(None)));
+    }
 
     #[test]
     fn list_sql_keeps_tenant_wall_and_ts_order() {

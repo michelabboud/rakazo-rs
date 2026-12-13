@@ -23,7 +23,7 @@
 //! (`routine.wakeup`, `secret.cleanup`, `approval.expire`, `jobs.prune`)
 //! register via [`register_background_handlers`] over in-memory stores
 //! (see `crate::routines` / `crate::cleanup`). Still deferred: the
-//! reconciler/leadership loop, realtime handoff (`runs:ready`), and the
+//! broader reconciliation passes, realtime handoff (`runs:ready`), and the
 //! remaining non-run handlers (email, messaging, computers, ...) —
 //! jobs with no registered handler are never claimed (review H11), so
 //! unsupported work stays queued for a capable worker while supported
@@ -51,6 +51,7 @@ use crate::config::{QueueKind, WorkerConfig};
 use crate::health::{HealthStatus, now_ms};
 use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
+use crate::run_failure::fail_run;
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
 use crate::telemetry::{
@@ -68,6 +69,8 @@ pub enum HandlerOutcome {
     Ack,
     /// Hand the job back for redelivery after a delay: nack it.
     Retry { delay_secs: i64 },
+    /// Earlier work is still pending and this claim needs no further settlement.
+    Deferred,
 }
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<HandlerOutcome, String>> + Send>>;
@@ -255,16 +258,19 @@ pub fn register_background_handlers(
 /// (TS executor schedules `messaging.reply` at run end). PG only —
 /// the reply handler is registered only against Postgres; in memory
 /// mode the job would never be claimed, so it is not enqueued.
-async fn enqueue_messaging_reply(ctx: &JobContext, run_id: &str) {
-    let job = rakazo_db::Job {
+pub(crate) fn messaging_reply_job(run_id: &str) -> Job {
+    Job {
         name: crate::messaging_delivery::MESSAGING_REPLY_TASK.to_owned(),
         payload: serde_json::json!({ "runId": run_id }),
         queue_name: None,
         available_at: None,
         max_attempts: None,
         replace_key: Some(crate::messaging_delivery::reply_job_key(run_id)),
-    };
-    if let Err(error) = ctx.queue.enqueue(&job).await {
+    }
+}
+
+async fn enqueue_messaging_reply(ctx: &JobContext, run_id: &str) {
+    if let Err(error) = ctx.queue.enqueue(&messaging_reply_job(run_id)).await {
         tracing::warn!(%error, run_id, "messaging.reply enqueue failed");
     }
 }
@@ -485,6 +491,14 @@ async fn handle_run_continue(
         tracing::warn!(%run_id, "run.continue for unknown run; dropping job");
         return Ok(HandlerOutcome::Ack);
     };
+    if store.is_pg()
+        && let Some(pool) = ctx.queue.pool()
+        && rakazo_db::public_tasks::defer_public_follow_up(&pool, job, &run_id)
+            .await
+            .map_err(|_| "could not check public run order".to_owned())?
+    {
+        return Ok(HandlerOutcome::Deferred);
+    }
     let run_started_unix_nano = crate::telemetry::unix_nano_now();
 
     // Claim the run: queued -> leased -> running (exact core table). A
@@ -533,8 +547,8 @@ async fn handle_run_continue(
             {
                 Some(new_fence) => fence = new_fence,
                 None => {
-                    tracing::debug!(%run_id, "run.continue reclaim lost the fence race; dropping job");
-                    return Ok(HandlerOutcome::Ack);
+                    tracing::debug!(%run_id, "run.continue reclaim lost the fence race; retrying job");
+                    return Ok(HandlerOutcome::Retry { delay_secs: 0 });
                 }
             }
         }
@@ -836,29 +850,8 @@ async fn handle_run_continue(
                 }
             }
             Err(error) => {
-                let message = error.to_string();
-                let recorded = store
-                    .record_error_fenced(&run_id, &message, fence)
-                    .await
-                    .unwrap_or(false);
-                if recorded {
-                    match store
-                        .transition_fenced(&run_id, RunStatus::Failed, fence)
-                        .await
-                    {
-                        Ok(true) => {
-                            fence += 1;
-                            fence_shared.store(fence, Ordering::SeqCst);
-                            if store.is_pg() {
-                                enqueue_messaging_reply(ctx, &run_id).await;
-                            }
-                        }
-                        Ok(false) => lease_lost.store(true, Ordering::SeqCst),
-                        Err(e) => {
-                            tracing::warn!(%run_id, error = %e, "could not mark run failed");
-                        }
-                    }
-                } else {
+                heartbeat.abort();
+                if !fail_run(store, &run_id, fence, &error.to_string()).await? {
                     lease_lost.store(true, Ordering::SeqCst);
                 }
                 break;
@@ -879,21 +872,15 @@ async fn handle_run_continue(
     // still running here had its stream cut (premature EOF). That is an
     // explicit failure (review H5), never a warning-only completion:
     // record it, settle failed under the fence, and nack for retry.
-    let premature_eof = matches!(store.status(&run_id).await, Ok(Some(RunStatus::Running)));
+    let status = store
+        .status(&run_id)
+        .await
+        .map_err(|_| "could not read run status after runtime stream".to_owned())?;
+    let premature_eof = status == Some(RunStatus::Running);
     if premature_eof {
+        const MESSAGE: &str = "runtime stream ended without a terminal event";
         tracing::warn!(%run_id, "runtime stream ended without a terminal event; failing run");
-        let _ = store
-            .record_error_fenced(
-                &run_id,
-                "runtime stream ended without a terminal event",
-                fence,
-            )
-            .await;
-        if !store
-            .transition_fenced(&run_id, RunStatus::Failed, fence)
-            .await
-            .unwrap_or(false)
-        {
+        if !fail_run(store, &run_id, fence, MESSAGE).await? {
             tracing::warn!(%run_id, "settle lost the fence race; replacement owns the run");
         }
     }
@@ -1002,6 +989,7 @@ pub async fn run_dispatch_loop(
             queue: Arc::clone(&queue),
         };
         match handler(ctx, job.clone()).await {
+            Ok(HandlerOutcome::Deferred) => {}
             Ok(HandlerOutcome::Ack) => match queue.ack(&job).await {
                 Ok(true) => {}
                 Ok(false) => {

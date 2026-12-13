@@ -22,6 +22,7 @@ pub mod memory_queue;
 pub mod messaging_outbound;
 pub mod migrate;
 pub mod pool;
+pub mod public_tasks;
 pub mod queue;
 pub mod queue_pg;
 pub mod routines;

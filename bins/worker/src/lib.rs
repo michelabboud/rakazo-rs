@@ -18,6 +18,7 @@ pub mod health;
 pub mod messaging_delivery;
 pub mod queue;
 pub mod routines;
+pub mod run_failure;
 pub mod run_store;
 pub mod runtime;
 pub mod telemetry;

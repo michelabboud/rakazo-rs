@@ -26,26 +26,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::Row;
 
-/// Table DDL for the Postgres run store. Installed idempotently at
-/// boot on the Postgres path (the durable `runs` rows the TS executor
-/// loads, in this port's `rakazo_`-prefixed twin shape).
-pub const CREATE_RUNS_TABLE_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS public.rakazo_runs (\
-  run_id text PRIMARY KEY, \
-  bot_id text NOT NULL, \
-  thread_id text NOT NULL, \
-  prompt text NOT NULL, \
-  model_provider text, \
-  model_id text, \
-  script jsonb, \
-  status text NOT NULL, \
-  status_history jsonb NOT NULL DEFAULT '[]'::jsonb, \
-  fence bigint NOT NULL DEFAULT 0, \
-  events jsonb NOT NULL DEFAULT '[]'::jsonb, \
-  checkpoint jsonb, \
-  messaging_mirrored_at timestamptz, \
-  updated_at timestamptz NOT NULL DEFAULT now()\
-)";
+pub use rakazo_db::public_tasks::CREATE_RUNS_TABLE_SQL;
 
 /// One recorded runtime event (TS executor persists ProductEvents; here
 /// the twin keeps the wire payload verbatim).
@@ -121,6 +102,8 @@ pub enum StoreError {
     Illegal(#[from] IllegalRunTransition),
     #[error("run store database error: {0}")]
     Db(String),
+    #[error("run changed during transition")]
+    ConcurrentTransition,
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -398,22 +381,9 @@ impl MemoryRunStore {
 /// Install the run-store schema. Idempotent; called at boot on the
 /// Postgres path and by gated tests.
 pub async fn ensure_run_schema(pool: &PgPool) -> StoreResult<()> {
-    sqlx::raw_sql(CREATE_RUNS_TABLE_SQL)
-        .execute(pool)
+    rakazo_db::public_tasks::ensure_run_schema(pool)
         .await
-        .map_err(db_err)?;
-    // Pre-checkpoint deployments: add the column in place (idempotent).
-    sqlx::query("ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS checkpoint jsonb")
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
-    sqlx::query(
-        "ALTER TABLE public.rakazo_runs ADD COLUMN IF NOT EXISTS messaging_mirrored_at timestamptz",
-    )
-        .execute(pool)
-        .await
-        .map_err(db_err)?;
-    Ok(())
+        .map_err(db_err)
 }
 
 #[derive(Debug, Clone)]
@@ -518,9 +488,9 @@ impl PgRunStore {
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         assert_transition(record.status, to)?;
-        record.status = to;
+        let from = record.status;
+        let expected_fence = record.fence;
         record.status_history.push(to);
-        record.fence = next_fence(record.fence);
         let history = serde_json::json!(
             record
                 .status_history
@@ -528,17 +498,22 @@ impl PgRunStore {
                 .map(|s| status_str(*s))
                 .collect::<Vec<_>>()
         );
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, updated_at=now() \
-             WHERE run_id=$1",
+             WHERE run_id=$1 AND status=$5 AND fence=$6",
         )
         .bind(run_id)
         .bind(status_str(to))
         .bind(&history)
-        .bind(record.fence)
+        .bind(next_fence(expected_fence))
+        .bind(status_str(from))
+        .bind(expected_fence)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::ConcurrentTransition);
+        }
         Ok(())
     }
 
@@ -749,12 +724,15 @@ impl PgRunStore {
         }
         let new_fence = next_fence(record.fence);
         let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET fence=$3, updated_at=now() \
+            "UPDATE public.rakazo_runs SET fence=$3, updated_at=now(),
+                events=events || jsonb_build_array(jsonb_build_object(
+                    'seq', jsonb_array_length(events), 'kind', $4::text, 'payload', '{}'::jsonb))
              WHERE run_id=$1 AND fence=$2",
         )
         .bind(run_id)
         .bind(expected_fence)
         .bind(new_fence)
+        .bind(rakazo_db::public_tasks::RUN_ATTEMPT_RESET_EVENT)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
