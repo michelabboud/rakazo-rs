@@ -1,5 +1,15 @@
 # Changelog
 
+## checkpoint/0.2.49 — Batch C, task C1: named queues, successor enqueue, safe outbound HTTP, callback signing
+
+- **Named queues (`crates/db/src/{queue,memory_queue}.rs`):** a claim without a queue selector now also takes jobs that carry a queue name, with at most one live claim per name. PostgreSQL serializes a name with a transaction advisory lock and rechecks live leases before granting one; a blocked name does not hold back other due jobs, and an expired lease frees its name.
+- **Successor enqueue:** `enqueue_after_claim` (and `enqueue_after_claim_in` for a caller's transaction) lets a handler re-queue its own key. The claimed row loses its key and its remaining retries but keeps its lease, so one key never has two retry chains. Plain `enqueue` is unchanged.
+- **Safe outbound HTTP (`crates/adapters/src/safe_http.rs`):** HTTPS only, allowed ports, no credentials in the URL, one lookup, refusal if any answer is not public, connection pinned to the checked addresses, no redirects or environment proxies, one deadline, capped response.
+- **Callback signing (`crates/auth/src/task_callback.rs`):** root key, secret, signature and header names match the TypeScript server, proven by vectors generated with Node.
+- **Verified gates:** `cargo test --workspace --locked`: 1,329 passed, 0 failed, 38 ignored. Clippy with `-D warnings`: clean. PostgreSQL 18, each test on its own fresh database: 36 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure is `real_binaries_pg_api_worker_cli_fake_model_lifecycle`, which uses a seeded bot that has no thread row; it does not involve this change and is listed in `BACKLOG.md`.
+- **Not tested:** refusal of an untrusted certificate in `safe_http`; a fixture needs a new test dependency.
+- **Review:** one independent deep review (Claude Opus 5.5) of `68b048f`; its one required fix and two of its test gaps are in `c52f84a`.
+
 ## checkpoint/0.2.48 — Batch B: H2 remainder (PostgreSQL artifacts + sealed local object storage)
 
 - **Local object storage (`bins/api/src/artifact_storage.rs`):** `LocalArtifactStorage` stages and opens `<DATA_DIR>/artifacts/<spaceId>/<storageKey>` with path-segment validation, `0o600` file permissions on Unix, and per-space `seal_artifact` / `open_artifact` encryption via `space_keys` when `ENCRYPTION_KEY` is configured (legacy plaintext remains readable).

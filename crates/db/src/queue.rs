@@ -12,7 +12,9 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::error::Result;
 
@@ -43,6 +45,10 @@ CREATE TABLE IF NOT EXISTS public.rakazo_jobs (\
 CREATE INDEX IF NOT EXISTS rakazo_jobs_claim_idx ON public.rakazo_jobs (run_at, priority, id) \
   WHERE locked_at IS NULL;";
 
+const CREATE_NAMED_LEASE_INDEX_SQL: &str = "\
+CREATE INDEX IF NOT EXISTS rakazo_jobs_named_lease_idx ON public.rakazo_jobs (queue_name, locked_at) \
+  WHERE queue_name IS NOT NULL AND locked_at IS NOT NULL";
+
 /// Grants + permissive RLS policy for the runtime role (grantJobQueue twin).
 pub const GRANT_JOB_QUEUE_SQL: &str = "\
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.rakazo_jobs TO rakazo_app; \
@@ -51,22 +57,40 @@ ALTER TABLE public.rakazo_jobs ENABLE ROW LEVEL SECURITY; \
 DROP POLICY IF EXISTS rakazo_app_queue ON public.rakazo_jobs; \
 CREATE POLICY rakazo_app_queue ON public.rakazo_jobs FOR ALL TO rakazo_app USING (true) WITH CHECK (true);";
 
-/// Claim one due job: oldest `run_at`, then priority, then id; skips locked
-/// rows and reclaims leases older than the 5-minute lease. Attempts increment
-/// on claim, as Graphile does.
+/// Select and row-lock a due job in claim order. `PgJobQueue` serializes
+/// named claims before a second statement grants the lease.
 pub const CLAIM_JOB_SQL: &str = "\
+SELECT j.id, j.queue_name FROM public.rakazo_jobs AS j \
+WHERE j.run_at <= now() AND j.attempts < max_attempts \
+  AND ($2::text IS NULL OR j.queue_name IS NULL OR j.queue_name = $2) \
+  AND ($4::text[] IS NULL OR j.task = ANY($4::text[])) \
+  AND (j.locked_at IS NULL OR j.locked_at <= now() - ($3 || ' seconds')::interval) \
+  AND (j.queue_name IS NULL OR (\
+    j.queue_name <> ALL($1::text[]) AND NOT EXISTS (\
+      SELECT 1 FROM public.rakazo_jobs AS active \
+      WHERE active.queue_name = j.queue_name \
+        AND active.locked_at > now() - ($3 || ' seconds')::interval\
+    )\
+  )) \
+ORDER BY j.run_at, j.priority, j.id \
+FOR UPDATE SKIP LOCKED \
+LIMIT 1";
+
+const START_JOB_LEASE_SQL: &str = "\
 UPDATE public.rakazo_jobs AS j \
-SET locked_at = now(), locked_by = $1, attempts = j.attempts + 1, updated_at = now() \
-WHERE j.id = (\
-  SELECT id FROM public.rakazo_jobs \
-  WHERE run_at <= now() AND attempts < max_attempts \
-    AND (queue_name IS NULL OR queue_name = $2) \
-    AND ($4::text[] IS NULL OR task = ANY($4::text[])) \
-    AND (locked_at IS NULL OR locked_at < now() - ($3 || ' seconds')::interval) \
-  ORDER BY run_at, priority, id \
-  FOR UPDATE SKIP LOCKED \
-  LIMIT 1\
-) RETURNING j.id, j.task, j.payload, j.queue_name, j.run_at, j.attempts, j.max_attempts, j.key";
+SET locked_at = statement_timestamp(), locked_by = $2, attempts = j.attempts + 1, \
+    updated_at = statement_timestamp() \
+WHERE j.id = $1 AND NOT EXISTS (\
+  SELECT 1 FROM public.rakazo_jobs AS active \
+  WHERE active.queue_name = j.queue_name AND active.id <> j.id \
+    AND active.locked_at > statement_timestamp() - ($3 || ' seconds')::interval\
+) RETURNING j.task, j.payload, j.attempts, j.max_attempts, j.key";
+
+const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+const TRY_LOCK_QUEUE_SQL: &str =
+    "SELECT pg_try_advisory_xact_lock(hashtextextended('rakazo:job-queue:' || $1::text, 0))";
+const LOCK_QUEUE_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended('rakazo:job-queue:' || $1::text, 0))";
 
 /// Enqueue with Graphile replace-key semantics: an existing keyed row is
 /// reset (attempts/run_at/payload replaced), never duplicated — except a
@@ -81,12 +105,27 @@ ON CONFLICT (key) DO UPDATE SET \
   attempts = 0, locked_at = NULL, locked_by = NULL, updated_at = now() \
 WHERE public.rakazo_jobs.key IS NOT NULL AND public.rakazo_jobs.locked_by IS NULL";
 
+const ENQUEUE_AFTER_CLAIM_SQL: &str = "\
+INSERT INTO public.rakazo_jobs (task, payload, queue_name, run_at, max_attempts, key) \
+VALUES ($1, $2, $3, COALESCE($4, statement_timestamp()), COALESCE($5, $7), $6) \
+ON CONFLICT (key) DO UPDATE SET \
+  task = EXCLUDED.task, payload = EXCLUDED.payload, queue_name = EXCLUDED.queue_name, \
+  run_at = EXCLUDED.run_at, max_attempts = EXCLUDED.max_attempts, \
+  attempts = 0, locked_at = NULL, locked_by = NULL, updated_at = statement_timestamp() \
+WHERE public.rakazo_jobs.locked_at IS NULL \
+   OR public.rakazo_jobs.locked_at <= clock_timestamp() - ($8 || ' seconds')::interval \
+RETURNING id";
+
+// Let the current claim finish, with retries reserved for its keyed successor.
+const DETACH_JOB_KEY_SQL: &str =
+    "UPDATE public.rakazo_jobs SET key = NULL, attempts = max_attempts WHERE key = $1";
+
 /// Ack: delete only when the claimant still owns the lease (owner fence).
 pub const ACK_JOB_SQL: &str = "DELETE FROM public.rakazo_jobs WHERE id = $1 AND locked_by = $2";
 /// Release an expired/dead-worker lease back to the queue.
 pub const EXPIRE_LEASES_SQL: &str = "\
 UPDATE public.rakazo_jobs SET locked_at = NULL, locked_by = NULL, updated_at = now() \
-WHERE locked_at IS NOT NULL AND locked_at < now() - ($1 || ' seconds')::interval";
+WHERE locked_at IS NOT NULL AND locked_at <= now() - ($1 || ' seconds')::interval";
 /// Nack: unlock and delay; attempts already counted at claim time.
 pub const NACK_JOB_SQL: &str = "\
 UPDATE public.rakazo_jobs \
@@ -96,8 +135,9 @@ WHERE id = $1 AND locked_by = $2";
 /// `locked_at` fresh so a long handler is never reclaimed mid-flight.
 pub const RENEW_JOB_SQL: &str = "\
 UPDATE public.rakazo_jobs \
-SET locked_at = now(), updated_at = now() \
-WHERE id = $1 AND locked_by = $2 AND locked_at > now() - ($3 || ' seconds')::interval";
+SET locked_at = statement_timestamp(), updated_at = statement_timestamp() \
+WHERE id = $1 AND locked_by = $2 AND queue_name IS NOT DISTINCT FROM $4 \
+  AND locked_at > statement_timestamp() - ($3 || ' seconds')::interval";
 /// Cancel by replace key (Graphile remove_job twin).
 pub const CANCEL_JOB_SQL: &str = "DELETE FROM public.rakazo_jobs WHERE key = $1";
 
@@ -133,6 +173,37 @@ pub struct PgJobQueue {
     pool: PgPool,
 }
 
+fn enqueue_query(sql: &'static str, job: &Job) -> Query<'static, Postgres, PgArguments> {
+    sqlx::query(sql)
+        .bind(&job.name)
+        .bind(&job.payload)
+        .bind(&job.queue_name)
+        .bind(job.available_at)
+        .bind(job.max_attempts)
+        .bind(&job.replace_key)
+}
+
+async fn enqueue_after_claim_on(conn: &mut PgConnection, job: &Job) -> Result<()> {
+    let attempt = || {
+        enqueue_query(ENQUEUE_AFTER_CLAIM_SQL, job)
+            .bind(DEFAULT_MAX_ATTEMPTS)
+            .bind(LEASE_SECS.to_string())
+    };
+    let inserted = attempt().fetch_optional(&mut *conn).await?;
+    if inserted.is_none() {
+        // Even a conflict the upsert skipped holds the row lock to transaction end.
+        let detached = sqlx::query(DETACH_JOB_KEY_SQL)
+            .bind(&job.replace_key)
+            .execute(&mut *conn)
+            .await?;
+        if detached.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        attempt().fetch_one(conn).await?;
+    }
+    Ok(())
+}
+
 impl PgJobQueue {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -146,19 +217,36 @@ impl PgJobQueue {
         sqlx::raw_sql(CREATE_JOBS_TABLE_SQL)
             .execute(&self.pool)
             .await?;
+        sqlx::query(CREATE_NAMED_LEASE_INDEX_SQL)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     pub async fn enqueue(&self, job: &Job) -> Result<()> {
-        sqlx::query(ENQUEUE_JOB_SQL)
-            .bind(&job.name)
-            .bind(&job.payload)
-            .bind(&job.queue_name)
-            .bind(job.available_at)
-            .bind(job.max_attempts)
-            .bind(&job.replace_key)
+        enqueue_query(ENQUEUE_JOB_SQL, job)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Keep one queued successor even when a worker already holds the key.
+    pub async fn enqueue_after_claim(&self, job: &Job) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        enqueue_after_claim_on(&mut tx, job).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Enqueue with the caller's transaction. A savepoint keeps both steps
+    /// together even if the caller cancels this operation.
+    pub async fn enqueue_after_claim_in(
+        tx: &mut Transaction<'_, Postgres>,
+        job: &Job,
+    ) -> Result<()> {
+        let mut savepoint = tx.begin().await?;
+        enqueue_after_claim_on(&mut savepoint, job).await?;
+        savepoint.commit().await?;
         Ok(())
     }
 
@@ -191,26 +279,57 @@ impl PgJobQueue {
         lease_secs: i64,
         tasks: Option<Vec<String>>,
     ) -> Result<Option<ClaimedJob>> {
-        let row = sqlx::query(CLAIM_JOB_SQL)
-            .bind(worker)
-            .bind(queue)
-            .bind(lease_secs.to_string())
-            .bind(tasks)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|r| {
-            use sqlx::Row;
-            ClaimedJob {
-                id: r.get("id"),
-                name: r.get("task"),
-                payload: r.get("payload"),
-                queue_name: r.get("queue_name"),
-                attempts: r.get("attempts"),
-                max_attempts: r.get("max_attempts"),
-                replace_key: r.get("key"),
-                locked_by: worker.to_string(),
+        let lease = lease_secs.to_string();
+        let mut skipped = Vec::<String>::new();
+        loop {
+            let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
+            let candidate = sqlx::query_as::<_, (i64, Option<String>)>(CLAIM_JOB_SQL)
+                .bind(&skipped)
+                .bind(queue)
+                .bind(&lease)
+                .bind(tasks.as_deref())
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some((id, queue_name)) = candidate else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            if let Some(name) = &queue_name
+                && !sqlx::query_scalar::<_, bool>(TRY_LOCK_QUEUE_SQL)
+                    .bind(name)
+                    .fetch_one(&mut *tx)
+                    .await?
+            {
+                skipped.push(name.clone());
+                tx.rollback().await?;
+                continue;
             }
-        }))
+
+            // The candidate read could predate another worker's commit.
+            let row = sqlx::query(START_JOB_LEASE_SQL)
+                .bind(id)
+                .bind(worker)
+                .bind(&lease)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(r) = row else {
+                skipped.push(queue_name.ok_or(sqlx::Error::RowNotFound)?);
+                tx.rollback().await?;
+                continue;
+            };
+            let claimed = ClaimedJob {
+                id,
+                name: r.try_get("task")?,
+                payload: r.try_get("payload")?,
+                queue_name,
+                attempts: r.try_get("attempts")?,
+                max_attempts: r.try_get("max_attempts")?,
+                replace_key: r.try_get("key")?,
+                locked_by: worker.to_string(),
+            };
+            tx.commit().await?;
+            return Ok(Some(claimed));
+        }
     }
 
     /// Delete the job when this worker still owns its lease.
@@ -237,12 +356,24 @@ impl PgJobQueue {
     /// Renew the caller's lease while it is still live and owned.
     /// False means the lease was lost (expired or taken over).
     pub async fn renew(&self, claimed: &ClaimedJob) -> Result<bool> {
-        let done = sqlx::query(RENEW_JOB_SQL)
+        let renewal = sqlx::query(RENEW_JOB_SQL)
             .bind(claimed.id)
             .bind(&claimed.locked_by)
             .bind(LEASE_SECS.to_string())
-            .execute(&self.pool)
-            .await?;
+            .bind(&claimed.queue_name);
+        let done = if let Some(name) = &claimed.queue_name {
+            let mut tx = self.pool.begin_with(BEGIN_READ_COMMITTED).await?;
+            // A heartbeat must not race past another worker's expiry check.
+            sqlx::query(LOCK_QUEUE_SQL)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+            let done = renewal.execute(&mut *tx).await?;
+            tx.commit().await?;
+            done
+        } else {
+            renewal.execute(&self.pool).await?
+        };
         Ok(done.rows_affected() > 0)
     }
 
@@ -265,6 +396,10 @@ impl PgJobQueue {
 }
 
 #[cfg(test)]
+#[path = "../tests/pg_named_queues/claim_recheck.rs"]
+mod claim_recheck;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -277,7 +412,7 @@ mod tests {
     fn claim_uses_skip_locked_and_lease() {
         assert!(CLAIM_JOB_SQL.contains("FOR UPDATE SKIP LOCKED"));
         assert!(CLAIM_JOB_SQL.contains("attempts < max_attempts"));
-        assert!(CLAIM_JOB_SQL.contains("locked_at < now()"));
+        assert!(CLAIM_JOB_SQL.contains("locked_at <= now()"));
         assert_eq!(LEASE_SECS, 300);
     }
     #[test]
@@ -293,7 +428,7 @@ mod tests {
     #[test]
     fn renew_is_owner_fenced_and_enqueue_never_clears_a_live_claim() {
         assert!(RENEW_JOB_SQL.contains("locked_by = $2"));
-        assert!(RENEW_JOB_SQL.contains("locked_at > now()"));
+        assert!(RENEW_JOB_SQL.contains("locked_at > statement_timestamp()"));
         assert!(ENQUEUE_JOB_SQL.contains("locked_by IS NULL"));
     }
 }
