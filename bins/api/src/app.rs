@@ -180,15 +180,15 @@ fn live_router_with_client_ip(
     state: AppState,
     client_ip: crate::client_ip::ClientIpResolver,
 ) -> io::Result<Router> {
+    validate_production_encryption()?;
     let trusted_origins = TrustedOrigins::from_process()?;
     // H1: memory-mode appends derive search tokens when a content keyring
     // is configured (PG mode seals through `PgStore`'s own ring).
     let store = match rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
-        Some(ring) => std::sync::Arc::new(crate::store::InMemoryStore::with_content_ring(
-            std::sync::Arc::new(ring),
-        )),
-        None => std::sync::Arc::new(crate::store::InMemoryStore::new()),
+        Some(ring) => crate::store::InMemoryStore::with_content_ring(std::sync::Arc::new(ring)),
+        None => crate::store::InMemoryStore::new(),
     };
+    let store = std::sync::Arc::new(store.with_webhook_encryption_key(env_nonempty("ENCRYPTION_KEY")));
     let event_source = std::sync::Arc::new(threads_stream::InMemoryEventSource::new());
     // `RAKAZO_STORE=postgres` + a pool selects the PG twins for auth,
     // the session guard, bots/threads, the bots2 procedures and
@@ -286,6 +286,36 @@ fn live_router_with_client_ip(
         client_ip,
         crate::client_ip::resolve_client_ip,
     )))
+}
+
+fn validate_production_encryption() -> io::Result<()> {
+    if std::env::var("NODE_ENV").as_deref() != Ok("production") {
+        return Ok(());
+    }
+    const DEV_KEY_PLACEHOLDER: &str = "dev-encryption-key";
+    const DEV_AUTH_SECRET_PLACEHOLDER: &str = "dev-secret-change-me-please-32chars";
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    let key = env_nonempty("ENCRYPTION_KEY")
+        .filter(|value| value.trim() != DEV_KEY_PLACEHOLDER)
+        .ok_or_else(|| invalid("ENCRYPTION_KEY is required in production"))?;
+    let read = |name: &str| match name {
+        "ENCRYPTION_KEY" => Some(key.clone()),
+        _ => std::env::var(name).ok(),
+    };
+    if std::env::var_os("ENCRYPTION_MASTER_KEYS").is_some_and(|value| value.to_str().is_none())
+        || rakazo_auth::content_rows::master_keys_from_env(&read).is_err()
+    {
+        return Err(invalid(
+            "ENCRYPTION_KEY and ENCRYPTION_MASTER_KEYS must configure valid content encryption",
+        ));
+    }
+    // Mobile passkey handoffs use the auth secret even with a valid content key.
+    if env_nonempty("BETTER_AUTH_SECRET")
+        .is_none_or(|value| value.trim() == DEV_AUTH_SECRET_PLACEHOLDER)
+    {
+        return Err(invalid("BETTER_AUTH_SECRET is required in production"));
+    }
+    Ok(())
 }
 
 pub(crate) fn store_thread_resolver(
@@ -701,13 +731,18 @@ fn build_router(
         }
         None => threads_stream::threads_subscribe_router(threads_state),
     };
+    let mcp_store = crate::rpc_mcp2::McpStore::new_seeded();
+    let mcp_store = match &bts_store {
+        rpc_bts::BtsStore::Memory(memory) => mcp_store.with_memory_assignments(memory.clone()),
+        rpc_bts::BtsStore::Postgres(_) => mcp_store,
+    };
     let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
     let misc_store = match bts_store {
-        rpc_bts::BtsStore::Memory(memory) => {
-            misc_store.with_thread_search(std::sync::Arc::new(move |actor, query| {
+        rpc_bts::BtsStore::Memory(memory) => misc_store
+            .with_memory_space_policy(memory.clone())
+            .with_thread_search(std::sync::Arc::new(move |actor, query| {
                 memory.search_thread_messages(actor, query)
-            }))
-        }
+            })),
         rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg),
     };
     let main = Router::new()
@@ -724,7 +759,9 @@ fn build_router(
         )))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
-        .merge(crate::rpc_mcp2::router())
+        .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(
+            mcp_store,
+        )))
         .merge(crate::rpc_threads2::router(std::sync::Arc::new(
             threads_store,
         )))

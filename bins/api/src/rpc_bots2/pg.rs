@@ -7,24 +7,33 @@ use crate::{
         ensure_archived_member_threads, ensure_member_threads, lock_chat, lock_membership,
         space_member_sql,
     },
-    store::SPACE_OWNER_REQUIRED,
+    store::{BotNameSource, DuplicateModelPin, SPACE_OWNER_REQUIRED},
     store_pg::{assert_can_change_bot, bot_manager_sql, bot_select, space_owner_role_sql},
 };
 
 mod credentials;
 mod imports;
+mod templates;
+
+pub use templates::SHARE_SELECT;
+#[cfg(test)]
+pub(super) use templates::share_status_text;
 
 pub(super) fn bot2_not_found<T>() -> Result<T, Bots2Err> {
     Err(StoreError::NotFound.into())
 }
 
-pub(super) const BOT2_SELECT: &str = bot_select!(
-    r#"
+macro_rules! bot2_select {
+    ($($history:literal)?) => {
+        bot_select!(r#"
     b."webhookSecretId" IS NOT NULL AS webhook_configured,
     (SELECT c."scope" FROM "computers" c WHERE c.id = b."computerId"
        AND c."spaceId" = b."spaceId") AS computer_scope,
-"#
-);
+"# $(, $history)?)
+    };
+}
+
+pub(super) const BOT2_SELECT: &str = bot2_select!();
 
 pub(super) fn bot2_get_sql() -> String {
     format!(
@@ -36,9 +45,10 @@ pub(super) fn bot2_get_sql() -> String {
 
 pub(super) fn bot2_list_archived_sql() -> String {
     format!(
-        "{BOT2_SELECT} WHERE b.\"spaceId\" = $1 AND b.\"archivedAt\" IS NOT NULL
+        "{} WHERE b.\"spaceId\" = $1 AND b.\"archivedAt\" IS NOT NULL
          AND b.id = ANY($3) AND {}
          ORDER BY b.\"pinned\" DESC, b.\"position\" ASC, b.\"createdAt\" ASC, b.\"id\" ASC",
+        bot2_select!("NULL::text"),
         space_member_sql!("$1", "$2"),
     )
 }
@@ -51,7 +61,9 @@ pub(super) const BOT2_RESTORE_SQL: &str = r#"UPDATE "bots"
   WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NOT NULL"#;
 pub(super) const BOT2_DUPLICATE_FIELDS_SQL: &str = r#"UPDATE "bots" SET
   "disabledBuiltinTools" = $3, "replyMode" = $4, "avatarSet" = $5,
-  "avatarSetPinned" = $6, "updatedAt" = $7 WHERE "id" = $1 AND "spaceId" = $2"#;
+  "avatarSetPinned" = $6, "modelProvider" = $7, "modelId" = $8,
+  "modelCredentialId" = $9, "thinkingLevel" = $10, "updatedAt" = $11
+  WHERE "id" = $1 AND "spaceId" = $2"#;
 
 const BOT_TARGET_SQL: &str = concat!(
     r#"SELECT b."userId" = $3 AS is_creator, b."conversationMode" AS mode,
@@ -101,6 +113,17 @@ impl PgBots2Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         Ok(tx)
+    }
+
+    async fn set_system_context(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        reason: &str,
+        protected_tables: &[&str],
+    ) -> Result<(), Bots2Err> {
+        crate::auth_home_pg::set_workspace_system(tx, &self.system_key, reason, protected_tables)
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn require_membership(&self, actor: &Actor) -> Result<(), Bots2Err> {
@@ -230,9 +253,9 @@ impl PgBots2Store {
             .await?;
         let mut bots = Vec::with_capacity(rows.len());
         for row in &rows {
-            let mut bot = self.row_to_bot2(&mut tx, row).await?;
-            bot.instruction_history = None;
-            bots.push(bot);
+            if PgStore::bot_row_has_chat(row)? {
+                bots.push(self.row_to_bot2(&mut tx, row).await?);
+            }
         }
         tx.commit().await?;
         Ok(bots)
@@ -268,9 +291,13 @@ impl PgBots2Store {
     pub async fn duplicate_bot_pg(&self, actor: &Actor, bot_id: &str) -> Result<Bot, Bots2Err> {
         let mut tx = self.member_transaction(actor).await?;
         let source = self.get_bot_on(&mut tx, actor, bot_id, false).await?;
-        Self::require_bot_creation(&mut tx, actor).await?;
+        let model_locked = Self::require_bot_creation(&mut tx, actor).await?;
+        let pin = DuplicateModelPin::from_source(&source, model_locked);
         let input = duplicate_input(&source);
-        let id = self.inner.create_bot_on(&mut tx, actor, &input).await?;
+        let id = self
+            .inner
+            .create_bot_on(&mut tx, actor, &input, BotNameSource::Copy)
+            .await?;
         if source.computer_mode == ComputerMode::Dedicated {
             self.inner
                 .set_bot_computer_on(&mut tx, actor, &id, ComputerMode::Dedicated)
@@ -290,9 +317,27 @@ impl PgBots2Store {
                     .unwrap_or("organic"),
             )
             .bind(source.avatar_set_pinned.unwrap_or(false))
+            .bind(pin.provider)
+            .bind(pin.model)
+            .bind(pin.credential)
+            .bind(pin.thinking.as_ref().and_then(pg_enum_to_text))
             .bind(Utc::now())
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            r#"INSERT INTO bot_mcp_servers (id, "spaceId", "botId", "userId", "serverId",
+                       "allowAllTools", "allowedTools", "createdAt", "updatedAt")
+               SELECT 'assignment-' || gen_random_uuid(), "spaceId", $4, "userId", "serverId",
+                      "allowAllTools", "allowedTools", $5, $5
+               FROM bot_mcp_servers WHERE "spaceId" = $1 AND "userId" = $2 AND "botId" = $3"#,
+        )
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .bind(bot_id)
+        .bind(&id)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await?;
         let duplicate = self.get_bot_on(&mut tx, actor, &id, false).await?;
         tx.commit().await?;
         Ok(duplicate)

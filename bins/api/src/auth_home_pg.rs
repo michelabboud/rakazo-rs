@@ -7,7 +7,7 @@ use rakazo_auth::{
     content_crypto::{ContentLocation, DataKey, seal_text},
     content_rows::{ContentKeyRing, MasterKey, master_keys_from_env},
 };
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{ConnectOptions, PgConnection, PgPool, Postgres, Transaction};
 
 pub(crate) const PERSONAL_SPACE_NAME: &str = "Personal";
 const PERSONAL_SLUG_PREFIX: &str = "user-";
@@ -85,6 +85,48 @@ pub(crate) async fn set_workspace_tenant(
         .bind(key)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+pub(crate) fn workspace_system_key(pool: &PgPool) -> String {
+    rakazo_db::rls_bypass_key(Some(pool.connect_options().to_url_lossy().as_str()))
+}
+
+/// Apply the existing system context for the rest of this transaction.
+pub(crate) async fn set_workspace_system(
+    tx: &mut Transaction<'_, Postgres>,
+    bypass_key: &str,
+    reason: &str,
+    protected_tables: &[&str],
+) -> Result<(), sqlx::Error> {
+    let context = rakazo_db::DbContext::system(reason);
+    let settings = rakazo_db::settings_for(Some(&context), bypass_key);
+    let [space, user, bypass, key] = settings.params();
+    sqlx::query(rakazo_db::LOCAL_SETTINGS_SQL)
+        .bind(space)
+        .bind(user)
+        .bind(bypass)
+        .bind(key)
+        .execute(&mut **tx)
+        .await?;
+
+    let restricted: bool = sqlx::query_scalar(
+        r#"SELECT to_regprocedure('app_rls_bypass()') IS NOT NULL
+            AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS rls_table(name)
+                        WHERE row_security_active(rls_table.name))"#,
+    )
+    .bind(protected_tables)
+    .fetch_one(&mut **tx)
+    .await?;
+    if restricted
+        && !sqlx::query_scalar::<_, bool>("SELECT app_rls_bypass()")
+            .fetch_one(&mut **tx)
+            .await?
+    {
+        return Err(sqlx::Error::Configuration(
+            "workspace lookup requires the database system context".into(),
+        ));
+    }
     Ok(())
 }
 

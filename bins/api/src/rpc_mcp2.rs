@@ -34,7 +34,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::State,
     http::StatusCode,
@@ -63,7 +63,11 @@ use rakazo_contracts::{
 };
 use serde_json::{Value, json};
 
-use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
+use crate::{
+    auth_guard::ActorContext,
+    rpc::{ClientErrorKind, RpcError, client_error_status},
+    store::InMemoryStore,
+};
 
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
 const FIXTURE_SPACE_ID: &str = "space_fixture";
@@ -397,6 +401,7 @@ struct Inner {
 /// the same `dispatch` seam, with actor/space scoping.
 pub struct McpStore {
     inner: Mutex<Inner>,
+    assignments_store: Option<Arc<InMemoryStore>>,
     connectors: Arc<dyn ConnectorPort>,
     probe: Arc<dyn McpToolProbe>,
 }
@@ -416,9 +421,15 @@ impl McpStore {
     pub fn with_ports(connectors: Arc<dyn ConnectorPort>, probe: Arc<dyn McpToolProbe>) -> Self {
         Self {
             inner: Mutex::new(seed_inner()),
+            assignments_store: None,
             connectors,
             probe,
         }
+    }
+
+    pub(crate) fn with_memory_assignments(mut self, store: Arc<InMemoryStore>) -> Self {
+        self.assignments_store = Some(store);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -2388,13 +2399,21 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 
 fn procedure_route(domain: &'static str, procedure: &'static str) -> MethodRouter<Arc<McpStore>> {
     post(
-        move |State(store): State<Arc<McpStore>>, body: Bytes| async move {
-            handle_envelope(&store, domain, procedure, body)
+        move |State(store): State<Arc<McpStore>>,
+              actor: Option<Extension<ActorContext>>,
+              body: Bytes| async move {
+            handle_envelope(&store, actor.as_deref(), domain, procedure, body)
         },
     )
 }
 
-fn handle_envelope(store: &Arc<McpStore>, domain: &str, procedure: &str, body: Bytes) -> Response {
+fn handle_envelope(
+    store: &McpStore,
+    actor: Option<&ActorContext>,
+    domain: &str,
+    procedure: &str,
+    body: Bytes,
+) -> Response {
     let input: Value = if body.is_empty() {
         Value::Null
     } else {
@@ -2407,7 +2426,22 @@ fn handle_envelope(store: &Arc<McpStore>, domain: &str, procedure: &str, body: B
             }
         }
     };
-    match store.dispatch(domain, procedure, &input) {
+    let result = match (&store.assignments_store, domain, procedure) {
+        (Some(shared), "mcp", "assignments/list" | "assignments/all") => (|| {
+            let actor = actor.ok_or_else(RpcError::unauthorized)?;
+            let bot = if procedure == "assignments/list" {
+                Some(parse::<AssignmentsBotInput>(&input, "mcp.assignments.list")?.bot_id)
+            } else {
+                None
+            };
+            let rows = shared
+                .bot_mcp_assignments(&actor.actor, bot.as_ref().map(Id::as_str))
+                .map_err(|_| RpcError::not_found("Not found"))?;
+            Ok(to_value(&rows))
+        })(),
+        _ => store.dispatch(domain, procedure, &input),
+    };
+    match result {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => error_response(err),
     }

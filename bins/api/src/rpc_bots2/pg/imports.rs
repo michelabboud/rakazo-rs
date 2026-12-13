@@ -1,7 +1,22 @@
 use super::*;
 
-const IMPORT_RECORD_SQL: &str = r#"SELECT "requestDigest", "botId" FROM agent_imports
-    WHERE "spaceId" = $1 AND "userId" = $2 AND "importKey" = $3"#;
+const IMPORT_RECORD_SQL: &str = r#"SELECT "importKey", "requestDigest", "botId" FROM agent_imports
+    WHERE "spaceId" = $1 AND "userId" = $2 AND "importKey" IN ($3, $4)
+    ORDER BY ("importKey" = $3) DESC LIMIT 1"#;
+
+async fn import_record(
+    conn: &mut PgConnection,
+    actor: &Actor,
+    key: &str,
+) -> Result<Option<(String, Option<String>, String)>, Bots2Err> {
+    Ok(sqlx::query_as(IMPORT_RECORD_SQL)
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .bind(trim_import_field(key))
+        .bind(key)
+        .fetch_optional(conn)
+        .await?)
+}
 
 impl PgBots2Store {
     async fn require_content_creation(
@@ -22,17 +37,18 @@ impl PgBots2Store {
     pub(super) async fn require_bot_creation(
         conn: &mut PgConnection,
         actor: &Actor,
-    ) -> Result<(), Bots2Err> {
+    ) -> Result<bool, Bots2Err> {
         Self::require_content_creation(&mut *conn, actor).await?;
         // Serialize with a policy save even when there is no policy row yet.
         sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
             .bind(format!("space-policy:{}", actor.space_id))
             .execute(&mut *conn)
             .await?;
-        let allowed: bool = sqlx::query_scalar(concat!(
+        let (allowed, model_locked): (bool, bool) = sqlx::query_as(concat!(
             r#"SELECT COALESCE(p."membersCreateBots", TRUE) OR "#,
             space_owner_role_sql!(),
-            r#" FROM space_members sm LEFT JOIN space_policies p ON p."spaceId" = sm."spaceId"
+            r#", COALESCE(p."modelProvider", '') <> '' AND COALESCE(p."modelId", '') <> ''
+               FROM space_members sm LEFT JOIN space_policies p ON p."spaceId" = sm."spaceId"
                WHERE sm."spaceId" = $1 AND sm."userId" = $2"#,
         ))
         .bind(actor.space_id.as_str())
@@ -44,7 +60,7 @@ impl PgBots2Store {
                 StoreError::Forbidden("Only this Space's owner can create bots here").into(),
             );
         }
-        Ok(())
+        Ok(model_locked)
     }
 
     pub async fn import_bot_pg(
@@ -52,6 +68,18 @@ impl PgBots2Store {
         actor: &Actor,
         key: Option<&str>,
         digest: &str,
+        input: &CreateBotInput,
+    ) -> Result<Bot, Bots2Err> {
+        self.import_bot_with_digest_pg(
+            actor, key, ImportDigest { current: digest, legacy: None }, input,
+        ).await
+    }
+
+    pub(in crate::rpc_bots2) async fn import_bot_with_digest_pg(
+        &self,
+        actor: &Actor,
+        key: Option<&str>,
+        digest: ImportDigest<'_>,
         input: &CreateBotInput,
     ) -> Result<Bot, Bots2Err> {
         self.create_imported(actor, key, digest, input, ImportKind::Agent)
@@ -69,7 +97,10 @@ impl PgBots2Store {
         self.create_imported(
             actor,
             Some(&key),
-            &key,
+            ImportDigest {
+                current: &key,
+                legacy: None,
+            },
             &CreateBotInput {
                 name: name.to_owned(),
                 description: template.description.clone(),
@@ -81,11 +112,34 @@ impl PgBots2Store {
         .await
     }
 
+    pub(in crate::rpc_bots2) async fn replay_import_bot_pg(
+        &self,
+        actor: &Actor,
+        key: &str,
+        digest: ImportDigest<'_>,
+    ) -> Result<Option<Bot>, Bots2Err> {
+        let mut tx = self.member_transaction(actor).await?;
+        let Some((_, stored, id)) = import_record(&mut tx, actor, key).await? else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        if !digest.accepts(stored.as_deref()) {
+            return Err(StoreError::Conflict(IMPORT_REUSED_MESSAGE.into()).into());
+        }
+        let bot = match self.get_bot_on(&mut tx, actor, &id, true).await {
+            Ok(bot) => Some(bot),
+            Err(Bots2Err::Store(StoreError::NotFound)) => None,
+            Err(other) => return Err(other),
+        };
+        tx.commit().await?;
+        Ok(bot)
+    }
+
     async fn create_imported(
         &self,
         actor: &Actor,
         key: Option<&str>,
-        digest: &str,
+        digest: ImportDigest<'_>,
         input: &CreateBotInput,
         kind: ImportKind,
     ) -> Result<(Bot, bool), Bots2Err> {
@@ -100,17 +154,11 @@ impl PgBots2Store {
             )
             .bind(space)
             .bind(user)
-            .bind(key)
+            .bind(trim_import_field(key))
             .execute(&mut *tx)
             .await?;
-            let existing: Option<(Option<String>, String)> = sqlx::query_as(IMPORT_RECORD_SQL)
-                .bind(space)
-                .bind(user)
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if let Some((existing_digest, bot_id)) = existing {
-                if matches!(kind, ImportKind::Agent) && existing_digest.as_deref() != Some(digest) {
+            if let Some((record_key, stored, bot_id)) = import_record(&mut tx, actor, key).await? {
+                if matches!(kind, ImportKind::Agent) && !digest.accepts(stored.as_deref()) {
                     return Err(StoreError::Conflict(IMPORT_REUSED_MESSAGE.into()).into());
                 }
                 match self
@@ -129,13 +177,16 @@ impl PgBots2Store {
                 )
                 .bind(space)
                 .bind(user)
-                .bind(key)
+                .bind(record_key)
                 .execute(&mut *tx)
                 .await?;
             }
         }
         Self::require_bot_creation(&mut tx, actor).await?;
-        let id = self.inner.create_bot_on(&mut tx, actor, input).await?;
+        let id = self
+            .inner
+            .create_bot_on(&mut tx, actor, input, BotNameSource::Request)
+            .await?;
         if let Some(key) = key {
             sqlx::query(
                 r#"INSERT INTO agent_imports (id, "spaceId", "userId", "botId", source, created,
@@ -146,8 +197,8 @@ impl PgBots2Store {
             .bind(user)
             .bind(&id)
             .bind(kind.source())
-            .bind(key)
-            .bind(digest)
+            .bind(trim_import_field(key))
+            .bind(digest.current)
             .execute(&mut *tx)
             .await?;
         }

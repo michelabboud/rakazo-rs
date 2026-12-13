@@ -72,13 +72,14 @@ use sqlx::{PgPool, Row};
 use crate::{
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
     auth_routes::AuthStore,
-    pg_timestamp::utc_timestamp,
     rpc::RpcError,
     store::{
-        BROWSER_ROUTING_FORBIDDEN, IMPORT_REUSED_MESSAGE, InMemoryStore, SHARE_ONLY_CREATOR,
-        StoreError, TEMPLATE_CHANGED, WEBHOOK_CREATE_FORBIDDEN, duplicate_input, fnv_hex,
-        restore_instruction_version, template_fingerprint, template_profile, validate_import_group,
+        BROWSER_ROUTING_FORBIDDEN, IMPORT_REUSED_MESSAGE, ImportDigest, InMemoryStore,
+        SHARE_ONLY_CREATOR, StoreError, TEMPLATE_CHANGED, WEBHOOK_CREATE_FORBIDDEN,
+        duplicate_input, fnv_hex, restore_instruction_version, template_fingerprint,
+        template_profile, trim_import_field, validate_import_group,
     },
+    store::WebhookReadError,
     store_pg::{PgStore, PgStoreError, db_err, iso_of},
 };
 
@@ -647,6 +648,7 @@ async fn bots_rotate_webhook_secret(
             .rotate_webhook_secret(&ctx.actor, &input.bot_id)
             .await
             .map_err(bots2_error)?;
+        WebhookEvent::Rotated.log(&ctx.actor, &input.bot_id);
         respond(RotateWebhookSecretOutput {
             secret,
             path: webhook_path(&input.bot_id),
@@ -669,6 +671,9 @@ async fn bots_ensure_webhook_secret(
             .ensure_webhook_secret(&ctx.actor, &input.bot_id)
             .await
             .map_err(bots2_error)?;
+        if created.is_some() {
+            WebhookEvent::Created.log(&ctx.actor, &input.bot_id);
+        }
         respond(EnsureWebhookSecretOutput {
             secret: created,
             path: webhook_path(&input.bot_id),
@@ -719,7 +724,12 @@ async fn bots_reveal_webhook_secret(
         let secret = match &state.store {
             Bots2Store::Memory(store) => store
                 .webhook_secret_of(&ctx.actor, &input.bot_id)
-                .map_err(|err| webhook_target_error(err.into()))?
+                .map_err(|err| match err {
+                    WebhookReadError::Access(err) => webhook_target_error(err.into()),
+                    WebhookReadError::Unreadable => {
+                        bots2_error(Bots2Err::Db("stored webhook key could not be opened".into()))
+                    }
+                })?
                 .ok_or_else(|| not_found_message("Webhook key not found"))?,
             Bots2Store::Postgres(store) => {
                 store
@@ -727,7 +737,7 @@ async fn bots_reveal_webhook_secret(
                     .await?
             }
         };
-        log_webhook_reveal(&ctx.actor, &input.bot_id);
+        WebhookEvent::Revealed.log(&ctx.actor, &input.bot_id);
         let url = state.store.published_inbound_origin().map(|origin| {
             format!(
                 "{}{}",
@@ -760,20 +770,40 @@ fn new_webhook_secret() -> Result<String, Bots2Err> {
         .map_err(|_| Bots2Err::Db("webhook key generation failed".into()))
 }
 
-const WEBHOOK_REVEALED: &str = "credential.revealed";
-
-fn webhook_reveal_metadata(bot_id: &str) -> Value {
-    json!({"procedure": "bots.revealWebhookSecret", "kind": "webhook", "botId": bot_id})
+#[derive(Clone, Copy)]
+enum WebhookEvent {
+    Created,
+    Rotated,
+    Revealed,
 }
 
-fn log_webhook_reveal(actor: &Actor, bot_id: &str) {
-    tracing::info!(
-        security.event.type = WEBHOOK_REVEALED,
-        user.id = %actor.user_id,
-        space.id = %actor.space_id,
-        security.event.metadata = %webhook_reveal_metadata(bot_id),
-        "security.event"
-    );
+impl WebhookEvent {
+    fn event_type(self) -> &'static str {
+        match self {
+            Self::Created => "credential.created",
+            Self::Rotated => "credential.changed",
+            Self::Revealed => "credential.revealed",
+        }
+    }
+
+    fn metadata(self, bot_id: &str) -> Value {
+        let procedure = match self {
+            Self::Created => "bots.ensureWebhookSecret",
+            Self::Rotated => "bots.rotateWebhookSecret",
+            Self::Revealed => "bots.revealWebhookSecret",
+        };
+        json!({ "procedure": procedure, "kind": "webhook", "botId": bot_id })
+    }
+
+    fn log(self, actor: &Actor, bot_id: &str) {
+        tracing::info!(
+            security.event.type = self.event_type(),
+            user.id = %actor.user_id,
+            space.id = %actor.space_id,
+            security.event.metadata = %self.metadata(bot_id),
+            "security.event"
+        );
+    }
 }
 
 // -- templates ------------------------------------------------------------------
@@ -1099,7 +1129,9 @@ async fn bots_review_template_share(
 /// Manual `BotTemplateContent` bounds check (contracts validator rules;
 /// the `validator` crate is not a direct dependency of this binary).
 fn template_content_is_valid(content: &BotTemplateContent) -> bool {
-    let len = |s: &str| s.chars().count();
+    use rakazo_contracts::bots_template::{validate_slug, validate_template_skill_name};
+
+    let len = |s: &str| s.encode_utf16().count();
     (1..=80).contains(&len(&content.name))
         && (1..=120).contains(&len(&content.summary))
         && content
@@ -1109,8 +1141,20 @@ fn template_content_is_valid(content: &BotTemplateContent) -> bool {
         && len(&content.description) <= 4000
         && (1..=20_000).contains(&len(&content.instructions))
         && content.skills.len() <= 5
+        && content.skills.iter().all(|skill| {
+            validate_template_skill_name(&skill.name).is_ok()
+                && (1..=2000).contains(&len(&skill.description))
+                && (1..=20_000).contains(&len(&skill.body))
+        })
         && content.routines.len() <= 5
+        && content.routines.iter().all(|routine| {
+            (1..=80).contains(&len(&routine.name))
+                && (1..=4000).contains(&len(&routine.prompt))
+                && (1..=5).contains(&routine.crons.len())
+                && routine.crons.iter().all(|cron| !cron.is_empty())
+        })
         && content.apps.len() <= 6
+        && content.apps.iter().all(|slug| validate_slug(slug).is_ok())
 }
 
 const AGENT_IMPORT_MAX_FILE_LENGTH: usize = 100_000;
@@ -1433,16 +1477,7 @@ fn build_import_plan(
     Ok(plan)
 }
 
-fn import_digest(files: &[AgentImportFile], extra: &str) -> String {
-    let mut text = extra.to_owned();
-    for file in files {
-        text.push('\n');
-        text.push_str(&file.path);
-        text.push('\n');
-        text.push_str(&file.content);
-    }
-    fnv_hex(&text)
-}
+mod import_digest;
 
 fn joined_instructions(plan: &AgentImportPlan, ids: &[String]) -> String {
     plan.instructions
@@ -1539,7 +1574,7 @@ fn check_selection(
 }
 
 fn validate_import_key(key: &str) -> Result<(), String> {
-    let trimmed = key.trim();
+    let trimmed = trim_import_field(key);
     let len = trimmed.chars().count();
     if !(8..=100).contains(&len) {
         return Err("That import key is invalid.".into());
@@ -1581,9 +1616,30 @@ async fn bots_import_create(
         if let Some(key) = &input.import_key {
             validate_import_key(key).map_err(RpcError::bad_request)?;
         }
-        let name = input.name.trim().to_owned();
+        let name = trim_import_field(&input.name).to_owned();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(RpcError::bad_request("This bot has no name."));
+        }
+        let current = import_digest::single(&input)?;
+        let legacy = import_digest::legacy(
+            &input.files,
+            &json!({
+                "name": input.name.trim(),
+                "description": input.description,
+                "selection": input.selection,
+            })
+            .to_string(),
+        );
+        let digest = ImportDigest {
+            current: &current,
+            legacy: Some(&legacy),
+        };
+        if let Some(key) = &input.import_key {
+            match state.store.replay_import_bot(&ctx.actor, key, digest).await {
+                Ok(None) => {}
+                Ok(Some(bot)) => return respond(bot),
+                Err(err) => return import_create_error(err),
+            }
         }
         let plan = build_import_plan(&input.files, input.include_secrets)
             .map_err(RpcError::bad_request)?;
@@ -1608,23 +1664,15 @@ async fn bots_import_create(
             ),
             None => None,
         };
-        let digest = import_digest(
-            &input.files,
-            &json!({
-                "name": name,
-                "description": input.description,
-                "selection": input.selection,
-            }).to_string(),
-        );
         match state
             .store
-            .import_bot(
+            .import_bot_with_digest(
                 &ctx.actor,
                 input.import_key.as_deref(),
-                &digest,
+                digest,
                 &CreateBotInput {
                     name,
-                    description: input.description.trim().to_owned(),
+                    description: trim_import_field(&input.description).to_owned(),
                     instructions,
                     color: input.color.clone(),
                     computer_mode,
@@ -1634,15 +1682,19 @@ async fn bots_import_create(
             .await
         {
             Ok(bot) => respond(bot),
-            Err(Bots2Err::Store(StoreError::Conflict(message)))
-                if message == IMPORT_REUSED_MESSAGE =>
-            {
-                Ok(refusal("CONFLICT", 409, &message, "import_reused"))
-            }
-            Err(other) => Err(bots2_error(other)),
+            Err(err) => import_create_error(err),
         }
     })
     .await
+}
+
+fn import_create_error(err: Bots2Err) -> RpcResult {
+    match err {
+        Bots2Err::Store(StoreError::Conflict(message)) if message == IMPORT_REUSED_MESSAGE => {
+            Ok(refusal("CONFLICT", 409, &message, "import_reused"))
+        }
+        other => Err(bots2_error(other)),
+    }
 }
 
 async fn bots_import_many(
@@ -1691,6 +1743,27 @@ async fn bots_import_many(
         let mut results: Vec<ImportManyResultItem> = Vec::new();
         for agent in &input.agents {
             let entry = (async || -> Result<ImportManyResultItem, RpcError> {
+                let workspace_ids = agent.workspace_files.as_deref().unwrap_or_default();
+                let current = import_digest::batch(agent);
+                let legacy = import_digest::legacy(&agent.files, &workspace_ids.join(","));
+                let digest = ImportDigest {
+                    current: &current,
+                    legacy: Some(&legacy),
+                };
+                match state
+                    .store
+                    .replay_import_bot(&ctx.actor, &agent.import_key, digest)
+                    .await
+                {
+                    Ok(None) => {}
+                    Ok(Some(bot)) => return Ok(ImportManyResultItem::Bot { bot }),
+                    Err(Bots2Err::Store(StoreError::Conflict(message)))
+                        if message == IMPORT_REUSED_MESSAGE =>
+                    {
+                        return Ok(reason_entry(message, "import_reused"));
+                    }
+                    Err(err) => return Err(bots2_error(err)),
+                }
                 let plan = match build_import_plan(&agent.files, false) {
                     Ok(plan) => plan,
                     Err(message) => {
@@ -1707,7 +1780,6 @@ async fn bots_import_many(
                         "name_required",
                     ));
                 }
-                let workspace_ids = agent.workspace_files.clone().unwrap_or_default();
                 let allowed: std::collections::HashSet<&str> =
                     plan.workspace_files.iter().map(|f| f.id.as_str()).collect();
                 if workspace_ids
@@ -1728,13 +1800,12 @@ async fn bots_import_many(
                         "instructions_too_long",
                     ));
                 }
-                let digest = import_digest(&agent.files, &workspace_ids.join(","));
                 match state
                     .store
-                    .import_bot(
+                    .import_bot_with_digest(
                         &ctx.actor,
                         Some(&agent.import_key),
-                        &digest,
+                        digest,
                         &CreateBotInput {
                             name,
                             description: plan
@@ -1935,6 +2006,7 @@ fn pg_enum_to_text<T: serde::Serialize>(value: &T) -> Option<String> {
 pub struct PgBots2Store {
     inner: Arc<PgStore>,
     pool: PgPool,
+    system_key: String,
     admin_emails: Vec<String>,
     inbound_email_domain: Option<String>,
     counter: AtomicU64,
@@ -1948,6 +2020,7 @@ impl PgBots2Store {
         let pool = inner.pool().clone();
         Self {
             inner,
+            system_key: crate::auth_home_pg::workspace_system_key(&pool),
             pool,
             admin_emails: pg_admin_emails(),
             inbound_email_domain: pg_inbound_email_domain(),
@@ -1982,331 +2055,14 @@ impl PgBots2Store {
 }
 
 mod pg;
+pub use pg::SHARE_SELECT;
 #[cfg(test)]
 mod scope_tests;
-use pg::bot2_not_found;
 #[cfg(test)]
 use pg::{
-    BOT2_ARCHIVE_SQL, BOT2_DUPLICATE_FIELDS_SQL, BOT2_RESTORE_SQL, BOT2_SELECT, bot2_get_sql,
-    bot2_list_archived_sql,
+    BOT2_ARCHIVE_SQL, BOT2_DUPLICATE_FIELDS_SQL, BOT2_RESTORE_SQL, BOT2_SELECT,
+    bot2_get_sql, bot2_list_archived_sql, share_status_text,
 };
-
-impl PgBots2Store {
-    pub async fn find_approved_template_pg(
-        &self,
-        actor: &Actor,
-        template_id: &str,
-    ) -> Result<Option<BotTemplate>, Bots2Err> {
-        let mut tx = self.member_transaction(actor).await?;
-        let row = sqlx::query(
-            r#"SELECT s."templateId" AS template_id, s."version" AS version,
-               s."template" AS template
-               FROM "bot_template_shares" s
-               JOIN "bots" b ON b."id" = s."botId"
-               WHERE s."templateId" = $1 AND s."status" = 'approved'
-                 AND s."version" >= 1 AND b."archivedAt" IS NULL
-               LIMIT 1"#,
-        )
-        .bind(template_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        match row {
-            Some(r) => {
-                let sqlx::types::Json(content): sqlx::types::Json<BotTemplateContent> =
-                    r.try_get("template")?;
-                let version: i32 = r.try_get("version")?;
-                Ok(Some(BotTemplate {
-                    id: r.try_get("template_id")?,
-                    version: i64::from(version),
-                    name: content.name,
-                    summary: content.summary,
-                    sample: content.sample,
-                    description: content.description,
-                    instructions: content.instructions,
-                    skills: content.skills,
-                    routines: content.routines,
-                    apps: content.apps,
-                }))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub async fn template_draft_pg(
-        &self,
-        actor: &Actor,
-        bot_id: &str,
-        include_archived: bool,
-    ) -> Result<BotTemplateContent, Bots2Err> {
-        let mut tx = self.workspace_transaction(actor).await?;
-        let draft = Self::template_draft_on(&mut tx, actor, bot_id, include_archived).await?;
-        tx.commit().await?;
-        Ok(draft)
-    }
-
-    async fn template_draft_on(
-        conn: &mut sqlx::PgConnection,
-        actor: &Actor,
-        bot_id: &str,
-        include_archived: bool,
-    ) -> Result<BotTemplateContent, Bots2Err> {
-        let row = sqlx::query(concat!(
-            r#"SELECT b.name, b.description, b.instructions, b."userId" = $2 AS is_creator
-               FROM bots b WHERE b."spaceId" = $1 AND b.id = $3
-                   AND ($4 OR b."archivedAt" IS NULL) AND "#,
-            crate::conversation_scope::space_member_sql!("$1", "$2"),
-        ))
-        .bind(actor.space_id.as_str())
-        .bind(actor.user_id.as_str())
-        .bind(bot_id)
-        .bind(include_archived)
-        .fetch_optional(conn)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        pg::require_creator(&row, SHARE_ONLY_CREATOR)?;
-        Ok(template_profile(
-            row.try_get("name")?,
-            row.try_get("description")?,
-            row.try_get("instructions")?,
-        ))
-    }
-}
-
-fn share_status_text(status: BotTemplateShareStatus) -> &'static str {
-    match status {
-        BotTemplateShareStatus::Pending => "pending",
-        BotTemplateShareStatus::Approved => "approved",
-        BotTemplateShareStatus::Rejected => "rejected",
-    }
-}
-
-fn share_row_to_dto(row: &sqlx::postgres::PgRow) -> Result<BotTemplateShare, Bots2Err> {
-    let status_text: String = row.try_get("status")?;
-    let status = pg_text_to_enum::<BotTemplateShareStatus>(&status_text)
-        .ok_or_else(|| Bots2Err::Db("stored template review status is invalid".into()))?;
-    let sqlx::types::Json(template) =
-        row.try_get::<sqlx::types::Json<BotTemplateContent>, _>("template")?;
-    let created = utc_timestamp(row, "created_at")?;
-    Ok(BotTemplateShare {
-        id: row.try_get("id")?,
-        status,
-        reason: row.try_get("reason")?,
-        template,
-        created_at: iso_of(created),
-    })
-}
-
-pub const SHARE_SELECT: &str = r#"SELECT "id" AS id, "status" AS status,
-  "reason" AS reason, "template" AS template,
-  "createdAt" AS created_at FROM "bot_template_shares""#;
-
-impl PgBots2Store {
-    pub async fn share_template_pg(
-        &self,
-        actor: &Actor,
-        input: &ShareBotTemplateInput,
-    ) -> Result<BotTemplateShare, Bots2Err> {
-        let bot_id = &input.bot_id;
-        let now = Utc::now();
-        let mut tx = self.member_transaction(actor).await?;
-        Self::lock_creator_bot(&mut tx, actor, bot_id, false).await?;
-        let mut template = Self::template_draft_on(&mut tx, actor, bot_id, false).await?;
-        if template_fingerprint(&template) != input.fingerprint {
-            return Err(StoreError::Conflict(TEMPLATE_CHANGED.into()).into());
-        }
-        template.summary.clone_from(&input.summary);
-        sqlx::query(
-            r#"DELETE FROM "bot_template_shares" WHERE "botId" = $1
-               AND "status" IN ('pending', 'rejected')"#,
-        )
-        .bind(bot_id)
-        .execute(&mut *tx)
-        .await?;
-        let approved = sqlx::query(
-            r#"SELECT "templateId" AS template_id FROM "bot_template_shares"
-               WHERE "botId" = $1 AND "status" = 'approved' LIMIT 1"#,
-        )
-        .bind(bot_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let template_id = match &approved {
-            Some(r) => r.try_get::<String, _>("template_id")?,
-            None => format!(
-                "shared-{}",
-                fnv_hex(&format!("{bot_id}:{}", self.next_counter()))
-            ),
-        };
-        let share_id = self.new_id("share");
-        sqlx::query(
-            r#"INSERT INTO "bot_template_shares"
-               ("id", "templateId", "botId", "userId", "template", "status",
-                "reason", "version", "reviewedAt", "createdAt", "updatedAt")
-               VALUES ($1, $2, $3, $4, $5::jsonb, 'pending', NULL, NULL, NULL, $6, $7)"#,
-        )
-        .bind(&share_id)
-        .bind(&template_id)
-        .bind(bot_id)
-        .bind(actor.user_id.as_str())
-        .bind(sqlx::types::Json(&template))
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(BotTemplateShare {
-            id: share_id,
-            status: BotTemplateShareStatus::Pending,
-            reason: None,
-            template,
-            created_at: iso_of(now),
-        })
-    }
-
-    pub async fn unshare_template_pg(&self, actor: &Actor, bot_id: &str) -> Result<(), Bots2Err> {
-        let mut tx = self.member_transaction(actor).await?;
-        Self::lock_creator_bot(&mut tx, actor, bot_id, true).await?;
-        sqlx::query(r#"DELETE FROM bot_template_shares WHERE "botId" = $1"#)
-            .bind(bot_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn list_template_shares_pg(
-        &self,
-        actor: &Actor,
-        status: BotTemplateShareStatus,
-    ) -> Result<Vec<BotTemplateShare>, Bots2Err> {
-        let mut tx = self.member_transaction(actor).await?;
-        let sql = match status {
-            BotTemplateShareStatus::Pending => format!(
-                "{SHARE_SELECT} WHERE \"status\" = $1 \
-                 ORDER BY \"createdAt\" ASC, \"id\" ASC LIMIT 200"
-            ),
-            _ => format!(
-                "{SHARE_SELECT} WHERE \"status\" = $1 \
-                 ORDER BY COALESCE(\"reviewedAt\", \"createdAt\") DESC, \"id\" ASC LIMIT 200"
-            ),
-        };
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(share_status_text(status))
-            .fetch_all(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        rows.iter().map(share_row_to_dto).collect()
-    }
-}
-
-impl PgBots2Store {
-    pub async fn review_template_share_pg(
-        &self,
-        actor: &Actor,
-        input: &ReviewBotTemplateShareInput,
-    ) -> Result<BotTemplateShare, Bots2Err> {
-        let (share_id, decision, reason) = match input {
-            ReviewBotTemplateShareInput::Approve { id } => (id.clone(), true, None),
-            ReviewBotTemplateShareInput::Reject { id, reason } => {
-                (id.clone(), false, Some(reason.clone()))
-            }
-        };
-        let now = Utc::now();
-        let mut tx = self.member_transaction(actor).await?;
-        // Share and unshare lock the bot first as well.
-        let owner_id: Option<String> = sqlx::query_scalar(
-            r#"SELECT b."userId" FROM bot_template_shares s JOIN bots b ON b.id = s."botId"
-               WHERE s.id = $1 FOR UPDATE OF b"#,
-        )
-        .bind(&share_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let row = sqlx::query(
-            r#"SELECT "userId" AS user_id, "templateId" AS template_id, status
-               FROM bot_template_shares WHERE id = $1 FOR UPDATE"#,
-        )
-        .bind(&share_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = row else {
-            return bot2_not_found();
-        };
-        let status_text: String = row.try_get("status")?;
-        let status = pg_text_to_enum::<BotTemplateShareStatus>(&status_text)
-            .ok_or_else(|| Bots2Err::Db("stored template review status is invalid".into()))?;
-        if status == BotTemplateShareStatus::Rejected
-            || (decision && status != BotTemplateShareStatus::Pending)
-        {
-            return Err(Bots2Err::Store(StoreError::Conflict(
-                "That request was already reviewed.".into(),
-            )));
-        }
-        if decision {
-            let share_user: String = row.try_get("user_id")?;
-            let template_id: String = row.try_get("template_id")?;
-            if owner_id.as_deref() != Some(share_user.as_str()) {
-                return Err(Bots2Err::Store(StoreError::Conflict(
-                    "This bot changed hands since it was sent.".into(),
-                )));
-            }
-            let listed_version: Option<i32> = sqlx::query_scalar(
-                r#"SELECT MAX("version") FROM "bot_template_shares"
-                   WHERE "templateId" = $1 AND "status" = 'approved'"#,
-            )
-            .bind(&template_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            sqlx::query(
-                r#"DELETE FROM "bot_template_shares" WHERE "templateId" = $1
-                   AND "status" = 'approved'"#,
-            )
-            .bind(&template_id)
-            .execute(&mut *tx)
-            .await?;
-            let next_template_id = if listed_version.is_none() {
-                format!(
-                    "shared-{}",
-                    fnv_hex(&format!("{share_id}:{}", self.next_counter()))
-                )
-            } else {
-                template_id
-            };
-            sqlx::query(
-                r#"UPDATE "bot_template_shares" SET "status" = 'approved',
-                   "version" = $2, "reason" = NULL, "reviewedAt" = $3,
-                   "updatedAt" = $4, "templateId" = $5 WHERE "id" = $1"#,
-            )
-            .bind(&share_id)
-            .bind(listed_version.unwrap_or(0) + 1)
-            .bind(now)
-            .bind(now)
-            .bind(next_template_id)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                r#"UPDATE "bot_template_shares" SET "status" = 'rejected',
-                   "reason" = $2, "reviewedAt" = $3, "updatedAt" = $4
-                   WHERE "id" = $1"#,
-            )
-            .bind(&share_id)
-            .bind(reason.as_deref())
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{SHARE_SELECT} WHERE \"id\" = $1"
-        )))
-        .bind(&share_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let dto = share_row_to_dto(&updated)?;
-        tx.commit().await?;
-        Ok(dto)
-    }
-}
 
 impl Bots2Store {
     // -- sync config seams (same on both backends) ---------------------------
@@ -2512,6 +2268,31 @@ impl Bots2Store {
         }
     }
 
+    async fn replay_import_bot(
+        &self,
+        actor: &Actor,
+        key: &str,
+        digest: ImportDigest<'_>,
+    ) -> Result<Option<Bot>, Bots2Err> {
+        match self {
+            Bots2Store::Memory(s) => {
+                s.require_membership(actor)?;
+                let Some((stored, bot_id)) = s.import_record(actor, key) else {
+                    return Ok(None);
+                };
+                if !digest.accepts(Some(&stored)) {
+                    return Err(StoreError::Conflict(IMPORT_REUSED_MESSAGE.into()).into());
+                }
+                match s.get_bot_including_archived(actor, &bot_id) {
+                    Ok(bot) => Ok(Some(bot)),
+                    Err(StoreError::NotFound) => Ok(None),
+                    Err(other) => Err(other.into()),
+                }
+            }
+            Bots2Store::Postgres(pg) => pg.replay_import_bot_pg(actor, key, digest).await,
+        }
+    }
+
     pub async fn import_bot(
         &self,
         actor: &Actor,
@@ -2519,9 +2300,21 @@ impl Bots2Store {
         digest: &str,
         input: &CreateBotInput,
     ) -> Result<Bot, Bots2Err> {
+        self.import_bot_with_digest(
+            actor, key, ImportDigest { current: digest, legacy: None }, input,
+        ).await
+    }
+
+    async fn import_bot_with_digest(
+        &self,
+        actor: &Actor,
+        key: Option<&str>,
+        digest: ImportDigest<'_>,
+        input: &CreateBotInput,
+    ) -> Result<Bot, Bots2Err> {
         match self {
-            Bots2Store::Memory(s) => Ok(s.import_bot(actor, key, digest, input)?),
-            Bots2Store::Postgres(pg) => pg.import_bot_pg(actor, key, digest, input).await,
+            Bots2Store::Memory(s) => Ok(s.import_bot_with_digest(actor, key, digest, input)?),
+            Bots2Store::Postgres(pg) => pg.import_bot_with_digest_pg(actor, key, digest, input).await,
         }
     }
 

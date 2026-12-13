@@ -799,7 +799,6 @@ struct FillInner {
     review_drafts: BTreeMap<(String, String), ReviewDraftRecord>,
     external_conversations: BTreeMap<String, ExternalConversationRecord>,
     mcp_servers: BTreeSet<(String, String, String)>,
-    mcp_assignments: BTreeMap<(String, String, String), Vec<BotMcpServer>>,
     org_connections: BTreeMap<String, OrgConnectionRecord>,
     /// Audit rows recorded by mutating handlers (TS `recordSecurityEvent`
     /// writes; the `security.events` list read stays the TS 403 stub).
@@ -2264,9 +2263,11 @@ async fn mcp_assignments_replace(
                 updated_at: now.clone(),
             })
             .collect();
-        inner
-            .mcp_assignments
-            .insert((space, user, input.bot_id.clone()), rows.clone());
+        drop(inner);
+        state
+            .bts
+            .replace_bot_mcp_assignments(&ctx.actor, &input.bot_id, rows.clone())
+            .map_err(store_error)?;
         respond(rows)
     })
     .await

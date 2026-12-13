@@ -8,6 +8,7 @@ use sqlx::PgPool;
 use super::*;
 use crate::store::BOT_SETTINGS_FORBIDDEN;
 
+mod corrections;
 mod fixture;
 use fixture::{actor, call, fixture, unknown};
 

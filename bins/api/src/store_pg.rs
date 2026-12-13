@@ -100,8 +100,8 @@ use crate::public_api::{PublicFailure, SeedBot};
 
 use crate::pg_timestamp::{optional_utc_timestamp, utc_timestamp};
 use crate::store::{
-    BOT_MODE_FORBIDDEN, BOT_SETTINGS_FORBIDDEN, ReadAdvance, ReadState, SPACE_OWNER_REQUIRED,
-    THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance,
+    BOT_MODE_FORBIDDEN, BOT_SETTINGS_FORBIDDEN, BotNameSource, ReadAdvance, ReadState,
+    SPACE_OWNER_REQUIRED, THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance,
 };
 
 /// Postgres failures for the twin. SQLSTATE `23505` (unique violation)
@@ -319,10 +319,15 @@ pub fn new_computer_kind(
 /// along as aliases decoded by `row_to_bot`.
 macro_rules! bot_select {
     ($extra:literal) => {
+        $crate::store_pg::bot_select!($extra, r#"b."instructionHistory"::text"#)
+    };
+    ($extra:literal, $history:literal) => {
         concat!(
     r#"SELECT b."id" AS id, b."spaceId" AS space_id, b."userId" AS owner_id,
   b."name" AS name, b."description" AS description, b."instructions" AS instructions,
-  b."instructionHistory"::text AS instruction_history_text,
+  "#,
+  $history,
+  r#" AS instruction_history_text,
   b."color" AS color, b."avatarSet" AS avatar_set, b."avatarSetPinned" AS avatar_set_pinned,
   b."notifyOnFinish" AS notify_on_finish, b."pinned" AS pinned, b."sectionId" AS section_id,
   b."archivedAt" AS archived_at, b."parentBotId" AS parent_bot_id,
@@ -360,8 +365,9 @@ pub const BOT_SELECT: &str = bot_select!("");
 /// archived hidden unless $3, TS order pinned/position/createdAt/id.
 pub fn list_bots_sql() -> String {
     format!(
-        "{BOT_SELECT} WHERE b.\"spaceId\" = $1 AND ($3 OR b.\"archivedAt\" IS NULL) AND {} \
+        "{} WHERE b.\"spaceId\" = $1 AND ($3 OR b.\"archivedAt\" IS NULL) AND {} \
          ORDER BY b.\"pinned\" DESC, b.\"position\" ASC, b.\"createdAt\" ASC, b.\"id\" ASC",
+        bot_select!("", "NULL::text"),
         space_member_sql!("$1", "$2"),
     )
 }
@@ -1133,11 +1139,29 @@ impl PgStore {
             owner: row.try_get("thread_id")?,
         };
         let space_id: &str = row.try_get("space_id")?;
-        let blocks = self
+        use rakazo_db::content_read::ContentReadError;
+
+        let unreadable = || {
+            tracing::warn!(message_id = %location.row_id, "stored message preview is unreadable");
+            Ok(String::new())
+        };
+        let blocks = match self
             .open_json_value(source, space_id, &location, blocks)
-            .await?;
-        let blocks: Vec<MessageBlock> = serde_json::from_value(blocks)
-            .map_err(|_| PgStoreError::Db("stored preview blocks are invalid".into()))?;
+            .await
+        {
+            Ok(value) => value,
+            Err(ContentReadError::Unreadable) => return unreadable(),
+            Err(ContentReadError::MissingKeyRing) => {
+                tracing::warn!(message_id = %location.row_id, "message preview key is unavailable");
+                return Ok(String::new());
+            }
+            Err(error @ ContentReadError::Storage) => {
+                return Err(PgStoreError::Db(error.to_string()));
+            }
+        };
+        let Ok(blocks) = serde_json::from_value::<Vec<MessageBlock>>(blocks) else {
+            return unreadable();
+        };
         Ok(blocks
             .into_iter()
             .find_map(|block| match block {
@@ -1145,6 +1169,19 @@ impl PgStore {
                 _ => None,
             })
             .unwrap_or_default())
+    }
+
+    pub(crate) fn bot_row_has_chat(row: &sqlx::postgres::PgRow) -> PgStoreResult<bool> {
+        let has_chat = row
+            .try_get::<Option<&str>, _>("thread_id")?
+            .is_some_and(|id| !id.is_empty());
+        if !has_chat {
+            tracing::warn!(
+                bot_id = row.try_get::<&str, _>("id")?,
+                "omitting bot without a chat"
+            );
+        }
+        Ok(has_chat)
     }
 
     /// Decode one bot row selected by [`BOT_SELECT`].
@@ -1164,12 +1201,11 @@ impl PgStore {
         let get_str = |name: &str| row.try_get::<String, _>(name).map_err(db_err);
         let get_opt = |name: &str| row.try_get::<Option<String>, _>(name).map_err(db_err);
         let get_ts = |name: &str| optional_utc_timestamp(row, name).map_err(db_err);
-        let history_text: String = row.try_get("instruction_history_text").map_err(db_err)?;
-        let instruction_history = if history_text.trim() == "[]" {
-            None
-        } else {
-            serde_json::from_str(&history_text)
-                .map_err(|_| PgStoreError::Db("stored instruction history is invalid".into()))?
+        let history_text: Option<String> = row.try_get("instruction_history_text")?;
+        let instruction_history = match history_text.as_deref().map(str::trim) {
+            None | Some("[]") => None,
+            Some(text) => serde_json::from_str(text)
+                .map_err(|_| PgStoreError::Db("stored instruction history is invalid".into()))?,
         };
         let avatar_text: String = row.try_get("avatar_set").map_err(db_err)?;
         let tools: Vec<String> = row.try_get("disabled_builtin_tools").map_err(db_err)?;
@@ -1414,11 +1450,19 @@ impl PgStore {
             .bind(false)
             .fetch_all(&mut *tx)
             .await?;
-        tx.commit().await?;
         let mut bots = Vec::with_capacity(rows.len());
         for row in &rows {
-            bots.push(self.row_to_bot(row).await?);
+            if Self::bot_row_has_chat(row)? {
+                bots.push(
+                    self.row_to_bot_with_source(
+                        row,
+                        rakazo_db::content_read::ContentSource::Transaction(&mut tx),
+                    )
+                    .await?,
+                );
+            }
         }
+        tx.commit().await?;
         Ok(bots)
     }
 
@@ -1466,7 +1510,9 @@ impl PgStore {
             actor.user_id.as_str(),
         )
         .await?;
-        let id = self.create_bot_on(&mut tx, actor, input).await?;
+        let id = self
+            .create_bot_on(&mut tx, actor, input, BotNameSource::Request)
+            .await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
             .bind(actor.space_id.as_str())
             .bind(actor.user_id.as_str())
@@ -1490,8 +1536,9 @@ impl PgStore {
         conn: &mut sqlx::PgConnection,
         actor: &Actor,
         input: &CreateBotInput,
+        name_source: BotNameSource,
     ) -> PgStoreResult<String> {
-        check_len("name", &input.name, 1, 80)?;
+        check_len("name", &input.name, name_source.min_len(), 80)?;
         check_len("description", &input.description, 0, 4000)?;
         check_len("instructions", &input.instructions, 0, 20000)?;
         if let Some(id) = &input.id {
@@ -3628,7 +3675,9 @@ impl PgStore {
             .await?;
         let mut bots: Vec<SpaceBot> = Vec::with_capacity(bot_rows.len());
         for row in &bot_rows {
-            bots.push(Self::space_bot_dto(&self.row_to_bot(row).await?));
+            if Self::bot_row_has_chat(row)? {
+                bots.push(Self::space_bot_dto(&self.row_to_bot(row).await?));
+            }
         }
         let groups = self.space_groups(actor, space_id).await?;
         let section_rows = sqlx::query(SPACE_SECTIONS_SQL)

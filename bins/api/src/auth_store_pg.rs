@@ -53,7 +53,7 @@ use rakazo_auth::{
     hash_session_token, oauth_token_key_from_env, oauth_token_needs_sealing, oidc_from_env_vars,
     otp_is_expired, reset_password_identifier, seal_oauth_tokens, sign_in_otp_identifier,
 };
-use sqlx::{ConnectOptions, PgPool, Row};
+use sqlx::{PgPool, Row};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -719,8 +719,7 @@ pub struct PgAuthStore {
 
 impl PgAuthStore {
     pub fn new(pool: PgPool) -> Self {
-        let registration_rls_key =
-            rakazo_db::rls_bypass_key(Some(pool.connect_options().to_url_lossy().as_str())).into();
+        let registration_rls_key = crate::auth_home_pg::workspace_system_key(&pool).into();
         Self {
             pool,
             registration_rls_key,

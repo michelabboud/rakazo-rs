@@ -221,29 +221,39 @@ impl PgBots2Store {
         };
         // The bot remains locked, so rotation cannot change the key during reveal.
         let secret = open_webhook_secret(self.encryption_key.as_deref(), &secret_id, stored)?;
-        Self::record_webhook_reveal(&mut tx, actor, bot_id).await?;
+        self.record_webhook_event(&mut tx, actor, bot_id, WebhookEvent::Revealed)
+            .await?;
         tx.commit().await?;
         Ok(Some(secret))
     }
 
-    async fn record_webhook_reveal(
-        conn: &mut PgConnection,
+    async fn record_webhook_event(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
         actor: &Actor,
         bot_id: &str,
+        event: WebhookEvent,
     ) -> Result<(), Bots2Err> {
-        let metadata = webhook_reveal_metadata(bot_id);
+        // These tables only admit system writes under the runtime role.
+        self.set_system_context(
+            tx,
+            "append webhook credential events",
+            &["security_events", "audit_events"],
+        )
+        .await?;
+        let metadata = event.metadata(bot_id);
         sqlx::query(
             r#"INSERT INTO security_events (id, type, "userId", "spaceId", metadata)
                VALUES ($1, $2, $3, $4, $5)"#,
         )
         .bind(crate::store_pg::unique_id("security"))
-        .bind(WEBHOOK_REVEALED)
+        .bind(event.event_type())
         .bind(actor.user_id.as_str())
         .bind(actor.space_id.as_str())
         .bind(&metadata)
-        .execute(&mut *conn)
+        .execute(&mut **tx)
         .await?;
-        sqlx::query(
+        let audit = sqlx::query(
             r#"INSERT INTO audit_events (id, "organizationId", "spaceId", "spaceName",
                    "actorType", "actorId", "actorLabel", action, "targetType", outcome, metadata)
                SELECT $1, s."organizationId", s.id, LEFT(s.name, 200),
@@ -252,11 +262,14 @@ impl PgBots2Store {
         )
         .bind(crate::store_pg::unique_id("audit"))
         .bind(actor.user_id.as_str())
-        .bind(WEBHOOK_REVEALED)
+        .bind(event.event_type())
         .bind(&metadata)
         .bind(actor.space_id.as_str())
-        .execute(conn)
+        .execute(&mut **tx)
         .await?;
+        if audit.rows_affected() != 1 {
+            return Err(Bots2Err::Db("webhook audit space is unavailable".into()));
+        }
         Ok(())
     }
 
@@ -320,6 +333,13 @@ impl PgBots2Store {
             .execute(&mut *tx)
             .await?;
         }
+        let event = if replace {
+            WebhookEvent::Rotated
+        } else {
+            WebhookEvent::Created
+        };
+        self.record_webhook_event(&mut tx, actor, bot_id, event)
+            .await?;
         tx.commit().await?;
         Ok(Some(secret))
     }
