@@ -67,7 +67,7 @@ async fn check_claims(pool: PgPool, prefix: String) {
     let mut second = pool.begin().await.unwrap();
     let mut order = Vec::new();
     for tx in [&mut first, &mut second] {
-        let rows = sqlx::query(CLAIM_SQL).bind(now).bind(2_i64).fetch_all(&mut **tx).await.unwrap();
+        let rows = sqlx::query(CLAIM_SQL).bind(now).bind(2_i64).bind(Vec::<String>::new()).fetch_all(&mut **tx).await.unwrap();
         order.push(rows.iter().map(|row| row.get::<String, _>("id")).collect::<Vec<_>>());
     }
     first.rollback().await.unwrap();

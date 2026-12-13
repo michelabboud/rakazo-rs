@@ -664,13 +664,20 @@ pub fn approval_effect_key(run_id: &str, tool_name: &str, args: &Value) -> Strin
     format!("{run_id}:{tool_name}:{hex}")
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the record of this action could not be read; it may already have run, so do not repeat it")]
+pub struct EffectReceiptUnavailable;
+
 /// Durable record of effects already performed for a run (TS approved-effect
 /// replay dedupe): a second execution of the same effect returns the
 /// recorded result instead of running the handler again. The worker wires
 /// the Postgres-backed twin (`tool_effect_receipts`, survives reclaim);
 /// the in-memory twin below serves memory deployments and tests.
 pub trait EffectReceipts: Send + Sync {
-    fn get<'a>(&'a self, effect_key: &'a str) -> crate::types::BoxFuture<'a, Option<Value>>;
+    fn get<'a>(
+        &'a self,
+        effect_key: &'a str,
+    ) -> crate::types::BoxFuture<'a, Result<Option<Value>, EffectReceiptUnavailable>>;
     fn record<'a>(
         &'a self,
         effect_key: &'a str,
@@ -691,14 +698,13 @@ impl MemoryEffectReceipts {
 }
 
 impl EffectReceipts for MemoryEffectReceipts {
-    fn get<'a>(&'a self, effect_key: &'a str) -> crate::types::BoxFuture<'a, Option<Value>> {
-        let key = effect_key.to_owned();
+    fn get<'a>(
+        &'a self,
+        effect_key: &'a str,
+    ) -> crate::types::BoxFuture<'a, Result<Option<Value>, EffectReceiptUnavailable>> {
         Box::pin(async move {
-            self.results
-                .lock()
-                .expect("receipts lock poisoned")
-                .get(&key)
-                .cloned()
+            let receipts = self.results.lock().map_err(|_| EffectReceiptUnavailable)?;
+            Ok(receipts.get(effect_key).cloned())
         })
     }
 
@@ -1044,12 +1050,16 @@ impl ToolsExecutor {
         // (recorded receipt, possibly by a reclaimed attempt) replays the
         // recorded result instead of running the handler a second time.
         let effect_key = approval_effect_key(&call.run_id, &call.name, &call.args);
-        if let Some(receipts) = receipts
-            && let Some(previous) = receipts.get(&effect_key).await
-        {
-            let fingerprint = tool_result_fingerprint(Some(&previous), None);
-            state.results.insert(call.execution_id.clone(), fingerprint);
-            return ToolOutcome::Executed(previous);
+        if let Some(receipts) = receipts {
+            match receipts.get(&effect_key).await {
+                Ok(Some(previous)) => {
+                    let fingerprint = tool_result_fingerprint(Some(&previous), None);
+                    state.results.insert(call.execution_id.clone(), fingerprint);
+                    return ToolOutcome::Executed(previous);
+                }
+                Ok(None) => {}
+                Err(error) => return ToolOutcome::HandlerError(error.to_string()),
+            }
         }
         match handler(call.args.clone()).await {
             Ok(result) => {
@@ -1679,6 +1689,38 @@ mod tests {
             _ => "",
         }));
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn unreadable_effect_receipt_returns_the_tool_error() {
+        struct UnreadableReceipt;
+        impl EffectReceipts for UnreadableReceipt {
+            fn get<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> crate::types::BoxFuture<'a, Result<Option<Value>, EffectReceiptUnavailable>> {
+                Box::pin(async { Err(EffectReceiptUnavailable) })
+            }
+
+            fn record<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a Value,
+            ) -> crate::types::BoxFuture<'a, ()> {
+                panic!("an unreadable receipt must not be replaced")
+            }
+        }
+
+        let executor = ToolsExecutor::new();
+        executor.registry.register(
+            ToolDefinition::builtin("fixture_tool"),
+            handler_fn(|_| async { panic!("an unreadable receipt must not run a handler") }),
+        );
+        let call = ToolCall::builtin("execution", "fixture_tool", json!({}));
+        let outcome = executor.execute_one(
+            &mut ToolLoopState::default(), &call, &AllowAllGate, Some(&UnreadableReceipt),
+        ).await;
+        assert_eq!(outcome, ToolOutcome::HandlerError(EffectReceiptUnavailable.to_string()));
     }
 
     #[tokio::test]

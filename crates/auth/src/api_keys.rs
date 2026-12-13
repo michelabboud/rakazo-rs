@@ -181,7 +181,7 @@ pub fn generate_api_key() -> Result<GeneratedApiKey, ApiKeyError> {
 #[serde(rename_all = "camelCase")]
 pub struct StoredApiKey {
     pub id: String,
-    pub name: String,
+    pub name: Option<String>,
     /// Display prefix of the plaintext (`start` column), never the secret.
     pub start: Option<String>,
     /// Owning user id (Prisma `referenceId`).
@@ -251,7 +251,7 @@ pub fn create_api_key(
     let generated = generate_api_key_from_entropy(entropy);
     let record = StoredApiKey {
         id: id.to_string(),
-        name,
+        name: Some(name),
         start: Some(generated.start.clone()),
         reference_id: user_id.to_string(),
         prefix: Some(API_KEY_PREFIX.to_string()),
@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn create_honors_configured_max_and_trims_name() {
         let c = created("  batch-key  ", 5, Some(240));
-        assert_eq!(c.record.name, "batch-key");
+        assert_eq!(c.record.name.as_deref(), Some("batch-key"));
         assert_eq!(c.record.rate_limit_max, Some(240));
     }
 

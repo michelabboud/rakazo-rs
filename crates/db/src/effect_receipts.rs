@@ -10,9 +10,10 @@
 
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
-use sqlx::Row;
+use sqlx::postgres::PgRow;
 
 use crate::error::{DbError, Result};
+use crate::pg_row::column;
 
 /// Private effect-receipt table (no TS twin table: TS keeps receipts in
 /// its run/approval stores; the plan prefers existing checkpoint storage
@@ -52,13 +53,15 @@ impl EffectReceiptRepository {
 
     /// The recorded result for one effect, if it already completed.
     pub async fn get(&self, run_id: &str, effect_key: &str) -> Result<Option<JsonValue>> {
-        let row = sqlx::query("SELECT result FROM public.tool_effect_receipts WHERE run_id = $1 AND effect_key = $2")
-            .bind(run_id)
-            .bind(effect_key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(DbError::from)?;
-        Ok(row.and_then(|r| r.try_get("result").ok()))
+        let row = sqlx::query(
+            "SELECT result FROM public.tool_effect_receipts WHERE run_id = $1 AND effect_key = $2",
+        )
+        .bind(run_id)
+        .bind(effect_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(DbError::from)?;
+        row.as_ref().map(read_result).transpose()
     }
 
     /// Record a completed effect. First writer wins; duplicates are no-ops.
@@ -74,5 +77,38 @@ impl EffectReceiptRepository {
         .await
         .map_err(DbError::from)?;
         Ok(())
+    }
+}
+
+fn read_result(row: &PgRow) -> Result<JsonValue> {
+    Ok(column(row, "result")?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn pg_effect_receipt_distinguishes_json_null_from_a_missing_value() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("requires TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.unwrap();
+        let stored = sqlx::query("SELECT 'null'::jsonb AS result")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(read_result(&stored).unwrap(), JsonValue::Null);
+        for query in [
+            "SELECT NULL::jsonb AS result",
+            "SELECT 1::int AS result",
+            "SELECT 1 AS other",
+        ] {
+            let row = sqlx::query(sqlx::AssertSqlSafe(query))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(read_result(&row).is_err());
+        }
+        pool.close().await;
     }
 }

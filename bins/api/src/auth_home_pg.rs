@@ -389,7 +389,11 @@ pub(crate) struct BackfillReport {
 
 /// Walk the user index, releasing each user's locks before starting the next.
 pub(crate) async fn backfill_homes(pool: &PgPool) -> Result<BackfillReport, sqlx::Error> {
-    backfill_homes_with_env(pool, |name| std::env::var_os(name)).await
+    let report = backfill_homes_with_env(pool, |name| std::env::var_os(name)).await?;
+    if report.skipped > 0 && report.created == 0 {
+        tracing::error!(accounts_skipped = report.skipped, "personal space backfill skipped accounts and created no homes");
+    }
+    Ok(report)
 }
 
 async fn backfill_homes_with_env(

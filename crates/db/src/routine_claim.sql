@@ -1,6 +1,5 @@
 WITH claimed AS MATERIALIZED (
-SELECT r.id, r."spaceId", r."botId", r."userId", r.prompt, r.crons, r.timezone,
-       r."endsAt", r."nextRunAt", r."modelProvider", r."modelId", r."thinkingLevel", r.watch,
+SELECT r.*,
        own.eligible AS member_home,
        home.id AS thread_id
 FROM routines r
@@ -35,6 +34,7 @@ LEFT JOIN LATERAL (
     ORDER BY (t.id = r."threadId") DESC NULLS LAST, t.id LIMIT 1
 ) home ON true
 WHERE r.active AND r."nextRunAt" IS NOT NULL AND r."nextRunAt" <= $1
+  AND r.id <> ALL($3::text[])
 -- Occurrences without a conversation stay due, so they must not use up the batch.
 ORDER BY (home.id IS NULL AND NOT own.eligible), r."nextRunAt" ASC, r.id ASC
 LIMIT $2

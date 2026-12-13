@@ -181,7 +181,7 @@ async fn pg_routine_claim_fires_once_and_advances() {
 
     // The occurrence committed task+run under the timer nonce, with the
     // worker mirror present.
-    let expected_nonce = timer_nonce(&recurring, NOW - 60_000);
+    let expected_nonce = timer_nonce(&recurring, NOW - 60_000).unwrap();
     let run_row = sqlx::query(
         r#"SELECT id, trigger, "taskId" FROM runs WHERE "spaceId" = $1 AND "clientNonce" = $2"#,
     )
