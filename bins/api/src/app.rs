@@ -40,9 +40,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// A lazy pool: startup does not fail when Postgres is down, so `/ready`
-    /// can report it (TS builds its pool the same way). A malformed URL
-    /// leaves `pool` unset while `database_url` stays set for `/ready`.
+    /// Build the lazy pool shared by startup work, handlers and readiness.
+    /// A malformed URL leaves the pool unset and ready to report the error.
     pub fn new(database_url: Option<String>) -> Self {
         let pool = database_url.as_deref().and_then(|url| {
             sqlx::postgres::PgPoolOptions::new()
@@ -340,54 +339,72 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// Seed real state for the `/api/v1` lifecycle (CLI login -> task):
-/// `RAKAZO_SEED_API_KEY` (plaintext `rkz_...`, hashed at seed) for
-/// `RAKAZO_SEED_USER_ID` (default `user_1`) /
-/// `RAKAZO_SEED_USER_EMAIL` (default `owner@example.com`). In memory
-/// mode also seeds space `space_<user>` ("Home") with a "Chief" bot
-/// into the shared store, so `GET /models` and task
-/// creation work on a bare binary. In postgres mode the user/key seed
-/// is the same; create the bot through the signed-in RPCs after
-/// sign-up (`bots.create` in the default space) — it then appears in
-/// `/models` through the PG store. No seed env, no seeded state (the
-/// previous empty-store behavior for key auth).
+const SEED_BOT_NAME: &str = "Chief";
+
+struct DevelopmentIdentity {
+    user_id: String,
+    email: String,
+    key: String,
+}
+
+fn development_identity() -> Option<DevelopmentIdentity> {
+    let key = env_nonempty("RAKAZO_SEED_API_KEY")?;
+    Some(DevelopmentIdentity {
+        user_id: env_nonempty("RAKAZO_SEED_USER_ID").unwrap_or_else(|| "user_1".to_owned()),
+        email: env_nonempty("RAKAZO_SEED_USER_EMAIL").unwrap_or_else(|| "owner@example.com".to_owned()),
+        key,
+    })
+}
+
+/// Complete the data upgrade before the binary starts serving signed-in routes.
+pub async fn prepare_postgres(pool: &PgPool) -> io::Result<()> {
+    let homes = crate::auth_home_pg::backfill_homes(pool)
+        .await
+        .map_err(|error| postgres_startup_error("personal space backfill", error))?;
+    tracing::info!(
+        homes_created = homes.created,
+        accounts_skipped = homes.skipped,
+        "backfilled PostgreSQL personal spaces"
+    );
+    if let Some(seed) = development_identity() {
+        let email = crate::auth_routes::normalize_email(&seed.email)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid development user email"))?;
+        crate::auth_home_pg::seed_development_identity(pool, &seed.user_id, &email, SEED_BOT_NAME)
+            .await
+            .map_err(|error| postgres_startup_error("development identity seed", error))?;
+    }
+    Ok(())
+}
+
+fn postgres_startup_error(operation: &str, error: sqlx::Error) -> io::Error {
+    let detail = match &error {
+        sqlx::Error::Configuration(_) => "invalid database or workspace configuration".to_owned(),
+        _ if database_unavailable(&error) => "database unavailable".to_owned(),
+        _ => error.as_database_error().and_then(|error| error.code())
+            .map_or_else(|| "database operation failed".to_owned(), |code| format!("SQLSTATE {code}")),
+    };
+    io::Error::other(format!("PostgreSQL {operation} failed: {detail}"))
+}
+
+/// The development key lives for the lifetime of the configured process.
 fn seed_public_api_from_env(
     public: &public_api::PublicApiState,
     store: &std::sync::Arc<crate::store::InMemoryStore>,
     pg_mode: bool,
 ) {
-    let Some(key) = env_nonempty("RAKAZO_SEED_API_KEY") else {
+    let Some(DevelopmentIdentity { user_id, email, key }) = development_identity() else {
         return;
     };
-    let user_id = env_nonempty("RAKAZO_SEED_USER_ID").unwrap_or_else(|| "user_1".to_owned());
-    let email =
-        env_nonempty("RAKAZO_SEED_USER_EMAIL").unwrap_or_else(|| "owner@example.com".to_owned());
+    public.seed_api_key_plaintext_sync("key_seed_1", &user_id, "seed", &key);
+    if pg_mode {
+        return;
+    }
     public.blocking_add_user(public_api::SeedUser {
         user_id: user_id.clone(),
         email: email.clone(),
         deactivated: false,
     });
-    public.seed_api_key_plaintext_sync("key_seed_1", &user_id, "seed", &key);
-    if pg_mode {
-        // PG bots read through PgStore (default space, above); the
-        // seeded core bot keeps `/models` + task creation working for
-        // the seeded key before any signed-in `bots.create`, and wins
-        // the merge by id once the PG bot exists under the same id.
-        public.blocking_add_bot(public_api::SeedBot {
-            id: "bot_chief".to_owned(),
-            name: "Chief".to_owned(),
-            space_id: format!("space_{user_id}"),
-            space_name: "Home".to_owned(),
-            space_paused: false,
-            owner_user_id: user_id.clone(),
-        });
-        tracing::info!(
-            user_id = %user_id,
-            "seeded public API key from RAKAZO_SEED_API_KEY (postgres mode: create its bot via signed-in bots.create after sign-up)"
-        );
-        return;
-    }
-    let space_id = format!("space_{user_id}");
+    let space_id = crate::auth_home_pg::home_space_id(&user_id);
     store.seed_space(&space_id, "Home", &[user_id.as_str()], true);
     let actor = (|| {
         Some(rakazo_contracts::ids::Actor {
@@ -403,7 +420,7 @@ fn seed_public_api_from_env(
         Some(actor) => match store.create_bot(
             &actor,
             &rakazo_contracts::bots::CreateBotInput {
-                name: "Chief".to_owned(),
+                name: SEED_BOT_NAME.to_owned(),
                 ..Default::default()
             },
         ) {
@@ -440,12 +457,11 @@ pub fn session_actor_resolver_with_pg(
         std::sync::Arc<crate::auth_store_pg::PgAuthStore>,
     )>,
 ) -> crate::auth_guard::ActorResolver {
-    let pg_auth = auth.pg_backend();
+    let pg_auth = auth.pg_backend().or_else(|| pg.map(|(_, auth)| auth));
     crate::auth_guard::ActorResolver::from_fn(move |shape| {
         let auth = auth.clone();
         let pg_auth = pg_auth.clone();
         let store = store.clone();
-        let pg = pg.clone();
         async move {
             let Some(credential) = shape.presented_credential() else {
                 return Ok(None);
@@ -475,36 +491,28 @@ pub fn session_actor_resolver_with_pg(
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
-            let default_space = format!("space_{}", user.id);
-            let space_id = requested_space.unwrap_or(&default_space);
-            let membership = match &pg {
-                Some((pg_store, _)) => sqlx::query_as::<_, (bool, bool)>(
-                    r#"SELECT EXISTS (
-                               SELECT 1 FROM "space_members" AS m
-                               WHERE m."spaceId" = s."id" AND m."userId" = $2
-                           ), s."pausedAt" IS NOT NULL
-                           FROM "spaces" AS s WHERE s."id" = $1"#,
-                )
-                .bind(space_id)
-                .bind(&user.id)
-                .fetch_optional(pg_store.pool())
-                .await
-                .map_err(|error| {
-                    auth_lookup_failure("space_membership", database_unavailable(&error))
-                })?,
-                None => store
-                    .space_membership(space_id, &user.id)
-                    .map(|member| (member, false)),
-            };
-            let space_paused = match membership {
-                Some((true, paused)) => paused,
-                // The caller's home can be provisioned on first use.
-                None if space_id == default_space.as_str() => false,
-                _ => return Ok(None),
+            let (space_id, space_paused) = if let Some(pg_auth) = &pg_auth {
+                let Some(space) = pg_auth.session_space(&user.id, &session.id, requested_space)
+                    .await
+                    .map_err(|error| auth_lookup_failure("space_membership", database_unavailable(&error)))?
+                else {
+                    return Ok(None);
+                };
+                space
+            } else {
+                let default_space = crate::auth_home_pg::home_space_id(&user.id);
+                let space_id = requested_space.unwrap_or(&default_space);
+                match store.space_membership(space_id, &user.id) {
+                    Some(true) => {}
+                    // Memory mode still initializes the home on first use.
+                    None if space_id == default_space => {}
+                    _ => return Ok(None),
+                }
+                (space_id.to_owned(), false)
             };
             let (Ok(user_id), Ok(space_id)) = (
                 rakazo_contracts::ids::Id::new(user.id.clone()),
-                rakazo_contracts::ids::Id::new(space_id.to_owned()),
+                rakazo_contracts::ids::Id::new(space_id),
             ) else {
                 return Ok(None);
             };
@@ -541,7 +549,7 @@ async fn session_storage_unavailable(pool: &PgPool) -> bool {
     }
 }
 
-fn database_unavailable(error: &sqlx::Error) -> bool {
+pub(crate) fn database_unavailable(error: &sqlx::Error) -> bool {
     // PostgreSQL codes from the TypeScript outage classifier.
     matches!(
         error,

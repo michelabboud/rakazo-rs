@@ -128,24 +128,29 @@ async fn run() -> io::Result<()> {
     let env = AppEnv::from_process();
     let addr = env.socket_addr();
     let state = app::AppState::new(env.database_url.clone());
-    match app::parse_store_kind(std::env::var("RAKAZO_STORE").ok().as_deref()) {
+    let postgres = match app::parse_store_kind(std::env::var("RAKAZO_STORE").ok().as_deref()) {
         Ok(app::StoreKind::Postgres) if state.pool.is_none() => {
             let msg = "RAKAZO_STORE=postgres requires a valid DATABASE_URL";
             tracing::error!("{msg}");
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
-        Ok(_) => {}
+        Ok(kind) => kind == app::StoreKind::Postgres,
         Err(msg) => {
             tracing::error!("{msg}");
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
-    }
+    };
+    let startup_pool = state.pool.clone().filter(|_| postgres);
     let mail = AuthMailQueue::from_process();
     let application = mail
         .build_router(|| app::try_live_router(state))
         .inspect_err(|error| {
             tracing::error!(%error, "invalid API startup configuration");
         })?;
+
+    if let Some(pool) = startup_pool {
+        app::prepare_postgres(&pool).await?;
+    }
 
     let listener = TcpListener::bind(addr).await.inspect_err(|err| {
         tracing::error!(%addr, error = %err, "api bind failed");

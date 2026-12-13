@@ -6,6 +6,7 @@ pub mod app;
 pub mod artifact_storage;
 pub mod artifacts_pg;
 pub mod auth_guard;
+mod auth_home_pg;
 pub mod auth_routes;
 pub mod auth_store_pg;
 pub mod env;
@@ -13,6 +14,7 @@ pub mod health;
 pub mod meeting_answers;
 pub mod plugin_preview_client;
 pub mod monitoring;
+mod pg_timestamp;
 pub mod public_api;
 pub mod release_freshness;
 pub mod rpc;
@@ -43,3 +45,6 @@ pub mod store;
 pub mod store_pg;
 pub mod threads_stream;
 pub mod updater_client;
+
+#[cfg(test)]
+mod pg_test_schema;

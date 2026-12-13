@@ -471,13 +471,13 @@ impl PgEventSource {
                     .unwrap_or_else(|_| payload.clone()),
                     None => payload.clone(),
                 };
-                let created_at: String = row
-                    .try_get::<chrono::DateTime<chrono::Utc>, _>("createdAt")
-                    .map(|dt| {
-                        dt.format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                            .to_string()
-                    })
-                    .unwrap_or_default();
+                let created_at = match crate::pg_timestamp::utc_timestamp(row, "createdAt") {
+                    Ok(timestamp) => crate::store_pg::iso_of(timestamp),
+                    Err(_) => {
+                        tracing::warn!("skipping event with unreadable creation timestamp");
+                        continue;
+                    }
+                };
                 out.push(ProductEvent {
                     id,
                     space_id,

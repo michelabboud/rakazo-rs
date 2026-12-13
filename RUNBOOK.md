@@ -98,6 +98,13 @@ API shutdown allows up to 20 seconds for HTTP requests and then up to
 5 seconds for authentication mail. Configure the process manager to
 allow at least 25 seconds total before forcing the API to exit.
 
+In PostgreSQL mode, the API creates missing personal home spaces before it
+starts listening. A skipped account still lacks a home. Use the user ID and
+error class in the startup log to investigate, fix the underlying data or
+restore the required encryption key, then restart an instance to retry. After
+a rolling upgrade, restart any upgraded instance once more to give homes to
+accounts an old server created during the rollout.
+
 Health checks: `GET /health` is liveness (`{"ok":true}`, always 200).
 `GET /ready` probes Postgres with a 1500 ms deadline: 200 when the
 database answers, 503 with `{"ok":false,"degraded":...,"database":"unreachable"}`

@@ -16,7 +16,10 @@
 use chrono::{DateTime, Utc};
 use rakazo_api::app::{AppState, live_router, selected_pg_stores};
 use sha2::Digest;
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row};
+
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
 
 fn nonce() -> String {
     let nanos = std::time::SystemTime::now()
@@ -86,16 +89,11 @@ async fn pg_set_computer_switch_both_ways_over_postgres() {
         std::env::set_var("SANDBOX_PROVIDER", "docker");
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async |pool| exercise(pool, url).await).await;
+}
 
-    let state = AppState::new(Some(url.clone()));
+async fn exercise(pool: PgPool, url: String) {
+    let state = AppState { database_url: Some(url), pool: Some(pool.clone()) };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"
@@ -125,55 +123,6 @@ async fn pg_set_computer_switch_both_ways_over_postgres() {
     let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
     let cookie = format!("better-auth.session_token={token}");
     let space_id = format!("space_{user_id}");
-    let org_id = format!("org-pgsetcomputer-{run}");
-
-    // Seed the bootstrap rows sign-up does not create (organization,
-    // default space, owner memberships) — the rows auth bootstrap /
-    // org seed owns in production. The owner space-member row is
-    // what `teamComputerUserId` resolves for the team computer.
-    sqlx::query(
-        r#"INSERT INTO "organization" ("id", "name", "slug", "createdAt")
-           VALUES ($1, 'Pg Switch Org', $2, now())"#,
-    )
-    .bind(&org_id)
-    .bind(format!("pgsetcomputer-{run}"))
-    .execute(&pool)
-    .await
-    .expect("seed organization");
-    sqlx::query(
-        r#"INSERT INTO "spaces"
-           ("id", "organizationId", "name", "isDefault", "createdByUserId", "createdAt")
-           VALUES ($1, $2, 'Home', TRUE, $3, now())"#,
-    )
-    .bind(&space_id)
-    .bind(&org_id)
-    .bind(&user_id)
-    .execute(&pool)
-    .await
-    .expect("seed default space");
-    sqlx::query(
-        r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
-           VALUES ($1, $2, $3, 'owner', now())"#,
-    )
-    .bind(format!("member-sc-{run}"))
-    .bind(&org_id)
-    .bind(&user_id)
-    .execute(&pool)
-    .await
-    .expect("seed organization member");
-    sqlx::query(
-        r#"INSERT INTO "space_members"
-           ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
-           VALUES ($1, $2, $3, $4, 'owner', now())"#,
-    )
-    .bind(format!("space-member-sc-{run}"))
-    .bind(&space_id)
-    .bind(&org_id)
-    .bind(&user_id)
-    .execute(&pool)
-    .await
-    .expect("seed space member");
-
     // Create a bot over `bots.create` (PG): no computer linked yet.
     let (status, created) = rpc(
         &client,
@@ -186,6 +135,11 @@ async fn pg_set_computer_switch_both_ways_over_postgres() {
     assert_eq!(status, 200, "bots.create: {created}");
     let bot_id = created["json"]["id"].as_str().unwrap().to_owned();
     assert_eq!(created["json"]["computerMode"], "team", "{created}");
+    sqlx::query(r#"UPDATE "bots" SET "updatedAt" = now() - interval '1 day' WHERE "id" = $1"#)
+        .bind(&bot_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let (computer_id, updated0, switching0) = bot_row(&pool, &bot_id).await;
     assert_eq!(computer_id, None, "PG-created bot starts unlinked");
     assert!(!switching0);

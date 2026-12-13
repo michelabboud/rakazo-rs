@@ -1,5 +1,20 @@
 # Changelog
 
+## checkpoint/0.2.52 — Every account has a home space; sessions pick a space
+
+- **Home space (`bins/api/src/auth_home_pg.rs`):** password, emailed-code, social, single sign-on and directory sign-up create the account together with its personal organization, space, membership, memory page and notification settings, in one transaction, with the same ids and names as TypeScript.
+- **Existing accounts:** before it listens, the server creates missing homes. An account that cannot get one is logged and skipped; lock timeouts and lost connections are retried within bounds.
+- **Active space (`auth_session_space_pg.rs`):** a session keeps its organization and chooses its space as TypeScript does. A request reaches only spaces the person is a member of.
+- **Public API:** lists and runs bots in every space the key's owner belongs to, and refuses keys of deactivated owners.
+- **Directory accounts:** the account's own empty home does not count as use, so the first single sign-on still works; a bot in it does count.
+- **Timestamps (`pg_timestamp.rs`):** the API reads timestamp columns with and without a time zone, so it can read a database created by the TypeScript app. One-time codes are consumed only when their row could be read. `crates/db` follows in its own change.
+- **Check before upgrading:**
+  - In PostgreSQL mode the server no longer starts while the database is unreachable or not migrated, or while `ENCRYPTION_KEY` or `ENCRYPTION_MASTER_KEYS` is invalid.
+  - During a rolling upgrade an old server can still create accounts without a home. Restart one upgraded instance afterwards.
+  - Look for `skipped personal space backfill` in the first start-up log; `RUNBOOK.md` says what to do.
+- **Verified gates:** clean build of all 14 crates at `d538480`: 1,409 passed, 0 failed, 76 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 75 passed, 0 failed, 1 not run (the backup drill needs its own database URL). The end-to-end test with the real server, worker and command-line program passes for the first time.
+- **Review:** independent deep review (Claude Opus 5.5) of `c003b93` and a follow-up of its fixes; no blocking finding is open.
+
 ## checkpoint/0.2.51 — One sign-up policy on every path that creates an account; mailbox proof
 
 - **Sign-up policy (`bins/api/src/auth_*registration*.rs`):** `SIGNUPS_ENABLED`, `SIGNUP_ALLOWLIST` and `AUTH_PASSWORD_ENABLED` now apply to password, emailed-code, social, single sign-on (OIDC) and directory (SCIM) sign-up. A server with an allowlist gives a session only to a verified address; an open server signs people in at once, as TypeScript does.

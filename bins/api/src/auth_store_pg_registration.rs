@@ -101,19 +101,16 @@ impl PgAuthStore {
             .into_string();
         let user = password_user(email, password, name, now_unix)?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
-        if let Err(error) = insert_user(&mut tx, &user).await {
-            if is_unique_violation(&error) {
-                tx.rollback().await.map_err(registration_db_error)?;
-                if policy.has_allowlist() {
-                    return Ok(PasswordRegistration {
-                        user,
-                        session: None,
-                        created: false,
-                    });
-                }
-                return Err(AuthError::user_already_exists());
+        if !insert_registered_user(&mut tx, &user).await? {
+            tx.rollback().await.map_err(registration_db_error)?;
+            if policy.has_allowlist() {
+                return Ok(PasswordRegistration {
+                    user,
+                    session: None,
+                    created: false,
+                });
             }
-            return Err(registration_db_error(error));
+            return Err(AuthError::user_already_exists());
         }
         let now = unix_to_dt(now_unix);
         sqlx::query(INSERT_ACCOUNT_SQL)
@@ -191,15 +188,17 @@ impl PgAuthStore {
         let user = lock_user(tx, user_id)
             .await?
             .ok_or_else(AuthError::unauthorized)?;
-        let (expires, bypass): (Option<DateTime<Utc>>, bool) = sqlx::query_as(r#"SELECT
-            (SELECT "expiresAt" FROM "session" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE),
-            ($3 AND EXISTS (SELECT 1 FROM "account" WHERE "userId" = $2 AND "providerId" = 'oidc'))"#)
+        let row = sqlx::query(r#"SELECT
+            (SELECT "expiresAt" FROM "session" WHERE "id" = $1 AND "userId" = $2 FOR UPDATE) AS expires,
+            ($3 AND EXISTS (SELECT 1 FROM "account" WHERE "userId" = $2 AND "providerId" = 'oidc')) AS bypass"#)
             .bind(session_id)
             .bind(user_id)
             .bind(self.oidc_signup_bypass.load(Ordering::Relaxed))
             .fetch_one(&mut **tx)
             .await
             .map_err(registration_db_error)?;
+        let expires = optional_utc_timestamp(&row, "expires").map_err(registration_db_error)?;
+        let bypass = row.try_get("bypass").map_err(registration_db_error)?;
         if expires.is_none_or(|expiry| expiry <= unix_to_dt(now()))
             || self.signup_policy.check_session(&user, bypass).is_err()
         {
@@ -279,7 +278,7 @@ impl PgAuthStore {
         else {
             return Ok(false);
         };
-        let expires: DateTime<Utc> = row.try_get("expiresAt").map_err(registration_db_error)?;
+        let expires = utc_timestamp(&row, "expiresAt").map_err(registration_db_error)?;
         if expires <= unix_to_dt(now) {
             return Ok(false);
         }
@@ -387,7 +386,7 @@ impl PgAuthStore {
             .await
             .map_err(registration_db_error)?
             .ok_or_else(AuthError::invalid_token)?;
-        let expires: DateTime<Utc> = reset.try_get("expiresAt").map_err(registration_db_error)?;
+        let expires = utc_timestamp(&reset, "expiresAt").map_err(registration_db_error)?;
         let user_id: &str = reset.try_get("value").map_err(registration_db_error)?;
         if expires <= unix_to_dt(now) {
             consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
@@ -408,8 +407,7 @@ impl PgAuthStore {
             Some(email) => email == user.email,
             // A legacy token has no address. Do not certify a profile changed since issuance.
             None => {
-                let issued: Option<DateTime<Utc>> =
-                    reset.try_get("createdAt").map_err(registration_db_error)?;
+                let issued = optional_utc_timestamp(&reset, "createdAt").map_err(registration_db_error)?;
                 sqlx::query_scalar(
                     r#"SELECT COALESCE("updatedAt" <= $2, false) FROM "user" WHERE "id" = $1"#,
                 )
@@ -548,7 +546,7 @@ impl PgAuthStore {
             .ok_or_else(AuthError::otp_invalid)?;
         let row_identifier: &str = row.try_get("identifier").map_err(registration_db_error)?;
         let value: &str = row.try_get("value").map_err(registration_db_error)?;
-        let expires: DateTime<Utc> = row.try_get("expiresAt").map_err(registration_db_error)?;
+        let expires = utc_timestamp(&row, "expiresAt").map_err(registration_db_error)?;
         let mut stored = otp_from_stored_value(row_identifier, value, dt_to_unix(expires))?;
         let failure = if stored.attempts_remaining == 0 {
             Some(self.signup_policy.otp_attempts_exhausted(&email, headers))
@@ -579,13 +577,9 @@ impl PgAuthStore {
         }
         let user = if let Some(admitted) = admitted {
             let user = crate::auth_routes::otp_user(admitted, name, now);
-            insert_user(&mut tx, &user).await.map_err(|error| {
-                if is_unique_violation(&error) {
-                    AuthError::otp_invalid()
-                } else {
-                    registration_db_error(error)
-                }
-            })?;
+            if !insert_registered_user(&mut tx, &user).await? {
+                return Err(AuthError::otp_invalid());
+            }
             user
         } else {
             let mut user = existing.ok_or_else(AuthError::otp_invalid)?;
@@ -603,20 +597,6 @@ impl PgAuthStore {
         tx.commit().await.map_err(registration_db_error)?;
         Ok((user, token, session))
     }
-}
-
-async fn insert_user(conn: &mut sqlx::PgConnection, user: &UserRecord) -> Result<(), sqlx::Error> {
-    let now = unix_to_dt(user.created_at_unix);
-    sqlx::query(INSERT_USER_SQL)
-        .bind(&user.id)
-        .bind(&user.name)
-        .bind(&user.email)
-        .bind(user.email_verified)
-        .bind(now)
-        .bind(now)
-        .execute(conn)
-        .await?;
-    Ok(())
 }
 
 async fn consume_reset_records(
@@ -806,7 +786,8 @@ pub(super) async fn directory_claimable(
         EXISTS (SELECT 1 FROM "scim_subjects" WHERE "userId" = $1 AND "profileSourceId" IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM "verification" WHERE "id" = $2 AND "value" = $3)
         AND NOT EXISTS (SELECT 1 FROM "session" WHERE "userId" = $1)
-        AND NOT EXISTS (SELECT 1 FROM "space_members" WHERE "userId" = $1)
+        AND NOT EXISTS (SELECT 1 FROM "space_members" WHERE "userId" = $1 AND "spaceId" <> $4)
+        AND NOT EXISTS (SELECT 1 FROM "bots" WHERE "userId" = $1)
         AND NOT EXISTS (SELECT 1 FROM "security_events" WHERE "userId" = $1 AND "type" = 'auth.sign_in')
         AND NOT EXISTS (SELECT 1 FROM "passkey" WHERE "userId" = $1)
         AND NOT EXISTS (SELECT 1 FROM "account" WHERE "userId" = $1
@@ -814,6 +795,8 @@ pub(super) async fn directory_claimable(
         .bind(user_id)
         .bind(deterministic_verification_id(&key))
         .bind(DIRECTORY_SIGNED_IN)
+        // Every account gets its home at creation, so only the home's content is a sign of use.
+        .bind(crate::auth_home_pg::home_space_id(user_id))
         .fetch_one(conn)
         .await
         .map_err(registration_db_error)

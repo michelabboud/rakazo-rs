@@ -109,53 +109,13 @@ async fn pg_spaces_bots_http_flow_over_postgres() {
     let cookie = format!("better-auth.session_token={token}");
     // The resolver's default actor space (no x-rakazo-space-id header).
     let default_space = format!("space_{user_id}");
-    let org_id = format!("org-pgspaces-{run}");
-
-    // Seed the bootstrap rows sign-up does not create (organization,
-    // default space, owner memberships) — the rows auth bootstrap /
-    // org seed owns in production.
-    sqlx::query(
-        r#"INSERT INTO "organization" ("id", "name", "slug", "createdAt")
-           VALUES ($1, 'Pg Spaces Org', $2, now())"#,
-    )
-    .bind(&org_id)
-    .bind(format!("pgspaces-{run}"))
-    .execute(&pool)
-    .await
-    .expect("seed organization");
-    sqlx::query(
-        r#"INSERT INTO "spaces"
-           ("id", "organizationId", "name", "isDefault", "createdByUserId", "createdAt")
-           VALUES ($1, $2, 'Home', TRUE, $3, now())"#,
+    let org_id: String = sqlx::query_scalar(
+        r#"SELECT "organizationId" FROM "spaces" WHERE "id" = $1 AND "isDefault""#,
     )
     .bind(&default_space)
-    .bind(&org_id)
-    .bind(&user_id)
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
-    .expect("seed default space");
-    sqlx::query(
-        r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
-           VALUES ($1, $2, $3, 'owner', now())"#,
-    )
-    .bind(format!("member-{run}"))
-    .bind(&org_id)
-    .bind(&user_id)
-    .execute(&pool)
-    .await
-    .expect("seed organization member");
-    sqlx::query(
-        r#"INSERT INTO "space_members"
-           ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
-           VALUES ($1, $2, $3, $4, 'owner', now())"#,
-    )
-    .bind(format!("space-member-{run}"))
-    .bind(&default_space)
-    .bind(&org_id)
-    .bind(&user_id)
-    .execute(&pool)
-    .await
-    .expect("seed space member");
+    .expect("sign-up created the default space");
 
     // bots.create Alpha + Beta over the PG backend.
     let create_bot = |name: &'static str, instructions: &'static str| {
@@ -681,6 +641,9 @@ async fn cleanup(pool: &PgPool, default_space: &str, lab_id: &str, org_id: &str,
         r#"DELETE FROM "bot_deletions" WHERE "spaceId" IN ($1, $2)"#,
         r#"DELETE FROM "bots" WHERE "spaceId" IN ($1, $2)"#,
         r#"DELETE FROM "bot_sections" WHERE "spaceId" IN ($1, $2)"#,
+        r#"DELETE FROM "memory_documents" WHERE "spaceId" IN ($1, $2)"#,
+        r#"DELETE FROM "notification_preferences" WHERE "spaceId" IN ($1, $2)"#,
+        r#"DELETE FROM "space_keys" WHERE "spaceId" IN ($1, $2)"#,
         r#"DELETE FROM "space_members" WHERE "spaceId" IN ($1, $2)"#,
         r#"DELETE FROM "spaces" WHERE "id" IN ($1, $2)"#,
     ] {

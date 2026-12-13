@@ -32,6 +32,7 @@ use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Row};
 use crate::{
     artifact_storage::LocalArtifactStorage,
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
+    pg_timestamp::utc_timestamp,
     rpc::RpcError,
     rpc_artifacts2::{
         ARTIFACT_DESCRIPTION_MAX_LENGTH, ARTIFACT_NAME_MAX_LENGTH, ATTACHMENT_MAX_BYTES,
@@ -122,7 +123,7 @@ impl PgArtifactRow {
             mime_type: row.try_get("mimeType")?,
             size: row.try_get("size")?,
             version: row.try_get("version")?,
-            created_at: row.try_get("createdAt")?,
+            created_at: utc_timestamp(row, "createdAt")?,
             root_artifact_id: row.try_get("rootArtifactId")?,
             storage_key: row.try_get("storageKey")?,
             member_user_id: row.try_get("memberUserId")?,

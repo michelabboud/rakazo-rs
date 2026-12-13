@@ -85,6 +85,7 @@ use rakazo_contracts::{
 };
 use sqlx::{PgPool, Row};
 
+use crate::pg_timestamp::optional_utc_timestamp;
 use crate::store::{ReadAdvance, ReadState, THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance};
 
 /// Postgres failures for the twin. SQLSTATE `23505` (unique violation)
@@ -304,7 +305,9 @@ pub const BOT_BY_SPAWN_KEY_SQL: &str =
 pub const BOT_MAX_POSITION_SQL: &str =
     r#"SELECT COALESCE(MAX("position"), -1) FROM "bots" WHERE "spaceId" = $1"#;
 
-/// Insert the bot's thread first (threads."botId" is UNIQUE).
+pub(crate) const DEFAULT_BOT_COLOR: &str = "#2563eb";
+
+/// Insert the bot's thread (threads."botId" references the bot).
 pub const INSERT_THREAD_SQL: &str = r#"INSERT INTO "threads"
   ("id", "spaceId", "botId", "userId", "createdAt")
   VALUES ($1, $2, $3, $4, $5)"#;
@@ -860,10 +863,7 @@ impl PgStore {
     async fn row_to_bot(&self, row: &sqlx::postgres::PgRow) -> PgStoreResult<Bot> {
         let get_str = |name: &str| row.try_get::<String, _>(name).map_err(db_err);
         let get_opt = |name: &str| row.try_get::<Option<String>, _>(name).map_err(db_err);
-        let get_ts = |name: &str| {
-            row.try_get::<Option<DateTime<Utc>>, _>(name)
-                .map_err(db_err)
-        };
+        let get_ts = |name: &str| optional_utc_timestamp(row, name).map_err(db_err);
         let history_text: String = row.try_get("instruction_history_text").map_err(db_err)?;
         let instruction_history = if history_text.trim() == "[]" {
             None
@@ -1017,7 +1017,7 @@ impl PgStore {
             ),
             _ => None,
         };
-        let created: Option<DateTime<Utc>> = row.try_get("created_at").map_err(db_err)?;
+        let created = optional_utc_timestamp(row, "created_at").map_err(db_err)?;
         Ok(ThreadMessage {
             id: row.try_get("id").map_err(db_err)?,
             thread_id: row.try_get("thread_id").map_err(db_err)?,
@@ -1115,12 +1115,17 @@ impl PgStore {
 
     /// `bots.list`: non-archived bots of the actor's space, TS order.
     pub async fn list_bots(&self, actor: &Actor) -> PgStoreResult<Vec<Bot>> {
+        let mut tx = self.pool.begin().await?;
+        crate::auth_home_pg::set_workspace_tenant(
+            &mut tx, actor.space_id.as_str(), actor.user_id.as_str(),
+        ).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_bots_sql()))
             .bind(actor.space_id.as_str())
             .bind(actor.user_id.as_str())
             .bind(false)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
+        tx.commit().await?;
         let mut bots = Vec::with_capacity(rows.len());
         for row in &rows {
             bots.push(self.row_to_bot(row).await?);
@@ -1130,13 +1135,18 @@ impl PgStore {
 
     /// `bots.get`: one non-archived bot in the actor's space.
     pub async fn get_bot(&self, actor: &Actor, bot_id: &str) -> PgStoreResult<Bot> {
+        let mut tx = self.pool.begin().await?;
+        crate::auth_home_pg::set_workspace_tenant(
+            &mut tx, actor.space_id.as_str(), actor.user_id.as_str(),
+        ).await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
             .bind(actor.space_id.as_str())
             .bind(actor.user_id.as_str())
             .bind(false)
             .bind(bot_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        tx.commit().await?;
         match row.as_ref() {
             Some(row) => self.row_to_bot(row).await,
             None => not_found(),
@@ -1163,6 +1173,7 @@ impl PgStore {
         let space_id = actor.space_id.as_str();
         let spawn_key = input.spawn_key.clone().or_else(|| input.id.clone());
         let mut tx = self.pool.begin().await?;
+        crate::auth_home_pg::set_workspace_tenant(&mut tx, space_id, actor.user_id.as_str()).await?;
         if let Some(key) = &spawn_key {
             let existing = sqlx::query(BOT_BY_SPAWN_KEY_SQL)
                 .bind(space_id)
@@ -1195,14 +1206,6 @@ impl PgStore {
             .await?
             .try_get(0)
             .map_err(db_err)?;
-        sqlx::query(INSERT_THREAD_SQL)
-            .bind(&thread_id)
-            .bind(space_id)
-            .bind(&bot_id)
-            .bind(actor.user_id.as_str())
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
         let conversation_mode = enum_to_text(&input.conversation_mode.unwrap_or_default())
             .unwrap_or_else(|| "shared".into());
         sqlx::query(INSERT_BOT_SQL)
@@ -1213,7 +1216,7 @@ impl PgStore {
             .bind(&input.description)
             .bind(&input.instructions)
             .bind("[]")
-            .bind(input.color.as_deref().unwrap_or("#2563eb"))
+            .bind(input.color.as_deref().unwrap_or(DEFAULT_BOT_COLOR))
             .bind("organic")
             .bind(false)
             .bind(input.notify_on_finish)
@@ -1248,6 +1251,14 @@ impl PgStore {
                 }
                 other => PgStoreError::Db(other.to_string()),
             })?;
+        sqlx::query(INSERT_THREAD_SQL)
+            .bind(&thread_id)
+            .bind(space_id)
+            .bind(&bot_id)
+            .bind(actor.user_id.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         self.get_bot(actor, &bot_id).await
     }
@@ -1526,8 +1537,8 @@ impl PgStore {
                 current_kind = row.try_get::<Option<String>, _>("kind").map_err(db_err)?;
                 let holder: String = row.try_get("control_holder").map_err(db_err)?;
                 let lease_id: Option<String> = row.try_get("control_lease_id").map_err(db_err)?;
-                let lease_expires: Option<DateTime<Utc>> =
-                    row.try_get("control_lease_expires_at").map_err(db_err)?;
+                let lease_expires =
+                    optional_utc_timestamp(&row, "control_lease_expires_at").map_err(db_err)?;
                 let control_bot: Option<String> = row.try_get("control_bot_id").map_err(db_err)?;
                 controlled_by_bot = holder == "user"
                     && lease_id.is_some()
@@ -1748,8 +1759,7 @@ impl PgStore {
         for row in &member_rows {
             let group_id: String = row.try_get("group_id").map_err(db_err)?;
             let member_bot_id: String = row.try_get("bot_id").map_err(db_err)?;
-            let member_archived_at: Option<DateTime<Utc>> =
-                row.try_get("member_archived_at").map_err(db_err)?;
+            let member_archived_at = optional_utc_timestamp(row, "member_archived_at").map_err(db_err)?;
             let entry = active_after.entry(group_id.clone()).or_insert_with(|| {
                 group_order.push(group_id.clone());
                 0
@@ -3156,8 +3166,8 @@ impl PgStore {
         let mut sections: Vec<rakazo_contracts::spaces::BotSection> =
             Vec::with_capacity(section_rows.len());
         for row in &section_rows {
-            let created: Option<DateTime<Utc>> = row.try_get("created_at").map_err(db_err)?;
-            let updated: Option<DateTime<Utc>> = row.try_get("updated_at").map_err(db_err)?;
+            let created = optional_utc_timestamp(row, "created_at").map_err(db_err)?;
+            let updated = optional_utc_timestamp(row, "updated_at").map_err(db_err)?;
             sections.push(rakazo_contracts::spaces::BotSection {
                 id: pg_id(&row.try_get::<String, _>("id").map_err(db_err)?),
                 name: row.try_get("name").map_err(db_err)?,
@@ -3227,8 +3237,7 @@ impl PgStore {
                     })
                 })
                 .unwrap_or_default();
-            let snoozed: Option<DateTime<Utc>> =
-                row.try_get("read_snoozed_until").map_err(db_err)?;
+            let snoozed = optional_utc_timestamp(row, "read_snoozed_until").map_err(db_err)?;
             let member_rows = sqlx::query(GROUP_MEMBERS_SQL)
                 .bind(&group_id)
                 .fetch_all(&self.pool)
@@ -3247,8 +3256,8 @@ impl PgStore {
                     status: Some("idle".into()),
                 });
             }
-            let created: Option<DateTime<Utc>> = row.try_get("created_at").map_err(db_err)?;
-            let updated: Option<DateTime<Utc>> = row.try_get("updated_at").map_err(db_err)?;
+            let created = optional_utc_timestamp(row, "created_at").map_err(db_err)?;
+            let updated = optional_utc_timestamp(row, "updated_at").map_err(db_err)?;
             drafts.push(GroupDraft {
                 id: group_id,
                 space_id: space_id.to_owned(),

@@ -5,9 +5,7 @@
 //! rows landed in Postgres tables, so a silent in-memory fallback
 //! cannot pass.
 //!
-//! Gated like the `pg_` unit tests: skips cleanly (pass) when
-//! `TEST_DATABASE_URL` is unset/empty. Run with e.g.
-//! `TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55442/rakazo_qa`.
+//! Gated on `TEST_DATABASE_URL` and ignored in the offline suite.
 //! The exported base schema is applied through the project's own
 //! migrate path (`rakazo_db::migrate::migrate_all`, the
 //! `crates/db/migrations/0001_base.sql` runner), never hand-rolled DDL.
@@ -26,6 +24,21 @@ fn nonce() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{}-{nanos}", std::process::id())
+}
+
+async fn registered_home(pool: &PgPool, user_id: &str) -> String {
+    let space_id: String = sqlx::query_scalar(r#"SELECT s."id" FROM "spaces" s
+        JOIN "organization" o ON o."id" = s."organizationId"
+        JOIN "member" m ON m."organizationId" = o."id" AND m."userId" = $1
+        JOIN "space_members" sm ON sm."spaceId" = s."id" AND sm."userId" = m."userId"
+        WHERE s."createdByUserId" = $1 AND s."isDefault" AND m."role" = 'owner'
+            AND sm."role" = 'owner' AND s."name" = 'Personal' AND o."name" = 'Personal'"#)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("HTTP sign-up persists the home and both memberships");
+    assert_eq!(space_id, format!("space_{user_id}"));
+    space_id
 }
 
 #[tokio::test]
@@ -92,6 +105,7 @@ async fn pg_cutover_http_flow_over_postgres() {
     let token = signup_body["token"].as_str().unwrap().to_owned();
     let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
     let cookie = format!("better-auth.session_token={token}");
+    let space_id = registered_home(&pool, &user_id).await;
 
     let session = client
         .get(format!("{base}/api/auth/get-session"))
@@ -101,10 +115,7 @@ async fn pg_cutover_http_flow_over_postgres() {
         .unwrap();
     assert_eq!(session.status(), 200);
     let session_body = session.json::<serde_json::Value>().await.unwrap();
-    assert_eq!(
-        session_body["user"]["email"], email,
-        "get-session must resolve the PG-issued session: {session_body}"
-    );
+    assert_eq!(session_body["user"]["email"], email, "get-session resolves the PG-issued session");
 
     // bots.create + list under the session cookie (PG-backed store).
     let created = client
@@ -118,10 +129,7 @@ async fn pg_cutover_http_flow_over_postgres() {
     let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
     assert_eq!(bot["name"], "PgCutoverBot");
     let bot_id = bot["id"].as_str().unwrap().to_owned();
-    let space_id = bot["spaceId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("space_{user_id}"));
+    assert_eq!(bot["spaceId"], space_id);
 
     let listed = client
         .post(format!("{base}/rpc/bots/list"))
@@ -174,7 +182,7 @@ async fn pg_cutover_http_flow_over_postgres() {
     let text = String::from_utf8_lossy(&first);
     assert!(
         text.contains("thread.message.created") && text.contains("hello pg cutover"),
-        "first frame replays the send event: {text}"
+        "first frame replays the send event"
     );
     drop(stream);
 
@@ -280,6 +288,7 @@ async fn pg_threads_send_creates_durable_run_and_job() {
     let token = signup_body["token"].as_str().unwrap().to_owned();
     let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
     let cookie = format!("better-auth.session_token={token}");
+    let space_id = registered_home(&pool, &user_id).await;
 
     let created = client
         .post(format!("{base}/rpc/bots/create"))
@@ -291,10 +300,7 @@ async fn pg_threads_send_creates_durable_run_and_job() {
     assert_eq!(created.status(), 200, "bots.create must accept the session");
     let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
     let bot_id = bot["id"].as_str().unwrap().to_owned();
-    let space_id = bot["spaceId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("space_{user_id}"));
+    assert_eq!(bot["spaceId"], space_id);
 
     let sent1 = client
         .post(format!("{base}/rpc/threads/send"))
@@ -370,17 +376,6 @@ async fn pg_threads_send_creates_durable_run_and_job() {
     assert_eq!(status_of(run1.clone()).await, "cancelled");
     assert_eq!(status_of(run2.clone()).await, "queued");
 
-    // Cleanup run/job rows, then the shared bot/user cleanup.
-    for run_id in [&run1, &run2] {
-        let _ = sqlx::query("DELETE FROM public.rakazo_jobs WHERE key = $1")
-            .bind(format!("run:{run_id}"))
-            .execute(&pool)
-            .await;
-        let _ = sqlx::query("DELETE FROM public.rakazo_runs WHERE run_id = $1")
-            .bind(run_id)
-            .execute(&pool)
-            .await;
-    }
     cleanup(&pool, &space_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
     unsafe { std::env::remove_var("RAKAZO_STORE") };
@@ -436,6 +431,7 @@ async fn pg_task_lookup_from_fresh_state() {
     let token = signup_body["token"].as_str().unwrap().to_owned();
     let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
     let cookie = format!("better-auth.session_token={token}");
+    let space_id = registered_home(&pool, &user_id).await;
 
     let created = client
         .post(format!("{base}/rpc/bots/create"))
@@ -447,10 +443,7 @@ async fn pg_task_lookup_from_fresh_state() {
     assert_eq!(created.status(), 200, "bots.create must accept the session");
     let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
     let bot_id = bot["id"].as_str().unwrap().to_owned();
-    let space_id = bot["spaceId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("space_{user_id}"));
+    assert_eq!(bot["spaceId"], space_id);
 
     let sent = client
         .post(format!("{base}/rpc/threads/send"))
@@ -469,34 +462,34 @@ async fn pg_task_lookup_from_fresh_state() {
     // Fresh public API state: empty task map, same pool + live stores.
     let fresh = rakazo_api::public_api::PublicApiState::live(
         std::sync::Arc::new(rakazo_api::store::InMemoryStore::new()),
-        rakazo_api::auth_routes::AuthStore::new_in_memory(),
+        rakazo_api::auth_routes::AuthStore::new_in_memory().with_pg_backend(std::sync::Arc::new(
+            rakazo_api::auth_store_pg::PgAuthStore::new(pool.clone()),
+        )),
         Some(std::sync::Arc::new(rakazo_api::store_pg::PgStore::new(
             pool.clone(),
         ))),
         Some(pool.clone()),
     );
-    fresh
-        .add_user(rakazo_api::public_api::SeedUser {
-            user_id: user_id.clone(),
-            email: email.clone(),
-            deactivated: false,
-        })
-        .await;
+    let mut key_entropy = [0u8; rakazo_auth::API_KEY_ENTROPY_BYTES];
+    getrandom::fill(&mut key_entropy).expect("generate fixture key entropy");
     let created_key = rakazo_auth::create_api_key(
         &format!("key_h6_{run}"),
         &user_id,
         "h6 proof",
-        &[7u8; rakazo_auth::API_KEY_ENTROPY_BYTES],
+        &key_entropy,
         1_700_000_000_000,
         None,
     )
     .expect("create api key");
-    fresh.add_api_key(created_key.record).await;
+    rakazo_db::ApiKeyRepository::new(pool.clone())
+        .create(&created_key.record)
+        .await
+        .expect("persist the account key");
     let router = rakazo_api::public_api::public_api_router(fresh);
 
     use tower::ServiceExt;
-    let response = router
-        .oneshot(
+    let get_task = || {
+        router.clone().oneshot(
             axum::http::Request::builder()
                 .method("GET")
                 .uri(format!("/api/v1/tasks/{run_id}"))
@@ -504,32 +497,44 @@ async fn pg_task_lookup_from_fresh_state() {
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
-        .await
-        .unwrap();
-    let status = response.status();
+    };
+    let response = get_task().await.unwrap();
+    assert_eq!(response.status(), 200, "fresh-state task lookup resolves from PG row");
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(
-        status,
-        200,
-        "fresh-state task lookup resolves from PG row: {}",
-        String::from_utf8_lossy(&bytes)
-    );
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["id"], run_id);
     assert_eq!(body["bot_id"], bot_id);
     assert_eq!(body["status"], "working");
 
-    // Cleanup run/job rows, then shared user cleanup.
-    let _ = sqlx::query("DELETE FROM public.rakazo_jobs WHERE key = $1")
-        .bind(format!("run:{run_id}"))
+    sqlx::query(r#"UPDATE "spaces" SET "pausedAt" = now() WHERE "id" = $1"#)
+        .bind(&space_id)
         .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM public.rakazo_runs WHERE run_id = $1")
-        .bind(&run_id)
+        .await
+        .unwrap();
+    let paused_task = get_task().await.unwrap();
+    assert_eq!(paused_task.status(), 403, "a cached task honors the current pause");
+    let paused_create = router.clone().oneshot(
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/tasks")
+            .header("authorization", format!("Bearer {}", created_key.plaintext))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::json!({ "bot": bot_id, "input": "fixture request" }).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(paused_create.status(), 403, "a paused bot refuses new tasks");
+
+    sqlx::query(r#"DELETE FROM "space_members" WHERE "spaceId" = $1 AND "userId" = $2"#)
+        .bind(&space_id)
+        .bind(&user_id)
         .execute(&pool)
-        .await;
+        .await
+        .expect("remove the task caller's space membership");
+    let response = get_task().await.unwrap();
+    assert_eq!(response.status(), 404, "a cached task requires current space membership");
+
     cleanup(&pool, &space_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
     unsafe { std::env::remove_var("RAKAZO_STORE") };
@@ -537,37 +542,40 @@ async fn pg_task_lookup_from_fresh_state() {
 }
 
 async fn cleanup(pool: &PgPool, space_id: &str, user_id: &str) {
-    let _ = sqlx::query(
+    let mut tx = pool.begin().await.expect("start cutover fixture cleanup");
+    for sql in [
+        r#"DELETE FROM public.rakazo_jobs WHERE key IN
+            (SELECT 'run:' || r.run_id FROM public.rakazo_runs r
+             JOIN "bots" b ON b."id" = r.bot_id WHERE b."spaceId" = $1)"#,
+        r#"DELETE FROM public.rakazo_runs WHERE bot_id IN
+            (SELECT "id" FROM "bots" WHERE "spaceId" = $1)"#,
+        r#"DELETE FROM "events" WHERE "spaceId" = $1"#,
         r#"DELETE FROM "messages" WHERE "threadId" IN
-           (SELECT "id" FROM "threads" WHERE "spaceId" = $1)"#,
-    )
-    .bind(space_id)
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(r#"DELETE FROM "thread_reads" WHERE "spaceId" = $1"#)
-        .bind(space_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(r#"DELETE FROM "threads" WHERE "spaceId" = $1"#)
-        .bind(space_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(r#"DELETE FROM "bots" WHERE "spaceId" = $1"#)
-        .bind(space_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(r#"DELETE FROM "session" WHERE "userId" = $1"#)
-        .bind(user_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(r#"DELETE FROM "account" WHERE "userId" = $1"#)
-        .bind(user_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(r#"DELETE FROM "user" WHERE "id" = $1"#)
-        .bind(user_id)
-        .execute(pool)
-        .await;
+            (SELECT "id" FROM "threads" WHERE "spaceId" = $1)"#,
+        r#"DELETE FROM "thread_reads" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "runs" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "tasks" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "threads" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "bots" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "memory_documents" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "notification_preferences" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "space_keys" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "space_members" WHERE "spaceId" = $1"#,
+        r#"DELETE FROM "spaces" WHERE "id" = $1"#,
+        r#"DELETE FROM "member" WHERE "organizationId" = $1"#,
+        r#"DELETE FROM "organization" WHERE "id" = $1"#,
+    ] {
+        sqlx::query(sql).bind(space_id).execute(&mut *tx).await.expect("remove cutover space fixture row");
+    }
+    for sql in [
+        r#"DELETE FROM "api_keys" WHERE "referenceId" = $1"#,
+        r#"DELETE FROM "session" WHERE "userId" = $1"#,
+        r#"DELETE FROM "account" WHERE "userId" = $1"#,
+        r#"DELETE FROM "user" WHERE "id" = $1"#,
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&mut *tx).await.expect("remove cutover identity fixture row");
+    }
+    tx.commit().await.expect("commit cutover fixture cleanup");
 }
 
 /// H1 gated proof: with `ENCRYPTION_KEY` set, sends seal `messages.blocks`
@@ -621,6 +629,7 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
     let token = signup_body["token"].as_str().unwrap().to_owned();
     let user_id = signup_body["user"]["id"].as_str().unwrap().to_owned();
     let cookie = format!("better-auth.session_token={token}");
+    let space_id = registered_home(&pool, &user_id).await;
 
     let created = client
         .post(format!("{base}/rpc/bots/create"))
@@ -632,10 +641,7 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
     assert_eq!(created.status(), 200, "bots.create must accept the session");
     let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
     let bot_id = bot["id"].as_str().unwrap().to_owned();
-    let space_id = bot["spaceId"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("space_{user_id}"));
+    assert_eq!(bot["spaceId"], space_id);
 
     let sent = client
         .post(format!("{base}/rpc/threads/send"))
@@ -657,8 +663,8 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
     .await
     .expect("latest message row");
     let blocks: String = row.get("blocks");
-    assert!(blocks.contains("$sealed"), "blocks sealed at rest: {blocks}");
-    assert!(blocks.contains("rkz1:"), "rkz1 ciphertext present: {blocks}");
+    assert!(blocks.contains("$sealed"), "blocks sealed at rest");
+    assert!(blocks.contains("rkz1:"), "rkz1 ciphertext present");
     assert!(!blocks.contains("hello sealed world"), "no plaintext at rest");
     let tokens: Vec<i32> = row.get("tokens");
     assert!(!tokens.is_empty(), "search tokens written");
@@ -684,14 +690,10 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
         serde_json::to_string(&read_body)
             .unwrap()
             .contains("hello sealed world"),
-        "sealed blocks open on read: {read_body}"
+        "sealed blocks open on read"
     );
 
     cleanup(&pool, &space_id, &user_id).await;
-    let _ = sqlx::query("DELETE FROM \"space_keys\" WHERE \"spaceId\" = $1")
-        .bind(&space_id)
-        .execute(&pool)
-        .await;
     // SAFETY: same SERIAL-guarded env access as above.
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
