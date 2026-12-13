@@ -63,15 +63,15 @@ use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
 const FIXTURE_USER: &str = "user_fixture";
 const FIXTURE_SPACE: &str = "space_fixture";
-const ARTIFACT_NAME_MAX_LENGTH: usize = 255;
-const ARTIFACT_DESCRIPTION_MAX_LENGTH: usize = 280;
-const ATTACHMENT_MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const ARTIFACT_NAME_MAX_LENGTH: usize = 255;
+pub(crate) const ARTIFACT_DESCRIPTION_MAX_LENGTH: usize = 280;
+pub(crate) const ATTACHMENT_MAX_BYTES: usize = 10 * 1024 * 1024;
 const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 const STEP_SCREENSHOT_PROFILE: &str = ";profile=step-screenshot";
 const POSITION_STEP: f64 = 1024.0;
 const MAX_SIDEBAR_PINS: usize = 200;
 
-fn sid(value: &str) -> Id {
+pub(crate) fn sid(value: &str) -> Id {
     Id::new(value.to_owned()).expect("seed id is non-empty without NUL")
 }
 
@@ -85,7 +85,7 @@ fn now_iso() -> IsoDate {
         .to_string())
 }
 
-fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
+pub(crate) fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -93,11 +93,11 @@ where
         .map_err(|err| RpcError::bad_request(format!("{procedure} input is invalid: {err}")))
 }
 
-fn to_value<T: serde::Serialize>(value: T) -> Value {
+pub(crate) fn to_value<T: serde::Serialize>(value: T) -> Value {
     serde_json::to_value(value).expect("contracts value serializes")
 }
 
-fn bad_request(message: impl Into<String>) -> RpcError {
+pub(crate) fn bad_request(message: impl Into<String>) -> RpcError {
     RpcError {
         code: "BAD_REQUEST",
         message: message.into(),
@@ -113,7 +113,7 @@ fn conflict(message: impl Into<String>) -> RpcError {
     }
 }
 
-fn not_found(message: impl Into<String>) -> RpcError {
+pub(crate) fn not_found(message: impl Into<String>) -> RpcError {
     RpcError {
         code: "NOT_FOUND",
         message: message.into(),
@@ -122,26 +122,26 @@ fn not_found(message: impl Into<String>) -> RpcError {
 }
 
 /// TS `IsolationError`: another Space's (or member's) row reads as missing.
-fn isolation_not_found() -> RpcError {
+pub(crate) fn isolation_not_found() -> RpcError {
     not_found("Resource not found")
 }
 
 /// TS `ChatMovedError` (CONFLICT, "This chat changed. Open it again to send.").
-fn chat_moved() -> RpcError {
+pub(crate) fn chat_moved() -> RpcError {
     conflict("This chat changed. Open it again to send.")
 }
 
-fn is_step_screenshot(mime_type: &str) -> bool {
+pub(crate) fn is_step_screenshot(mime_type: &str) -> bool {
     mime_type.ends_with(STEP_SCREENSHOT_PROFILE)
 }
 
-fn is_hidden_mime(mime_type: &str) -> bool {
+pub(crate) fn is_hidden_mime(mime_type: &str) -> bool {
     mime_type == MCP_APP_MIME_TYPE || is_step_screenshot(mime_type)
 }
 
 /// Strict base64 decode (TS `decodeAttachmentBase64` accepts canonical
 /// padded base64 only). Returns None on any malformed input.
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
@@ -196,7 +196,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn encode_base64(data: &[u8]) -> String {
+pub(crate) fn encode_base64(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -248,20 +248,20 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 /// TS artifact list cursor (`v1.` + base64url JSON); same field checks.
 #[derive(serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArtifactListCursor {
-    created_at: String,
-    id: String,
-    bot_id: Option<String>,
-    made_by_bots: bool,
-    as_of: String,
+pub(crate) struct ArtifactListCursor {
+    pub(crate) created_at: String,
+    pub(crate) id: String,
+    pub(crate) bot_id: Option<String>,
+    pub(crate) made_by_bots: bool,
+    pub(crate) as_of: String,
 }
 
-fn encode_artifact_cursor(cursor: &ArtifactListCursor) -> String {
+pub(crate) fn encode_artifact_cursor(cursor: &ArtifactListCursor) -> String {
     let json = serde_json::to_string(cursor).expect("cursor serializes");
     format!("v1.{}", encode_base64url(json.as_bytes()))
 }
 
-fn decode_artifact_cursor(value: &str) -> Result<ArtifactListCursor, RpcError> {
+pub(crate) fn decode_artifact_cursor(value: &str) -> Result<ArtifactListCursor, RpcError> {
     let invalid = || bad_request("Invalid artifact cursor");
     let payload = value.strip_prefix("v1.").ok_or_else(invalid)?;
     let bytes = decode_base64url(payload).ok_or_else(invalid)?;
@@ -767,7 +767,7 @@ impl Artifacts2Store {
 
 /// TS `threadTarget` superRefine over the flattened target map:
 /// exactly one of `botId` / `groupId`.
-fn target_of(
+pub(crate) fn target_of(
     target: &serde_json::Map<String, Value>,
 ) -> Result<(Option<Id>, Option<Id>), RpcError> {
     let bot = target
@@ -785,7 +785,7 @@ fn target_of(
     }
 }
 
-fn validate_nonce(nonce: &str) -> Result<(), RpcError> {
+pub(crate) fn validate_nonce(nonce: &str) -> Result<(), RpcError> {
     if nonce.is_empty() || nonce.chars().count() > 200 || nonce.contains('\0') {
         return Err(bad_request("Invalid clientNonce"));
     }
@@ -845,9 +845,9 @@ fn find_client_artifact(
 }
 
 #[derive(Deserialize)]
-struct ArtifactBotListInput {
+pub(crate) struct ArtifactBotListInput {
     #[serde(rename = "botId")]
-    bot_id: Id,
+    pub(crate) bot_id: Id,
 }
 
 /// `artifacts.list` (TS content.ts): the bot's own listed files.
@@ -1138,7 +1138,7 @@ fn validate_point(point: &(f64, f64)) -> Result<(), RpcError> {
 }
 
 /// TS `ImageMarksSchema` bounds beyond serde's discriminated union.
-fn validate_marks(marks: &[ImageMark]) -> Result<(), RpcError> {
+pub(crate) fn validate_marks(marks: &[ImageMark]) -> Result<(), RpcError> {
     if marks.is_empty() || marks.len() > 20 {
         return Err(bad_request("artifacts.markUp input is invalid: marks"));
     }
@@ -1164,7 +1164,7 @@ fn validate_marks(marks: &[ImageMark]) -> Result<(), RpcError> {
     Ok(())
 }
 
-fn image_extension_for_mime(mime_type: &str) -> &'static str {
+pub(crate) fn image_extension_for_mime(mime_type: &str) -> &'static str {
     match mime_type {
         "image/png" => ".png",
         "image/jpeg" => ".jpg",
@@ -2229,7 +2229,7 @@ fn handle_envelope(
     }
 }
 
-fn error_response(err: RpcError) -> Response {
+pub(crate) fn error_response(err: RpcError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         status,
@@ -2245,6 +2245,19 @@ fn error_response(err: RpcError) -> Response {
 /// Router for the artifacts2 procedures with a freshly seeded store.
 pub fn router() -> Router {
     router_with_store(Arc::new(Artifacts2Store::new_seeded()))
+}
+
+/// Postgres-backed artifacts router without an auth middleware layer.
+pub fn router_pg(pool: sqlx::PgPool) -> Router {
+    crate::artifacts_pg::router_with_guard(pool, None)
+}
+
+/// Postgres-backed artifacts router protected by the signed-in session guard.
+pub fn router_with_guard_pg(
+    pool: sqlx::PgPool,
+    guard: crate::auth_guard::SignedInGuard,
+) -> Router {
+    crate::artifacts_pg::router_with_guard(pool, Some(guard))
 }
 
 /// Router over a caller-supplied store (tests, future Postgres swap).

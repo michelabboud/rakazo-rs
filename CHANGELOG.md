@@ -1,5 +1,13 @@
 # Changelog
 
+## checkpoint/0.2.48 — Batch B: H2 remainder (PostgreSQL artifacts + sealed local object storage)
+
+- **Local object storage (`bins/api/src/artifact_storage.rs`):** `LocalArtifactStorage` stages and opens `<DATA_DIR>/artifacts/<spaceId>/<storageKey>` with path-segment validation, `0o600` file permissions on Unix, and per-space `seal_artifact` / `open_artifact` encryption via `space_keys` when `ENCRYPTION_KEY` is configured (legacy plaintext remains readable).
+- **PostgreSQL artifacts store (`bins/api/src/artifacts_pg.rs`):** `PgArtifactsStore` implements all 8 `artifacts.*` procedures (`create`, `get`, `getById`, `list`, `listSpace`, `listVersions`, `markUp`, `remove`) against the `"artifacts"` table under `SignedInGuard` actor isolation (`spaceId`, `botId`/`groupId`, private-bot `memberUserId`), staging bytes outside the SQL transaction, serializing family versioning with `pg_advisory_xact_lock`, enforcing `clientNonce` replay with compensating removal of duplicate staged files, and deleting both DB rows and disk files on `remove`. `collections.*` and `pins.*` delegate to `Artifacts2Store`.
+- **Router wiring (`bins/api/src/{app,rpc_artifacts2,lib}.rs`):** Postgres mode in `live_router` mounts `rpc_artifacts2::router_with_guard_pg`; memory mode retains the seeded store.
+- **Gated PG18 proof (`bins/api/tests/pg_artifacts.rs`):** `pg_artifacts_sealed_storage_replay_versions_send_and_remove` verifies sealed bytes on disk (no plaintext), `clientNonce` replay compensation, v1/v2 `listVersions` & `listSpace`, cross-router restart `threads.send` attachment + `artifacts.get`/`getById`, cross-space 404 isolation, and family removal of rows + disk files.
+- **Verified gates:** `cargo test --workspace --locked` (68 suites: 1,325 passed, 0 failed, 36 ignored); `cargo clippy --workspace --locked --all-targets -- -D warnings` clean; PG18 `pg_artifacts` + `thread_send_content` passed (2/2); new files within `rakazo-devops` line/comment ratchets (`artifact_storage.rs` 192 lines, `artifacts_pg.rs` 983 lines).
+
 ## checkpoint/0.2.47 — Batch A: strict Clippy clean, H3/H4 startup hardening, L1 honest PG18 test gates
 
 - **Clippy clean:** Fixed pre-existing `-D warnings` lints in `bins/worker/tests/pg_messaging_delivery.rs` (`ScriptedReplies` alias for `clippy::type-complexity`) and `bins/worker/src/messaging_delivery.rs` (`empty-line-after-outer-attr` and `redundant-pattern-matching`).

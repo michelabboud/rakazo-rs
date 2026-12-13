@@ -656,6 +656,19 @@ fn build_router(
         }
         (None, _) => crate::rpc_computer2::router(),
     };
+    let artifacts_router = match &bts_store {
+        rpc_bts::BtsStore::Postgres(_) => {
+            let pool = state
+                .pool
+                .clone()
+                .expect("Postgres bts store implies a pool");
+            match &guard {
+                Some(guard) => crate::rpc_artifacts2::router_with_guard_pg(pool, guard.clone()),
+                None => crate::rpc_artifacts2::router_pg(pool),
+            }
+        }
+        rpc_bts::BtsStore::Memory(_) => crate::rpc_artifacts2::router(),
+    };
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -684,7 +697,7 @@ fn build_router(
         .merge(crate::rpc_routines2::router())
         .merge(crate::rpc_vault2::router())
         .merge(crate::rpc_voice2::router())
-        .merge(crate::rpc_artifacts2::router())
+        .merge(artifacts_router)
         .merge(crate::rpc_billing2::router_with_store(billing_store))
         .merge(crate::monitoring::router(
             crate::monitoring::MonitorState::from_env(),
