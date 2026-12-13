@@ -40,7 +40,7 @@ async fn verified_session(store: &AuthStore) -> (UserRecord, String, SessionReco
     store.verify_otp(EMAIL, &code, None, now).await.unwrap()
 }
 
-async fn lock_account(
+pub(super) async fn lock_account(
     pool: &sqlx::PgPool,
     user_id: &str,
 ) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
@@ -57,7 +57,7 @@ async fn lock_account(
     (tx, pid)
 }
 
-async fn wait_for_account_lock(pool: &sqlx::PgPool, pid: i32, expected_waiters: i64) {
+pub(super) async fn wait_for_account_lock(pool: &sqlx::PgPool, pid: i32, expected_waiters: i64) {
     tokio::time::timeout(KEY_LOCK_TIMEOUT, async {
         loop {
             // A second request can wait behind the first request's tuple lock.

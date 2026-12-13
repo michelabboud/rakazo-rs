@@ -477,6 +477,25 @@ async fn passkey_rename_requires_live_session_in_memory() {
     passkey_rename_requires_live_session(AuthStore::new_in_memory()).await;
 }
 
+pub(super) async fn passkey_rename_requires_owner(store: AuthStore) {
+    let store = store.with_signup_policy(true, vec![]);
+    let now = now_unix();
+    let (owner, _, _) = store.sign_up(EMAIL, PASSWORD, None, now).await.unwrap();
+    add_credentials(&store, &owner, now).await;
+    let (_, _, other) = store.sign_up("other@example.test", PASSWORD, None, now).await.unwrap();
+    let id = format!("passkey_{}", owner.id);
+
+    let refused = store.rename_passkey(&id, "Taken", &other, now).await;
+    assert!(!matches!(refused, Ok(Some(_))));
+    let stored = store.passkey_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(stored.name, None);
+}
+
+#[tokio::test]
+async fn passkey_rename_requires_owner_in_memory() {
+    passkey_rename_requires_owner(AuthStore::new_in_memory()).await;
+}
+
 pub(super) async fn existing_accounts_follow_policy(store: AuthStore) {
     let now = now_unix();
     let plus = "team+events@example.test";

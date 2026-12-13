@@ -476,3 +476,79 @@ async fn postgres_passkey_challenge_is_consumed_once() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_passkey_rename_requires_owner() {
+    with_registration_schema(async |pool| {
+        policy::passkey_rename_requires_owner(postgres_store(&pool)).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_session_refresh_rechecks_revocation() {
+    with_registration_schema(async |pool| {
+        let store = postgres_store(&pool).with_signup_policy(true, vec![]);
+        let now = now_unix();
+        let (user, token, session) = store.sign_up(EMAIL, PASSWORD, None, now).await.unwrap();
+        let due = now + crate::auth_store_pg::SESSION_UPDATE_AGE_SECONDS;
+        let (mut revoke, pid) = api_keys::lock_account(&pool, &user.id).await;
+
+        let refresh = store.resolve_session_token(&token, due);
+        tokio::pin!(refresh);
+        tokio::select! {
+            _ = &mut refresh => panic!("session refresh completed before the revocation"),
+            () = api_keys::wait_for_account_lock(&pool, pid, 1) => {}
+        }
+        sqlx::query(r#"DELETE FROM "session" WHERE "id" = $1"#)
+            .bind(&session.id)
+            .execute(&mut *revoke)
+            .await
+            .unwrap();
+        revoke.commit().await.unwrap();
+
+        assert!(refresh.await.unwrap().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_directory_link_rechecks_address() {
+    with_registration_schema(async |pool| {
+        let store = postgres_store(&pool).with_signup_policy(true, vec![]);
+        let now = now_unix();
+        let code = store.issue_otp(EMAIL, now).await.unwrap();
+        let (user, _, _) = store.verify_otp(EMAIL, &code, None, now).await.unwrap();
+        // The directory request found this account before its address changed.
+        let record = crate::auth_routes::ScimUserRecord {
+            id: "scim_changed_address".into(),
+            user_id: user.id.clone(),
+            external_id: Some("directory-user".into()),
+            user_name: EMAIL.into(),
+            primary_email: EMAIL.into(),
+            display_name: "Example".into(),
+            given_name: None,
+            family_name: None,
+            active: true,
+            created_at_ms: now * 1000,
+            updated_at_ms: now * 1000,
+        };
+        sqlx::query(r#"UPDATE "user" SET "email" = 'moved@example.test' WHERE "id" = $1"#)
+            .bind(&user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let refused = store.pg_backend().unwrap().scim_insert_user(&record, true).await;
+        assert_eq!(refused.unwrap_err().code, "CONFLICT");
+        let linked: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "scim_users""#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(linked, 0);
+    })
+    .await;
+}
