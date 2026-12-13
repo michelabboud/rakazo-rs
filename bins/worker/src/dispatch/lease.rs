@@ -1,12 +1,42 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rakazo_adapters::AbortSignal;
+use rakazo_core::runs::{RunStatus, next_fence};
 use rakazo_db::ClaimedJob;
 
 use super::JobContext;
-use crate::run_store::RunStore;
+use crate::run_store::{RunRecord, RunStore, StoreResult};
+
+pub(super) async fn claim(
+    store: &RunStore,
+    record: &RunRecord,
+    job: &ClaimedJob,
+) -> StoreResult<Option<i64>> {
+    match store {
+        RunStore::Pg(pg) => {
+            pg.claim_fenced(&record.run_id, record.fence, &job.locked_by, Some(job))
+                .await
+        }
+        RunStore::Memory(memory) => {
+            let mut fence = record.fence;
+            match record.status {
+                RunStatus::Queued => {
+                    if !memory.transition_fenced(&record.run_id, RunStatus::Leased, fence)? {
+                        return Ok(None);
+                    }
+                    fence = next_fence(fence);
+                }
+                RunStatus::Leased => {}
+                RunStatus::Running => return memory.bump_fence(&record.run_id, fence),
+                _ => return Ok(None),
+            }
+            let started = memory.transition_fenced(&record.run_id, RunStatus::Running, fence)?;
+            Ok(started.then(|| next_fence(fence)))
+        }
+    }
+}
 
 pub(super) struct Heartbeat(tokio::task::JoinHandle<()>);
 
@@ -17,7 +47,7 @@ impl Heartbeat {
         ctx: &JobContext,
         job: &ClaimedJob,
         run_id: &str,
-        fence_shared: &Arc<AtomicI64>,
+        fence: i64,
         lease_lost: &Arc<AtomicBool>,
         run_signal: &AbortSignal,
         renew_interval: Duration,
@@ -26,7 +56,6 @@ impl Heartbeat {
         let queue_hb = Arc::clone(&ctx.queue);
         let job_hb = job.clone();
         let lost_hb = Arc::clone(lease_lost);
-        let fence_hb = Arc::clone(fence_shared);
         let signal_hb = run_signal.clone();
         let drain_hb = ctx.drain.clone();
         let run_id_hb = run_id.to_owned();
@@ -41,12 +70,13 @@ impl Heartbeat {
                 }
                 if last_renew.elapsed() >= renew_interval {
                     last_renew = tokio::time::Instant::now();
-                    let current = fence_hb.load(Ordering::SeqCst);
-                    let touched = store_hb
-                        .touch_fenced(&run_id_hb, current)
-                        .await
+                    let renewed = queue_hb.renew(&job_hb).await.unwrap_or(false);
+                    let renewed = renewed
+                        && match &*store_hb {
+                            RunStore::Pg(pg) => pg.touch(&run_id_hb, fence, Some(&job_hb)).await,
+                            RunStore::Memory(memory) => memory.touch_fenced(&run_id_hb, fence),
+                        }
                         .unwrap_or(false);
-                    let renewed = touched && queue_hb.renew(&job_hb).await.unwrap_or(false);
                     if !renewed {
                         tracing::warn!(run_id = %run_id_hb, "lease heartbeat lost; aborting turn");
                         lost_hb.store(true, Ordering::SeqCst);

@@ -13,22 +13,16 @@ use chrono::Utc;
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::ids::RunStatus;
 use rakazo_contracts::threads_message_blocks::MessageBlock;
-use rakazo_core::runs::{assert_transition, next_fence};
-
-use crate::run_store::{status_parse, status_str};
+use rakazo_core::runs::assert_transition;
+use rakazo_db::run_settlement::{MirrorEvent, Release, lock_worker_run};
 use sqlx::{PgPool, Row};
 
-fn unique_id(prefix: &str) -> String {
+fn unique_id(prefix: &str) -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    if getrandom::fill(&mut bytes).is_ok() {
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        return format!("{prefix}_pg_{hex}");
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{prefix}_pg_fallback{nanos:x}")
+    getrandom::fill(&mut bytes)
+        .map_err(|_| "could not allocate bot message identifiers".to_owned())?;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("{prefix}_pg_{hex}"))
 }
 
 /// Persists the bot's final text and settles the run completed in one
@@ -44,10 +38,8 @@ pub async fn persist_bot_completion(
     expected_fence: i64,
     text: &str,
 ) -> Result<bool, String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    // Lock order mirrors TS createThreadMessageInTransaction: the
-    // thread row first (seq allocation), then the run row (lease
-    // assert) — the same order the API send path takes.
+    let mut tx = pool.begin().await.map_err(storage_error)?;
+    // Message allocation locks the thread before the copy and canonical run.
     let thread = sqlx::query(
         r#"SELECT "spaceId", "nextMessageSeq" AS counter,
                   (SELECT COALESCE(MAX("seq"), -1) FROM "messages" WHERE "threadId" = $1) AS max_seq,
@@ -57,40 +49,42 @@ pub async fn persist_bot_completion(
     .bind(thread_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(storage_error)?;
     let Some(thread) = thread else {
-        tx.rollback().await.map_err(|e| e.to_string())?;
+        tx.rollback().await.map_err(storage_error)?;
         return Err(format!("thread {thread_id} not found for bot message"));
     };
-    let space_id: String = thread.try_get("spaceId").map_err(|e| e.to_string())?;
-    let counter: i32 = thread.try_get("counter").map_err(|e| e.to_string())?;
-    let max_seq: i32 = thread.try_get("max_seq").map_err(|e| e.to_string())?;
-    let max_event_seq: i32 = thread.try_get("max_event_seq").map_err(|e| e.to_string())?;
+    let space_id: String = thread.try_get("spaceId").map_err(storage_error)?;
+    let counter: i32 = thread.try_get("counter").map_err(storage_error)?;
+    let max_seq: i32 = thread.try_get("max_seq").map_err(storage_error)?;
+    let max_event_seq: i32 = thread.try_get("max_event_seq").map_err(storage_error)?;
 
-    let run = sqlx::query(
-        r#"SELECT "fence", "status", "status_history" FROM public.rakazo_runs
-           WHERE run_id = $1 FOR UPDATE"#,
-    )
-    .bind(run_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    let Some(run) = run else {
-        tx.rollback().await.map_err(|e| e.to_string())?;
+    let Some(run) = lock_worker_run(&mut tx, run_id, expected_fence)
+        .await
+        .map_err(storage_error)?
+    else {
+        tx.commit().await.map_err(storage_error)?;
         return Ok(false);
     };
-    let fence: i64 = run.try_get("fence").map_err(|e| e.to_string())?;
-    if fence != expected_fence {
-        tx.rollback().await.map_err(|e| e.to_string())?;
-        return Ok(false);
+    if !run.matches_thread(thread_id, bot_id) {
+        return Err("bot completion run scope disagrees with the message".to_owned());
     }
-    let status_text: String = run.try_get("status").map_err(|e| e.to_string())?;
-    let current = status_parse(&status_text).map_err(|e| e.to_string())?;
-    assert_transition(current, RunStatus::Completed)
-        .map_err(|e| format!("run {run_id} cannot complete from {status_text}: {e}"))?;
-    let history = crate::run_store::decode_status_history(
-        run.try_get("status_history").map_err(|e| e.to_string())?,
-    ).map_err(|e| e.to_string())?;
+    assert_transition(run.status().map_err(storage_error)?, RunStatus::Completed)
+        .map_err(|error| error.to_string())?;
+
+    let now = Utc::now();
+    run.release(
+        &mut tx,
+        Release::Completed {
+            first_response_at: Some(now),
+        },
+        Some(MirrorEvent {
+            kind: "done",
+            payload: serde_json::json!({"type": "done", "text": text}),
+        }),
+    )
+    .await
+    .map_err(storage_error)?;
 
     // Message seq: TS counter semantics (zero-based) with the
     // legacy max-seq guard, identical to the API send allocation.
@@ -100,16 +94,15 @@ pub async fn persist_bot_completion(
         .bind(seq + 1)
         .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(storage_error)?;
 
     let blocks = vec![MessageBlock::Text {
         text: text.to_owned(),
         peer_inline: None,
     }];
     let blocks_value =
-        serde_json::to_value(&blocks).map_err(|e| format!("bot blocks: {e}"))?;
-    let message_id = unique_id("msg");
-    let now = Utc::now();
+        serde_json::to_value(&blocks).map_err(|_| "could not encode bot blocks".to_owned())?;
+    let message_id = unique_id("msg")?;
     let location = rakazo_auth::content_crypto::ContentLocation {
         table: "messages".to_string(),
         column: "blocks".to_string(),
@@ -121,15 +114,16 @@ pub async fn persist_bot_completion(
         Some(key) => {
             let sealed =
                 rakazo_auth::content_rows::seal_message_blocks(key, &location, &blocks_value);
-            let tokens =
-                rakazo_auth::content_rows::message_search_tokens(key, &blocks_value, None);
+            let tokens = rakazo_auth::content_rows::message_search_tokens(key, &blocks_value, None);
             (
-                serde_json::to_string(&sealed).map_err(|e| format!("bot blocks: {e}"))?,
+                serde_json::to_string(&sealed)
+                    .map_err(|_| "could not encode bot blocks".to_owned())?,
                 tokens,
             )
         }
         None => (
-            serde_json::to_string(&blocks_value).map_err(|e| format!("bot blocks: {e}"))?,
+            serde_json::to_string(&blocks_value)
+                .map_err(|_| "could not encode bot blocks".to_owned())?,
             Vec::new(),
         ),
     };
@@ -150,7 +144,7 @@ pub async fn persist_bot_completion(
     .bind(now)
     .execute(&mut *tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(storage_error)?;
 
     // TS markThreadUnreadForMembers for a bot message: every space
     // member (private chats: only their member), cursor parked at
@@ -169,7 +163,7 @@ pub async fn persist_bot_completion(
     .bind(seq - 1)
     .execute(&mut *tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(storage_error)?;
 
     // Creation event (H8 counters, same allocation as API send).
     let event_seq_row = sqlx::query(
@@ -179,15 +173,15 @@ pub async fn persist_bot_completion(
     .bind(max_event_seq + 1)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|e| e.to_string())?;
-    let event_seq: i32 = event_seq_row.try_get("next_seq").map_err(|e| e.to_string())?;
+    .map_err(storage_error)?;
+    let event_seq: i32 = event_seq_row.try_get("next_seq").map_err(storage_error)?;
     sqlx::query(r#"UPDATE "threads" SET "nextEventSeq" = $2 WHERE "id" = $1"#)
         .bind(thread_id)
         .bind(event_seq + 1)
         .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
-    let event_id = unique_id("evt");
+        .map_err(storage_error)?;
+    let event_id = unique_id("evt")?;
     let payload_value = serde_json::json!({
         "messageId": message_id,
         "role": "bot",
@@ -220,44 +214,26 @@ pub async fn persist_bot_completion(
     .bind(now)
     .execute(&mut *tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(storage_error)?;
 
-    // Settle the run completed under the fence (same write as
-    // PgRunStore::transition_fenced).
-    let mut new_history = history;
-    new_history.push(RunStatus::Completed);
-    let history_json = serde_json::json!(
-        new_history.iter().map(|s| status_str(*s)).collect::<Vec<_>>()
-    );
-    let settled = sqlx::query(
-        r#"UPDATE public.rakazo_runs
-           SET status = 'completed', status_history = $2, fence = $3, updated_at = now()
-           WHERE run_id = $1 AND fence = $4"#,
-    )
-    .bind(run_id)
-    .bind(&history_json)
-    .bind(next_fence(fence))
-    .bind(expected_fence)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    if settled.rows_affected() != 1 {
-        tx.rollback().await.map_err(|e| e.to_string())?;
-        return Ok(false);
-    }
-    tx.commit().await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(storage_error)?;
 
     let notify_payload = serde_json::json!({
         "topic": format!("thread:{thread_id}"),
         "payload": serde_json::json!({ "cursor": event_seq }).to_string(),
     })
     .to_string();
-    if let Err(error) = sqlx::query("SELECT pg_notify('rakazo_events', $1)")
+    if sqlx::query("SELECT pg_notify('rakazo_events', $1)")
         .bind(&notify_payload)
         .execute(pool)
         .await
+        .is_err()
     {
-        tracing::warn!(error = %error, thread_id, run_id, "bot message notification failed");
+        tracing::warn!(thread_id, run_id, "bot message notification failed");
     }
     Ok(true)
+}
+
+fn storage_error(_: sqlx::Error) -> String {
+    "bot completion storage failed".to_owned()
 }

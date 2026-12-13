@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -96,6 +96,7 @@ pub struct JobContext {
 /// Lease-renewal cadence for long handlers: a quarter of the 5-minute
 /// queue lease, so several renewals land before expiry.
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
+const RUN_SETUP_RETRY_DELAY_SECS: i64 = 5;
 
 /// Per-claim owner token (`H4`): the PID-based worker id collides
 /// across containers, so each claim carries random entropy. Stale
@@ -502,64 +503,15 @@ async fn handle_run_continue(
     }
     let run_started_unix_nano = crate::telemetry::unix_nano_now();
 
-    // Claim the run: queued -> leased -> running (exact core table). A
-    // reclaimed lease may find the run already leased or running; a
-    // paused/terminal run has nothing to do for this delivery.
-    // The attempt fence (`H4`): every write below carries it, so once a
-    // replacement lease bumps the row fence this worker affects zero rows
-    // and stops. A fresh claim captures the post-transition fence; a
-    // reclaim of a still-running run bumps it explicitly (the status
-    // alone would not move it).
-    let mut fence: i64;
-    match store.status(&run_id).await.map_err(err_string)? {
-        Some(RunStatus::Queued) => {
-            store
-                .transition(&run_id, RunStatus::Leased)
-                .await
-                .map_err(err_string)?;
-            store
-                .transition(&run_id, RunStatus::Running)
-                .await
-                .map_err(err_string)?;
-            fence = store
-                .get(&run_id)
-                .await
-                .map_err(err_string)?
-                .map(|r| r.fence)
-                .unwrap_or(record.fence);
-        }
-        Some(RunStatus::Leased) => {
-            store
-                .transition(&run_id, RunStatus::Running)
-                .await
-                .map_err(err_string)?;
-            fence = store
-                .get(&run_id)
-                .await
-                .map_err(err_string)?
-                .map(|r| r.fence)
-                .unwrap_or(record.fence);
-        }
-        Some(RunStatus::Running) => {
-            match store
-                .bump_fence(&run_id, record.fence)
-                .await
-                .map_err(err_string)?
-            {
-                Some(new_fence) => fence = new_fence,
-                None => {
-                    tracing::debug!(%run_id, "run.continue reclaim lost the fence race; retrying job");
-                    return Ok(HandlerOutcome::Retry { delay_secs: 0 });
-                }
-            }
-        }
-        Some(other) => {
-            tracing::debug!(%run_id, status = ?other, "run.continue for non-working run; no-op");
-            return Ok(HandlerOutcome::Ack);
-        }
-        None => return Ok(HandlerOutcome::Ack),
-    }
-    let fence_shared = Arc::new(AtomicI64::new(fence));
+    let Some(fence) = lease::claim(store, &record, job).await.map_err(err_string)? else {
+        let working = store.status(&run_id).await.map_err(err_string)?
+            .is_some_and(|status| rakazo_core::runs::WORKING_RUN_STATUSES.contains(&status));
+        return Ok(if working {
+            HandlerOutcome::Retry { delay_secs: 0 }
+        } else {
+            HandlerOutcome::Ack
+        });
+    };
     let lease_lost = Arc::new(AtomicBool::new(false));
     let run_signal = AbortSignal::new();
     // Heartbeat (`H4`): renew the queue lease and touch the fenced run
@@ -567,7 +519,7 @@ async fn handle_run_continue(
     // drain signal forwards into the same runtime signal, preserving
     // the shutdown hand-back.
     let heartbeat = lease::Heartbeat::start(
-        store, ctx, job, &run_id, &fence_shared, &lease_lost, &run_signal, renew_interval,
+        store, ctx, job, &run_id, fence, &lease_lost, &run_signal, renew_interval,
     );
 
     let prepared = match crate::run_context::prepare(store, &record, content_ring.as_deref()).await {
@@ -579,6 +531,17 @@ async fn handle_run_continue(
                 return Err(lease_lost_error(&run_id));
             }
             if error.retryable() {
+                if let RunStore::Pg(store) = &**store
+                    && let Some(requeued) = store
+                        .retry_setup_fenced(&run_id, fence, RUN_SETUP_RETRY_DELAY_SECS)
+                        .await
+                        .map_err(err_string)?
+                {
+                    if !requeued {
+                        return Err(lease_lost_error(&run_id));
+                    }
+                    return Ok(HandlerOutcome::Retry { delay_secs: RUN_SETUP_RETRY_DELAY_SECS });
+                }
                 return Err(error.to_string());
             }
             return if settle_context_error(store, &run_id, fence, &error).await? {
@@ -646,14 +609,19 @@ async fn handle_run_continue(
         }
         match item {
             Ok(event) => {
-                let recorded = store
-                    .record_event_fenced(&run_id, &event, fence)
-                    .await
-                    .map_err(err_string)?;
-                if !recorded {
-                    tracing::warn!(%run_id, "run fence moved; lease lost, stopping turn");
-                    lease_lost.store(true, Ordering::SeqCst);
-                    break;
+                let handing_back = ctx.drain.is_aborted()
+                    && matches!(&event, AgentRuntimeEvent::Done { text } if text.as_deref() == Some("stopped"));
+                // A PG completion appends Done only after winning settlement.
+                if handing_back || !matches!((&**store, &event), (RunStore::Pg(_), AgentRuntimeEvent::Done { .. })) {
+                    let recorded = store
+                        .record_event_fenced(&run_id, &event, fence)
+                        .await
+                        .map_err(err_string)?;
+                    if !recorded {
+                        tracing::warn!(%run_id, "run fence moved; lease lost, stopping turn");
+                        lease_lost.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
                 // Telemetry spans (allowlist-sanitized inside the
                 // exporter; dropped locally when no endpoint is
@@ -688,16 +656,13 @@ async fn handle_run_continue(
                 }
                 match &event {
                     AgentRuntimeEvent::Ask { .. } => {
-                        match store
+                        heartbeat.abort();
+                        if !store
                             .transition_fenced(&run_id, RunStatus::WaitingInput, fence)
                             .await
                             .map_err(err_string)?
                         {
-                            true => {
-                                fence += 1;
-                                fence_shared.store(fence, Ordering::SeqCst);
-                            }
-                            false => lease_lost.store(true, Ordering::SeqCst),
+                            lease_lost.store(true, Ordering::SeqCst);
                         }
                         break;
                     }
@@ -707,6 +672,7 @@ async fn handle_run_continue(
                         args,
                         effect_key,
                     } => {
+                        heartbeat.abort();
                         // TS approval pause: fenced `waiting_input` with the
                         // turn checkpoint naming the pending call. The
                         // approved replay (decision ingestion) resumes from
@@ -719,48 +685,39 @@ async fn handle_run_continue(
                                 "effectKey": effect_key,
                             },
                         });
-                        match store
+                        if !store
                             .pause_for_approval_fenced(&run_id, fence, checkpoint)
                             .await
                             .map_err(err_string)?
                         {
-                            true => {
-                                fence += 1;
-                                fence_shared.store(fence, Ordering::SeqCst);
-                            }
-                            false => lease_lost.store(true, Ordering::SeqCst),
+                            lease_lost.store(true, Ordering::SeqCst);
                         }
                         break;
                     }
                     AgentRuntimeEvent::Takeover { .. } => {
-                        match store
+                        heartbeat.abort();
+                        if !store
                             .transition_fenced(&run_id, RunStatus::WaitingTakeover, fence)
                             .await
                             .map_err(err_string)?
                         {
-                            true => {
-                                fence += 1;
-                                fence_shared.store(fence, Ordering::SeqCst);
-                            }
-                            false => lease_lost.store(true, Ordering::SeqCst),
+                            lease_lost.store(true, Ordering::SeqCst);
                         }
                         break;
                     }
                     AgentRuntimeEvent::Done { text } => {
-                        if ctx.drain.is_aborted() && text.as_deref() == Some("stopped") {
+                        heartbeat.abort();
+                        if handing_back {
                             // Shutdown hand-back: the turn ended cleanly at
                             // a step boundary; requeue for another worker.
-                            match store
+                            if store
                                 .transition_fenced(&run_id, RunStatus::Queued, fence)
                                 .await
                                 .map_err(err_string)?
                             {
-                                true => {
-                                    fence += 1;
-                                    fence_shared.store(fence, Ordering::SeqCst);
-                                    outcome = HandlerOutcome::Retry { delay_secs: 0 };
-                                }
-                                false => lease_lost.store(true, Ordering::SeqCst),
+                                outcome = HandlerOutcome::Retry { delay_secs: 0 };
+                            } else {
+                                lease_lost.store(true, Ordering::SeqCst);
                             }
                         } else {
                             // H8 remainder: in PG mode the final text
@@ -769,40 +726,31 @@ async fn handle_run_continue(
                             // settles the run (TS persistMessage on
                             // completion). Empty text and memory mode
                             // keep the plain transition.
-                            let completed = match &**store {
-                                RunStore::Pg(pg_store) if prepared.saved_thread => {
-                                    let trimmed = text.as_deref().filter(|t| !t.trim().is_empty());
-                                    match trimmed {
-                                        Some(final_text) => crate::bot_message::persist_bot_completion(
-                                            pg_store.pool(),
-                                            content_ring.as_ref(),
-                                            &run_id,
-                                            &record.bot_id,
-                                            &record.thread_id,
-                                            fence,
-                                            final_text,
-                                        )
-                                        .await.map_err(|_| "bot completion storage failed".to_owned())?,
-                                        None => store
-                                            .transition_fenced(&run_id, RunStatus::Completed, fence)
-                                            .await
-                                            .map_err(err_string)?,
-                                    }
+                            let completed = match (&**store, text.as_deref().filter(|t| !t.trim().is_empty())) {
+                                (RunStore::Pg(pg), Some(text)) if prepared.saved_thread => {
+                                    crate::bot_message::persist_bot_completion(
+                                        pg.pool(),
+                                        content_ring.as_ref(),
+                                        &run_id,
+                                        &record.bot_id,
+                                        &record.thread_id,
+                                        fence,
+                                        text,
+                                    ).await?
                                 }
-                                _ => store
-                                    .transition_fenced(&run_id, RunStatus::Completed, fence)
+                                (RunStore::Pg(pg), _) => pg.complete_fenced(&run_id, fence, &event)
                                     .await
                                     .map_err(err_string)?,
+                                (RunStore::Memory(store), _) => store
+                                    .transition_fenced(&run_id, RunStatus::Completed, fence)
+                                    .map_err(err_string)?,
                             };
-                            match completed {
-                                true => {
-                                    fence += 1;
-                                    fence_shared.store(fence, Ordering::SeqCst);
-                                    if prepared.saved_thread {
-                                        enqueue_messaging_reply(ctx, &run_id).await;
-                                    }
+                            if completed {
+                                if prepared.saved_thread {
+                                    enqueue_messaging_reply(ctx, &run_id).await;
                                 }
-                                false => lease_lost.store(true, Ordering::SeqCst),
+                            } else {
+                                lease_lost.store(true, Ordering::SeqCst);
                             }
                         }
                         break;

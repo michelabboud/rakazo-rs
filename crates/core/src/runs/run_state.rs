@@ -9,7 +9,7 @@
 
 use std::time::SystemTime;
 
-use rakazo_contracts::ids::RunStatus;
+pub use rakazo_contracts::ids::RunStatus;
 use thiserror::Error;
 
 /// Runs the bot is working on, which the chat shows as working.
@@ -40,7 +40,7 @@ pub const QUEUE_HOLDING_RUN_STATUSES: &[RunStatus] = &[
 ];
 
 /// Terminal statuses (TS `TERMINAL`): a run leaves `failed` only to retry.
-const TERMINAL: &[RunStatus] = &[
+pub const TERMINAL_RUN_STATUSES: &[RunStatus] = &[
     RunStatus::Completed,
     RunStatus::Failed,
     RunStatus::Cancelled,
@@ -130,7 +130,7 @@ pub const ALLOWED_TRANSITIONS: &[(RunStatus, &[RunStatus])] = &[
 ];
 
 /// Wire name of a status, as in the contracts Zod enum.
-fn status_name(status: RunStatus) -> &'static str {
+pub fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Queued => "queued",
         RunStatus::Leased => "leased",
@@ -141,6 +141,13 @@ fn status_name(status: RunStatus) -> &'static str {
         RunStatus::Failed => "failed",
         RunStatus::Cancelled => "cancelled",
     }
+}
+
+pub fn status_from_name(name: &str) -> Option<RunStatus> {
+    ALLOWED_TRANSITIONS
+        .iter()
+        .map(|(status, _)| *status)
+        .find(|status| status_name(*status) == name)
 }
 
 /// The statuses a run in `from` may move to, in TS table order.
@@ -241,7 +248,7 @@ pub fn is_run_waiting_on_user(status: Option<&str>) -> bool {
 
 /// Whether a status is terminal: completed, failed, or cancelled.
 pub fn is_terminal(status: RunStatus) -> bool {
-    TERMINAL.contains(&status)
+    TERMINAL_RUN_STATUSES.contains(&status)
 }
 
 /// One run as [`can_retry_run`] reads it (TS object argument).

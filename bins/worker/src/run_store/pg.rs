@@ -1,7 +1,13 @@
 use rakazo_adapters::AgentRuntimeEvent;
 use rakazo_contracts::ids::RunStatus;
-use rakazo_core::runs::{assert_transition, next_fence};
+use rakazo_core::runs::{WORKING_RUN_STATUSES, assert_transition};
+use rakazo_db::ClaimedJob;
 use rakazo_db::pg_row::column;
+use rakazo_db::public_tasks::TASK_FAILURE_MESSAGE;
+use rakazo_db::run_settlement::{
+    MirrorEvent, Release, append_worker_event, check_legacy_seed, lock_fenced_run, lock_run_thread,
+    lock_worker_run,
+};
 use serde_json::Value;
 use sqlx::PgPool;
 
@@ -36,7 +42,7 @@ impl PgRunStore {
         ensure_run_schema(&self.pool).await
     }
 
-    /// Insert (or replace) a run record, as seeded by `enqueue_run`.
+    /// Insert or replace a copy-only run from `enqueue_run`.
     pub async fn create(&self, record: RunRecord) -> StoreResult<()> {
         let script = record.script.as_ref().map(encode).transpose()?;
         let history = serde_json::json!(
@@ -47,6 +53,10 @@ impl PgRunStore {
                 .collect::<Vec<_>>()
         );
         let events = encode(&record.events)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        check_legacy_seed(&mut tx, &record.run_id, &record.thread_id)
+            .await
+            .map_err(db_err)?;
         sqlx::query(
             "INSERT INTO public.rakazo_runs \
              (run_id, bot_id, thread_id, prompt, model_provider, model_id, script, status, status_history, fence, events, checkpoint) \
@@ -69,10 +79,10 @@ impl PgRunStore {
         .bind(record.fence)
         .bind(events)
         .bind(&record.checkpoint)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     pub async fn get(&self, run_id: &str) -> StoreResult<Option<RunRecord>> {
@@ -114,38 +124,39 @@ impl PgRunStore {
     }
 
     pub async fn transition(&self, run_id: &str, to: RunStatus) -> StoreResult<()> {
-        let mut record = self
+        let record = self
             .get(run_id)
             .await?
-            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
-        assert_transition(record.status, to)?;
-        let from = record.status;
-        let expected_fence = record.fence;
-        record.status_history.push(to);
-        let history = serde_json::json!(
-            record
-                .status_history
-                .iter()
-                .map(|s| status_str(*s))
-                .collect::<Vec<_>>()
-        );
-        let result = sqlx::query(
-            "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, updated_at=now() \
-             WHERE run_id=$1 AND status=$5 AND fence=$6",
-        )
-        .bind(run_id)
-        .bind(status_str(to))
-        .bind(&history)
-        .bind(next_fence(expected_fence))
-        .bind(status_str(from))
-        .bind(expected_fence)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        if result.rows_affected() == 0 {
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        if !self.transition_fenced(run_id, to, record.fence).await? {
             return Err(StoreError::ConcurrentTransition);
         }
         Ok(())
+    }
+
+    /// Claim the exact copy observed when dispatch picked up the queue job.
+    pub async fn claim_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        worker_id: &str,
+        job: Option<&ClaimedJob>,
+    ) -> StoreResult<Option<i64>> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
+        let Some(run) = lock_fenced_run(&mut tx, run_id, expected_fence)
+            .await
+            .map_err(db_err)?
+        else {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        if !WORKING_RUN_STATUSES.contains(&run.status().map_err(db_err)?) {
+            return Ok(None);
+        }
+        let fence = run.start(&mut tx, worker_id, job).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(fence)
     }
 
     pub async fn record_event(&self, run_id: &str, event: &AgentRuntimeEvent) -> StoreResult<()> {
@@ -162,29 +173,23 @@ impl PgRunStore {
         .await
     }
 
-    async fn record_raw(&self, run_id: &str, kind: &str, payload: Value) -> StoreResult<()> {
-        let mut record = self
-            .get(run_id)
-            .await?
-            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
-        let seq = record.events.len() as u64;
-        record.events.push(RecordedRunEvent {
-            seq,
-            kind: kind.to_string(),
-            payload,
-        });
-        let events = encode(&record.events)?;
-        sqlx::query("UPDATE public.rakazo_runs SET events=$2, updated_at=now() WHERE run_id=$1")
+    async fn record_raw(
+        &self,
+        run_id: &str,
+        kind: &'static str,
+        payload: Value,
+    ) -> StoreResult<()> {
+        let fence = sqlx::query_scalar("SELECT fence FROM public.rakazo_runs WHERE run_id = $1")
             .bind(run_id)
-            .bind(events)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(db_err)?;
+            .map_err(db_err)?
+            .ok_or_else(|| StoreError::UnknownRun(run_id.to_owned()))?;
+        if !self.record_raw_fenced(run_id, kind, payload, fence).await? {
+            return Err(StoreError::ConcurrentTransition);
+        }
         Ok(())
     }
-
-    // -- Fenced variants (`H4`): every write carries the lease's fence in
-    // its WHERE clause, so a superseded worker affects zero rows.
 
     pub async fn transition_fenced(
         &self,
@@ -192,79 +197,122 @@ impl PgRunStore {
         to: RunStatus,
         expected_fence: i64,
     ) -> StoreResult<bool> {
-        let mut record = self
-            .get(run_id)
-            .await?
-            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
-        if record.fence != expected_fence {
-            return Ok(false);
-        }
-        assert_transition(record.status, to)?;
-        record.status = to;
-        record.status_history.push(to);
-        record.fence = next_fence(record.fence);
-        let history = serde_json::json!(
-            record
-                .status_history
-                .iter()
-                .map(|s| status_str(*s))
-                .collect::<Vec<_>>()
-        );
-        let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, updated_at=now() \
-             WHERE run_id=$1 AND fence=$5",
-        )
-        .bind(run_id)
-        .bind(status_str(to))
-        .bind(&history)
-        .bind(record.fence)
-        .bind(expected_fence)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(done.rows_affected() > 0)
+        let release = match to {
+            RunStatus::Queued => Release::Queued,
+            RunStatus::WaitingInput => Release::WaitingInput { checkpoint: None },
+            RunStatus::WaitingTakeover => Release::WaitingTakeover,
+            RunStatus::Completed => Release::Completed {
+                first_response_at: None,
+            },
+            RunStatus::Failed => Release::Failed {
+                message: TASK_FAILURE_MESSAGE,
+            },
+            RunStatus::Cancelled => Release::Cancelled,
+            RunStatus::Leased | RunStatus::Running => {
+                let mut tx = self.pool.begin().await.map_err(db_err)?;
+                lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
+                let Some(run) = lock_fenced_run(&mut tx, run_id, expected_fence)
+                    .await
+                    .map_err(db_err)?
+                else {
+                    tx.commit().await.map_err(db_err)?;
+                    return Ok(false);
+                };
+                assert_transition(run.status().map_err(db_err)?, to)?;
+                run.transition_copy_only(&mut tx, to)
+                    .await
+                    .map_err(db_err)?;
+                tx.commit().await.map_err(db_err)?;
+                return Ok(true);
+            }
+        };
+        self.release_fenced(run_id, expected_fence, release, None)
+            .await
     }
 
-    /// Approval pause (H5-rest step 2): fenced move to `waiting_input`
-    /// with the pending-call checkpoint in the same UPDATE.
     pub async fn pause_for_approval_fenced(
         &self,
         run_id: &str,
         expected_fence: i64,
         checkpoint: Value,
     ) -> StoreResult<bool> {
-        let mut record = self
-            .get(run_id)
-            .await?
-            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
-        if record.fence != expected_fence {
-            return Ok(false);
-        }
-        assert_transition(record.status, RunStatus::WaitingInput)?;
-        record.status = RunStatus::WaitingInput;
-        record.status_history.push(RunStatus::WaitingInput);
-        record.fence = next_fence(record.fence);
-        let history = serde_json::json!(
-            record
-                .status_history
-                .iter()
-                .map(|s| status_str(*s))
-                .collect::<Vec<_>>()
-        );
-        let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET status=$2, status_history=$3, fence=$4, checkpoint=$5, updated_at=now() \
-             WHERE run_id=$1 AND fence=$6",
+        self.release_fenced(
+            run_id,
+            expected_fence,
+            Release::WaitingInput {
+                checkpoint: Some(checkpoint),
+            },
+            None,
         )
-        .bind(run_id)
-        .bind(status_str(RunStatus::WaitingInput))
-        .bind(&history)
-        .bind(record.fence)
-        .bind(&checkpoint)
-        .bind(expected_fence)
-        .execute(&self.pool)
         .await
-        .map_err(db_err)?;
-        Ok(done.rows_affected() > 0)
+    }
+
+    pub(crate) async fn complete_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        event: &AgentRuntimeEvent,
+    ) -> StoreResult<bool> {
+        self.release_fenced(
+            run_id,
+            expected_fence,
+            Release::Completed {
+                first_response_at: None,
+            },
+            Some(MirrorEvent {
+                kind: event_kind(event),
+                payload: encode(event)?,
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn retry_setup_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        delay_secs: i64,
+    ) -> StoreResult<Option<bool>> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
+        let Some(run) = lock_worker_run(&mut tx, run_id, expected_fence)
+            .await
+            .map_err(db_err)?
+        else {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(Some(false));
+        };
+        if !run.has_canonical() {
+            return Ok(None);
+        }
+        assert_transition(run.status().map_err(db_err)?, RunStatus::Queued)?;
+        run.release(&mut tx, Release::SetupRetry { delay_secs }, None)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(true))
+    }
+
+    async fn release_fenced(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        release: Release<'_>,
+        event: Option<MirrorEvent>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
+        let Some(run) = lock_worker_run(&mut tx, run_id, expected_fence)
+            .await
+            .map_err(db_err)?
+        else {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(false);
+        };
+        assert_transition(run.status().map_err(db_err)?, release.status())?;
+        run.release(&mut tx, release, event).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     pub async fn record_event_fenced(
@@ -296,78 +344,65 @@ impl PgRunStore {
     async fn record_raw_fenced(
         &self,
         run_id: &str,
-        kind: &str,
+        kind: &'static str,
         payload: Value,
         expected_fence: i64,
     ) -> StoreResult<bool> {
-        let mut record = self
-            .get(run_id)
-            .await?
-            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
-        if record.fence != expected_fence {
-            return Ok(false);
-        }
-        let seq = record.events.len() as u64;
-        record.events.push(RecordedRunEvent {
-            seq,
-            kind: kind.to_string(),
-            payload,
-        });
-        let events = encode(&record.events)?;
-        let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET events=$2, updated_at=now() \
-             WHERE run_id=$1 AND fence=$3",
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let appended = append_worker_event(
+            &mut tx,
+            run_id,
+            expected_fence,
+            MirrorEvent { kind, payload },
         )
-        .bind(run_id)
-        .bind(events)
-        .bind(expected_fence)
-        .execute(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(done.rows_affected() > 0)
+        tx.commit().await.map_err(db_err)?;
+        if !appended && self.status(run_id).await?.is_none() {
+            return Err(StoreError::UnknownRun(run_id.to_owned()));
+        }
+        Ok(appended)
     }
 
-    /// Heartbeat: refresh `updated_at` only while the fence is current.
     pub async fn touch_fenced(&self, run_id: &str, expected_fence: i64) -> StoreResult<bool> {
-        let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET updated_at=now() WHERE run_id=$1 AND fence=$2",
-        )
-        .bind(run_id)
-        .bind(expected_fence)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(done.rows_affected() > 0)
+        self.touch(run_id, expected_fence, None).await
     }
 
-    /// Advance the fence for a reclaiming lease, returning the new fence.
+    /// Heartbeats take the copy and canonical run locks without a thread lock.
+    pub(crate) async fn touch(
+        &self,
+        run_id: &str,
+        expected_fence: i64,
+        job: Option<&ClaimedJob>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let touched = match lock_worker_run(&mut tx, run_id, expected_fence)
+            .await
+            .map_err(db_err)?
+        {
+            Some(run) => run.heartbeat(&mut tx, job).await.map_err(db_err)?,
+            None => false,
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(touched)
+    }
+
     pub async fn bump_fence(&self, run_id: &str, expected_fence: i64) -> StoreResult<Option<i64>> {
-        let record = self
-            .get(run_id)
-            .await?
-            .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
-        if record.fence != expected_fence {
-            return Ok(None);
-        }
-        let new_fence = next_fence(record.fence);
-        let done = sqlx::query(
-            "UPDATE public.rakazo_runs SET fence=$3, updated_at=now(),
-                events=events || jsonb_build_array(jsonb_build_object(
-                    'seq', jsonb_array_length(events), 'kind', $4::text, 'payload', '{}'::jsonb))
-             WHERE run_id=$1 AND fence=$2",
-        )
-        .bind(run_id)
-        .bind(expected_fence)
-        .bind(new_fence)
-        .bind(rakazo_db::public_tasks::RUN_ATTEMPT_RESET_EVENT)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok((done.rows_affected() > 0).then_some(new_fence))
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_run_thread(&mut tx, run_id).await.map_err(db_err)?;
+        let fence = match lock_fenced_run(&mut tx, run_id, expected_fence)
+            .await
+            .map_err(db_err)?
+        {
+            Some(run) => run.reclaim(&mut tx).await.map_err(db_err)?,
+            None => None,
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(fence)
     }
 }
 
-pub(crate) fn decode_status_history(value: Value) -> StoreResult<Vec<RunStatus>> {
+fn decode_status_history(value: Value) -> StoreResult<Vec<RunStatus>> {
     let fields: Vec<String> = serde_json::from_value(value)
         .map_err(|_| StoreError::Db("invalid stored run status history".to_owned()))?;
     fields.iter().map(|text| status_parse(text)).collect()

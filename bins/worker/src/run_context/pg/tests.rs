@@ -26,6 +26,7 @@ use crate::runtime::WorkerRuntime;
 use crate::telemetry::NoopSpanExporter;
 
 mod routine;
+mod settlement;
 mod timestamps;
 
 const BASE_TIME: i64 = 1_767_225_600;
@@ -482,13 +483,10 @@ async fn pg_second_turn_receives_predecessor_and_retry_has_the_same_history() {
             nonce: Some("partial-reply:prior-attempt"),
         })
         .await;
-        store
-            .transition(&second.run_id, RunStatus::Leased)
+        crate::run_store::PgRunStore::new(db.pool.clone())
+            .claim_fenced(&second.run_id, second.fence, "original-worker", None)
             .await
-            .unwrap();
-        store
-            .transition(&second.run_id, RunStatus::Running)
-            .await
+            .unwrap()
             .unwrap();
         let reclaimed = db.request(&second, None).await.unwrap();
         assert_eq!(initial.history, reclaimed.history);

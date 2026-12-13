@@ -74,15 +74,11 @@ async fn pg_cancelled_routine_rejects_writes_from_the_previous_fence() {
             .await;
         db.canonical_run(&run, &db.owner, "routine", None).await;
         let store = PgRunStore::new(db.pool.clone());
-        store
-            .transition(&run.run_id, RunStatus::Leased)
+        let fence = store
+            .claim_fenced(&run.run_id, run.fence, "test-worker", None)
             .await
+            .unwrap()
             .unwrap();
-        store
-            .transition(&run.run_id, RunStatus::Running)
-            .await
-            .unwrap();
-        let fence = store.get(&run.run_id).await.unwrap().unwrap().fence;
         assert!(store.touch_fenced(&run.run_id, fence).await.unwrap());
         let mut tx = db.pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM threads WHERE id = $1 FOR UPDATE")

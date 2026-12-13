@@ -143,32 +143,11 @@ pub fn event_kind(event: &AgentRuntimeEvent) -> &'static str {
     }
 }
 
-/// `RunStatus` as its snake_case wire string (the `status` column).
-pub fn status_str(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "queued",
-        RunStatus::Leased => "leased",
-        RunStatus::Running => "running",
-        RunStatus::WaitingInput => "waiting_input",
-        RunStatus::WaitingTakeover => "waiting_takeover",
-        RunStatus::Completed => "completed",
-        RunStatus::Failed => "failed",
-        RunStatus::Cancelled => "cancelled",
-    }
-}
+pub use rakazo_core::runs::run_state::status_name as status_str;
 
 pub fn status_parse(text: &str) -> StoreResult<RunStatus> {
-    Ok(match text {
-        "queued" => RunStatus::Queued,
-        "leased" => RunStatus::Leased,
-        "running" => RunStatus::Running,
-        "waiting_input" => RunStatus::WaitingInput,
-        "waiting_takeover" => RunStatus::WaitingTakeover,
-        "completed" => RunStatus::Completed,
-        "failed" => RunStatus::Failed,
-        "cancelled" => RunStatus::Cancelled,
-        _ => return Err(StoreError::Db("invalid stored run status".to_owned())),
-    })
+    rakazo_core::runs::run_state::status_from_name(text)
+        .ok_or_else(|| StoreError::Db("invalid stored run status".to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +367,6 @@ impl MemoryRunStore {
 
 mod pg;
 
-pub(crate) use pg::decode_status_history;
 pub use pg::{PgRunStore, ensure_run_schema};
 
 // ---------------------------------------------------------------------------
