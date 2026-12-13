@@ -51,7 +51,7 @@ use crate::config::{QueueKind, WorkerConfig};
 use crate::health::{HealthStatus, now_ms};
 use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
-use crate::run_failure::{fail_run, runtime_failure_message};
+use crate::run_failure::{fail_run, runtime_failure_message, settle_context_error};
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
 mod lease;
@@ -584,7 +584,7 @@ async fn handle_run_continue(
             if error.retryable() {
                 return Err(error.to_string());
             }
-            return if fail_run(store, &run_id, fence, &error.to_string()).await? {
+            return if settle_context_error(store, &run_id, fence, &error).await? {
                 Ok(HandlerOutcome::Ack)
             } else {
                 Err(lease_lost_error(&run_id))
@@ -773,7 +773,7 @@ async fn handle_run_continue(
                             // completion). Empty text and memory mode
                             // keep the plain transition.
                             let completed = match &**store {
-                                RunStore::Pg(pg_store) if prepared.canonical_thread => {
+                                RunStore::Pg(pg_store) if prepared.saved_thread => {
                                     let trimmed = text.as_deref().filter(|t| !t.trim().is_empty());
                                     match trimmed {
                                         Some(final_text) => crate::bot_message::persist_bot_completion(
@@ -801,7 +801,7 @@ async fn handle_run_continue(
                                 true => {
                                     fence += 1;
                                     fence_shared.store(fence, Ordering::SeqCst);
-                                    if prepared.canonical_thread {
+                                    if prepared.saved_thread {
                                         enqueue_messaging_reply(ctx, &run_id).await;
                                     }
                                 }

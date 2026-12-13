@@ -25,6 +25,8 @@ use crate::run_store::RunStore;
 use crate::runtime::WorkerRuntime;
 use crate::telemetry::NoopSpanExporter;
 
+mod routine;
+
 const BASE_TIME: i64 = 1_767_225_600;
 
 fn baseline(seconds: i64) -> DateTime<Utc> {
@@ -67,7 +69,7 @@ impl Fixture {
             .await
             .unwrap();
         for (user, name) in [(&owner, "Riley"), (&member, "Alex")] {
-            sqlx::query(r#"INSERT INTO "user" (id,name,email,timezone) VALUES ($1,$2,$3,'Pacific/Auckland')"#)
+            sqlx::query(r#"INSERT INTO "user" (id,name,email,timezone,"updatedAt") VALUES ($1,$2,$3,'Pacific/Auckland',now())"#)
                 .bind(user).bind(name).bind(format!("{user}@example.invalid")).execute(&pool).await.unwrap();
             sqlx::query(
                 r#"INSERT INTO space_members (id,"spaceId","organizationId","userId","createdAt")
@@ -128,6 +130,28 @@ impl Fixture {
         run
     }
 
+    async fn canonical_run(
+        &self,
+        run: &RunRecord,
+        user: &str,
+        trigger: &str,
+        origin: Option<&str>,
+    ) {
+        sqlx::query(
+            r#"INSERT INTO tasks (id,"spaceId","botId","threadId","userId",prompt,status,"updatedAt")
+               VALUES ($1,$2,$3,$4,$5,'Task','queued',$6)"#,
+        )
+        .bind(&run.run_id).bind(&self.space).bind(&self.bot).bind(&run.thread_id)
+        .bind(user).bind(baseline(0)).execute(&self.pool).await.unwrap();
+        sqlx::query(
+            r#"INSERT INTO runs (id,"spaceId","botId","threadId","userId","taskId",status,trigger,
+                                 "delegatedFromRunId","createdAt","updatedAt")
+               VALUES ($1,$2,$3,$4,$5,$1,'queued',$6,$7,$8,$8)"#,
+        )
+        .bind(&run.run_id).bind(&self.space).bind(&self.bot).bind(&run.thread_id)
+        .bind(user).bind(trigger).bind(origin).bind(baseline(0)).execute(&self.pool).await.unwrap();
+    }
+
     async fn message(&self, row: SeedMessage<'_>) -> String {
         let id = self.id(&format!(
             "{}-{}",
@@ -177,16 +201,20 @@ impl Fixture {
     async fn cleanup(&self) {
         // The prefix is generated per case. starts_with treats its underscores literally.
         for sql in [
-            r#"DELETE FROM public.rakazo_jobs WHERE starts_with(payload->>'runId', $1)"#,
+            r#"DELETE FROM public.rakazo_jobs WHERE starts_with(payload->>'runId', $1) OR starts_with(payload->>'runId', 'run-routine-' || $1)"#,
             r#"DELETE FROM steering_messages WHERE starts_with(id, $1)"#,
             r#"DELETE FROM events WHERE starts_with("threadId", $1)"#,
             r#"DELETE FROM thread_reads WHERE starts_with("threadId", $1)"#,
             r#"DELETE FROM messages WHERE starts_with("threadId", $1)"#,
-            r#"DELETE FROM public.rakazo_runs WHERE starts_with(run_id, $1)"#,
-            r#"DELETE FROM runs WHERE starts_with(id, $1)"#,
-            r#"DELETE FROM tasks WHERE starts_with(id, $1)"#,
+            r#"DELETE FROM public.rakazo_runs WHERE starts_with(run_id, $1) OR starts_with(run_id, 'run-routine-' || $1)"#,
+            r#"DELETE FROM attempts WHERE starts_with("runId", $1)"#,
+            r#"DELETE FROM runs WHERE starts_with(id, $1) OR starts_with(id, 'run-routine-' || $1)"#,
+            r#"DELETE FROM tasks WHERE starts_with(id, $1) OR starts_with(id, 'task-run-routine-' || $1)"#,
             r#"DELETE FROM routines WHERE starts_with(id, $1)"#,
-            r#"DELETE FROM threads WHERE starts_with(id, $1)"#,
+            r#"DELETE FROM threads WHERE starts_with("spaceId", $1)"#,
+            r#"DELETE FROM user_model_preferences WHERE starts_with("credentialId", $1)"#,
+            r#"DELETE FROM user_model_credentials WHERE starts_with(id, $1)"#,
+            r#"DELETE FROM secrets WHERE starts_with(id, $1)"#,
             r#"DELETE FROM external_conversations WHERE starts_with(id, $1)"#,
             r#"DELETE FROM space_keys WHERE starts_with("spaceId", $1)"#,
             r#"DELETE FROM bots WHERE starts_with(id, $1)"#,
@@ -689,4 +717,276 @@ async fn pg_legacy_run_without_a_thread_can_finish() {
         assert!(events.iter().any(|event| event.kind == "done"));
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_history_limit_uses_the_thread_sequence_index() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("requires TEST_DATABASE_URL");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    rakazo_db::migrate::migrate_all(&pool).await.unwrap();
+    crate::run_store::ensure_run_schema(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("CREATE TEMP TABLE messages (LIKE public.messages INCLUDING ALL) ON COMMIT DROP")
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        r#"INSERT INTO messages (id,"threadId",seq,role,blocks,"searchTokens","createdAt")
+           SELECT thread || '-' || seq, 'thread-' || thread, seq, 'user',
+                  '[{"kind":"text","text":"A message"}]', '{}', $1
+           FROM generate_series(1, 4) thread CROSS JOIN generate_series(1, 4000) seq"#,
+    )
+    .bind(baseline(0)).execute(&mut *tx).await.unwrap();
+    sqlx::query("ANALYZE pg_temp.messages").execute(&mut *tx).await.unwrap();
+    let explain = sqlx::AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {HISTORY_SQL}"));
+    let plan: Value = sqlx::query_scalar(explain)
+        .bind("thread-1").bind("space").bind("bot").bind("user").bind("run")
+        .bind("1-4000").bind(4_000_i32).bind(baseline(0))
+        .bind(None::<&str>).bind(false).bind(false).bind(None::<&str>)
+        .bind(None::<i32>).bind(LEGACY_HISTORY_WINDOW_SIZE).bind(0_i64).bind(0_i64)
+        .bind(None::<&str>).fetch_one(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    pool.close().await;
+
+    fn check_plan(node: &Value) -> bool {
+        if matches!(node["Node Type"].as_str(), Some("Sort" | "Incremental Sort")) {
+            let bounded_results = LEGACY_HISTORY_WINDOW_SIZE + ROUTINE_RECENT_MESSAGES + ROUTINE_EARLIER_RESULTS;
+            assert!(node["Plan Rows"].as_i64().unwrap() <= bounded_results,
+                "sort should only consume the bounded result");
+        }
+        let mut walks_thread_backwards = node["Scan Direction"] == "Backward"
+            && node["Index Cond"].as_str().is_some_and(|condition| condition.contains("threadId"));
+        if let Some(children) = node["Plans"].as_array() {
+            for child in children {
+                walks_thread_backwards |= check_plan(child);
+            }
+        }
+        walks_thread_backwards
+    }
+    assert!(check_plan(&plan[0]["Plan"]), "expected a backward thread index scan");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_joined_api_inputs_keep_their_own_reply_context() {
+    with_fixture(|db| async move {
+        let run = db.run("joined", &db.thread, &db.member, "api", 3, "First input\n\nSecond input").await;
+        let first = db.user_text(&db.thread, 3, &db.member, Some(&run.run_id), "First input").await;
+        let second = db.user_text(&db.thread, 4, &db.member, Some(&run.run_id), "Second input").await;
+        for (message, source, quote) in [
+            (&first, db.id("deleted-a"), "First quote"),
+            (&second, db.id("deleted-b"), "Second quote"),
+        ] {
+            let quotes = json!([{"messageId":source,"quote":quote}]);
+            sqlx::query(r#"UPDATE messages SET "replyQuotes"=$2 WHERE id=$1"#)
+                .bind(message).bind(quotes).execute(&db.pool).await.unwrap();
+        }
+
+        let request = db.request(&run, None).await.unwrap();
+        assert!(!request.instructions.contains("someone other than your owner"));
+        let [quote_a, input_a, quote_b, input_b] = ["First quote", "First input", "Second quote", "Second input"]
+            .map(|text| {
+                assert_eq!(request.prompt.matches(text).count(), 1);
+                request.prompt.find(text).unwrap()
+            });
+        assert!(quote_a < input_a && input_a < quote_b && quote_b < input_b);
+        assert!(request.history.is_empty());
+
+        sqlx::query(r#"UPDATE messages SET "replyQuotes"=$2 WHERE id=$1"#)
+            .bind(&first).bind(json!([{"messageId":"missing","quote":""}]))
+            .execute(&db.pool).await.unwrap();
+        let request = db.request(&run, None).await.unwrap();
+        assert_eq!(request.prompt.matches("<reply_target>").count(), 1);
+        assert!(request.prompt.contains("First input"));
+
+        sqlx::query(r#"UPDATE messages SET "replyQuotes"=$2 WHERE id=$1"#)
+            .bind(&first).bind(json!([{"$sealed":"rkz1:missing:invalid"}]))
+            .execute(&db.pool).await.unwrap();
+        assert!(matches!(db.request(&run, Some(&ring())).await,
+            Err(ContextError::Content(ContentReadError::Unreadable))));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_compaction_summary_uses_the_thread_owner_and_a_fresh_keyring() {
+    with_fixture(|db| async move {
+        let key = rakazo_db::space_keys::ensure_current_key(&db.pool, &ring(), &db.space)
+            .await.unwrap().unwrap();
+        let run = db.run("summary", &db.thread, &db.member, "user", 20, "New question").await;
+        db.user_text(&db.thread, 0, &db.owner, None, "Compacted").await;
+        db.user_text(&db.thread, 1, &db.member, Some(&run.run_id), "New question").await;
+        let mut location = ContentLocation {
+            table: "threads".into(),
+            column: "historyCompactionSummary".into(),
+            row_id: db.thread.clone(),
+            owner: db.owner.clone(),
+        };
+        let sealed = rakazo_auth::content_crypto::seal_text(&key, &location, "Previous decisions");
+        let update = r#"UPDATE threads SET "historyCompactionSummary"=$2, "historyCompactedUpToSeq"=0 WHERE id=$1"#;
+        sqlx::query(update).bind(&db.thread).bind(sealed).execute(&db.pool).await.unwrap();
+        let request = db.request(&run, Some(&ring())).await.unwrap();
+        assert!(request.history[0].content.contains("Previous decisions"));
+        assert!(!request.instructions.contains("someone other than your owner"));
+        assert!(matches!(db.request(&run, None).await,
+            Err(ContextError::Content(ContentReadError::MissingKeyRing))));
+
+        location.owner.clone_from(&db.member);
+        let sealed = rakazo_auth::content_crypto::seal_text(&key, &location, "Different owner");
+        sqlx::query(update).bind(&db.thread).bind(sealed).execute(&db.pool).await.unwrap();
+        assert!(matches!(db.request(&run, Some(&ring())).await,
+            Err(ContextError::Content(ContentReadError::Unreadable))));
+    }).await;
+}
+
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_only_delegated_runs_without_an_origin_get_the_non_owner_note() {
+    with_fixture(|db| async move {
+        let parent = db.run("parent", &db.thread, &db.member, "user", 0, "Parent request").await;
+        db.canonical_run(&parent, &db.member, "user", None).await;
+        let source = db.user_text(&db.thread, 0, &db.member, Some(&parent.run_id), "Parent request").await;
+        sqlx::query(r#"UPDATE runs SET "sourceMessageId"=$2 WHERE id=$1"#)
+            .bind(&parent.run_id).bind(source).execute(&db.pool).await.unwrap();
+        for (suffix, origin, note) in [
+            ("standalone_helper", None, true),
+            ("linked_helper", Some(parent.run_id.as_str()), false),
+        ] {
+            let helper = db.run(suffix, &db.thread, &db.member, "helper", 30, "Help").await;
+            db.canonical_run(&helper, &db.member, "helper", origin).await;
+            let request = db.request(&helper, None).await.unwrap();
+            assert_eq!(request.instructions.contains("someone other than your owner"), note);
+        }
+        let other = db.run("other_helper", &db.thread, &db.owner, "helper", 30, "Help").await;
+        db.canonical_run(&other, &db.owner, "helper", Some(&parent.run_id)).await;
+        assert!(matches!(db.request(&other, None).await, Err(ContextError::Scope)));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_dispatch_cancels_ineligible_runs_and_fails_a_scope_mismatch() {
+    with_fixture(|db| async move {
+        let queue = Arc::new(WorkerQueue::pg(PgJobQueue::new(db.pool.clone())));
+        let store = Arc::new(RunStore::pg(db.pool.clone()));
+        let handler = run_continue_handler(
+            Arc::clone(&store), WorkerRuntime::scripted(), Arc::new(NoopSpanExporter),
+        );
+        let ctx = JobContext {
+            worker_id: db.id("worker"),
+            stopping: AbortSignal::new(),
+            drain: AbortSignal::new(),
+            queue: Arc::clone(&queue),
+        };
+        let queue_name = db.id("cancel_queue");
+        let claim_queue = PgJobQueue::new(db.pool.clone());
+        for (suffix, reason, expected, change, undo, target) in [
+            ("pause", Some("space_paused"), RunStatus::Cancelled,
+                r#"UPDATE spaces SET "pausedAt"=$2 WHERE id=$1"#,
+                r#"UPDATE spaces SET "pausedAt"=NULL WHERE id=$1"#, &db.space),
+            ("deleting", Some("space_deleted"), RunStatus::Cancelled,
+                r#"UPDATE spaces SET "deletingAt"=$2 WHERE id=$1"#,
+                r#"UPDATE spaces SET "deletingAt"=NULL WHERE id=$1"#, &db.space),
+            ("deactivate", Some("account_deactivated"), RunStatus::Cancelled,
+                r#"UPDATE "user" SET "deactivatedAt"=$2 WHERE id=$1"#,
+                r#"UPDATE "user" SET "deactivatedAt"=NULL WHERE id=$1"#, &db.member),
+        ] {
+            let run = db.run(suffix, &db.thread, &db.member, "user", 10, "Test").await;
+            db.canonical_run(&run, &db.member, "user", None).await;
+            sqlx::query(change).bind(target).bind(baseline(0)).execute(&db.pool).await.unwrap();
+            assert!(matches!(db.request(&run, None).await,
+                Err(ContextError::Cancelled(cause)) if Some(cause.class()) == reason));
+            queue.enqueue(&Job {
+                name: RUN_CONTINUE_TASK.into(),
+                payload: json!({"runId":run.run_id}),
+                queue_name: Some(queue_name.clone()),
+                available_at: Some(baseline(0)),
+                max_attempts: None,
+                replace_key: None,
+            }).await.unwrap();
+            let job = claim_queue.claim(&ctx.worker_id, Some(&queue_name)).await.unwrap().unwrap();
+            assert_eq!(handler(ctx.clone(), job.clone()).await.unwrap(), HandlerOutcome::Ack);
+            assert!(queue.ack(&job).await.unwrap());
+            assert_eq!(store.status(&run.run_id).await.unwrap(), Some(expected));
+            let (run_status, task_status, error): (String, String, Option<String>) = sqlx::query_as(
+                r#"SELECT r.status, t.status, r.error FROM runs r JOIN tasks t ON t.id=r."taskId" WHERE r.id=$1"#,
+            )
+            .bind(&run.run_id).fetch_one(&db.pool).await.unwrap();
+            assert_eq!((run_status.as_str(), task_status.as_str(), error), ("cancelled", "cancelled", None));
+            sqlx::query(undo).bind(target).execute(&db.pool).await.unwrap();
+        }
+
+        sqlx::query(r#"DELETE FROM space_members WHERE "spaceId"=$1 AND "userId"=$2"#)
+            .bind(&db.space).bind(&db.member).execute(&db.pool).await.unwrap();
+        for (suffix, thread, status) in [
+            ("former", db.thread.clone(), RunStatus::Cancelled),
+            ("bad_scope", db.id("missing_thread"), RunStatus::Failed),
+        ] {
+            let run = db.run(suffix, &thread, &db.member, "user", 10, "Test").await;
+            queue.enqueue(&Job {
+                name: RUN_CONTINUE_TASK.into(),
+                payload: json!({"runId":run.run_id}),
+                queue_name: Some(queue_name.clone()),
+                available_at: Some(baseline(0)),
+                max_attempts: None,
+                replace_key: None,
+            }).await.unwrap();
+            let job = claim_queue.claim(&ctx.worker_id, Some(&queue_name)).await.unwrap().unwrap();
+            assert_eq!(handler(ctx.clone(), job.clone()).await.unwrap(), HandlerOutcome::Ack);
+            assert!(queue.ack(&job).await.unwrap());
+            assert_eq!(store.status(&run.run_id).await.unwrap(), Some(status));
+        }
+
+        let mut deleted = db.run("removed", &db.id("removed_thread"), &db.owner, "user", 10, "Test").await;
+        deleted.bot_id = db.id("removed_bot");
+        sqlx::query("UPDATE public.rakazo_runs SET space_id=$2,bot_id=$3 WHERE run_id=$1")
+            .bind(&deleted.run_id).bind(db.id("removed_space")).bind(&deleted.bot_id)
+            .execute(&db.pool).await.unwrap();
+        assert!(matches!(db.request(&deleted, None).await,
+            Err(ContextError::Cancelled(Cancellation::SpaceDeleted))));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_settings() {
+    with_fixture(|db| async move {
+        let key = "39".repeat(32);
+        let run = db.run("limits", &db.thread, &db.member, "user", 1, "Test").await
+            .with_model("openai", "selected");
+        for (user, suffix, window) in [(&db.owner, "owner", 100_000), (&db.member, "member", 80_000)] {
+            let secret_id = db.id(&format!("secret_{suffix}"));
+            let config = json!({"kind":"api_key","models":{"selected":{"contextWindow":window,"maxTokens":700}}});
+            let encrypted = rakazo_auth::secret_seal::seal_secret(&key, &secret_id, &config.to_string());
+            sqlx::query(r#"INSERT INTO secrets (id,"userId",kind,ciphertext) VALUES ($1,$2,'model',$3)"#)
+                .bind(&secret_id).bind(user).bind(encrypted).execute(&db.pool).await.unwrap();
+            sqlx::query(r#"INSERT INTO user_model_credentials (id,"userId",provider,label,"secretId","updatedAt")
+                           VALUES ($1,$2,'openai','Connection',$3,now())"#)
+                .bind(db.id(&format!("credential_{suffix}"))).bind(user).bind(secret_id)
+                .execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"UPDATE bots SET "modelProvider"='openai',"modelId"='selected',"modelCredentialId"=$2 WHERE id=$1"#)
+            .bind(&db.bot).bind(db.id("credential_owner")).execute(&db.pool).await.unwrap();
+        let turn = load(&db.pool, &run, None, Some(&key)).await.unwrap();
+        let mut request = rakazo_adapters::AgentRunRequest::default();
+        turn.populate(&mut request, baseline(0));
+        assert_eq!(request.model.context_window, Some(80_000));
+        assert_eq!(request.model.max_tokens, Some(700));
+        assert!(matches!(load(&db.pool, &run, None, Some("wrong key")).await, Err(ContextError::ModelSettings)));
+
+        let api = db.run("deployment_limits", &db.thread, &db.member, "api", 2, "Test").await;
+        sqlx::query("UPDATE public.rakazo_runs SET model_provider='openai',model_id='selected' WHERE run_id=$1")
+            .bind(&api.run_id).execute(&db.pool).await.unwrap();
+        let turn = load(&db.pool, &api, None, None).await.unwrap();
+        let mut request = rakazo_adapters::AgentRunRequest::default();
+        turn.populate(&mut request, baseline(0));
+        assert_eq!(request.model.context_window, None);
+
+        sqlx::query(r#"DELETE FROM user_model_credentials WHERE id=$1"#)
+            .bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
+        let turn = load(&db.pool, &run, None, Some(&key)).await.unwrap();
+        let mut request = rakazo_adapters::AgentRunRequest::default();
+        turn.populate(&mut request, baseline(0));
+        assert_eq!(request.model.context_window, None);
+    }).await;
 }

@@ -100,6 +100,21 @@ async fn load_key(
         .map_err(|_| ContentReadError::Unreadable)
 }
 
+/// Open a text column sealed by the canonical content codec.
+pub async fn open_text(
+    conn: &mut PgConnection,
+    ring: Option<&ContentKeyRing>,
+    space_id: &str,
+    location: &ContentLocation,
+    value: &str,
+) -> Result<String, ContentReadError> {
+    let Some(ring) = load_text_ring(conn, ring, Some(space_id), value).await? else {
+        return Ok(value.to_owned());
+    };
+    rakazo_auth::content_rows::open_prompt_text(ring, location, space_id, value)
+        .map_err(|_| ContentReadError::Unreadable)
+}
+
 /// The mirror prompt uses the same space key lookup with its own storage codec.
 pub async fn open_run_prompt(
     conn: &mut PgConnection,
@@ -108,11 +123,23 @@ pub async fn open_run_prompt(
     location: &ContentLocation,
     value: &str,
 ) -> Result<String, ContentReadError> {
+    let Some(ring) = load_text_ring(conn, ring, space_id, value).await? else {
+        return Ok(value.to_owned());
+    };
+    rakazo_auth::content_rows::open_mirror_prompt(ring, location, value)
+        .map_err(|_| ContentReadError::Unreadable)
+}
+
+async fn load_text_ring<'a>(
+    conn: &mut PgConnection,
+    ring: Option<&'a ContentKeyRing>,
+    space_id: Option<&str>,
+    value: &str,
+) -> Result<Option<&'a ContentKeyRing>, ContentReadError> {
     use rakazo_auth::content_crypto::{CIPHERTEXT_PREFIX, ciphertext_key_id};
-    use rakazo_auth::content_rows::open_mirror_prompt;
 
     if !value.starts_with(CIPHERTEXT_PREFIX) {
-        return Ok(value.to_owned());
+        return Ok(None);
     }
     let ring = ring.ok_or(ContentReadError::MissingKeyRing)?;
     let space_id = space_id.ok_or(ContentReadError::Unreadable)?;
@@ -120,13 +147,10 @@ pub async fn open_run_prompt(
     if ring.key_by_id(id).is_none() {
         load_key(conn, ring, space_id, id).await?;
     }
-    if !ring
-        .key_by_id(id)
-        .is_some_and(|key| key.space_id == space_id)
-    {
+    if !ring.key_by_id(id).is_some_and(|key| key.space_id == space_id) {
         return Err(ContentReadError::Unreadable);
     }
-    open_mirror_prompt(ring, location, value).map_err(|_| ContentReadError::Unreadable)
+    Ok(Some(ring))
 }
 
 #[cfg(test)]

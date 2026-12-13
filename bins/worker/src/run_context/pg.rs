@@ -9,7 +9,7 @@ use rakazo_adapters::context::LEGACY_HISTORY_WINDOW_SIZE;
 use rakazo_auth::content_crypto::ContentLocation;
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::threads::ReplyQuote;
-use rakazo_db::content_read::{ContentSource, open_json, open_run_prompt};
+use rakazo_db::content_read::{ContentSource, open_json, open_run_prompt, open_text};
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool};
 
@@ -18,8 +18,9 @@ use super::history::{
     HistoryReach, Message, PARTIAL_REPLY_PREFIX, ROUTINE_EARLIER_RESULTS, ROUTINE_RECENT_MESSAGES,
 };
 use super::instructions::Profile;
+use super::model_settings;
 use super::reply::{Reply, Target};
-use super::{ContextError, RoutineTurn, Turn};
+use super::{Cancellation, ContextError, RoutineTurn, Turn};
 use crate::run_store::RunRecord;
 
 const SCOPE_SQL: &str = include_str!("scope.sql");
@@ -32,6 +33,9 @@ struct Scope {
     bot_id: String,
     user_id: String,
     owner_id: String,
+    cancellation: Option<String>,
+    has_origin: bool,
+    bot_archived: bool,
     requester: Option<String>,
     timezone: Option<String>,
     name: String,
@@ -40,10 +44,15 @@ struct Scope {
     reply_mode: String,
     model_provider: Option<String>,
     model_id: Option<String>,
+    bot_model_provider: Option<String>,
+    bot_model_id: Option<String>,
+    bot_model_connection: Option<String>,
+    deployment_model: bool,
     trigger: String,
     created_at: Option<DateTime<Utc>>,
     source_id: Option<String>,
     private_chat: bool,
+    thread_owner_id: String,
     summary: Option<String>,
     cursor: Option<i32>,
     group_name: Option<String>,
@@ -116,6 +125,7 @@ pub(super) async fn load(
     pool: &PgPool,
     run: &RunRecord,
     ring: Option<&ContentKeyRing>,
+    model_secret_key: Option<&str>,
 ) -> Result<Turn, ContextError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -141,10 +151,27 @@ pub(super) async fn load(
         .fetch_optional(&mut *tx)
         .await?;
     let Some(scope) = scope else {
-        let (space, has_thread, has_tenant): (Option<String>, bool, bool) = sqlx::query_as(
-            r#"SELECT COALESCE(w.space_id, r."spaceId"), EXISTS (SELECT FROM threads WHERE id = w.thread_id),
+        let (space, has_tenant, without_thread, torn_down, saved_thread): (Option<String>, bool, bool, bool, bool) = sqlx::query_as(
+            r#"SELECT COALESCE(w.space_id, r."spaceId"),
                       (w.user_id IS NOT NULL AND w.space_id IS NOT NULL)
-                       OR EXISTS (SELECT FROM runs WHERE id = w.run_id)
+                       OR EXISTS (SELECT FROM runs WHERE id = w.run_id),
+                      NOT EXISTS (SELECT FROM threads WHERE id = w.thread_id)
+                       AND NOT EXISTS (SELECT FROM runs WHERE id = w.run_id)
+                       AND EXISTS (
+                           SELECT FROM space_members m
+                           JOIN spaces s ON s.id = m."spaceId" AND s."deletingAt" IS NULL AND s."pausedAt" IS NULL
+                           JOIN "user" u ON u.id = m."userId" AND u."deactivatedAt" IS NULL
+                           JOIN bots b ON b.id = w.bot_id AND b."spaceId" = s.id AND b."archivedAt" IS NULL
+                           WHERE m."spaceId" = w.space_id AND m."userId" = w.user_id),
+                      w.space_id IS NOT NULL AND w.user_id IS NOT NULL
+                       AND NOT EXISTS (SELECT FROM spaces s WHERE s.id = w.space_id AND s."deletingAt" IS NULL)
+                       AND NOT EXISTS (SELECT FROM threads t WHERE t.id = w.thread_id)
+                       AND NOT EXISTS (SELECT FROM bots b WHERE b.id = w.bot_id)
+                       AND NOT EXISTS (SELECT FROM runs c WHERE c.id = w.run_id AND (
+                           c."spaceId" <> w.space_id OR c."userId" <> w.user_id
+                           OR c."botId" <> w.bot_id OR c."threadId" <> w.thread_id)),
+                      EXISTS (SELECT FROM threads t JOIN bots b ON b."spaceId" = t."spaceId"
+                              WHERE t.id = w.thread_id AND b.id = w.bot_id)
                FROM public.rakazo_runs w
                LEFT JOIN runs r ON r.id = w.run_id AND r."threadId" = w.thread_id AND r."botId" = w.bot_id
                WHERE w.run_id = $1"#,
@@ -152,18 +179,29 @@ pub(super) async fn load(
         .bind(&run.run_id)
         .fetch_one(&mut *tx)
         .await?;
-        if has_thread && has_tenant {
+        if torn_down {
+            return Err(Cancellation::SpaceDeleted.into());
+        }
+        // Older task runs have no thread row. They finish while their owner may still use the bot.
+        if has_tenant && !without_thread {
             return Err(ContextError::Scope);
         }
         let prompt = mirror_prompt(&mut tx, ring, run, space.as_deref()).await?;
         tx.commit().await?;
         tracing::warn!(run_id = %run.run_id, class = "canonical_thread_unresolved", "using the run prompt");
-        return Ok(Turn::prompt_only(prompt));
+        // Runs without an owner still save their reply when the thread exists.
+        return Ok(Turn { saved_thread, ..Turn::prompt_only(prompt) });
     };
     // The durable row and the claimed dispatcher record must name the same conversation.
     if (scope.thread_id.as_str(), scope.bot_id.as_str())
         != (run.thread_id.as_str(), run.bot_id.as_str())
     {
+        return Err(ContextError::Scope);
+    }
+    if let Some(reason) = scope.cancellation.as_deref() {
+        return Err(ContextError::Cancelled(Cancellation::from_class(reason)?));
+    }
+    if scope.bot_archived {
         return Err(ContextError::Scope);
     }
     let prompt = mirror_prompt(&mut tx, ring, run, Some(&scope.space_id)).await?;
@@ -172,7 +210,7 @@ pub(super) async fn load(
         ring,
         scope,
     }
-    .turn(run, prompt)
+    .turn(run, prompt, model_secret_key)
     .await?;
     tx.commit().await?;
     Ok(loaded)
@@ -194,13 +232,20 @@ async fn mirror_prompt(
 }
 
 impl Loader<'_> {
-    async fn turn(mut self, run: &RunRecord, prompt: String) -> Result<Turn, ContextError> {
+    async fn turn(
+        mut self,
+        run: &RunRecord,
+        prompt: String,
+        model_secret_key: Option<&str>,
+    ) -> Result<Turn, ContextError> {
         let reach = self.scope.reach();
-        let mut source = if reach != HistoryReach::None {
-            self.source(&run.run_id).await?
+        let mut inputs = if reach != HistoryReach::None {
+            self.sources(&run.run_id).await?
         } else {
-            None
+            Vec::new()
         };
+        let first_input_seq = inputs.first().map(|row| row.seq);
+        let mut source = inputs.pop();
         let source_raw = source.as_mut().and_then(|row| row.blocks.take());
         let expected_blocks = source_raw.as_ref().and_then(Value::as_array).map(Vec::len);
         let source_blocks = match (&source, source_raw) {
@@ -256,16 +301,30 @@ impl Loader<'_> {
         let reply_rows = rows
             .iter()
             .chain(reply_source)
+            .chain(inputs.iter())
             .filter(|row| !row.waiting || row.steering)
             .collect::<Vec<_>>();
         let mut replies = self.read_replies(&reply_rows, channel, outside).await?;
-        let (source_reply, prompt) = match reply_source {
-            Some(row) => replies.take_for(row).current_prompt(
-                &source_blocks,
-                history_role(&row.role)?,
-                prompt,
-            ),
-            None => (None, prompt),
+        let (source_reply, prompt) = if inputs.is_empty() {
+            match reply_source {
+                Some(row) => replies.take_for(row).current_prompt(
+                    &source_blocks,
+                    history_role(&row.role)?,
+                    prompt,
+                ),
+                None => (None, prompt),
+            }
+        } else {
+            // Public API joins keep each sender's blocks on a separate row.
+            let mut parts = Vec::with_capacity(inputs.len() + 1);
+            for mut row in inputs {
+                let blocks = self.open_blocks(&row.id, row.blocks.take().ok_or(ContextError::Row)?).await?;
+                parts.push(replies.take_for(&row).render(&blocks, HistoryRole::User));
+            }
+            if let Some(row) = reply_source {
+                parts.push(replies.take_for(row).render(&source_blocks, HistoryRole::User));
+            }
+            (None, parts.join("\n\n"))
         };
         let mut messages = Vec::with_capacity(rows.len());
         let mut steering = Vec::new();
@@ -322,6 +381,37 @@ impl Loader<'_> {
                     lateness: self.scope.late_since.zip(self.scope.routine_zone.take()),
                 }
             });
+        let summary = match self.scope.summary.take() {
+            Some(summary) if !outside && !routine => {
+                let location = ContentLocation {
+                    table: "threads".into(),
+                    column: "historyCompactionSummary".into(),
+                    row_id: self.scope.thread_id.clone(),
+                    owner: self.scope.thread_owner_id.clone(),
+                };
+                Some(open_text(self.conn, self.ring, &self.scope.space_id, &location, &summary).await?)
+            }
+            _ => None,
+        };
+        let historical_summary = summary.zip(self.scope.cursor).filter(|(_, cursor)| {
+            // A newer compaction can already include the current prompt.
+            first_input_seq.is_some_and(|first| *cursor < first)
+        });
+        let stored_model = self.scope.model_provider.as_deref().zip(self.scope.model_id.as_deref());
+        let run_model = run.model_provider.as_deref().zip(run.model_id.as_deref());
+        let bot_model = self.scope.bot_model_provider.as_deref().zip(self.scope.bot_model_id.as_deref());
+        // Public API mirrors pin a deployment model, independent of the caller's saved connections.
+        let model_limits = if !self.scope.deployment_model
+            && let Some(model) = run_model.or(stored_model)
+        {
+            let preferred = bot_model.filter(|pair| *pair == model)
+                .and(self.scope.bot_model_connection.as_deref());
+            model_settings::load(
+                self.conn, model, &self.scope.user_id, &self.scope.space_id, preferred, model_secret_key,
+            ).await?
+        } else {
+            model_settings::Limits::default()
+        };
         let Scope {
             bot_id,
             user_id,
@@ -336,8 +426,7 @@ impl Loader<'_> {
             model_id,
             trigger,
             private_chat,
-            summary,
-            cursor,
+            has_origin,
             group_name,
             ..
         } = self.scope;
@@ -349,20 +438,17 @@ impl Loader<'_> {
             trigger.as_str(),
             "user" | "api" | "call_end" | "created" | "routine" | "messaging"
         ) || trigger == "follow_up" && source_from_person;
-        let historical_summary = if outside || routine {
-            None
-        } else {
-            summary.zip(cursor).filter(|(_, cursor)| {
-                // A newer compaction can already include the current prompt.
-                source.as_ref().is_some_and(|row| *cursor < row.seq)
-            })
-        };
+        let non_owner_chat = outside || (
+            matches!(trigger.as_str(), rakazo_core::runs::run_state::BACKGROUND_HELPER_TRIGGER
+                | rakazo_core::runs::run_state::HELPER_RESULT_TRIGGER) && !has_origin
+        );
         let named_speakers = !outside && (group_name.is_some() || member_names.len() > 1);
         Ok(Turn {
             prompt,
             source_id,
             source_reply,
             source_is_user: source_from_person,
+            saved_thread: true,
             profile: Some(Profile {
                 name,
                 description,
@@ -370,11 +456,13 @@ impl Loader<'_> {
                 reply_mode,
             }),
             model: model_provider.zip(model_id),
+            model_limits,
             bot_id,
             trigger,
             requester,
             timezone,
             from_owner: owner_turn && user_id == owner_id && !outside,
+            non_owner_chat,
             private_chat,
             outside,
             named_speakers,
@@ -388,8 +476,8 @@ impl Loader<'_> {
         })
     }
 
-    async fn source(&mut self, run_id: &str) -> Result<Option<MessageRow>, ContextError> {
-        Ok(sqlx::query_as::<_, MessageRow>(
+    async fn sources(&mut self, run_id: &str) -> Result<Vec<MessageRow>, ContextError> {
+        let mut rows = sqlx::query_as::<_, MessageRow>(
             r#"SELECT id, seq, role, "botId" AS bot_id, NULL::text AS bot_name,
                       NULL::text AS author_name, "createdAt" AS at, "clientNonce" AS nonce,
                       false AS waiting, false AS steering, false AS earlier_result, blocks,
@@ -400,14 +488,16 @@ impl Loader<'_> {
                    OR ($2::text IS NULL AND "runId" = $3 AND role = 'user'
                        AND ("authorUserId" = $4 OR ($5 = 'messaging' AND "authorUserId" IS NULL)))
                )
-               ORDER BY seq DESC LIMIT 1"#,
+               ORDER BY seq DESC LIMIT CASE WHEN $5 = 'api' AND $2 IS NULL THEN NULL ELSE 1 END"#,
         )
         .bind(&self.scope.thread_id)
         .bind(&self.scope.source_id)
         .bind(run_id)
         .bind(&self.scope.user_id)
         .bind(&self.scope.trigger)
-        .fetch_optional(&mut *self.conn).await?)
+        .fetch_all(&mut *self.conn).await?;
+        rows.reverse();
+        Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -543,9 +633,11 @@ impl Loader<'_> {
                         value.clone(),
                     )
                     .await?;
-                    let stored = serde_json::from_value::<Vec<ReplyQuote>>(opened)
-                        .map_err(|_| ContextError::Row)?;
-                    quotes.insert(row.id.clone(), stored);
+                    if let Some(stored) = parse_reply_quotes(opened) {
+                        quotes.insert(row.id.clone(), stored);
+                    } else {
+                        tracing::warn!(class = "invalid_reply_quotes", "omitting malformed reply quotes");
+                    }
                 }
             }
             self.retain_visible_quotes(&mut quotes).await?;
@@ -655,6 +747,17 @@ impl Replies {
             quotes: self.quotes.remove(&row.id).unwrap_or_default(),
         }
     }
+}
+
+fn parse_reply_quotes(value: Value) -> Option<Vec<ReplyQuote>> {
+    if value.as_array()?.iter().any(|item| item.get("comment").is_some_and(Value::is_null)) {
+        return None;
+    }
+    let quotes: Vec<ReplyQuote> = serde_json::from_value(value).ok()?;
+    quotes.iter().all(|quote| {
+        !quote.message_id.is_empty() && !quote.message_id.contains('\0')
+            && !quote.quote.is_empty() && quote.comment.as_ref().is_none_or(|text| !text.is_empty())
+    }).then_some(quotes)
 }
 
 fn check_channel(blocks: &[Value], channel: Channel<'_>) -> Result<(), ContextError> {

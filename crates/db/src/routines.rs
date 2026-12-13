@@ -720,23 +720,7 @@ impl RoutineRepository {
     pub async fn claim_due(&self, now_ms: i64, limit: i64) -> Result<RoutineClaimOutcome> {
         self.ensure_runs_schema().await?;
         let mut tx = self.pool.begin().await.map_err(DbError::from)?;
-        let rows = sqlx::query(
-            r#"SELECT r.id, r."spaceId", r."botId", r."userId", r.prompt, r.crons, r.timezone,
-                 r."endsAt", r."nextRunAt", r."modelProvider", r."modelId",
-                 r."thinkingLevel", r.watch,
-                 COALESCE(r."threadId", (
-                   SELECT t.id FROM threads t
-                   WHERE t."botId" = r."botId" AND t."groupId" IS NULL
-                   ORDER BY t."createdAt" ASC, t.id ASC LIMIT 1
-                 )) AS thread_id
-               FROM routines r
-               WHERE r.active AND r."nextRunAt" IS NOT NULL AND r."nextRunAt" <= $1
-                 AND EXISTS (SELECT 1 FROM bots b WHERE b.id = r."botId" AND b."archivedAt" IS NULL)
-                 AND NOT EXISTS (SELECT 1 FROM spaces s WHERE s.id = r."spaceId" AND s."pausedAt" IS NOT NULL)
-               ORDER BY r."nextRunAt" ASC, r.id ASC
-               LIMIT $2
-               FOR UPDATE OF r SKIP LOCKED"#,
-        )
+        let rows = sqlx::query(include_str!("routine_claim.sql"))
         .bind(ts_to_dt(now_ms))
         .bind(limit)
         .fetch_all(&mut *tx)
@@ -762,8 +746,12 @@ impl RoutineRepository {
                 outcome.skipped_past_end += 1;
                 continue;
             }
-            let Some(thread_id) = row.try_get::<Option<String>, _>("thread_id").ok().flatten()
-            else {
+            let user_id: String = row.try_get("userId").map_err(DbError::from)?;
+            let mut thread_id: Option<String> = row.try_get("thread_id").map_err(DbError::from)?;
+            if thread_id.is_none() && row.try_get::<bool, _>("member_home").map_err(DbError::from)? {
+                thread_id = ensure_routine_member_thread(&mut tx, &space_id, &bot_id, &user_id).await?;
+            }
+            let Some(thread_id) = thread_id else {
                 outcome.skipped_no_thread += 1;
                 continue;
             };
@@ -814,7 +802,7 @@ impl RoutineRepository {
             .bind(&space_id)
             .bind(&bot_id)
             .bind(&thread_id)
-            .bind(row.try_get::<String, _>("userId").unwrap_or_default())
+            .bind(&user_id)
             .bind(&sealed_task_prompt)
             .bind(now_dt)
             .bind(now_dt)
@@ -833,7 +821,7 @@ impl RoutineRepository {
             .bind(&bot_id)
             .bind(&thread_id)
             .bind(&task_id)
-            .bind(row.try_get::<String, _>("userId").unwrap_or_default())
+            .bind(&user_id)
             .bind(&model_provider)
             .bind(&model_id)
             .bind(&thinking_level)
@@ -919,6 +907,33 @@ impl RoutineRepository {
             })
             .collect())
     }
+}
+
+async fn ensure_routine_member_thread(
+    conn: &mut sqlx::PgConnection,
+    space_id: &str,
+    bot_id: &str,
+    user_id: &str,
+) -> Result<Option<String>> {
+    sqlx::query(
+        r#"INSERT INTO threads (id, "spaceId", "memberBotId", "memberUserId", "userId")
+           SELECT 'thread-' || gen_random_uuid(), $1, $2, $3, $3
+           WHERE EXISTS (
+               SELECT FROM space_members m JOIN "user" u ON u.id = m."userId"
+               WHERE m."spaceId" = $1 AND u.id = $3 AND u."deactivatedAt" IS NULL
+           )
+           ON CONFLICT ("memberBotId", "memberUserId") DO NOTHING"#,
+    )
+    .bind(space_id).bind(bot_id).bind(user_id)
+    .execute(&mut *conn).await.map_err(DbError::from)?;
+    // A send or another routine may have created the chat first.
+    sqlx::query_scalar(
+        r#"SELECT id FROM threads WHERE "spaceId" = $1 AND "memberBotId" = $2
+             AND "memberUserId" = $3 AND "botId" IS NULL AND "groupId" IS NULL
+             AND "externalConversationId" IS NULL"#,
+    )
+    .bind(space_id).bind(bot_id).bind(user_id)
+    .fetch_optional(conn).await.map_err(DbError::from)
 }
 
 /// TS `routineTestRunNonce`: the caller's id keeps another member from ever

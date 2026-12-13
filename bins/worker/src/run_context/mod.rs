@@ -3,6 +3,7 @@
 mod blocks;
 mod history;
 mod instructions;
+mod model_settings;
 mod pg;
 mod reply;
 
@@ -26,8 +27,12 @@ pub(crate) enum ContextError {
     Storage,
     #[error("run is outside its conversation scope")]
     Scope,
+    #[error(transparent)]
+    Cancelled(#[from] Cancellation),
     #[error("stored conversation data could not be read")]
     Row,
+    #[error("The saved model settings could not be read. Reconnect the model provider in Settings.")]
+    ModelSettings,
     #[error(transparent)]
     Content(#[from] ContentReadError),
 }
@@ -50,9 +55,44 @@ impl ContextError {
         match self {
             Self::Storage | Self::Content(ContentReadError::Storage) => "conversation_storage",
             Self::Scope => "conversation_scope",
+            Self::Cancelled(reason) => reason.class(),
             Self::Row => "conversation_data",
+            Self::ModelSettings => "model_settings_unreadable",
             Self::Content(ContentReadError::MissingKeyRing) => "content_keyring_missing",
             Self::Content(ContentReadError::Unreadable) => "content_unreadable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum Cancellation {
+    #[error("This space is paused")]
+    SpacePaused,
+    #[error("Space deletion is already in progress")]
+    SpaceDeleted,
+    #[error("This account is deactivated")]
+    AccountDeactivated,
+    #[error("You are no longer a member of this space")]
+    FormerMember,
+}
+
+impl Cancellation {
+    fn from_class(class: &str) -> Result<Self, ContextError> {
+        match class {
+            "space_paused" => Ok(Self::SpacePaused),
+            "space_deleted" => Ok(Self::SpaceDeleted),
+            "account_deactivated" => Ok(Self::AccountDeactivated),
+            "former_member" => Ok(Self::FormerMember),
+            _ => Err(ContextError::Row),
+        }
+    }
+
+    pub(crate) fn class(self) -> &'static str {
+        match self {
+            Self::SpacePaused => "space_paused",
+            Self::SpaceDeleted => "space_deleted",
+            Self::AccountDeactivated => "account_deactivated",
+            Self::FormerMember => "former_member",
         }
     }
 }
@@ -63,12 +103,15 @@ struct Turn {
     source_reply: Option<String>,
     source_is_user: bool,
     profile: Option<Profile>,
+    saved_thread: bool,
     model: Option<(String, String)>,
+    model_limits: model_settings::Limits,
     bot_id: String,
     trigger: String,
     requester: Option<String>,
     timezone: Option<String>,
     from_owner: bool,
+    non_owner_chat: bool,
     private_chat: bool,
     outside: bool,
     named_speakers: bool,
@@ -95,12 +138,15 @@ impl Turn {
             source_reply: None,
             source_is_user: false,
             profile: None,
+            saved_thread: false,
             model: None,
+            model_limits: model_settings::Limits::default(),
             bot_id: String::new(),
             trigger: String::new(),
             requester: None,
             timezone: None,
             from_owner: false,
+            non_owner_chat: false,
             private_chat: false,
             outside: false,
             named_speakers: false,
@@ -123,6 +169,7 @@ impl Turn {
             request.model.provider = provider;
             request.model.id = id;
         }
+        self.model_limits.apply(&mut request.model);
         let Some(profile) = self.profile else {
             request.prompt = self.prompt;
             return;
@@ -155,7 +202,7 @@ impl Turn {
         request.instructions = instructions(InstructionContext {
             profile: &profile,
             trigger: &self.trigger,
-            from_owner: self.from_owner,
+            non_owner_chat: self.non_owner_chat,
             group_name: self.group_name.as_deref(),
             external_chat: self.outside,
             named_speakers: self.named_speakers,
@@ -225,7 +272,8 @@ impl Turn {
 
 pub(crate) struct PreparedRun {
     pub(crate) request: AgentRunRequest,
-    pub(crate) canonical_thread: bool,
+    /// The thread row exists, so the reply is saved there.
+    pub(crate) saved_thread: bool,
 }
 
 pub(crate) async fn prepare(
@@ -234,7 +282,10 @@ pub(crate) async fn prepare(
     ring: Option<&ContentKeyRing>,
 ) -> Result<PreparedRun, ContextError> {
     let turn = match store {
-        RunStore::Pg(store) => pg::load(store.pool(), record, ring).await?,
+        RunStore::Pg(store) => {
+            let key = std::env::var("ENCRYPTION_KEY").ok();
+            pg::load(store.pool(), record, ring, key.as_deref()).await?
+        }
         RunStore::Memory(_) => {
             if record.prompt.starts_with(CIPHERTEXT_PREFIX) {
                 return Err(ContextError::Content(ContentReadError::MissingKeyRing));
@@ -254,11 +305,11 @@ pub(crate) async fn prepare(
         request.model.provider = provider.clone();
         request.model.id = model_id.clone();
     }
-    let canonical_thread = turn.profile.is_some();
+    let saved_thread = turn.saved_thread;
     turn.populate(&mut request, Utc::now());
     Ok(PreparedRun {
         request,
-        canonical_thread,
+        saved_thread,
     })
 }
 

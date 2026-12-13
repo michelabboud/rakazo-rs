@@ -5,7 +5,7 @@ async fn no_canonical_thread_preserves_a_memory_run_prompt() {
     let store = RunStore::new();
     let run = RunRecord::new("run", "bot", "legacy-thread", "hello").with_model("local", "test");
     let prepared = prepare(&store, &run, None).await.unwrap();
-    assert!(!prepared.canonical_thread);
+    assert!(!prepared.saved_thread);
     let request = prepared.request;
     assert_eq!(request.prompt, "hello");
     assert_eq!(request.model.id, "test");

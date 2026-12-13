@@ -386,11 +386,11 @@ pub async fn tick_routines_pg(
             return Vec::new();
         }
     };
-    if outcome.skipped_past_end > 0 || outcome.skipped_no_thread > 0 {
+    if outcome.skipped_no_thread > 0 {
         tracing::warn!(
-            skipped_past_end = outcome.skipped_past_end,
             skipped_no_thread = outcome.skipped_no_thread,
-            "routine claim skipped rows without firing"
+            class = "routine_destination_unavailable",
+            "leaving occurrences without an eligible conversation unclaimed"
         );
     }
     let mut fired = Vec::new();

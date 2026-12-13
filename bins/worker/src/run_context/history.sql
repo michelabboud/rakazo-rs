@@ -1,4 +1,4 @@
-WITH input AS (
+WITH input AS NOT MATERIALIZED (
     SELECT $1::text AS thread_id, $2::text AS space_id, $3::text AS bot_id, $4::text AS user_id,
            $5::text AS run_id, $6::text AS source_id, $7::int AS source_seq,
            $8::timestamptz AS created_at, $9::text AS channel_id, $10::bool AS source_only,

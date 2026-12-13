@@ -10,10 +10,11 @@ use crate::context::{
     ContextSelectionOptions, select_context,
 };
 
-/// Same conservative window used for an unreported model in meeting answers.
-const UNKNOWN_CONTEXT_WINDOW: u64 = 16_384;
+// Model defaults in contracts/src/models.rs and TS pi-runtime-limits.ts.
+const DEFAULT_MODEL_CONTEXT_WINDOW: u64 = 262_144;
+const DEFAULT_MODEL_MAX_TOKENS: u64 = 4_096;
+const REASONING_MODEL_MAX_TOKENS: u64 = 32_768;
 const LOCAL_CONTEXT_WINDOW: u64 = 32_768;
-const DEFAULT_COMPLETION_TOKENS: u32 = 4_096;
 const INPUT_WINDOW_SHARE: u64 = 4;
 const LOCAL_CONTEXT_ENV: &str = "RAKAZO_LOCAL_CONTEXT_WINDOW";
 const LOCAL_OUTPUT_ENV: &str = "RAKAZO_LOCAL_MAX_TOKENS";
@@ -26,36 +27,59 @@ pub(super) enum HistoryBudgetError {
     Selection(#[from] ContextSelectionError),
 }
 
+#[derive(Debug)]
+pub(super) struct OutputLimits {
+    pub(super) window: i64,
+    pub(super) reserve: u32,
+    pub(super) send: Option<u32>,
+    pub(super) recovery_ceiling: u32,
+}
+
 pub(super) fn initial_messages(
     request: &AgentRunRequest,
     tools: Value,
     env: &HashMap<String, String>,
-) -> Result<(Vec<Value>, u32), HistoryBudgetError> {
+) -> Result<(Vec<Value>, OutputLimits), HistoryBudgetError> {
     let explicit_window = request.model.context_window;
     let explicit_output = request.model.max_tokens;
     let local = request.model.provider == crate::pi_runtime::LOCAL_PROVIDER_ID;
+    let openrouter = matches!(request.model.provider.as_str(), "openrouter" | "scripted");
     let window = match (explicit_window, local) {
         (Some(window), _) => window,
         (None, true) => limit(env, LOCAL_CONTEXT_ENV)?.unwrap_or(LOCAL_CONTEXT_WINDOW),
-        (None, false) => UNKNOWN_CONTEXT_WINDOW,
+        (None, false) => DEFAULT_MODEL_CONTEXT_WINDOW,
     };
     let window = request
         .context_budget_tokens
         .map_or(window, |cap| window.min(cap));
-    let output = match (explicit_output, local) {
-        (Some(output), _) => u64::from(output),
-        (None, true) => {
-            limit(env, LOCAL_OUTPUT_ENV)?.unwrap_or(u64::from(DEFAULT_COMPLETION_TOKENS))
-        }
-        (None, false) => u64::from(DEFAULT_COMPLETION_TOKENS),
+    let operator_output = if local && explicit_output.is_none() {
+        limit(env, LOCAL_OUTPUT_ENV)?
+    } else {
+        None
     };
+    let configured = explicit_output.map(u64::from).or(operator_output);
+    let default = if openrouter || !local && request.model.reasoning == Some(true) {
+        REASONING_MODEL_MAX_TOKENS
+    } else {
+        DEFAULT_MODEL_MAX_TOKENS
+    };
+    let output = configured.unwrap_or(default);
     if window == 0 || output == 0 || window > i64::MAX as u64 {
         return Err(ContextSelectionError::InvalidBudget.into());
     }
-    let reserve = output
-        .min((window / INPUT_WINDOW_SHARE).max(1))
-        .min(u64::from(u32::MAX));
-    let mut budget = ContextBudget::new(window as i64, reserve as i64, &request.instructions);
+    let window_share = (window / INPUT_WINDOW_SHARE).max(1).min(u64::from(u32::MAX));
+    let reserve = output.min(window_share) as u32;
+    let limits = OutputLimits {
+        window: window as i64,
+        reserve,
+        send: (configured.is_some() || local || openrouter).then_some(reserve),
+        recovery_ceiling: if configured.is_none() && openrouter {
+            window_share as u32
+        } else {
+            reserve
+        },
+    };
+    let mut budget = ContextBudget::new(limits.window, i64::from(limits.reserve), &request.instructions);
     budget.tools = tools;
     let mut options = ContextSelectionOptions::new(
         budget,
@@ -114,7 +138,7 @@ pub(super) fn initial_messages(
             .into_iter()
             .map(|row| json!({"role": row.role, "content": row.content})),
     );
-    Ok((messages, reserve as u32))
+    Ok((messages, limits))
 }
 
 fn limit(env: &HashMap<String, String>, key: &str) -> Result<Option<u64>, HistoryBudgetError> {
@@ -125,7 +149,7 @@ fn limit(env: &HashMap<String, String>, key: &str) -> Result<Option<u64>, Histor
             value
                 .parse::<u64>()
                 .ok()
-                .filter(|value| *value > 0)
+                .filter(|value| (1..=i64::MAX as u64).contains(value))
                 .ok_or(HistoryBudgetError::InvalidLocalLimit)
         })
         .transpose()
@@ -167,7 +191,7 @@ mod tests {
             ..Default::default()
         };
         let (wire, output) = initial_messages(&request, json!([]), &HashMap::new()).unwrap();
-        assert_eq!(output, 128);
+        assert_eq!(output.reserve, 128);
         assert_eq!(wire.len(), 4);
         assert_eq!(wire[1]["content"], "Choose Friday");
         assert_eq!(wire[3]["content"], request.prompt);
@@ -179,6 +203,26 @@ mod tests {
                 ContextSelectionError::Budget(_)
             ))
         ));
+    }
+
+    #[test]
+    fn hosted_model_fits_long_input_and_two_hundred_turns() {
+        let request = AgentRunRequest {
+            prompt: "a".repeat(100_000),
+            history: (0..200)
+                .map(|_| row(HistoryRole::User, "An ordinary message"))
+                .collect(),
+            model: AgentRunModel {
+                provider: "openai".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (wire, reserve) = initial_messages(&request, json!([]), &HashMap::new()).unwrap();
+        assert_eq!(reserve.reserve, 4_096);
+        assert_eq!(reserve.send, None);
+        assert_eq!(wire.len(), 201);
+        assert_eq!(wire.last().unwrap()["content"], request.prompt);
     }
 
     #[test]
@@ -195,7 +239,7 @@ mod tests {
             prompt: "Hello".into(),
             ..Default::default()
         };
-        assert_eq!(initial_messages(&request, json!([]), &env).unwrap().1, 123);
+        assert_eq!(initial_messages(&request, json!([]), &env).unwrap().1.send, Some(123));
         env.insert(LOCAL_CONTEXT_ENV.into(), "0".into());
         assert!(matches!(
             initial_messages(&request, json!([]), &env),
