@@ -13,18 +13,20 @@ Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's i
 - R (limits on sign-in attempts): 0.2.55.
 - K (stored rows are read correctly or reported as unreadable): 0.2.56.
 - T1 (members see only the conversations that are theirs): 0.2.57.
+- T4 (archive, restore, copy and import of bots, groups and templates): 0.2.58.
 
 ## In flight
 
 | Lane | Branch | State |
 |---|---|---|
-| T5, finished runs recorded in the main run table | `hexe/run-a963643a` from `c161dd8` | Ari is coding |
-| T4, second bot router (archive, restore, imports, groups) | `hexe/run-9b37bf9c` | reviewed, Ari corrects |
-| T2, administrator checks and computers | `hexe/run-2f00020f` | corrected, tests running |
+| T5, finished runs recorded in the main run table | `hexe/run-a963643a` | tests pass; Ari corrects the review: foreign worker leases, one bad run blocking the sweep, row security of the worker login |
+| T2, administrator checks and computers | `hexe/run-2f00020f` | second correction by Ari read, PostgreSQL tests running |
+| T6, example area and ticket acceptance tests | hexe worktree from `fa02329` | Ari is coding |
+| Work packages for the remaining areas | planners | being written; they go to `docs/plans/muse/` |
 
 ## Order from here
 
-1. T5, T4, then T2: read, test on PostgreSQL, review, gate, release each. T2 must not be released before T5: its Stop and Reset refuse while another bot has an active run, and without T5 every finished run counts as active. Security follow-ups are in `docs/security/backlog.local.md` on the owner's machine only (git-ignored; this repository is public).
+1. T5, then T2: read, test on PostgreSQL, review, gate, release each. T2 must not be released before T5: its Stop and Reset refuse while another bot has an active run, and without T5 every finished run counts as active. Security follow-ups are in `docs/security/backlog.local.md` on the owner's machine only (git-ignored; this repository is public).
 2. T3: settings areas that still serve sample data answer "not available" in PostgreSQL mode until they are ported.
 3. C3 callbacks, then H12.
 

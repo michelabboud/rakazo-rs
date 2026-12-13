@@ -1,5 +1,18 @@
 # Changelog
 
+## checkpoint/0.2.58 — Archive, restore, copy and import bots on PostgreSQL
+
+- **Bots, groups and templates:** with PostgreSQL, opening, archiving, restoring, duplicating and importing bots, importing groups, sharing and reviewing templates, webhook keys, bot email addresses and browser routing settings use the stored rows and the caller's rights of that moment. Something the caller may not see answers as if it did not exist.
+- **Duplicates** keep the model choice and the caller's own tool connections, as in TypeScript.
+- **Imports:** repeating an import returns the bot it created the first time. The fingerprint is now the one TypeScript uses; imports made by earlier Rust versions are still recognised.
+- **Webhook keys** are stored encrypted, and making, changing or showing one is recorded with the action itself.
+- **One damaged bot or template** no longer fails a whole list. A bot without a chat is left out of the lists.
+- **File list:** a file that was just saved always shows, also when the database's clock is ahead of the API's.
+- **Check before upgrading:** with `RAKAZO_STORE=postgres` the API now starts only with `ENCRYPTION_KEY` and `BETTER_AUTH_SECRET`. `NODE_ENV=development`, `NODE_ENV=test` or `RAKAZO_ALLOW_DEV_SECRETS=1` lifts this on a development machine. Use the key of the existing installation: another one cannot read what is stored. An invalid `ENCRYPTION_MASTER_KEYS` stops the start as well.
+- **Still from sample data:** `bots.templates`, `bots.templateSharing`, sidebar sections, and the settings of spaces and tool servers.
+- **Verified gates:** clean build of all 14 crates at `350185c`: 1533 passed, 0 failed, 145 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 144 passed, 0 failed, 1 not run (the backup drill needs its own database URL).
+- **Review:** independent deep review (Claude Opus 5.5) of `89c00ec`, then of the corrections in `84af3a7`, `29bf9e8` and `350185c`: nothing blocks.
+
 ## checkpoint/0.2.57 — Members see only the conversations that are theirs
 
 - **Who sees what:** with PostgreSQL, bots, messages, pins, search, read marks, files, routines, the live stream and public tasks check that the caller is a member of the space now, and which chat is theirs. A shared bot has one common chat; a private bot has one chat per member. Something the caller may not see gets the same answer as something that does not exist. The signed-in memory mode follows the same rules.

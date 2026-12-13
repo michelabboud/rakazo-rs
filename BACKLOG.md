@@ -38,3 +38,13 @@
 - 2026-12-13 · migration status check · about 275 of the 388 client-called procedures answer from sample data in memory, also in PostgreSQL mode. · areas plan
 - 2026-12-13 · migration status check · the worker handles 6 of the 39 TypeScript job types; `secret.cleanup` and `approval.expire` keep their records only in memory. · areas plan
 - 2026-12-13 · computers review · computer usage can be under-counted: `lastSeenAt` is refreshed only by a status request; TypeScript's idle job refreshes it (`computer-idle.ts`). · with the worker's computer jobs
+- 2026-12-13 · second bot router lane · `bots.templates`, `bots.templateSharing`, sidebar sections, space policy and tool-server management still answer from memory · open
+- 2026-12-13 · second bot router lane · archive and restore do not trigger the runtime side effects TypeScript has; browser routing does not check availability first · open
+- 2026-12-13 · second bot router lane · sharing a template does not scan it for personal data, as TypeScript does · open
+- 2026-12-13 · second bot router lane · two group imports at the same moment can create the group twice · open
+- 2026-12-13 · second bot router lane · reusing an import key with other content answers 409; TypeScript answers 412 and names the existing bot · open
+- 2026-12-13 · second bot router lane · a damaged shared template is hidden from the review list, but rejecting it answers 500 · open
+- 2026-12-13 · second bot router lane · the file list has no test for its second page with equal and future times · open
+- 2026-12-13 · second bot router lane · the start refusal says "required in production" also when `NODE_ENV` is only unset · open
+- 2026-12-14 · messaging planning · the worker sends every finished run of a linked chat to the person's messaging app; TypeScript sends only runs that started there or were made for it (package MSG-7) · open
+- 2026-12-14 · messaging planning · Slack replies in a thread fail: the channel and the thread time are passed as one value (package MSG-5) · open
