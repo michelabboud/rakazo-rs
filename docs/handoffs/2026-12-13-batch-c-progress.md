@@ -1,4 +1,4 @@
-# Batch C progress, 2026-12-13 19:05
+# Batch C progress, 2026-12-13 19:25
 
 Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's instructions there still apply: Ari codes through hexe (`ari-sol-deep`), the Claude session orchestrates, reviews run on Claude Opus 5.5, lanes run in parallel when load and disk allow.
 
@@ -9,17 +9,17 @@ Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's i
 - A (sign-up policy on every path, mailbox proof): 0.2.51.
 - H (home space created with the account, backfill, active space): 0.2.52.
 - C2 (durable public tasks): 0.2.53.
+- W (conversation and instructions for the worker): 0.2.54.
 
 ## In flight
 
 | Lane | Branch | State |
 |---|---|---|
-| W, conversation and instructions for the worker | `hexe/run-a750c8a1` | reviewed, ready at `936942b`; gate and release next |
 | R, limits on sign-in attempts | `hexe/run-f35ccb21` | second fix round running after the follow-up review; must not merge before it |
 
 ## Order from here
 
-1. Merge W, then R, each with its own gate.
+1. Merge R, with its own gate.
 2. Timestamps and decode errors in `crates/db` (see `BACKLOG.md`).
 3. Data separation and administrator checks; security follow-ups are in `docs/security/backlog.local.md` on the owner's machine only (git-ignored; this repository is public).
 4. C3 callbacks, then H12.

@@ -1,5 +1,18 @@
 # Changelog
 
+## checkpoint/0.2.54 — Bots know their conversation and their instructions
+
+- **Instructions (`bins/worker/src/run_context/`):** a run in PostgreSQL mode gives the model the bot's identity, its owner's instructions, and the time, speaker and trust rules, in the wording of the TypeScript server.
+- **Conversation:** the model gets the earlier messages of the thread, with speaker labels, quoted replies, partial replies and the saved summary of a long conversation, up to the model's window. Before, a bot saw only the newest message.
+- **Boundaries:** space, bot, member, conversation mode and external chat are checked in the query that loads the messages. The API and the worker share one reader for sealed content; content that cannot be opened fails the run.
+- **Output limits:** a reply cut at the model's output limit is continued instead of being stored as complete. Saved model limits are applied per provider.
+- **Failures:** provider errors are stored as fixed messages with the HTTP status. Losing a run's lease no longer stores "stopped" as the bot's reply. A run cancelled by the worker shows in the chat.
+- **Routines:** an occurrence and its job are committed together, so a crash in between no longer loses it.
+- **Check before upgrading:** a routine occurrence created just before the upgrade, whose job was not yet written, is failed after about 5 minutes.
+- **Not included yet:** memory recall, scratchpad, tickets, images, computer and browser context, and writing new summaries.
+- **Verified gates:** clean build of all 14 crates at `c132f51`: 1,460 passed, 0 failed, 99 ignored; Clippy with `-D warnings` clean. PostgreSQL 18, each test on its own fresh database: 97 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure, `enqueue_claim_ack_and_lease_reclaim`, waited 1.3 seconds for a 1-second lease while this host's clock steps back by 0.65 seconds every 32 seconds. `55731cc` changes only that test, which now ages the lease in the database; it then passed 71 of 71 runs over two minutes. The whole gate was not repeated.
+- **Review:** independent deep reviews (Claude Opus 5.5) up to `ba3b336`; their last request is fixed in `936942b`, and no blocking finding is open.
+
 ## checkpoint/0.2.53 — Public API tasks are stored in PostgreSQL and survive restarts
 
 - **Public tasks (`crates/db/src/public_tasks.rs`, `bins/api/src/public_api.rs`):** in PostgreSQL mode a task sent to `/api/v1` is written together with its run and its job, and the worker carries it out. Reading, waiting, streaming and follow-ups work from any API instance and after a restart.
