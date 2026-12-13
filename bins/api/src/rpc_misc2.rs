@@ -439,6 +439,7 @@ pub type ThreadSearchProvider =
 pub struct Misc2Store {
     inner: Mutex<Inner>,
     thread_search: Option<ThreadSearchProvider>,
+    pg_thread_search: Option<Arc<crate::store_pg::PgStore>>,
 }
 
 fn seed_presets() -> Vec<McpSourcePreset> {
@@ -709,6 +710,7 @@ impl Misc2Store {
         };
         Self {
             thread_search: None,
+            pg_thread_search: None,
             inner: Mutex::new(inner),
         }
     }
@@ -716,6 +718,11 @@ impl Misc2Store {
     /// Wire the BTS thread-history search (H1 served path).
     pub fn with_thread_search(mut self, provider: ThreadSearchProvider) -> Self {
         self.thread_search = Some(provider);
+        self
+    }
+
+    pub fn with_pg_thread_search(mut self, store: Arc<crate::store_pg::PgStore>) -> Self {
+        self.pg_thread_search = Some(store);
         self
     }
 
@@ -1761,11 +1768,7 @@ impl Misc2Store {
     }
 
     fn search_query(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
-        let q = input
-            .get("q")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::bad_request("search.query input is invalid: missing q"))?;
-        require(char_len(q) <= SEARCH_QUERY_MAX_LENGTH, "q is too long")?;
+        let q = search_input(input)?;
         let needle = q.trim().to_lowercase();
         if needle.is_empty() {
             return Ok(json!(SearchQueryOutput { hits: Vec::new() }));
@@ -2157,12 +2160,39 @@ fn procedure_route(procedure: &'static str, domain: &'static str) -> MethodRoute
             let actor = actor
                 .map(|Extension(ctx)| ctx.actor)
                 .unwrap_or_else(fixture_actor);
-            handle_envelope(&state.store, &actor, domain, procedure, body)
+            handle_envelope(&state.store, &actor, domain, procedure, body).await
         },
     )
 }
 
-fn handle_envelope(
+fn search_input(input: &Value) -> Result<&str, RpcError> {
+    let q = input
+        .get("q")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::bad_request("search.query input is invalid: missing q"))?;
+    require(char_len(q) <= SEARCH_QUERY_MAX_LENGTH, "q is too long")?;
+    Ok(q)
+}
+
+async fn pg_search_query(
+    store: &crate::store_pg::PgStore,
+    actor: &Actor,
+    input: &Value,
+) -> Result<Value, RpcError> {
+    let query = search_input(input)?;
+    let mut hits = store
+        .search_thread_messages(actor, query)
+        .await
+        .map_err(|_| RpcError {
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Internal Server Error".into(),
+            status: 500,
+        })?;
+    hits.truncate(25);
+    Ok(json!(SearchQueryOutput { hits }))
+}
+
+async fn handle_envelope(
     store: &Arc<Misc2Store>,
     actor: &Actor,
     domain: &str,
@@ -2181,7 +2211,11 @@ fn handle_envelope(
             }
         }
     };
-    match store.dispatch(actor, domain, procedure, &input) {
+    let result = match (domain, procedure, store.pg_thread_search.as_deref()) {
+        ("search", "query", Some(pg)) => pg_search_query(pg, actor, &input).await,
+        _ => store.dispatch(actor, domain, procedure, &input),
+    };
+    match result {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => error_response(err),
     }

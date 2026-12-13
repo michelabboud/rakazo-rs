@@ -399,6 +399,7 @@ fn store_error(err: StoreError) -> RpcError {
         StoreError::NotFound => not_found("Not found"),
         StoreError::Conflict(message) => RpcError::conflict(message),
         StoreError::BadRequest(message) => RpcError::bad_request(message),
+        StoreError::Forbidden(message) => RpcError::forbidden(message),
         StoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),

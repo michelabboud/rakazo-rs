@@ -224,6 +224,7 @@ fn store_error(err: StoreError) -> RpcError {
             status: 409,
         },
         StoreError::BadRequest(message) => RpcError::bad_request(message),
+        StoreError::Forbidden(message) => RpcError::forbidden(message),
         StoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),
@@ -247,6 +248,7 @@ fn pg_error(err: PgStoreError) -> RpcError {
             status: 409,
         },
         PgStoreError::BadRequest(message) => RpcError::bad_request(message),
+        PgStoreError::Forbidden(message) => RpcError::forbidden(message),
         PgStoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),
@@ -647,7 +649,14 @@ async fn spaces_list(
     run_rpc(async {
         let ctx = require_actor(&actor)?;
         let output: SpaceNavigation = match &state.store {
-            BtsStore::Memory(store) => store.list_spaces(&ctx.actor),
+            BtsStore::Memory(store) => {
+                if store.space_membership(ctx.actor.space_id.as_str(), ctx.actor.user_id.as_str())
+                    == Some(false)
+                {
+                    return Err(store_error(StoreError::NotFound));
+                }
+                store.list_spaces(&ctx.actor)
+            }
             BtsStore::Postgres(store) => store.list_spaces(&ctx.actor).await.map_err(pg_error)?,
         };
         respond(output)

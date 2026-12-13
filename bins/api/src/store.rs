@@ -20,6 +20,9 @@
 //! - Avatar-set resolution against the owner's default set (bot-details /
 //!   create) is skipped: created bots carry `avatarSet: null`.
 
+mod conversations;
+
+use conversations::ChatTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
@@ -63,7 +66,15 @@ pub enum StoreError {
     /// Send refused because the bot's chat for this person moved
     /// (`CHAT_MOVED`, contracts `threads::CHAT_MOVED_ERROR_CODE`).
     ChatMoved,
+    /// The caller sees the bot, but this change is not theirs to make.
+    Forbidden(&'static str),
 }
+
+pub(crate) const BOT_MODE_FORBIDDEN: &str =
+    "Only this bot's creator or a Space owner can change who sees its chats.";
+pub(crate) const BOT_SETTINGS_FORBIDDEN: &str =
+    "Only this bot's creator or a Space owner can change this bot's settings.";
+pub(crate) const SPACE_OWNER_REQUIRED: &str = "Only the space owner can do that";
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -261,6 +272,8 @@ struct Inner {
     /// (spaceId, sectionId) -> section (`botSections` rows).
     sections: BTreeMap<(String, String), BotSection>,
     threads: BTreeMap<String, ThreadRecord>,
+    member_threads: BTreeMap<(String, String), String>,
+    pins: BTreeMap<String, Vec<String>>,
     /// (threadId, userId) -> read state.
     reads: BTreeMap<(String, String), ReadState>,
     /// Claimed email name -> bot id. Names are never reissued, even
@@ -377,11 +390,11 @@ impl Inner {
         }
     }
 
-    fn space_dto(&self, space: &SpaceRecord) -> Space {
+    fn space_dto(&self, space: &SpaceRecord, user_id: &str) -> Space {
         let bots: Vec<SpaceBot> = self
             .bots_in_space(&space.id, false)
             .iter()
-            .map(|r| space_bot_dto(&r.bot))
+            .map(|r| space_bot_dto(&self.bot_view(r, user_id)))
             .collect();
         let groups: Vec<SpaceGroup> = self
             .groups
@@ -491,24 +504,20 @@ impl InMemoryStore {
             return Vec::new();
         }
         let inner = self.lock();
+        if !inner.is_member(actor) {
+            return Vec::new();
+        }
         let mut hits: Vec<(String, i64, SearchHit)> = Vec::new();
         for (thread_id, thread) in &inner.threads {
+            let Some(target) = inner.visible_thread_target(actor, thread_id) else {
+                continue;
+            };
             for message in &thread.messages {
-                let (space_id, bot_ref, group_ref) = match message.bot_id.as_deref() {
-                    Some(bot_id) => match inner.bots.get(bot_id) {
-                        Some(record) => (
-                            record.bot.space_id.clone(),
-                            Some(record),
-                            None,
-                        ),
-                        None => continue,
-                    },
-                    None => match inner.groups.values().find(|g| &g.thread_id == thread_id) {
-                        Some(group) => (group.space_id.clone(), None, Some(group)),
-                        None => continue,
-                    },
-                };
-                if space_id != actor.space_id.as_str() {
+                if message
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, MessageBlock::Delivery))
+                {
                     continue;
                 }
                 let Ok(blocks) = serde_json::to_value(&message.blocks) else {
@@ -518,22 +527,21 @@ impl InMemoryStore {
                 if !rakazo_auth::content_rows::message_matches_search(&text, &terms) {
                     continue;
                 }
-                let (bot_id, bot_name, group_id, group_name, title) = match (bot_ref, group_ref) {
-                    (Some(record), _) => (
+                let (bot_id, bot_name, group_id, group_name, title) = match target {
+                    ChatTarget::Bot(record) => (
                         Some(record.bot.id.clone()),
                         Some(record.bot.name.clone()),
                         None,
                         None,
                         record.bot.name.clone(),
                     ),
-                    (_, Some(group)) => (
+                    ChatTarget::Group(group) => (
                         None,
                         None,
                         Some(group.id.clone()),
                         Some(group.name.clone()),
                         group.name.clone(),
                     ),
-                    _ => continue,
                 };
                 hits.push((
                     message.created_at.clone(),
@@ -679,15 +687,23 @@ impl InMemoryStore {
             .filter_map(|id| inner.spaces.get(id))
             .filter(|s| s.members.iter().any(|m| m == user_id))
             .collect();
-        let spaces: Vec<Space> = mine.iter().map(|s| inner.space_dto(s)).collect();
+        let spaces: Vec<Space> = mine
+            .iter()
+            .map(|s| inner.space_dto(s, actor.user_id.as_str()))
+            .collect();
         let current_space = inner
             .spaces
             .get(actor.space_id.as_str())
             .expect("actor space ensured");
+        let current_member = inner.is_member(actor);
         let current_bots: Vec<serde_json::Value> = inner
             .bots_in_space(current_space.id.as_str(), false)
             .iter()
-            .map(|r| serde_json::to_value(space_bot_dto(&r.bot)).expect("SpaceBot serializes"))
+            .filter(|_| current_member)
+            .map(|r| {
+                serde_json::to_value(space_bot_dto(&inner.bot_view(r, user_id)))
+                    .expect("SpaceBot serializes")
+            })
             .collect();
         let first_bot_due = current_bots.is_empty();
         SpaceNavigation {
@@ -698,11 +714,15 @@ impl InMemoryStore {
                 groups: inner
                     .groups
                     .values()
-                    .filter(|g| g.space_id == current_space.id && g.archived_at.is_none())
+                    .filter(|g| {
+                        current_member && g.space_id == current_space.id && inner.group_chat_open(g)
+                    })
                     .map(|g| inner.full_group_dto(g))
                     .collect(),
                 external_conversations: Vec::new(),
-                bot_sections: inner.space_dto(current_space).bot_sections,
+                bot_sections: inner
+                    .space_dto(current_space, actor.user_id.as_str())
+                    .bot_sections,
             },
             spaces,
             first_bot_due,
@@ -721,7 +741,7 @@ impl InMemoryStore {
             .get(input.space_id.as_str())
             .filter(|s| s.members.iter().any(|m| m == actor.user_id.as_str()))
             .ok_or(StoreError::NotFound)?;
-        Ok(inner.space_dto(space))
+        Ok(inner.space_dto(space, actor.user_id.as_str()))
     }
 
     /// `spaces.create` (TS `createSpaceForMember`): name is trimmed
@@ -742,7 +762,7 @@ impl InMemoryStore {
             is_default: false,
             members: vec![actor.user_id.as_str().to_owned()],
         };
-        let dto = inner.space_dto(&record);
+        let dto = inner.space_dto(&record, actor.user_id.as_str());
         insert_space(&mut inner, record);
         Ok(dto)
     }
@@ -752,25 +772,28 @@ impl InMemoryStore {
     /// `bots.list`: non-archived bots of the actor's space, TS order.
     pub fn list_bots(&self, actor: &Actor) -> Vec<Bot> {
         self.ensure_actor_space(actor);
-        let inner = self.lock();
-        inner
+        let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return Vec::new();
+        }
+        let ids: Vec<_> = inner
             .bots_in_space(actor.space_id.as_str(), false)
             .iter()
-            .map(|r| r.bot.clone())
+            .map(|record| record.bot.id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| Self::bot_for_actor(&mut inner, actor, &id, false).ok())
             .collect()
     }
 
-    /// `bots.get` / resolver reads: one bot in the actor's space.
-    /// Archived bots are hidden (TS `getBot` without `includeArchived`).
+    /// Archived bots are hidden from the active bot view.
     pub fn get_bot(&self, actor: &Actor, bot_id: &str) -> StoreResult<Bot> {
         self.ensure_actor_space(actor);
-        let inner = self.lock();
-        get_bot_record(&inner, actor.space_id.as_str(), bot_id, false).map(|r| r.bot.clone())
+        Self::bot_for_actor(&mut self.lock(), actor, bot_id, false)
     }
 
     pub fn get_bot_including_archived(&self, actor: &Actor, bot_id: &str) -> StoreResult<Bot> {
-        let inner = self.lock();
-        get_bot_record(&inner, actor.space_id.as_str(), bot_id, true).map(|r| r.bot.clone())
+        Self::bot_for_actor(&mut self.lock(), actor, bot_id, true)
     }
 
     /// Membership read for the live session resolver (`None` when the
@@ -782,56 +805,7 @@ impl InMemoryStore {
         Some(space.members.iter().any(|m| m == user_id))
     }
 
-    /// Store-backed `resolveThreadTarget` for the subscribe stream:
-    /// `(thread_id, bot_id, space_id)` for a bot / group / direct
-    /// thread target, `None` for an unknown target (404 in TS).
-    pub fn resolve_subscribe_thread(
-        &self,
-        bot_id: Option<&str>,
-        group_id: Option<&str>,
-        thread_id: Option<&str>,
-    ) -> Option<(String, String, String)> {
-        let inner = self.lock();
-        if let Some(bot_id) = bot_id {
-            let bot = inner.bots.get(bot_id)?;
-            return Some((
-                bot.bot.thread_id.clone(),
-                bot_id.to_owned(),
-                bot.bot.space_id.clone(),
-            ));
-        }
-        if let Some(group_id) = group_id {
-            let group = inner.groups.get(group_id)?;
-            return Some((
-                group.thread_id.clone(),
-                group.thread_id.clone(),
-                group.space_id.clone(),
-            ));
-        }
-        let thread_id = thread_id?;
-        if !inner.threads.contains_key(thread_id) {
-            return None;
-        }
-        if let Some(bot) = inner.bots.values().find(|r| r.bot.thread_id == thread_id) {
-            return Some((
-                thread_id.to_owned(),
-                bot.bot.id.clone(),
-                bot.bot.space_id.clone(),
-            ));
-        }
-        if let Some(group) = inner.groups.values().find(|g| g.thread_id == thread_id) {
-            return Some((
-                thread_id.to_owned(),
-                thread_id.to_owned(),
-                group.space_id.clone(),
-            ));
-        }
-        Some((
-            thread_id.to_owned(),
-            thread_id.to_owned(),
-            thread_id.to_owned(),
-        ))
-    }
+
 }
 
 fn clone_space(s: &SpaceRecord) -> SpaceRecord {
@@ -912,13 +886,17 @@ impl InMemoryStore {
         let space_id = actor.space_id.as_str().to_owned();
         let spawn_key = input.spawn_key.clone().or_else(|| input.id.clone());
         let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
         if let Some(key) = &spawn_key
             && let Some(existing) = inner
                 .bots
                 .values()
                 .find(|r| r.bot.space_id == space_id && r.bot.spawn_key.as_ref() == Some(key))
         {
-            return Ok(existing.bot.clone());
+            let id = existing.bot.id.clone();
+            return Self::bot_for_actor(&mut inner, actor, &id, true);
         }
         let bot_id = input.id.clone().unwrap_or_else(|| inner.next_id("bot"));
         if inner.bots.contains_key(&bot_id) {
@@ -1000,7 +978,7 @@ impl InMemoryStore {
                 email_name: None,
             },
         );
-        Ok(bot)
+        Self::bot_for_actor(&mut inner, actor, &bot.id, false)
     }
 
     /// `bots.update`: optimistic-lock conflicts (`expectedInstructions`,
@@ -1027,6 +1005,9 @@ impl InMemoryStore {
         self.ensure_actor_space(actor);
         let space_id = actor.space_id.as_str().to_owned();
         let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
         if let Some(Some(section_id)) = &input.section_id
             && !inner
                 .sections
@@ -1039,6 +1020,17 @@ impl InMemoryStore {
             .get_mut(&input.bot_id)
             .filter(|r| r.bot.space_id == space_id && r.bot.archived_at.is_none())
             .ok_or(StoreError::NotFound)?;
+        let mode_change = input
+            .conversation_mode
+            .is_some_and(|mode| mode != record.bot.conversation_mode);
+        if record.bot.owner_id.as_deref() != Some(actor.user_id.as_str()) {
+            if mode_change {
+                return Err(StoreError::Forbidden(BOT_MODE_FORBIDDEN));
+            }
+            if record.bot.conversation_mode == ConversationMode::Private {
+                return Err(StoreError::Forbidden(BOT_SETTINGS_FORBIDDEN));
+            }
+        }
         if let Some(expected) = &input.expected_instructions
             && *expected != record.bot.instructions
         {
@@ -1153,7 +1145,7 @@ impl InMemoryStore {
             bot.memory_scope = *v;
         }
         bot.updated_at = now_iso();
-        Ok(record.bot.clone())
+        Self::bot_for_actor(&mut inner, actor, &input.bot_id, false)
     }
 
     /// `bots.reorder` (bot-repository.ts): `expectedBotIds` must equal the
@@ -1168,6 +1160,9 @@ impl InMemoryStore {
         self.ensure_actor_space(actor);
         let space_id = actor.space_id.as_str().to_owned();
         let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return not_found();
+        }
         let current: Vec<String> = inner
             .bots_in_space(&space_id, false)
             .iter()
@@ -1206,18 +1201,29 @@ impl InMemoryStore {
         actor: &Actor,
         input: &RemoveBotInput,
     ) -> StoreResult<RemoveBotOutput> {
-        let _ = self.get_bot_including_archived(actor, &input.bot_id)?;
         let space_id = actor.space_id.as_str().to_owned();
         let mut inner = self.lock();
-        let record = inner
-            .bots
-            .remove(&input.bot_id)
-            .filter(|r| r.bot.space_id == space_id)
-            .ok_or(StoreError::NotFound)?;
-        inner.threads.remove(&record.bot.thread_id);
-        inner
-            .reads
-            .retain(|(thread_id, _), _| thread_id != &record.bot.thread_id);
+        if !inner.is_member(actor) {
+            return not_found();
+        }
+        let record = get_bot_record(&inner, &space_id, &input.bot_id, true)?;
+        if record.bot.owner_id.as_deref() != Some(actor.user_id.as_str()) {
+            return Err(StoreError::Forbidden(SPACE_OWNER_REQUIRED));
+        }
+        let mut thread_ids = vec![record.bot.thread_id.clone()];
+        inner.bots.remove(&input.bot_id);
+        inner.member_threads.retain(|(bot_id, _), thread_id| {
+            if bot_id != &input.bot_id {
+                return true;
+            }
+            thread_ids.push(thread_id.clone());
+            false
+        });
+        for thread_id in thread_ids {
+            inner.threads.remove(&thread_id);
+            inner.pins.remove(&thread_id);
+            inner.reads.retain(|(id, _), _| id != &thread_id);
+        }
         let mut removed_group_ids = Vec::new();
         let group_ids: Vec<String> = inner
             .groups
@@ -1235,6 +1241,7 @@ impl InMemoryStore {
             if remove_group {
                 if let Some(group) = inner.groups.remove(&group_id) {
                     inner.threads.remove(&group.thread_id);
+                    inner.pins.remove(&group.thread_id);
                     inner
                         .reads
                         .retain(|(thread_id, _), _| thread_id != &group.thread_id);
@@ -1250,30 +1257,6 @@ impl InMemoryStore {
     }
 
     // -- threads ----------------------------------------------------------
-
-    /// Resolve a thread target inside the actor's space (TS
-    /// `resolveThreadTarget`): bot target -> the bot's own thread,
-    /// group target -> the group's thread. Returns the thread id.
-    fn resolve_thread_id(
-        inner: &Inner,
-        actor: &Actor,
-        bot_id: Option<&str>,
-        group_id: Option<&str>,
-        include_archived: bool,
-    ) -> StoreResult<String> {
-        if let Some(bot_id) = bot_id {
-            let record = get_bot_record(inner, actor.space_id.as_str(), bot_id, include_archived)?;
-            return Ok(record.bot.thread_id.clone());
-        }
-        let group_id = group_id.ok_or(StoreError::NotFound)?;
-        let group = inner
-            .groups
-            .get(group_id)
-            .filter(|g| g.space_id == actor.space_id.as_str())
-            .filter(|g| include_archived || g.archived_at.is_none())
-            .ok_or(StoreError::NotFound)?;
-        Ok(group.thread_id.clone())
-    }
 
     /// Append a message under the store lock; seq is latest+1 (TS
     /// `nextMessageSeq`, messages here are contiguous from 0).
@@ -1381,7 +1364,7 @@ impl InMemoryStore {
     ) -> StoreResult<ThreadMessage> {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
-        let thread_id = Self::resolve_thread_id(&inner, actor, Some(bot_id), None, true)?;
+        let thread_id = Self::resolve_thread_id(&mut inner, actor, Some(bot_id), None, true)?;
         let message = Self::append_message(
             &mut inner,
             &thread_id,
@@ -1390,11 +1373,12 @@ impl InMemoryStore {
             Some(bot_id.to_owned()),
             None,
         );
-        let members: Vec<String> = inner
-            .spaces
-            .get(actor.space_id.as_str())
-            .map(|s| s.members.clone())
-            .unwrap_or_default();
+        let is_private = inner.bots[bot_id].bot.conversation_mode == ConversationMode::Private;
+        let members = if is_private {
+            vec![actor.user_id.as_str().to_owned()]
+        } else {
+            inner.spaces[actor.space_id.as_str()].members.clone()
+        };
         for user_id in members {
             let entry = inner
                 .reads
@@ -1406,8 +1390,10 @@ impl InMemoryStore {
             entry.unread = true;
         }
         if let Some(record) = inner.bots.get_mut(bot_id) {
-            record.bot.preview = text.to_owned();
-            record.bot.unread = true;
+            if !is_private {
+                record.bot.preview = text.to_owned();
+                record.bot.unread = true;
+            }
             record.bot.updated_at = now_iso();
         }
         Ok(message)
@@ -1434,9 +1420,9 @@ impl InMemoryStore {
     ) -> StoreResult<rakazo_contracts::threads::ThreadMessagePage> {
         use rakazo_contracts::threads::ThreadMessagePage;
         self.ensure_actor_space(actor);
-        let inner = self.lock();
+        let mut inner = self.lock();
         let thread_id = Self::resolve_thread_id(
-            &inner,
+            &mut inner,
             actor,
             input.target.bot_id.as_deref(),
             input.target.group_id.as_deref(),
@@ -1458,7 +1444,7 @@ impl InMemoryStore {
             if let Some(target) = target_seq {
                 let half = page_size / 2;
                 let min_seq = (target - half).max(0);
-                let max_seq = target + half;
+                let max_seq = target.saturating_add(half);
                 let rows: Vec<ThreadMessage> = thread
                     .messages
                     .iter()
@@ -1702,7 +1688,7 @@ impl InMemoryStore {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
         let thread_id = Self::resolve_thread_id(
-            &inner,
+            &mut inner,
             actor,
             input.target.bot_id.as_deref(),
             input.target.group_id.as_deref(),
@@ -1827,12 +1813,14 @@ impl InMemoryStore {
         if let Some(bot_id) = &input.target.bot_id
             && let Some(record) = inner.bots.get_mut(bot_id)
         {
-            if !text.is_empty() {
-                record.bot.preview = text;
-            } else if let Some(first) = artifacts.first() {
-                record.bot.preview = first.name.clone();
+            if record.bot.conversation_mode == ConversationMode::Shared {
+                if !text.is_empty() {
+                    record.bot.preview = text;
+                } else if let Some(first) = artifacts.first() {
+                    record.bot.preview = first.name.clone();
+                }
+                record.bot.unread = false;
             }
-            record.bot.unread = false;
             record.bot.updated_at = now_iso();
         }
         Ok((output, Some(message)))
@@ -1851,7 +1839,7 @@ impl InMemoryStore {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
         let thread_id = Self::resolve_thread_id(
-            &inner,
+            &mut inner,
             actor,
             input.target.bot_id.as_deref(),
             input.target.group_id.as_deref(),
@@ -1872,6 +1860,7 @@ impl InMemoryStore {
         let unread_now = inner.reads.get(&key).map(|r| r.unread).unwrap_or(false);
         if let Some(bot_id) = &input.target.bot_id
             && let Some(record) = inner.bots.get_mut(bot_id)
+            && record.bot.conversation_mode == ConversationMode::Shared
         {
             record.bot.unread = unread_now;
         }
@@ -1893,7 +1882,7 @@ impl InMemoryStore {
         self.ensure_actor_space(actor);
         let mut inner = self.lock();
         let thread_id = Self::resolve_thread_id(
-            &inner,
+            &mut inner,
             actor,
             input.target.bot_id.as_deref(),
             input.target.group_id.as_deref(),
@@ -1924,6 +1913,7 @@ impl InMemoryStore {
         }
         if let Some(bot_id) = &input.target.bot_id
             && let Some(record) = inner.bots.get_mut(bot_id)
+            && record.bot.conversation_mode == ConversationMode::Shared
         {
             record.bot.unread = true;
         }
@@ -2016,7 +2006,10 @@ impl InMemoryStore {
     /// instruction history stripped (TS `ListedBot`).
     pub fn list_archived_bots(&self, actor: &Actor) -> Vec<Bot> {
         self.ensure_actor_space(actor);
-        let inner = self.lock();
+        let mut inner = self.lock();
+        if !inner.is_member(actor) {
+            return Vec::new();
+        }
         let mut rows: Vec<&BotRecord> = inner
             .bots
             .values()
@@ -2031,9 +2024,10 @@ impl InMemoryStore {
                 .then(a.bot.created_at.cmp(&b.bot.created_at))
                 .then(a.bot.id.cmp(&b.bot.id))
         });
-        rows.iter()
-            .map(|r| {
-                let mut bot = r.bot.clone();
+        let ids: Vec<_> = rows.iter().map(|record| record.bot.id.clone()).collect();
+        ids.into_iter()
+            .filter_map(|id| Self::bot_for_actor(&mut inner, actor, &id, true).ok())
+            .map(|mut bot| {
                 bot.instruction_history = None;
                 bot
             })
@@ -2931,8 +2925,8 @@ impl InMemoryStore {
         group_id: Option<&str>,
     ) -> StoreResult<(String, Vec<ThreadMessage>)> {
         self.ensure_actor_space(actor);
-        let inner = self.lock();
-        let thread_id = Self::resolve_thread_id(&inner, actor, bot_id, group_id, true)?;
+        let mut inner = self.lock();
+        let thread_id = Self::resolve_thread_id(&mut inner, actor, bot_id, group_id, true)?;
         let name = if let Some(bot_id) = bot_id {
             get_bot_record(&inner, actor.space_id.as_str(), bot_id, true)?
                 .bot

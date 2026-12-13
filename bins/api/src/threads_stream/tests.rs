@@ -250,7 +250,11 @@ async fn revoked_session_ends_stream_at_recheck() {
         bot_id: "bot_1".to_owned(),
         space_id: "space_1".to_owned(),
     };
-    let mut stream = Box::pin(follow_stream(state.clone(), resolved.clone(), -1).await);
+    let mut stream = Box::pin(
+        follow_stream(state.clone(), resolved.clone(), -1, None)
+            .await
+            .unwrap(),
+    );
     // No frame is yielded once the re-check fails (TS throws
     // UNAUTHORIZED out of withHeartbeats, ending the iteration).
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
@@ -260,7 +264,89 @@ async fn revoked_session_ends_stream_at_recheck() {
     let state = ThreadsStreamState::new(source)
         .with_heartbeat_interval(Duration::from_millis(10))
         .with_still_authorized(Arc::new(|| Box::pin(async { true })));
-    let mut stream = Box::pin(follow_stream(state.clone(), resolved.clone(), -1).await);
+    let mut stream = Box::pin(
+        follow_stream(state.clone(), resolved.clone(), -1, None)
+            .await
+            .unwrap(),
+    );
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
     assert!(matches!(first, Ok(Some(Ok(_)))), "heartbeat frame yielded");
+}
+
+struct WakeReplay {
+    wakes: broadcast::Sender<()>,
+    next_cursor: std::sync::atomic::AtomicI64,
+}
+
+impl EventSource for WakeReplay {
+    fn subscribe<'a>(
+        &'a self,
+        _: Option<&'a Actor>,
+        thread_id: &'a str,
+        _: i64,
+    ) -> SourceFuture<'a, Result<(EventBatch, SubscribeFeed), SubscribeError>> {
+        Box::pin(async move {
+            Ok((
+                EventBatch {
+                    events: vec![event(1, thread_id, "bot")],
+                    scanned_through: 2,
+                },
+                SubscribeFeed::Wake(self.wakes.subscribe()),
+            ))
+        })
+    }
+
+    fn events_after<'a>(
+        &'a self,
+        _: Option<&'a Actor>,
+        thread_id: &'a str,
+        cursor: i64,
+    ) -> SourceFuture<'a, Result<EventBatch, SubscribeError>> {
+        Box::pin(async move {
+            let expected = self
+                .next_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(cursor, expected);
+            match cursor {
+                2 => {
+                    self.wakes.send(()).unwrap();
+                    Ok(EventBatch {
+                        events: Vec::new(),
+                        scanned_through: 3,
+                    })
+                }
+                3 => Ok(EventBatch {
+                    events: vec![event(4, thread_id, "bot")],
+                    scanned_through: 4,
+                }),
+                4 => Err(SubscribeError::StorageUnavailable),
+                other => panic!("unexpected replay cursor {other}"),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn follow_advances_across_skipped_rows_and_returns_a_retryable_error() {
+    let (wakes, _) = broadcast::channel(8);
+    let state = ThreadsStreamState::new(Arc::new(WakeReplay {
+        wakes: wakes.clone(),
+        next_cursor: std::sync::atomic::AtomicI64::new(2),
+    }));
+    let resolved = ResolvedThread {
+        thread_id: "thread".into(),
+        space_id: "space".into(),
+        bot_id: "bot".into(),
+    };
+    let follow = follow_stream(state, resolved, -1, None).await.unwrap();
+    tokio::pin!(follow);
+    assert!(matches!(follow.next().await, Some(Ok(_))));
+    wakes.send(()).unwrap();
+    assert!(matches!(follow.next().await, Some(Ok(_))));
+    wakes.send(()).unwrap();
+    assert!(matches!(
+        follow.next().await,
+        Some(Err(SubscribeError::StorageUnavailable))
+    ));
+    assert!(follow.next().await.is_none());
 }

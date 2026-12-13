@@ -62,3 +62,72 @@ async fn pg_private_routine_uses_its_creators_chat_and_waits_if_it_becomes_hidde
         assert_eq!(outcome.fires.iter().map(|fire| &fire.routine_id).collect::<Vec<_>>(), [&ready]);
     }).await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_cancelled_routine_rejects_writes_from_the_previous_fence() {
+    use crate::run_store::PgRunStore;
+
+    with_fixture(|db| async move {
+        let run = db
+            .run("stopped", &db.thread, &db.owner, "routine", 0, "Test")
+            .await;
+        db.canonical_run(&run, &db.owner, "routine", None).await;
+        let store = PgRunStore::new(db.pool.clone());
+        store
+            .transition(&run.run_id, RunStatus::Leased)
+            .await
+            .unwrap();
+        store
+            .transition(&run.run_id, RunStatus::Running)
+            .await
+            .unwrap();
+        let fence = store.get(&run.run_id).await.unwrap().unwrap().fence;
+        assert!(store.touch_fenced(&run.run_id, fence).await.unwrap());
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM threads WHERE id = $1 FOR UPDATE")
+            .bind(&db.thread)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            rakazo_db::run_cancellation::cancel_locked_thread_run(
+                &mut tx,
+                &run.run_id,
+                &db.thread,
+                &db.space,
+                &db.bot,
+            )
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
+
+        let stopped = store.get(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, RunStatus::Cancelled);
+        assert_eq!(stopped.fence, fence + 1);
+        assert_eq!(
+            stopped.status_history,
+            [
+                RunStatus::Queued,
+                RunStatus::Leased,
+                RunStatus::Running,
+                RunStatus::Cancelled,
+            ]
+        );
+        assert!(!store.touch_fenced(&run.run_id, fence).await.unwrap());
+        assert!(
+            !store
+                .transition_fenced(&run.run_id, RunStatus::Completed, fence)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_error_fenced(&run.run_id, "Test", fence)
+                .await
+                .unwrap()
+        );
+    })
+    .await;
+}

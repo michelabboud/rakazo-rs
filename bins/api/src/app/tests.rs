@@ -226,7 +226,21 @@ async fn subscribe_target_response(pool: PgPool) -> (StatusCode, HeaderMap, Valu
         std::sync::Arc::new(crate::store::InMemoryStore::new()),
         Some(std::sync::Arc::new(crate::store_pg::PgStore::new(pool))),
     );
+    let actor = crate::auth_guard::ActorContext {
+        actor: rakazo_contracts::ids::Actor {
+            user_id: rakazo_contracts::ids::Id::new("viewer").unwrap(),
+            space_id: rakazo_contracts::ids::Id::new("space").unwrap(),
+            email: "viewer@example.test".into(),
+            is_deployment_owner: false,
+        },
+        session_id: None,
+        space_paused: None,
+        user_labs: vec![],
+        browser_session_cookie: None,
+        native_session_id: None,
+    };
     let router = threads_stream::threads_subscribe_router(state)
+        .layer(axum::Extension(actor))
         .layer(middleware::from_fn(wrap_rpc_error_envelope));
     call_get(router, "/rpc/threads/subscribe?threadId=thread-test").await
 }

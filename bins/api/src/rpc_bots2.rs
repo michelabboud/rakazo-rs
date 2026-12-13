@@ -116,6 +116,7 @@ impl From<PgStoreError> for Bots2Err {
             PgStoreError::NotFound => Bots2Err::Store(StoreError::NotFound),
             PgStoreError::Conflict(m) => Bots2Err::Store(StoreError::Conflict(m)),
             PgStoreError::BadRequest(m) => Bots2Err::Store(StoreError::BadRequest(m)),
+            PgStoreError::Forbidden(m) => Bots2Err::Store(StoreError::Forbidden(m)),
             PgStoreError::ChatMoved => Bots2Err::Store(StoreError::ChatMoved),
             PgStoreError::Db(m) => Bots2Err::Db(m),
         }
@@ -334,6 +335,7 @@ fn store_error(err: StoreError) -> RpcError {
         },
         StoreError::Conflict(message) => conflict(message),
         StoreError::BadRequest(message) => RpcError::bad_request(message),
+        StoreError::Forbidden(message) => RpcError::forbidden(message),
         StoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),
