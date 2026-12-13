@@ -42,7 +42,7 @@ use rakazo_adapters::{
 };
 use rakazo_contracts::ids::RunStatus;
 use rakazo_adapters::tools_executor::{
-    EffectReceipts, MemoryEffectReceipts,
+    EffectReceiptUnavailable, EffectReceipts, MemoryEffectReceipts,
 };
 use rakazo_db::{ClaimedJob, EffectReceiptRepository, Job};
 
@@ -343,15 +343,12 @@ impl EffectReceipts for PgEffectReceipts {
     fn get<'a>(
         &'a self,
         effect_key: &'a str,
-    ) -> rakazo_adapters::types::BoxFuture<'a, Option<serde_json::Value>> {
+    ) -> rakazo_adapters::types::BoxFuture<'a, Result<Option<serde_json::Value>, EffectReceiptUnavailable>> {
         Box::pin(async move {
-            match self.repo.get(&self.run_id, effect_key).await {
-                Ok(found) => found,
-                Err(error) => {
-                    tracing::warn!(%error, run_id = %self.run_id, "effect receipt read failed; treating as unrecorded");
-                    None
-                }
-            }
+            self.repo.get(&self.run_id, effect_key).await.map_err(|_| {
+                tracing::warn!(run_id = %self.run_id, class = "database", "effect receipt read failed");
+                EffectReceiptUnavailable
+            })
         })
     }
 
@@ -361,8 +358,8 @@ impl EffectReceipts for PgEffectReceipts {
         result: &'a serde_json::Value,
     ) -> rakazo_adapters::types::BoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Err(error) = self.repo.record(&self.run_id, effect_key, result).await {
-                tracing::warn!(%error, run_id = %self.run_id, "effect receipt write failed");
+            if self.repo.record(&self.run_id, effect_key, result).await.is_err() {
+                tracing::warn!(run_id = %self.run_id, class = "database", "effect receipt write failed");
             }
         })
     }
@@ -627,11 +624,11 @@ async fn handle_run_continue(
                     ),
                     activity: true,
                 };
-                let recorded = store
-                    .record_event_fenced(&run_id, &event, fence)
-                    .await
-                    .unwrap_or(false);
-                if !recorded {
+                let recorded = store.record_event_fenced(&run_id, &event, fence).await;
+                if recorded.is_err() {
+                    tracing::warn!(run_id = %run_id, class = "storage", "tool progress could not be stored");
+                }
+                if !matches!(recorded, Ok(true)) {
                     lost.store(true, Ordering::SeqCst);
                     signal.abort();
                 }

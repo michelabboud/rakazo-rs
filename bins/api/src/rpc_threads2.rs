@@ -104,6 +104,7 @@ pub enum StoreError {
     BadRequest(String),
     /// `expectedThreadId` mismatch (TS `CHAT_MOVED`, chat-moved.ts).
     ChatMoved,
+    Forbidden(&'static str),
     /// Storage failure behind the PG-backed procedures (H8).
     Storage(String),
 }
@@ -115,6 +116,7 @@ impl From<crate::store::StoreError> for StoreError {
             crate::store::StoreError::Conflict(message) => Self::Conflict(message),
             crate::store::StoreError::BadRequest(message) => Self::BadRequest(message),
             crate::store::StoreError::ChatMoved => Self::ChatMoved,
+            crate::store::StoreError::Forbidden(message) => Self::Forbidden(message),
         }
     }
 }
@@ -138,6 +140,7 @@ fn store_error(err: StoreError) -> RpcError {
             status: 409,
         },
         StoreError::BadRequest(message) => RpcError::bad_request(message),
+        StoreError::Forbidden(message) => RpcError::forbidden(message),
         StoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),

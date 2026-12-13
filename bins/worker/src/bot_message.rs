@@ -59,7 +59,7 @@ pub async fn persist_bot_completion(
     .await
     .map_err(|e| e.to_string())?;
     let Some(thread) = thread else {
-        tx.rollback().await.ok();
+        tx.rollback().await.map_err(|e| e.to_string())?;
         return Err(format!("thread {thread_id} not found for bot message"));
     };
     let space_id: String = thread.try_get("spaceId").map_err(|e| e.to_string())?;
@@ -76,30 +76,21 @@ pub async fn persist_bot_completion(
     .await
     .map_err(|e| e.to_string())?;
     let Some(run) = run else {
-        tx.rollback().await.ok();
+        tx.rollback().await.map_err(|e| e.to_string())?;
         return Ok(false);
     };
     let fence: i64 = run.try_get("fence").map_err(|e| e.to_string())?;
     if fence != expected_fence {
-        tx.rollback().await.ok();
+        tx.rollback().await.map_err(|e| e.to_string())?;
         return Ok(false);
     }
     let status_text: String = run.try_get("status").map_err(|e| e.to_string())?;
-    let current = status_parse(&status_text)
-        .map_err(|e| format!("run {run_id} has unknown status {status_text}: {e}"))?;
+    let current = status_parse(&status_text).map_err(|e| e.to_string())?;
     assert_transition(current, RunStatus::Completed)
         .map_err(|e| format!("run {run_id} cannot complete from {status_text}: {e}"))?;
-    let history: Vec<RunStatus> = {
-        let raw: serde_json::Value = run.try_get("status_history").map_err(|e| e.to_string())?;
-        raw.as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str().and_then(|t| status_parse(t).ok()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let history = crate::run_store::decode_status_history(
+        run.try_get("status_history").map_err(|e| e.to_string())?,
+    ).map_err(|e| e.to_string())?;
 
     // Message seq: TS counter semantics (zero-based) with the
     // legacy max-seq guard, identical to the API send allocation.
@@ -251,7 +242,7 @@ pub async fn persist_bot_completion(
     .await
     .map_err(|e| e.to_string())?;
     if settled.rows_affected() != 1 {
-        tx.rollback().await.ok();
+        tx.rollback().await.map_err(|e| e.to_string())?;
         return Ok(false);
     }
     tx.commit().await.map_err(|e| e.to_string())?;

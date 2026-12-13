@@ -38,8 +38,14 @@ pub(crate) enum ContextError {
 }
 
 impl From<sqlx::Error> for ContextError {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Storage
+    fn from(error: sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::ColumnIndexOutOfBounds { .. }
+            | sqlx::Error::Decode(_) => Self::Row,
+            _ => Self::Storage,
+        }
     }
 }
 

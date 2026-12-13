@@ -465,9 +465,13 @@ impl PgEventSource {
                     ContentReadError::Storage => SubscribeError::StorageUnavailable,
                     _ => SubscribeError::Internal,
                 })?;
-                let created_at = crate::pg_timestamp::utc_timestamp(row, "createdAt")
-                    .map(crate::store_pg::iso_of)
-                    .map_err(subscribe_target_lookup_failure)?;
+                let created_at = match crate::pg_timestamp::utc_timestamp(row, "createdAt") {
+                    Ok(timestamp) => crate::store_pg::iso_of(timestamp),
+                    Err(_) => {
+                        tracing::warn!(seq = after, "skipping event with unreadable creation timestamp");
+                        continue;
+                    }
+                };
                 out.push(ProductEvent {
                     id,
                     space_id: actor.space_id.as_str().to_owned(),

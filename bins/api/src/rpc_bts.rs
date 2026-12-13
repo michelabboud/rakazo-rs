@@ -224,6 +224,7 @@ fn store_error(err: StoreError) -> RpcError {
             status: 409,
         },
         StoreError::BadRequest(message) => RpcError::bad_request(message),
+        StoreError::Forbidden(message) => RpcError::forbidden(message),
         StoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),
@@ -247,13 +248,14 @@ fn pg_error(err: PgStoreError) -> RpcError {
             status: 409,
         },
         PgStoreError::BadRequest(message) => RpcError::bad_request(message),
+        PgStoreError::Forbidden(message) => RpcError::forbidden(message),
         PgStoreError::ChatMoved => RpcError {
             code: "CHAT_MOVED",
             message: "This chat moved. Refresh and try again.".into(),
             status: 409,
         },
-        PgStoreError::Db(_) => {
-            tracing::warn!("postgres store error");
+        PgStoreError::Db(detail) => {
+            tracing::warn!(error = %detail, "postgres store error");
             RpcError {
                 code: "INTERNAL_SERVER_ERROR",
                 message: "Internal Server Error".into(),

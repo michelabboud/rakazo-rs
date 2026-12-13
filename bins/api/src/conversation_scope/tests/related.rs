@@ -13,25 +13,45 @@ async fn pg_bot_mutations_require_current_authority() {
             )
             .await
             .unwrap();
-        for bot_id in [&private.id, "missing"] {
-            missing(
-                f.store
-                    .update_bot(&f.bob, &input(json!({"botId": bot_id, "name": "Other"})))
-                    .await,
-            );
-            missing(
+        let forbidden = |error: PgStoreError, message: &str| {
+            assert_eq!(error.to_string(), format!("forbidden: {message}"));
+        };
+        let rename = |bot_id: &str| input(json!({"botId": bot_id, "name": "Other"}));
+        forbidden(
+            f.store.update_bot(&f.bob, &rename(&private.id)).await.unwrap_err(),
+            crate::store::BOT_SETTINGS_FORBIDDEN,
+        );
+        forbidden(
+            f.store
+                .set_bot_computer(&f.bob, &private.id, rakazo_contracts::ids::ComputerMode::Team)
+                .await
+                .unwrap_err(),
+            crate::store::BOT_SETTINGS_FORBIDDEN,
+        );
+        for bot_id in [&private.id, &shared.id] {
+            forbidden(
                 f.store
                     .remove_bot(&f.bob, &input(json!({"botId": bot_id})))
-                    .await,
+                    .await
+                    .unwrap_err(),
+                crate::store::SPACE_OWNER_REQUIRED,
             );
         }
+        missing(f.store.update_bot(&f.bob, &rename("missing")).await);
         missing(
+            f.store
+                .remove_bot(&f.bob, &input(json!({"botId": "missing"})))
+                .await,
+        );
+        forbidden(
             f.store
                 .update_bot(
                     &f.bob,
                     &input(json!({"botId": shared.id, "conversationMode": "private"})),
                 )
-                .await,
+                .await
+                .unwrap_err(),
+            crate::store::BOT_MODE_FORBIDDEN,
         );
         missing(
             f.store

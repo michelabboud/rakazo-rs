@@ -66,7 +66,15 @@ pub enum StoreError {
     /// Send refused because the bot's chat for this person moved
     /// (`CHAT_MOVED`, contracts `threads::CHAT_MOVED_ERROR_CODE`).
     ChatMoved,
+    /// The caller sees the bot, but this change is not theirs to make.
+    Forbidden(&'static str),
 }
+
+pub(crate) const BOT_MODE_FORBIDDEN: &str =
+    "Only this bot's creator or a Space owner can change who sees its chats.";
+pub(crate) const BOT_SETTINGS_FORBIDDEN: &str =
+    "Only this bot's creator or a Space owner can change this bot's settings.";
+pub(crate) const SPACE_OWNER_REQUIRED: &str = "Only the space owner can do that";
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -1015,10 +1023,13 @@ impl InMemoryStore {
         let mode_change = input
             .conversation_mode
             .is_some_and(|mode| mode != record.bot.conversation_mode);
-        if (mode_change || record.bot.conversation_mode == ConversationMode::Private)
-            && record.bot.owner_id.as_deref() != Some(actor.user_id.as_str())
-        {
-            return not_found();
+        if record.bot.owner_id.as_deref() != Some(actor.user_id.as_str()) {
+            if mode_change {
+                return Err(StoreError::Forbidden(BOT_MODE_FORBIDDEN));
+            }
+            if record.bot.conversation_mode == ConversationMode::Private {
+                return Err(StoreError::Forbidden(BOT_SETTINGS_FORBIDDEN));
+            }
         }
         if let Some(expected) = &input.expected_instructions
             && *expected != record.bot.instructions
@@ -1197,7 +1208,7 @@ impl InMemoryStore {
         }
         let record = get_bot_record(&inner, &space_id, &input.bot_id, true)?;
         if record.bot.owner_id.as_deref() != Some(actor.user_id.as_str()) {
-            return not_found();
+            return Err(StoreError::Forbidden(SPACE_OWNER_REQUIRED));
         }
         let mut thread_ids = vec![record.bot.thread_id.clone()];
         inner.bots.remove(&input.bot_id);

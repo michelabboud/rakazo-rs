@@ -10,18 +10,23 @@
 //! writers yet and join this migration when their stores land; their
 //! rows stay plaintext-readable through the passthrough opens.
 
+use std::collections::HashSet;
+
 use rakazo_auth::content_crypto::{
-    ContentLocation, ciphertext_key_id, is_ciphertext, json_key_ids, json_needs_sealing, seal_text,
+    ContentLocation, SEALED_FIELD, ciphertext_key_id, is_ciphertext,
+    json_key_ids, json_needs_sealing, seal_text,
 };
 use rakazo_auth::content_rows::{
-    ContentKeyRing, message_search_tokens, open_json_located, open_prompt_text, seal_event_payload,
-    seal_message_blocks, seal_reply_quotes,
+    ContentKeyRing, message_search_tokens, seal_event_payload, seal_message_blocks,
+    seal_reply_quotes,
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
-use sqlx::Row;
+use sqlx::postgres::PgRow;
 
+use crate::content_read::{ContentSource, open_json, open_text};
 use crate::error::{DbError, Result};
+use crate::pg_row::column;
 
 /// TS `ContentMigrationMode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +67,128 @@ fn location(table: &str, column: &str, row_id: &str, owner: &str) -> ContentLoca
     }
 }
 
-fn key_err(message: String) -> DbError {
-    DbError::KeyError(message)
+fn scan_error(table: &'static str, operation: &'static str) -> DbError {
+    DbError::ContentMigrationScan { table, operation }
+}
+
+fn row_error(table: &'static str, id: &str, field: &'static str) -> DbError {
+    DbError::ContentMigrationRow {
+        table,
+        row_id: id.to_owned(),
+        field,
+    }
+}
+
+struct ContentRow {
+    table: &'static str,
+    id: String,
+    space_id: String,
+    owner: String,
+}
+
+impl ContentRow {
+    fn decode_scan(row: &PgRow, table: &'static str) -> Result<Self> {
+        let label: Option<&str> =
+            column(row, "row_label").map_err(|_| scan_error(table, "decode row id"))?;
+        let id =
+            column(row, "id").map_err(|_| row_error(table, label.unwrap_or("<null>"), "id"))?;
+        Self::decode(row, table, id)
+    }
+
+    fn decode(row: &PgRow, table: &'static str, id: String) -> Result<Self> {
+        // A message takes its space from its thread. One whose thread is gone has no key
+        // to use, so an operator must delete it or restore the thread before resuming.
+        let space_field = if table == "messages" { "its thread or the thread's spaceId is missing" } else { "spaceId" };
+        let space_id = column(row, "space_id").map_err(|_| row_error(table, &id, space_field))?;
+        let owner = column(row, "owner").map_err(|_| row_error(table, &id, "threadId"))?;
+        Ok(Self {
+            table,
+            id,
+            space_id,
+            owner,
+        })
+    }
+
+    fn location(&self, field: &str) -> ContentLocation {
+        location(self.table, field, &self.id, &self.owner)
+    }
+
+    fn error(&self, field: &'static str) -> DbError {
+        row_error(self.table, &self.id, field)
+    }
+
+    fn get<'r, T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>>(
+        &self,
+        row: &'r PgRow,
+        field: &'static str,
+    ) -> Result<T> {
+        column(row, field).map_err(|_| self.error(field))
+    }
+
+    async fn current_key(
+        &self,
+        pool: &PgPool,
+        ring: &ContentKeyRing,
+        loaded: &mut HashSet<String>,
+    ) -> Result<rakazo_auth::content_crypto::DataKey> {
+        // Opening a row may have cached only its old key.
+        if loaded.insert(self.space_id.clone()) {
+            crate::space_keys::load_space_keys(pool, ring, &self.space_id)
+                .await
+                .map_err(|_| self.error("space key"))?;
+        }
+        crate::space_keys::ensure_current_key(pool, ring, &self.space_id)
+            .await
+            .map_err(|_| self.error("space key"))?
+            .ok_or_else(|| self.error("space key"))
+    }
+
+    fn check_space(&self, key: &rakazo_auth::content_crypto::DataKey) -> Result<()> {
+        if self.space_id != key.space_id {
+            return Err(self.error("spaceId changed during migration"));
+        }
+        Ok(())
+    }
+}
+
+async fn open_sealed_json(
+    pool: &PgPool,
+    ring: &ContentKeyRing,
+    row: &ContentRow,
+    field: &'static str,
+    value: &JsonValue,
+) -> Result<Option<JsonValue>> {
+    let has_envelope = |item: &JsonValue| item.get(SEALED_FIELD).is_some();
+    if value.as_array().map_or_else(
+        || has_envelope(value),
+        |items| items.iter().any(has_envelope),
+    ) {
+        return open_json(
+            ContentSource::Pool(pool),
+            Some(ring),
+            &row.space_id,
+            &row.location(field),
+            value.clone(),
+        )
+        .await
+        .map(Some)
+        .map_err(|_| row.error(field));
+    }
+    Ok(None)
+}
+
+fn check_message_shape(
+    row: &ContentRow,
+    blocks: &JsonValue,
+    quotes: Option<&JsonValue>,
+) -> Result<()> {
+    if !blocks.is_array() {
+        return Err(row.error("blocks"));
+    }
+    if quotes.is_some_and(|value| !value.is_array() && !value.is_null()) {
+        return Err(row.error("replyQuotes"));
+    }
+    Ok(())
 }
 
 /// Walk messages/events/tasks by id in batches, rewriting rows that need
@@ -76,11 +201,18 @@ pub async fn migrate_content(
     mode: ContentMigrationMode,
     batch_size: i64,
 ) -> Result<Vec<TableProgress>> {
-    let mut results = Vec::new();
-    results.push(migrate_messages(pool, ring, mode, batch_size).await?);
-    results.push(migrate_events(pool, ring, mode, batch_size).await?);
-    results.push(migrate_tasks(pool, ring, mode, batch_size).await?);
-    Ok(results)
+    if batch_size <= 0 {
+        return Err(DbError::ContentMigrationScan {
+            table: "content tables",
+            operation: "invalid batch size",
+        });
+    }
+    let mut loaded = HashSet::new();
+    Ok(vec![
+        migrate_messages(pool, ring, mode, batch_size, &mut loaded).await?,
+        migrate_events(pool, ring, mode, batch_size, &mut loaded).await?,
+        migrate_tasks(pool, ring, mode, batch_size, &mut loaded).await?,
+    ])
 }
 
 async fn migrate_messages(
@@ -88,64 +220,74 @@ async fn migrate_messages(
     ring: &ContentKeyRing,
     mode: ContentMigrationMode,
     batch_size: i64,
+    loaded: &mut HashSet<String>,
 ) -> Result<TableProgress> {
     let mut progress = TableProgress {
         table: "messages",
         scanned: 0,
         updated: 0,
     };
-    let mut cursor = String::new();
+    let mut cursor: Option<String> = None;
     loop {
         let rows = sqlx::query(
-            r#"SELECT m.id, m.blocks, m."replyQuotes", cardinality(m."searchTokens") > 0 AS tokens,
+            r#"SELECT m.id, m.id::text AS row_label, m.blocks, m."replyQuotes", m."searchTokens",
                  t."spaceId" AS space_id, m."threadId" AS owner
-               FROM messages m JOIN threads t ON t.id = m."threadId"
-               WHERE m.id > $1 ORDER BY m.id LIMIT $2"#,
+               FROM messages m LEFT JOIN threads t ON t.id = m."threadId"
+               WHERE ($1::text IS NULL OR m.id > $1) ORDER BY m.id LIMIT $2"#,
         )
         .bind(&cursor)
         .bind(batch_size)
         .fetch_all(pool)
         .await
-        .map_err(DbError::from)?;
-        if rows.is_empty() {
-            break;
-        }
-        cursor = rows.last().map(|r| r.try_get::<String, _>("id").unwrap_or_default()).unwrap_or_default();
-        progress.scanned += rows.len() as u64;
-        let mut ids: Vec<String> = Vec::new();
+        .map_err(|_| scan_error(progress.table, "read batch"))?;
         for row in &rows {
-            let blocks: JsonValue = row.try_get("blocks").unwrap_or(JsonValue::Null);
-            let quotes: Option<JsonValue> = row.try_get("replyQuotes").ok().flatten();
-            let tokens: bool = row.try_get("tokens").unwrap_or(false);
-            let space_id: String = row.try_get("space_id").unwrap_or_default();
-            let needs = if mode == ContentMigrationMode::Decrypt {
-                !json_key_ids(&blocks).is_empty()
-                    || quotes.as_ref().is_some_and(|q| !json_key_ids(q).is_empty())
-                    || tokens
-            } else {
-                let plaintext = json_needs_sealing(&blocks)
-                    || quotes.as_ref().is_some_and(json_needs_sealing)
-                    || !tokens;
-                plaintext
-                    || (mode == ContentMigrationMode::Reencrypt && {
-                        let current = crate::space_keys::ensure_current_key(pool, ring, &space_id)
-                            .await?
-                            .map(|k| k.id);
-                        let mut all_ids = json_key_ids(&blocks);
-                        if let Some(q) = &quotes {
-                            all_ids.extend(json_key_ids(q));
-                        }
-                        all_ids.iter().any(|id| Some(id.clone()) != current)
-                    })
+            let meta = ContentRow::decode_scan(row, progress.table)?;
+            let blocks: JsonValue = meta.get(row, "blocks")?;
+            let quotes: Option<JsonValue> = meta.get(row, "replyQuotes")?;
+            let tokens = meta
+                .get::<Option<Vec<i32>>>(row, "searchTokens")?
+                .is_some_and(|v| !v.is_empty());
+            let opened_blocks = open_sealed_json(pool, ring, &meta, "blocks", &blocks).await?;
+            let opened_quotes = match &quotes {
+                Some(quotes) => open_sealed_json(pool, ring, &meta, "replyQuotes", quotes).await?,
+                None => None,
+            };
+            let plain_blocks = opened_blocks.as_ref().unwrap_or(&blocks);
+            let plain_quotes = opened_quotes.as_ref().or(quotes.as_ref());
+            check_message_shape(&meta, plain_blocks, plain_quotes)?;
+            let mut ids = json_key_ids(&blocks);
+            if let Some(quotes) = &quotes {
+                ids.extend(json_key_ids(quotes));
+            }
+            let needs = match mode {
+                ContentMigrationMode::Decrypt => !ids.is_empty() || tokens,
+                ContentMigrationMode::Encrypt | ContentMigrationMode::Reencrypt => {
+                    json_needs_sealing(&blocks)
+                        || quotes.as_ref().is_some_and(json_needs_sealing)
+                        || (!ids.is_empty()
+                            && (!tokens || mode == ContentMigrationMode::Reencrypt)
+                            && {
+                                let key = meta.current_key(pool, ring, loaded).await?;
+                                (mode == ContentMigrationMode::Reencrypt
+                                    && ids.iter().any(|id| id != &key.id))
+                                    || (!tokens
+                                        && !message_search_tokens(&key, plain_blocks, plain_quotes)
+                                            .is_empty())
+                            })
+                }
             };
             if needs {
-                ids.push(row.try_get("id").unwrap_or_default());
+                let key = if mode == ContentMigrationMode::Decrypt {
+                    None
+                } else {
+                    Some(meta.current_key(pool, ring, loaded).await?)
+                };
+                if rewrite_message(pool, ring, &meta, key.as_ref()).await? {
+                    progress.updated += 1;
+                }
             }
-        }
-        for id in &ids {
-            if rewrite_message(pool, ring, mode, id).await? {
-                progress.updated += 1;
-            }
+            progress.scanned += 1;
+            cursor = Some(meta.id);
         }
         if (rows.len() as i64) < batch_size {
             break;
@@ -157,88 +299,64 @@ async fn migrate_messages(
 async fn rewrite_message(
     pool: &PgPool,
     ring: &ContentKeyRing,
-    mode: ContentMigrationMode,
-    id: &str,
+    original: &ContentRow,
+    key: Option<&rakazo_auth::content_crypto::DataKey>,
 ) -> Result<bool> {
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let id = original.id.as_str();
+    let mut tx = pool.begin().await.map_err(|_| original.error("begin"))?;
     let row = sqlx::query(
-        r#"SELECT m.blocks, m."replyQuotes", t."spaceId" AS space_id, m."threadId" AS owner
-           FROM messages m JOIN threads t ON t.id = m."threadId"
+        r#"SELECT m.blocks, m."replyQuotes", m."searchTokens", t."spaceId" AS space_id, m."threadId" AS owner
+           FROM messages m LEFT JOIN threads t ON t.id = m."threadId"
            WHERE m.id = $1 FOR UPDATE OF m"#,
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(DbError::from)?;
+    .map_err(|_| original.error("read locked row"))?;
     let Some(row) = row else {
-        tx.rollback().await.map_err(DbError::from)?;
+        tx.rollback()
+            .await
+            .map_err(|_| original.error("rollback"))?;
         return Ok(false);
     };
-    let space_id: String = row.try_get("space_id").unwrap_or_default();
-    let owner: String = row.try_get("owner").unwrap_or_default();
-    let blocks: JsonValue = row.try_get("blocks").unwrap_or(JsonValue::Null);
-    let quotes: Option<JsonValue> = row.try_get("replyQuotes").ok().flatten();
-    if mode == ContentMigrationMode::Decrypt {
-        let plain_blocks = open_json_located(
-            ring,
-            &location("messages", "blocks", id, &owner),
-            &space_id,
-            &blocks,
-        )
-        .map_err(|e| key_err(e.to_string()))?;
-        let plain_quotes = match &quotes {
-            Some(q) => Some(
-                open_json_located(
-                    ring,
-                    &location("messages", "replyQuotes", id, &owner),
-                    &space_id,
-                    q,
-                )
-                .map_err(|e| key_err(e.to_string()))?,
-            ),
-            None => None,
-        };
-        // TS writes NULL tokens on decrypt; our exported column is
-        // NOT NULL, so rollback writes the empty set (same no-match read).
-        sqlx::query(
-            r#"UPDATE messages SET blocks = $2, "replyQuotes" = $3, "searchTokens" = ARRAY[]::integer[] WHERE id = $1"#,
-        )
-        .bind(id)
-        .bind(&plain_blocks)
-        .bind(&plain_quotes)
-        .execute(&mut *tx)
-        .await
-        .map_err(DbError::from)?;
-    } else {
-        let Some(key) = crate::space_keys::ensure_current_key(pool, ring, &space_id).await? else {
-            tx.rollback().await.map_err(DbError::from)?;
-            return Err(key_err(format!("no content key for space {space_id}")));
-        };
-        let plain_blocks = open_json_located(
-            ring,
-            &location("messages", "blocks", id, &owner),
-            &space_id,
-            &blocks,
-        )
-        .map_err(|e| key_err(e.to_string()))?;
-        let plain_quotes = match &quotes {
-            Some(q) => Some(
-                open_json_located(
-                    ring,
-                    &location("messages", "replyQuotes", id, &owner),
-                    &space_id,
-                    q,
-                )
-                .map_err(|e| key_err(e.to_string()))?,
-            ),
-            None => None,
-        };
-        let sealed_blocks =
-            seal_message_blocks(&key, &location("messages", "blocks", id, &owner), &plain_blocks);
+    let meta = ContentRow::decode(&row, original.table, original.id.clone())?;
+    if let Some(key) = key {
+        meta.check_space(key)?;
+    }
+    let blocks: JsonValue = meta.get(&row, "blocks")?;
+    let quotes: Option<JsonValue> = meta.get(&row, "replyQuotes")?;
+    let _: Option<Vec<i32>> = meta.get(&row, "searchTokens")?;
+
+    let plain_blocks = open_json(
+        ContentSource::Transaction(&mut tx),
+        Some(ring),
+        &meta.space_id,
+        &meta.location("blocks"),
+        blocks,
+    )
+    .await
+    .map_err(|_| meta.error("blocks"))?;
+    let plain_quotes = match quotes {
+        Some(quotes) => Some(
+            open_json(
+                ContentSource::Transaction(&mut tx),
+                Some(ring),
+                &meta.space_id,
+                &meta.location("replyQuotes"),
+                quotes,
+            )
+            .await
+            .map_err(|_| meta.error("replyQuotes"))?,
+        ),
+        None => None,
+    };
+    check_message_shape(&meta, &plain_blocks, plain_quotes.as_ref())?;
+    if let Some(key) = key {
+        let sealed_blocks = seal_message_blocks(key, &meta.location("blocks"), &plain_blocks);
         let sealed_quotes = plain_quotes
             .as_ref()
-            .map(|q| seal_reply_quotes(&key, &location("messages", "replyQuotes", id, &owner), q));
-        let tokens = message_search_tokens(&key, &plain_blocks, plain_quotes.as_ref());
+            .map(|q| seal_reply_quotes(key, &meta.location("replyQuotes"), q));
+        let tokens = message_search_tokens(key, &plain_blocks, plain_quotes.as_ref());
         sqlx::query(
             r#"UPDATE messages SET blocks = $2, "replyQuotes" = $3, "searchTokens" = $4 WHERE id = $1"#,
         )
@@ -248,9 +366,20 @@ async fn rewrite_message(
         .bind(&tokens)
         .execute(&mut *tx)
         .await
-        .map_err(DbError::from)?;
+        .map_err(|_| meta.error("write"))?;
+    } else {
+        // Both an empty array and Prisma's nullable array have no search matches.
+        sqlx::query(
+            r#"UPDATE messages SET blocks = $2, "replyQuotes" = $3, "searchTokens" = ARRAY[]::integer[] WHERE id = $1"#,
+        )
+        .bind(id)
+        .bind(&plain_blocks)
+        .bind(&plain_quotes)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| meta.error("write"))?;
     }
-    tx.commit().await.map_err(DbError::from)?;
+    tx.commit().await.map_err(|_| meta.error("commit"))?;
     Ok(true)
 }
 
@@ -259,53 +388,51 @@ async fn migrate_events(
     ring: &ContentKeyRing,
     mode: ContentMigrationMode,
     batch_size: i64,
+    loaded: &mut HashSet<String>,
 ) -> Result<TableProgress> {
     let mut progress = TableProgress {
         table: "events",
         scanned: 0,
         updated: 0,
     };
-    let mut cursor = String::new();
+    let mut cursor: Option<String> = None;
     loop {
         let rows = sqlx::query(
-            r#"SELECT id, payload, "spaceId" AS space_id, "threadId" AS owner
-               FROM events WHERE id > $1 ORDER BY id LIMIT $2"#,
+            r#"SELECT id, id::text AS row_label, payload, "spaceId" AS space_id, "threadId" AS owner
+               FROM events WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"#,
         )
         .bind(&cursor)
         .bind(batch_size)
         .fetch_all(pool)
         .await
-        .map_err(DbError::from)?;
-        if rows.is_empty() {
-            break;
-        }
-        cursor = rows.last().map(|r| r.try_get::<String, _>("id").unwrap_or_default()).unwrap_or_default();
-        progress.scanned += rows.len() as u64;
-        let mut ids: Vec<String> = Vec::new();
+        .map_err(|_| scan_error(progress.table, "read batch"))?;
         for row in &rows {
-            let payload: JsonValue = row.try_get("payload").unwrap_or(JsonValue::Null);
-            let space_id: String = row.try_get("space_id").unwrap_or_default();
-            let needs = if mode == ContentMigrationMode::Decrypt {
-                !json_key_ids(&payload).is_empty()
-            } else {
-                json_needs_sealing(&payload)
-                    || (mode == ContentMigrationMode::Reencrypt && {
-                        let current = crate::space_keys::ensure_current_key(pool, ring, &space_id)
-                            .await?
-                            .map(|k| k.id);
-                        json_key_ids(&payload)
-                            .iter()
-                            .any(|id| Some(id.clone()) != current)
-                    })
+            let meta = ContentRow::decode_scan(row, progress.table)?;
+            let payload: JsonValue = meta.get(row, "payload")?;
+            open_sealed_json(pool, ring, &meta, "payload", &payload).await?;
+            let ids = json_key_ids(&payload);
+            let needs = match mode {
+                ContentMigrationMode::Decrypt => !ids.is_empty(),
+                ContentMigrationMode::Encrypt | ContentMigrationMode::Reencrypt => {
+                    json_needs_sealing(&payload)
+                        || (mode == ContentMigrationMode::Reencrypt && {
+                            let key = meta.current_key(pool, ring, loaded).await?;
+                            ids.iter().any(|id| id != &key.id)
+                        })
+                }
             };
             if needs {
-                ids.push(row.try_get("id").unwrap_or_default());
+                let key = if mode == ContentMigrationMode::Decrypt {
+                    None
+                } else {
+                    Some(meta.current_key(pool, ring, loaded).await?)
+                };
+                if rewrite_event(pool, ring, &meta, key.as_ref()).await? {
+                    progress.updated += 1;
+                }
             }
-        }
-        for id in &ids {
-            if rewrite_event(pool, ring, mode, id).await? {
-                progress.updated += 1;
-            }
+            progress.scanned += 1;
+            cursor = Some(meta.id);
         }
         if (rows.len() as i64) < batch_size {
             break;
@@ -317,10 +444,11 @@ async fn migrate_events(
 async fn rewrite_event(
     pool: &PgPool,
     ring: &ContentKeyRing,
-    mode: ContentMigrationMode,
-    id: &str,
+    original: &ContentRow,
+    key: Option<&rakazo_auth::content_crypto::DataKey>,
 ) -> Result<bool> {
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let id = original.id.as_str();
+    let mut tx = pool.begin().await.map_err(|_| original.error("begin"))?;
     let row = sqlx::query(
         r#"SELECT payload, "spaceId" AS space_id, "threadId" AS owner
            FROM events WHERE id = $1 FOR UPDATE"#,
@@ -328,33 +456,40 @@ async fn rewrite_event(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(DbError::from)?;
+    .map_err(|_| original.error("read locked row"))?;
     let Some(row) = row else {
-        tx.rollback().await.map_err(DbError::from)?;
+        tx.rollback()
+            .await
+            .map_err(|_| original.error("rollback"))?;
         return Ok(false);
     };
-    let space_id: String = row.try_get("space_id").unwrap_or_default();
-    let owner: String = row.try_get("owner").unwrap_or_default();
-    let payload: JsonValue = row.try_get("payload").unwrap_or(JsonValue::Null);
-    let loc = location("events", "payload", id, &owner);
-    let written = if mode == ContentMigrationMode::Decrypt {
-        open_json_located(ring, &loc, &space_id, &payload).map_err(|e| key_err(e.to_string()))?
-    } else {
-        let Some(key) = crate::space_keys::ensure_current_key(pool, ring, &space_id).await? else {
-            tx.rollback().await.map_err(DbError::from)?;
-            return Err(key_err(format!("no content key for space {space_id}")));
-        };
-        let plain = open_json_located(ring, &loc, &space_id, &payload)
-            .map_err(|e| key_err(e.to_string()))?;
-        seal_event_payload(&key, &loc, &plain)
+    let meta = ContentRow::decode(&row, original.table, original.id.clone())?;
+    if let Some(key) = key {
+        meta.check_space(key)?;
+    }
+    let payload: JsonValue = meta.get(&row, "payload")?;
+
+    let loc = meta.location("payload");
+    let plain = open_json(
+        ContentSource::Transaction(&mut tx),
+        Some(ring),
+        &meta.space_id,
+        &loc,
+        payload,
+    )
+    .await
+    .map_err(|_| meta.error("payload"))?;
+    let written = match key {
+        Some(key) => seal_event_payload(key, &loc, &plain),
+        None => plain,
     };
     sqlx::query("UPDATE events SET payload = $2 WHERE id = $1")
         .bind(id)
         .bind(&written)
         .execute(&mut *tx)
         .await
-        .map_err(DbError::from)?;
-    tx.commit().await.map_err(DbError::from)?;
+        .map_err(|_| meta.error("write"))?;
+    tx.commit().await.map_err(|_| meta.error("commit"))?;
     Ok(true)
 }
 
@@ -363,52 +498,64 @@ async fn migrate_tasks(
     ring: &ContentKeyRing,
     mode: ContentMigrationMode,
     batch_size: i64,
+    loaded: &mut HashSet<String>,
 ) -> Result<TableProgress> {
     let mut progress = TableProgress {
         table: "tasks",
         scanned: 0,
         updated: 0,
     };
-    let mut cursor = String::new();
+    let mut cursor: Option<String> = None;
     loop {
         let rows = sqlx::query(
-            r#"SELECT id, prompt, "spaceId" AS space_id, "threadId" AS owner
-               FROM tasks WHERE id > $1 ORDER BY id LIMIT $2"#,
+            r#"SELECT id, id::text AS row_label, prompt, "spaceId" AS space_id, "threadId" AS owner
+               FROM tasks WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2"#,
         )
         .bind(&cursor)
         .bind(batch_size)
         .fetch_all(pool)
         .await
-        .map_err(DbError::from)?;
-        if rows.is_empty() {
-            break;
-        }
-        cursor = rows.last().map(|r| r.try_get::<String, _>("id").unwrap_or_default()).unwrap_or_default();
-        progress.scanned += rows.len() as u64;
-        let mut ids: Vec<String> = Vec::new();
+        .map_err(|_| scan_error(progress.table, "read batch"))?;
         for row in &rows {
-            let prompt: String = row.try_get("prompt").unwrap_or_default();
-            let space_id: String = row.try_get("space_id").unwrap_or_default();
-            let needs = if mode == ContentMigrationMode::Decrypt {
-                is_ciphertext(&prompt)
-            } else if !is_ciphertext(&prompt) {
-                true
-            } else if mode == ContentMigrationMode::Reencrypt {
-                let current = crate::space_keys::ensure_current_key(pool, ring, &space_id)
-                    .await?
-                    .map(|k| k.id);
-                ciphertext_key_id(&prompt).map(str::to_owned) != current
-            } else {
-                false
+            let meta = ContentRow::decode_scan(row, progress.table)?;
+            let prompt: String = meta.get(row, "prompt")?;
+            let encrypted = is_ciphertext(&prompt);
+            if encrypted {
+                let mut conn = pool
+                    .acquire()
+                    .await
+                    .map_err(|_| meta.error("read connection"))?;
+                open_text(
+                    &mut conn,
+                    Some(ring),
+                    &meta.space_id,
+                    &meta.location("prompt"),
+                    &prompt,
+                )
+                .await
+                .map_err(|_| meta.error("prompt"))?;
+            }
+            let needs = match mode {
+                ContentMigrationMode::Decrypt => encrypted,
+                ContentMigrationMode::Encrypt => !encrypted,
+                ContentMigrationMode::Reencrypt => {
+                    !encrypted
+                        || ciphertext_key_id(&prompt)
+                            != Some(meta.current_key(pool, ring, loaded).await?.id.as_str())
+                }
             };
             if needs {
-                ids.push(row.try_get("id").unwrap_or_default());
+                let key = if mode == ContentMigrationMode::Decrypt {
+                    None
+                } else {
+                    Some(meta.current_key(pool, ring, loaded).await?)
+                };
+                if rewrite_task(pool, ring, &meta, key.as_ref()).await? {
+                    progress.updated += 1;
+                }
             }
-        }
-        for id in &ids {
-            if rewrite_task(pool, ring, mode, id).await? {
-                progress.updated += 1;
-            }
+            progress.scanned += 1;
+            cursor = Some(meta.id);
         }
         if (rows.len() as i64) < batch_size {
             break;
@@ -420,10 +567,11 @@ async fn migrate_tasks(
 async fn rewrite_task(
     pool: &PgPool,
     ring: &ContentKeyRing,
-    mode: ContentMigrationMode,
-    id: &str,
+    original: &ContentRow,
+    key: Option<&rakazo_auth::content_crypto::DataKey>,
 ) -> Result<bool> {
-    let mut tx = pool.begin().await.map_err(DbError::from)?;
+    let id = original.id.as_str();
+    let mut tx = pool.begin().await.map_err(|_| original.error("begin"))?;
     let row = sqlx::query(
         r#"SELECT prompt, "spaceId" AS space_id, "threadId" AS owner
            FROM tasks WHERE id = $1 FOR UPDATE"#,
@@ -431,32 +579,38 @@ async fn rewrite_task(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(DbError::from)?;
+    .map_err(|_| original.error("read locked row"))?;
     let Some(row) = row else {
-        tx.rollback().await.map_err(DbError::from)?;
+        tx.rollback()
+            .await
+            .map_err(|_| original.error("rollback"))?;
         return Ok(false);
     };
-    let space_id: String = row.try_get("space_id").unwrap_or_default();
-    let owner: String = row.try_get("owner").unwrap_or_default();
-    let prompt: String = row.try_get("prompt").unwrap_or_default();
-    let loc = location("tasks", "prompt", id, &owner);
-    let written = if mode == ContentMigrationMode::Decrypt {
-        open_prompt_text(ring, &loc, &space_id, &prompt).map_err(|e| key_err(e.to_string()))?
+    let meta = ContentRow::decode(&row, original.table, original.id.clone())?;
+    if let Some(key) = key {
+        meta.check_space(key)?;
+    }
+    let prompt: String = meta.get(&row, "prompt")?;
+
+    let loc = meta.location("prompt");
+    // Typed text may start with the marker; without a key id it is still plaintext.
+    let plain = if is_ciphertext(&prompt) {
+        open_text(&mut tx, Some(ring), &meta.space_id, &loc, &prompt)
+            .await
+            .map_err(|_| meta.error("prompt"))?
     } else {
-        let Some(key) = crate::space_keys::ensure_current_key(pool, ring, &space_id).await? else {
-            tx.rollback().await.map_err(DbError::from)?;
-            return Err(key_err(format!("no content key for space {space_id}")));
-        };
-        let plain = open_prompt_text(ring, &loc, &space_id, &prompt)
-            .map_err(|e| key_err(e.to_string()))?;
-        seal_text(&key, &loc, &plain)
+        prompt
+    };
+    let written = match key {
+        Some(key) => seal_text(key, &loc, &plain),
+        None => plain,
     };
     sqlx::query("UPDATE tasks SET prompt = $2 WHERE id = $1")
         .bind(id)
         .bind(&written)
         .execute(&mut *tx)
         .await
-        .map_err(DbError::from)?;
-    tx.commit().await.map_err(DbError::from)?;
+        .map_err(|_| meta.error("write"))?;
+    tx.commit().await.map_err(|_| meta.error("commit"))?;
     Ok(true)
 }

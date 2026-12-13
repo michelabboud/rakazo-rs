@@ -99,7 +99,10 @@ use tokio::sync::OnceCell;
 use crate::public_api::{PublicFailure, SeedBot};
 
 use crate::pg_timestamp::optional_utc_timestamp;
-use crate::store::{ReadAdvance, ReadState, THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance};
+use crate::store::{
+    BOT_MODE_FORBIDDEN, BOT_SETTINGS_FORBIDDEN, ReadAdvance, ReadState, SPACE_OWNER_REQUIRED,
+    THREAD_MESSAGE_PAGE_SIZE, resolve_mark_read_advance,
+};
 
 /// Postgres failures for the twin. SQLSTATE `23505` (unique violation)
 /// surfaces as [`PgStoreError::Conflict`]; everything else is `Db`.
@@ -111,6 +114,8 @@ pub enum PgStoreError {
     /// `expectedThreadId` mismatch on send (the in-memory
     /// `StoreError::ChatMoved` twin; handlers answer 409 CHAT_MOVED).
     ChatMoved,
+    /// The caller sees the bot, but this change is not theirs to make.
+    Forbidden(&'static str),
     Db(String),
 }
 
@@ -121,6 +126,7 @@ impl std::fmt::Display for PgStoreError {
             PgStoreError::Conflict(m) => write!(f, "conflict: {m}"),
             PgStoreError::BadRequest(m) => write!(f, "bad request: {m}"),
             PgStoreError::ChatMoved => f.write_str("chat moved"),
+            PgStoreError::Forbidden(m) => write!(f, "forbidden: {m}"),
             PgStoreError::Db(m) => write!(f, "database error: {m}"),
         }
     }
@@ -133,15 +139,45 @@ impl From<sqlx::Error> for PgStoreError {
         if err.as_database_error().and_then(|db| db.code()).as_deref() == Some("23505") {
             PgStoreError::Conflict("A record already exists".into())
         } else {
-            PgStoreError::Db(err.to_string())
+            db_err(err)
         }
     }
 }
 
 pub type PgStoreResult<T> = Result<T, PgStoreError>;
 
+/// Keep the class of a failure for the log. The server's text can quote stored values.
 fn db_err(err: sqlx::Error) -> PgStoreError {
-    PgStoreError::Db(err.to_string())
+    PgStoreError::Db(match &err {
+        sqlx::Error::Database(error) => error
+            .code()
+            .map_or_else(|| "database error".into(), |code| format!("SQLSTATE {code}")),
+        sqlx::Error::ColumnDecode { index, .. } => format!("column {index} could not be read"),
+        sqlx::Error::ColumnNotFound(column) => format!("column {column} is missing"),
+        sqlx::Error::PoolTimedOut => "no connection became free in time".into(),
+        sqlx::Error::PoolClosed => "connection pool is closed".into(),
+        sqlx::Error::Io(error) => format!("connection failed: {:?}", error.kind()),
+        _ => "database operation failed".into(),
+    })
+}
+
+/// Everyone in the space changes a shared bot. The mode, and a private bot, belong to its
+/// creator or a space owner.
+fn assert_can_change_bot(
+    row: &sqlx::postgres::PgRow,
+    requested_mode: Option<&str>,
+) -> PgStoreResult<()> {
+    if row.try_get("may_manage")? {
+        return Ok(());
+    }
+    let mode: String = row.try_get("mode")?;
+    if requested_mode.is_some_and(|requested| requested != mode) {
+        Err(PgStoreError::Forbidden(BOT_MODE_FORBIDDEN))
+    } else if mode == "private" {
+        Err(PgStoreError::Forbidden(BOT_SETTINGS_FORBIDDEN))
+    } else {
+        Ok(())
+    }
 }
 
 fn not_found<T>() -> PgStoreResult<T> {
@@ -353,15 +389,25 @@ macro_rules! space_owner_role_sql {
     };
 }
 
+macro_rules! bot_manager_sql {
+    ($user:literal) => {
+        concat!(
+            "(b.\"userId\" = ",
+            $user,
+            " OR ",
+            space_owner_role_sql!(),
+            ") AS may_manage"
+        )
+    };
+}
+
 /// Row-lock one bot inside its space (update/remove transactions).
 pub const LOCK_BOT_SQL: &str = concat!(
-    r#"SELECT b.id FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
+    r#"SELECT b."conversationMode" AS mode, "#,
+    bot_manager_sql!("$3"),
+    r#" FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
        WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3 AND b."archivedAt" IS NULL
-         AND ((b."conversationMode" = 'shared' AND ($4::text IS NULL OR $4 = b."conversationMode"))
-              OR b."userId" = $3 OR "#,
-    space_owner_role_sql!(),
-    ")
-       FOR UPDATE OF b",
+       FOR UPDATE OF b"#,
 );
 
 /// `bots.update` full-row write (every mutable column; the caller folds
@@ -401,11 +447,10 @@ pub const UPDATE_BOT_POSITION_SQL: &str =
 
 /// `bots.remove` load (archived included, inside the actor's space).
 pub const BOT_FOR_REMOVAL_SQL: &str = concat!(
-    r#"SELECT b.id, b.name FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
-       WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3
-         AND (b."userId" = $3 OR "#,
-    space_owner_role_sql!(),
-    ") FOR UPDATE OF b",
+    "SELECT b.name, ",
+    bot_manager_sql!("$3"),
+    r#" FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
+       WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3 FOR UPDATE OF b"#,
 );
 
 /// Every member of each group containing the bot, with the member's
@@ -440,10 +485,14 @@ pub const GROUP_THREAD_ID_SQL: &str = r#"SELECT id FROM threads
 
 /// `bots.setComputer` switch lock (TS `lockBotForSettings`): the bot
 /// row inside the actor's space, non-archived, held for the switch.
-pub const BOT_FOR_SWITCH_SQL: &str = r#"SELECT "userId" AS owner_id,
-  "computerId" AS computer_id, "computerSwitching" AS computer_switching
-  FROM "bots" WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL
-  FOR UPDATE"#;
+pub const BOT_FOR_SWITCH_SQL: &str = concat!(
+    r#"SELECT b."userId" AS owner_id, b."computerId" AS computer_id,
+         b."computerSwitching" AS computer_switching, b."conversationMode" AS mode, "#,
+    bot_manager_sql!("$3"),
+    r#" FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
+       WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3 AND b."archivedAt" IS NULL
+       FOR UPDATE OF b"#,
+);
 
 /// Current computer row lock (TS `SELECT ... FROM computers FOR UPDATE`
 /// in the claim transaction).
@@ -1541,12 +1590,10 @@ impl PgStore {
             .bind(&input.bot_id)
             .bind(space_id)
             .bind(actor.user_id.as_str())
-            .bind(requested_mode)
             .fetch_optional(&mut *tx)
-            .await?;
-        if locked.is_none() {
-            return not_found();
-        }
+            .await?
+            .ok_or(PgStoreError::NotFound)?;
+        assert_can_change_bot(&locked, requested_mode.as_deref())?;
         let current_row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
             .bind(space_id)
             .bind(actor.user_id.as_str())
@@ -1759,11 +1806,11 @@ impl PgStore {
         let bot_row = sqlx::query(BOT_FOR_SWITCH_SQL)
             .bind(bot_id)
             .bind(space_id)
+            .bind(actor.user_id.as_str())
             .fetch_optional(&mut *tx)
-            .await?;
-        let Some(bot_row) = bot_row else {
-            return not_found();
-        };
+            .await?
+            .ok_or(PgStoreError::NotFound)?;
+        assert_can_change_bot(&bot_row, None)?;
         let owner_id: Option<String> = bot_row.try_get("owner_id").map_err(db_err)?;
         let owner_id = owner_id.unwrap_or_else(|| actor.user_id.as_str().to_owned());
         let current_computer_id: Option<String> = bot_row.try_get("computer_id").map_err(db_err)?;
@@ -1991,13 +2038,11 @@ impl PgStore {
             .bind(actor.user_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
-        let bot_name_opt: Option<String> = match bot_row {
-            Some(row) => Some(row.try_get::<String, _>("name").map_err(db_err)?),
-            None => None,
-        };
-        let Some(bot_name) = bot_name_opt else {
-            return not_found();
-        };
+        let bot_row = bot_row.ok_or(PgStoreError::NotFound)?;
+        if !bot_row.try_get::<bool, _>("may_manage")? {
+            return Err(PgStoreError::Forbidden(SPACE_OWNER_REQUIRED));
+        }
+        let bot_name: String = bot_row.try_get("name")?;
         let member_rows = sqlx::query(GROUP_MEMBERS_FOR_BOT_SQL)
             .bind(&input.bot_id)
             .bind(space_id)
@@ -2602,6 +2647,7 @@ impl PgStore {
             Err(SendFailure::Store(error)) => Err(match error {
                 PgStoreError::NotFound => PublicFailure::bot_not_found(),
                 PgStoreError::ChatMoved => PublicFailure::new(409, "The bot's chat moved"),
+                PgStoreError::Forbidden(message) => PublicFailure::new(403, message),
                 PgStoreError::BadRequest(_) => PublicFailure::bad_request("Invalid message"),
                 PgStoreError::Db(_) if self.bad_encryption_config => {
                     public_storage_failure("dispatch", "invalid_encryption_configuration")
@@ -2924,7 +2970,7 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| SendFailure::Denied(PublicFailure::task_not_found()))?;
-            let newest_status = PublicTaskStatus::from_run_status(newest.try_get("status")?);
+            let newest_status = PublicTaskStatus::from_run_status(newest.try_get("status")?)?;
             let task_status = if !newest_status.accepts_follow_up()
                 && prior.status == PublicTaskStatus::Working
             {

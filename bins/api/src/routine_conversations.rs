@@ -346,7 +346,14 @@ pub(crate) async fn history(
                 .map_err(|_| PgStoreError::Db("Invalid routine run status".into()))?;
         let timestamp = |column| -> PgStoreResult<Option<IsoDate>> {
             crate::pg_timestamp::optional_utc_timestamp(row, column)?
-                .map(|date| IsoDate::new(date.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)))
+                .map(|date| {
+                    let precision = if date.timestamp_subsec_micros().is_multiple_of(1_000) {
+                        chrono::SecondsFormat::Millis
+                    } else {
+                        chrono::SecondsFormat::Micros
+                    };
+                    IsoDate::new(date.to_rfc3339_opts(precision, true))
+                })
                 .transpose()
                 .map_err(|_| PgStoreError::Db("Invalid stored run timestamp".into()))
         };

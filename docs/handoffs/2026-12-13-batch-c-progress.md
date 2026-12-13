@@ -1,4 +1,4 @@
-# Batch C progress, 2026-12-13 20:00
+# Batch C progress, 2026-12-13 20:50
 
 Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's instructions there still apply: Ari codes through hexe (`ari-sol-deep`), the Claude session orchestrates, reviews run on Claude Opus 5.5, lanes run in parallel when load and disk allow.
 
@@ -11,17 +11,19 @@ Supersedes [2026-12-13-batch-c-start.md](2026-12-13-batch-c-start.md). Owner's i
 - C2 (durable public tasks): 0.2.53.
 - W (conversation and instructions for the worker): 0.2.54.
 - R (limits on sign-in attempts): 0.2.55.
+- K (stored rows are read correctly or reported as unreadable): 0.2.56.
 
 ## In flight
 
 | Lane | Branch | State |
 |---|---|---|
-| K, every database row is read correctly or fails | new hexe worktree from 0.2.54 | Ari is coding; brief covers both timestamp column types and silent decode fallbacks |
+| T1, conversation access | `hexe/run-2f00020f` from 0.2.55 | Ari is coding |
+| T2, administrator checks and computers | `hexe/run-7198f110` from 0.2.55 | Ari is coding |
 
 ## Order from here
 
-1. K: read, test on PostgreSQL, review, gate, release.
-2. Data separation and administrator checks; security follow-ups are in `docs/security/backlog.local.md` on the owner's machine only (git-ignored; this repository is public).
+1. T1 and T2: read, test on PostgreSQL, review, gate, release each. Security follow-ups are in `docs/security/backlog.local.md` on the owner's machine only (git-ignored; this repository is public).
+2. T3: settings areas that still serve sample data answer "not available" in PostgreSQL mode until they are ported.
 3. C3 callbacks, then H12.
 
 ## Gate

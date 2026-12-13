@@ -15,7 +15,8 @@ SELECT t.id AS thread_id, b."spaceId" AS space_id, b.id AS bot_id, b."userId" AS
        COALESCE(w.trigger = 'api', false) AND r.id IS NULL
            AND w.model_provider IS NOT NULL AND w.model_id IS NOT NULL AS deployment_model,
        COALESCE(r.trigger, w.trigger, 'user') AS trigger,
-       COALESCE(r."createdAt", w.created_at) AS created_at, r."sourceMessageId" AS source_id,
+       r.id IS NOT NULL AS canonical_run, r."createdAt" AS canonical_created_at,
+       w.created_at AS mirror_created_at, r."sourceMessageId" AS source_id,
        t."memberUserId" IS NOT NULL AS private_chat,
        t."userId" AS thread_owner_id, t."historyCompactionSummary" AS summary, t."historyCompactedUpToSeq" AS cursor,
        g.name AS group_name, t."externalConversationId" AS external_id,

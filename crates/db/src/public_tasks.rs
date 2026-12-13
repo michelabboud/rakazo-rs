@@ -2,9 +2,11 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{Executor, PgPool, Postgres, Row};
+use sqlx::{Executor, PgPool, Postgres};
 
 use crate::ClaimedJob;
+use crate::pg_row::column;
+use crate::pg_timestamp::utc_timestamp;
 
 /// Shared by both binaries so either can upgrade an existing run table.
 pub const CREATE_RUNS_TABLE_SQL: &str = "\
@@ -157,14 +159,15 @@ pub enum PublicTaskStatus {
 }
 
 impl PublicTaskStatus {
-    pub fn from_run_status(status: &str) -> Self {
-        match status {
+    pub fn from_run_status(status: &str) -> Result<Self, sqlx::Error> {
+        Ok(match status {
             "waiting_input" | "waiting_takeover" => Self::NeedsInput,
             "completed" => Self::Completed,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
-            _ => Self::Working,
-        }
+            "queued" | "leased" | "running" => Self::Working,
+            _ => return Err(sqlx::Error::Protocol("invalid public task status".to_owned())),
+        })
     }
 
     /// A question settles a stream, but its task is still open for an answer.
@@ -311,9 +314,12 @@ pub async fn poll_public_task<'e>(
         .fetch_all(executor)
         .await?;
     let first = rows.first().ok_or(sqlx::Error::RowNotFound)?;
-    let access = first
-        .try_get::<Option<Vec<String>>, _>("access")?
-        .unwrap_or_default()
+    let access = column::<Option<Vec<String>>>(first, "access")?;
+    let access = match access {
+        Some(access) if access.len() == viewers.len() => access,
+        None if viewers.is_empty() => Vec::new(),
+        _ => return Err(sqlx::Error::Protocol("invalid public task grant count".to_owned())),
+    }
         .into_iter()
         .map(|value| match value.as_str() {
             "allowed" => Ok(TaskAccess::Allowed),
@@ -325,14 +331,14 @@ pub async fn poll_public_task<'e>(
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let snapshot = if first.try_get::<Option<&str>, _>("run_id")?.is_some() {
+    let snapshot = if column::<Option<&str>>(first, "run_id")?.is_some() {
         Some(project_task(task_id, &rows)?)
     } else {
         None
     };
     Ok(TaskPoll {
         access,
-        version: first.try_get("version")?,
+        version: column(first, "version")?,
         snapshot,
     })
 }
@@ -364,38 +370,59 @@ fn project_task(
 ) -> Result<TaskSnapshot, sqlx::Error> {
     let first = &rows[0];
     let latest = &rows[rows.len() - 1];
-    let status = PublicTaskStatus::from_run_status(first.try_get("task_status")?);
+    let status = PublicTaskStatus::from_run_status(column(first, "task_status")?)?;
     let mut output = Vec::with_capacity(rows.len());
     let mut question = None;
-    let mut updated_at = first.try_get("updated_at")?;
+    let created_at = utc_timestamp(first, "created_at")?;
+    let mut updated_at = utc_timestamp(first, "updated_at")?;
     for row in rows {
-        let events: Value = row.try_get("events")?;
+        utc_timestamp(row, "created_at")?;
+        let events: Value = column(row, "events")?;
         let events = events
             .as_array()
             .ok_or_else(|| sqlx::Error::Protocol("invalid public task event list".to_owned()))?;
-        let run_status = PublicTaskStatus::from_run_status(row.try_get("status")?);
-        let (text, pending_question) = project_events(events, run_status);
+        let run_status = PublicTaskStatus::from_run_status(column(row, "status")?)?;
+        let (text, pending_question) = project_events(events, run_status)?;
         if !text.is_empty() {
             output.push(text);
         }
         question = pending_question;
-        updated_at = std::cmp::max(updated_at, row.try_get("updated_at")?);
+        updated_at = std::cmp::max(updated_at, utc_timestamp(row, "updated_at")?);
     }
     Ok(TaskSnapshot {
         id: task_id.to_owned(),
-        bot_id: latest.try_get("bot_id")?,
-        space_id: latest.try_get("scoped_space_id")?,
-        thread_id: latest.try_get("thread_id")?,
-        latest_run_id: latest.try_get("run_id")?,
+        bot_id: column(latest, "bot_id")?,
+        space_id: column(latest, "scoped_space_id")?,
+        thread_id: column(latest, "thread_id")?,
+        latest_run_id: column(latest, "run_id")?,
         status,
         output: output.join("\n\n"),
         question: question.filter(|_| status == PublicTaskStatus::NeedsInput),
-        created_at: first.try_get("created_at")?,
+        created_at,
         updated_at,
     })
 }
 
-fn project_events(events: &[Value], status: PublicTaskStatus) -> (String, Option<String>) {
+fn project_events(
+    events: &[Value],
+    status: PublicTaskStatus,
+) -> Result<(String, Option<String>), sqlx::Error> {
+    for event in events {
+        let payload = &event["payload"];
+        let valid = match event["kind"].as_str() {
+            Some("text" | "ask") => payload["text"].is_string(),
+            Some("done") => payload["text"].is_null() || payload["text"].is_string(),
+            Some("takeover") => {
+                payload["reason"].is_string()
+                    || (payload["reason"].is_null() && payload["text"].is_string())
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !valid {
+            return Err(sqlx::Error::Protocol("invalid public task event".to_owned()));
+        }
+    }
     let attempt_start = events.iter().enumerate().rposition(|(index, event)| {
         matches!(event["kind"].as_str(), Some(RUN_ATTEMPT_RESET_EVENT))
             || ((index + 1 != events.len() || status != PublicTaskStatus::Completed)
@@ -412,7 +439,7 @@ fn project_events(events: &[Value], status: PublicTaskStatus) -> (String, Option
             .map(str::trim)
             .filter(|text| !text.is_empty())
     {
-        return (text.to_owned(), None);
+        return Ok((text.to_owned(), None));
     }
 
     let mut replies = Vec::new();
@@ -421,7 +448,12 @@ fn project_events(events: &[Value], status: PublicTaskStatus) -> (String, Option
     for event in events {
         let payload = &event["payload"];
         match event["kind"].as_str() {
-            Some("text") => reply.push_str(payload["text"].as_str().unwrap_or_default()),
+            Some("text") => {
+                let text = payload["text"].as_str().ok_or_else(|| {
+                    sqlx::Error::Protocol("invalid public task text".to_owned())
+                })?;
+                reply.push_str(text);
+            }
             Some("turn") => {
                 finish_reply(&mut replies, &mut reply);
                 question = None;
@@ -438,7 +470,7 @@ fn project_events(events: &[Value], status: PublicTaskStatus) -> (String, Option
         }
     }
     finish_reply(&mut replies, &mut reply);
-    (replies.join("\n\n"), question)
+    Ok((replies.join("\n\n"), question))
 }
 
 fn finish_reply(replies: &mut Vec<String>, reply: &mut String) {
@@ -465,7 +497,7 @@ mod tests {
             {"kind": "error", "payload": {"message": "synthetic provider failure"}},
         ]);
         let (output, question) =
-            project_events(events.as_array().unwrap(), PublicTaskStatus::NeedsInput);
+            project_events(events.as_array().unwrap(), PublicTaskStatus::NeedsInput).unwrap();
         assert_eq!(output, "first reply\n\nsecond reply");
         assert_eq!(question.as_deref(), Some("Your turn"));
     }
@@ -473,9 +505,9 @@ mod tests {
     #[test]
     fn terminal_reply_is_used_without_deltas() {
         let events = [json!({"kind":"done", "payload":{"text":"final reply"}})];
-        let (output, _) = project_events(&events, PublicTaskStatus::Completed);
+        let (output, _) = project_events(&events, PublicTaskStatus::Completed).unwrap();
         assert_eq!(output, "final reply");
-        let (output, _) = project_events(&events, PublicTaskStatus::Working);
+        let (output, _) = project_events(&events, PublicTaskStatus::Working).unwrap();
         assert!(output.is_empty());
     }
 
@@ -485,7 +517,7 @@ mod tests {
             json!({"kind":"text", "payload":{"text":"discarded draft"}}),
             json!({"kind":"done", "payload":{"text":"stopped"}}),
         ];
-        let (output, _) = project_events(&events, PublicTaskStatus::Completed);
+        let (output, _) = project_events(&events, PublicTaskStatus::Completed).unwrap();
         assert!(output == "stopped");
     }
 
@@ -496,7 +528,7 @@ mod tests {
             json!({"kind":"done", "payload":{"text":"earlier reply"}}),
             json!({"kind":"done", "payload":{"text":"final reply"}}),
         ];
-        let (output, _) = project_events(&events, PublicTaskStatus::Completed);
+        let (output, _) = project_events(&events, PublicTaskStatus::Completed).unwrap();
         assert_eq!(output, "final reply");
     }
 
@@ -506,21 +538,27 @@ mod tests {
             json!({"kind":"text", "payload":{"text":"first attempt"}}),
             json!({"kind":"done", "payload":{"text":"stopped"}}),
         ];
-        let (output, _) = project_events(&events, PublicTaskStatus::Working);
+        let (output, _) = project_events(&events, PublicTaskStatus::Working).unwrap();
         assert!(output.is_empty());
         events.extend([
             json!({"kind":"text", "payload":{"text":"another attempt"}}),
             json!({"kind":"attempt_reset"}),
             json!({"kind":"text", "payload":{"text":"new attempt"}}),
         ]);
-        let (output, _) = project_events(&events, PublicTaskStatus::Working);
+        let (output, _) = project_events(&events, PublicTaskStatus::Working).unwrap();
         assert_eq!(output, "new attempt");
+    }
+
+    #[test]
+    fn malformed_public_task_text_returns_an_error() {
+        let events = [json!({"kind":"text", "payload":{"text":17}})];
+        assert!(project_events(&events, PublicTaskStatus::Working).is_err());
     }
 
     #[test]
     fn approval_pause_projects_a_question() {
         let events = [json!({"kind":"approval_pause", "payload":{"tool":"example_tool"}})];
-        let (_, question) = project_events(&events, PublicTaskStatus::NeedsInput);
+        let (_, question) = project_events(&events, PublicTaskStatus::NeedsInput).unwrap();
         assert_eq!(question.as_deref(), Some("Allow this action?"));
     }
 }

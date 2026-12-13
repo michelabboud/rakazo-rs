@@ -26,6 +26,7 @@ use crate::runtime::WorkerRuntime;
 use crate::telemetry::NoopSpanExporter;
 
 mod routine;
+mod timestamps;
 
 const BASE_TIME: i64 = 1_767_225_600;
 
@@ -54,7 +55,10 @@ impl Fixture {
         rakazo_db::migrate::migrate_all(&pool).await.unwrap();
         PgJobQueue::new(pool.clone()).migrate().await.unwrap();
         crate::run_store::ensure_run_schema(&pool).await.unwrap();
+        Self::seed(pool).await
+    }
 
+    async fn seed(pool: PgPool) -> Self {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
         let prefix = format!("w_context_{:016x}", u64::from_ne_bytes(random));

@@ -929,7 +929,7 @@ impl PublicApiState {
         let start: String = plaintext.chars().take(8).collect();
         self.blocking_add_api_key(StoredApiKey {
             id: key_id.to_owned(),
-            name: name.to_owned(),
+            name: Some(name.to_owned()),
             start: Some(start),
             reference_id: user_id.to_owned(),
             prefix: Some("rkz_".to_owned()),
@@ -2862,6 +2862,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key(header::RETRY_AFTER));
         assert!(state.core.tasks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn pg_unreadable_key_uses_the_public_storage_error_path() {
+        crate::pg_test_schema::with_schema(async |pool| {
+            let (mut state, key) = PublicApiState::seeded_for_tests();
+            Arc::get_mut(&mut state.core).expect("isolated state").shared = Some(SharedStores {
+                store: Arc::new(crate::store::InMemoryStore::new()),
+                auth: None,
+                pg_store: Some(Arc::new(PgStore::new(pool.clone()))),
+                pg_pool: Some(pool.clone()),
+            });
+            sqlx::query(r#"ALTER TABLE api_keys ALTER "createdAt" DROP NOT NULL"#)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(r#"INSERT INTO api_keys (id, "referenceId", key, "updatedAt")
+                           VALUES ('fixture', 'user_1', $1, now())"#)
+                .bind(hash_api_key(&key))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let response = public_api_router(state)
+                .oneshot(authed("GET", "/api/v1/models", &key, None))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key(header::RETRY_AFTER));
+        }).await;
     }
 
     #[test]

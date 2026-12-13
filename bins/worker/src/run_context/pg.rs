@@ -10,6 +10,7 @@ use rakazo_auth::content_crypto::ContentLocation;
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::threads::ReplyQuote;
 use rakazo_db::content_read::{ContentSource, open_json, open_run_prompt, open_text};
+use rakazo_db::pg_timestamp::PgTimestamp;
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool};
 
@@ -49,7 +50,9 @@ struct Scope {
     bot_model_connection: Option<String>,
     deployment_model: bool,
     trigger: String,
-    created_at: Option<DateTime<Utc>>,
+    canonical_run: bool,
+    canonical_created_at: PgTimestamp,
+    mirror_created_at: Option<DateTime<Utc>>,
     source_id: Option<String>,
     private_chat: bool,
     thread_owner_id: String,
@@ -65,10 +68,17 @@ struct Scope {
     routine_crons: Option<Vec<String>>,
     routine_watches: bool,
     routine_zone: Option<String>,
-    late_since: Option<DateTime<Utc>>,
+    late_since: PgTimestamp,
 }
 
 impl Scope {
+    fn created_at(&self) -> Result<Option<DateTime<Utc>>, ContextError> {
+        if self.canonical_run {
+            return self.canonical_created_at.0.map(Some).ok_or(ContextError::Row);
+        }
+        Ok(self.mirror_created_at)
+    }
+
     fn reach(&self) -> HistoryReach {
         match (self.trigger.as_str(), self.routine_in_chat) {
             ("created", _) | ("routine", None) => HistoryReach::None,
@@ -102,6 +112,7 @@ struct MessageRow {
     bot_id: Option<String>,
     bot_name: Option<String>,
     author_name: Option<String>,
+    #[sqlx(try_from = "PgTimestamp")]
     at: DateTime<Utc>,
     nonce: Option<String>,
     waiting: bool,
@@ -238,6 +249,7 @@ impl Loader<'_> {
         prompt: String,
         model_secret_key: Option<&str>,
     ) -> Result<Turn, ContextError> {
+        let created_at = self.scope.created_at()?;
         let reach = self.scope.reach();
         let mut inputs = if reach != HistoryReach::None {
             self.sources(&run.run_id).await?
@@ -279,7 +291,7 @@ impl Loader<'_> {
         }
         let outside = self.scope.external_id.is_some() || !matches!(channel, Channel::Thread);
         let routine = self.scope.trigger == "routine";
-        let rows = match (reach, self.scope.created_at) {
+        let rows = match (reach, created_at) {
             (HistoryReach::None, _) => Vec::new(),
             (_, None) => {
                 tracing::warn!(run_id = %run.run_id, class = "canonical_run_time_unresolved", "skipping conversation history");
@@ -378,7 +390,7 @@ impl Loader<'_> {
                         self.scope.routine_name.take()
                     },
                     last: self.scope.routine_at_end && repeats,
-                    lateness: self.scope.late_since.zip(self.scope.routine_zone.take()),
+                    lateness: self.scope.late_since.0.zip(self.scope.routine_zone.take()),
                 }
             });
         let summary = match self.scope.summary.take() {

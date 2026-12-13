@@ -44,7 +44,7 @@ use rakazo_contracts::{
     ids::{Id, IsoDate, RunStatus},
     models::{ForRoleInput, ModelCatalogEntry, ModelCredential},
     routines::{
-        CreateRoutineInput, ListForMentionsInput, ListForMentionsOutput, OkOutput,
+        RoutineEmailSenders, CreateRoutineInput, ListForMentionsInput, ListForMentionsOutput, OkOutput,
         ROUTINE_MENTION_BATCH_MAX, ROUTINE_TRIGGER_REQUIRED, Routine, RoutineHistory,
         RoutineHistoryInput, RoutineRun, RoutineRunCursor, RoutinesListInput, StopRunInput,
         TestRunInput, TestRunOutput, UpdateRoutineInput,
@@ -1270,12 +1270,16 @@ fn unauthorized() -> RpcError {
     }
 }
 
-fn storage_error(procedure: &str, _err: &rakazo_db::DbError) -> RpcError {
-    routine_storage_error(procedure)
+fn storage_error(procedure: &str, err: &rakazo_db::DbError) -> RpcError {
+    let class = match err {
+        rakazo_db::DbError::Sqlx(sqlx::Error::ColumnDecode { .. } | sqlx::Error::ColumnNotFound(_)) => "row_decode",
+        _ => "storage",
+    };
+    routine_storage_error(procedure, class)
 }
 
-fn routine_storage_error(procedure: &str) -> RpcError {
-    tracing::warn!(rpc_procedure = procedure, "routine storage failed");
+fn routine_storage_error(procedure: &str, class: &str) -> RpcError {
+    tracing::warn!(rpc_procedure = procedure, class, "routine storage failed");
     RpcError {
         code: "INTERNAL_SERVER_ERROR",
         message: "Routine storage failed".into(),
@@ -1295,7 +1299,7 @@ fn routine_chat_error(procedure: &str, error: PgStoreError) -> RpcError {
     match error {
         PgStoreError::NotFound => routine_not_found(),
         PgStoreError::BadRequest(message) => RpcError::bad_request(message),
-        _ => routine_storage_error(procedure),
+        _ => routine_storage_error(procedure, "storage"),
     }
 }
 
@@ -1363,9 +1367,7 @@ fn iso_ms(ms: i64) -> String {
 }
 
 fn ms_of_iso(date: &IsoDate) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(date.as_str())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or_default()
+    date.to_chrono().timestamp_millis()
 }
 
 fn thinking_str(level: &rakazo_contracts::ids::ThinkingLevel) -> String {
@@ -1375,10 +1377,37 @@ fn thinking_str(level: &rakazo_contracts::ids::ThinkingLevel) -> String {
         .unwrap_or_default()
 }
 
-fn routine_from_record(rec: &RoutineRecord) -> Routine {
-    Routine {
-        id: id(&rec.id),
-        bot_id: id(&rec.bot_id),
+fn routine_email_senders(value: RoutineEmailSenders) -> String {
+    match value {
+        RoutineEmailSenders::Owner => "owner",
+        RoutineEmailSenders::Domain => "domain",
+    }.to_owned()
+}
+
+fn malformed_routine(procedure: &str) -> RpcError {
+    storage_error(procedure, &sqlx::Error::Protocol("invalid routine data".to_owned()).into())
+}
+
+fn optional_routine_json<T: serde::de::DeserializeOwned>(
+    value: Option<&Value>,
+    procedure: &str,
+) -> Result<Option<T>, RpcError> {
+    value.filter(|value| !value.is_null())
+        .map(T::deserialize)
+        .transpose()
+        .map_err(|_| malformed_routine(procedure))
+}
+
+fn routine_from_record(rec: &RoutineRecord, procedure: &str) -> Result<Routine, RpcError> {
+    let email_senders = match rec.email_senders.as_deref() {
+        Some("owner" | "\"owner\"") => Some(RoutineEmailSenders::Owner),
+        Some("domain" | "\"domain\"") => Some(RoutineEmailSenders::Domain),
+        None => None,
+        Some(_) => return Err(malformed_routine(procedure)),
+    };
+    Ok(Routine {
+        id: Id::try_from(rec.id.as_str()).map_err(|_| malformed_routine(procedure))?,
+        bot_id: Id::try_from(rec.bot_id.as_str()).map_err(|_| malformed_routine(procedure))?,
         name: rec.name.clone(),
         prompt: rec.prompt.clone(),
         crons: rec.crons.clone(),
@@ -1391,24 +1420,17 @@ fn routine_from_record(rec: &RoutineRecord) -> Routine {
         webhook_enabled: rec.webhook_enabled,
         github_enabled: rec.github_enabled,
         message_provider: rec.message_provider.clone(),
-        email_senders: rec
-            .email_senders
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok()),
-        event_filters: serde_json::from_value(rec.event_filters.clone()).unwrap_or_default(),
+        email_senders,
+        event_filters: serde_json::from_value(rec.event_filters.clone())
+            .map_err(|_| malformed_routine(procedure))?,
         model_provider: rec.model_provider.clone(),
         model_id: rec.model_id.clone(),
-        thinking_level: rec.thinking_level.as_ref().and_then(|text| {
-            serde_json::from_value::<rakazo_contracts::ids::ThinkingLevel>(json!(text)).ok()
-        }),
-        watch: rec
-            .watch
-            .clone()
-            .and_then(|value| serde_json::from_value(value).ok()),
-        watch_state: rec
-            .watch_state
-            .clone()
-            .and_then(|value| serde_json::from_value(value).ok()),
+        thinking_level: rec.thinking_level.as_ref().map(|text| {
+            serde_json::from_value::<rakazo_contracts::ids::ThinkingLevel>(json!(text))
+                .map_err(|_| malformed_routine(procedure))
+        }).transpose()?,
+        watch: optional_routine_json(rec.watch.as_ref(), procedure)?,
+        watch_state: optional_routine_json(rec.watch_state.as_ref(), procedure)?,
         last_run_at: rec.last_run_at_ms.map(iso_ms),
         next_run_at: rec.next_run_at_ms.map(iso_ms),
         ends_at: rec.ends_at_ms.map(iso_ms),
@@ -1418,7 +1440,18 @@ fn routine_from_record(rec: &RoutineRecord) -> Routine {
         can_use_inbound_triggers: None,
         runs_as: None,
         use_computer: None,
-    }
+    })
+}
+
+/// A list keeps its readable routines; opening an unreadable one still fails.
+fn readable_routines(rows: &[RoutineRecord], procedure: &str) -> Vec<Routine> {
+    rows.iter()
+        .filter_map(|row| {
+            routine_from_record(row, procedure)
+                .inspect_err(|_| rakazo_db::routines::log_unreadable_routine(&row.id))
+                .ok()
+        })
+        .collect()
 }
 
 /// Strict next-fire computation (TS `nextRoutineDate`): every recurring cron
@@ -1522,10 +1555,10 @@ impl RrsmStore {
             )
             .await
             .map_err(|e| storage_error("routines.list", &e))?;
-        let mut routines: Vec<Routine> = rows.iter().map(routine_from_record).collect();
+        let mut routines = readable_routines(&rows, "routines.list");
         if parsed.include_active_runs == Some(true) && !routines.is_empty() {
             let ids: Vec<_> = routines.iter().map(|r| r.id.as_str()).collect();
-            let error = |_| routine_storage_error("routines.list");
+            let error = |error| storage_error("routines.list", &rakazo_db::DbError::from(error));
             let found = sqlx::query(concat!(
                 r#"SELECT DISTINCT ON (r."routineId") r.id, r."routineId" FROM runs r
                    JOIN threads t ON t.id = r."threadId" AND t."spaceId" = r."spaceId"
@@ -1549,7 +1582,10 @@ impl RrsmStore {
                 .collect::<Result<HashMap<_, _>, sqlx::Error>>()
                 .map_err(error)?;
             for routine in &mut routines {
-                routine.active_run_id = active.get(routine.id.as_str()).map(|run_id| id(run_id));
+                routine.active_run_id = active
+                    .get(routine.id.as_str())
+                    .map(|id| Id::try_from(id.as_str()).map_err(|_| malformed_routine("routines.list")))
+                    .transpose()?;
             }
         }
         Ok(to_value(&routines))
@@ -1574,7 +1610,7 @@ impl RrsmStore {
             space_member_sql!("$1", "$2"),
         ))
         .bind(space_id).bind(user_id).bind(ids)
-        .fetch_all(repo.pool()).await.map_err(|_| routine_storage_error("routines.listForMentions"))?;
+        .fetch_all(repo.pool()).await.map_err(|_| routine_storage_error("routines.listForMentions", "storage"))?;
         let mut out: Vec<ListForMentionsOutput> = Vec::with_capacity(visible.len());
         for bot_id in parsed
             .bot_ids
@@ -1587,7 +1623,7 @@ impl RrsmStore {
                 .map_err(|e| storage_error("routines.listForMentions", &e))?;
             out.push(ListForMentionsOutput {
                 bot_id: bot_id.clone(),
-                routines: rows.iter().map(routine_from_record).collect(),
+                routines: readable_routines(&rows, "routines.listForMentions"),
             });
         }
         Ok(to_value(&out))
@@ -1657,10 +1693,7 @@ impl RrsmStore {
             webhook_enabled: parsed.webhook_enabled,
             github_enabled: parsed.github_enabled,
             message_provider: parsed.message_provider,
-            email_senders: parsed
-                .email_senders
-                .as_ref()
-                .map(|senders| serde_json::to_string(senders).unwrap_or_default()),
+            email_senders: parsed.email_senders.map(routine_email_senders),
             event_filters: serde_json::to_value(&parsed.event_filters)
                 .unwrap_or(Value::Object(Default::default())),
             model_provider: parsed.model_provider,
@@ -1685,7 +1718,7 @@ impl RrsmStore {
         rec.member_user_id = routine_conversations::create(repo.pool(), actor, &rec)
             .await
             .map_err(|error| routine_chat_error("routines.create", error))?;
-        Ok(to_value(&routine_from_record(&rec)))
+        Ok(to_value(&routine_from_record(&rec, "routines.create")?))
     }
 
     async fn pg_routines_update(
@@ -1725,7 +1758,7 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
-        let current = routine_from_record(&current_rec);
+        let current = routine_from_record(&current_rec, "routines.update")?;
         // Same merged-view validations as the memory handler.
         let eff_provider = merged_nullable(&current.model_provider, &parsed.model_provider);
         let eff_model = merged_nullable(&current.model_id, &parsed.model_id);
@@ -1839,9 +1872,7 @@ impl RrsmStore {
             webhook_enabled: parsed.webhook_enabled,
             github_enabled: parsed.github_enabled,
             message_provider: parsed.message_provider.clone(),
-            email_senders: parsed.email_senders.map(|senders| {
-                senders.map(|value| serde_json::to_string(&value).unwrap_or_default())
-            }),
+            email_senders: parsed.email_senders.map(|senders| senders.map(routine_email_senders)),
             event_filters: parsed
                 .event_filters
                 .as_ref()
@@ -1886,7 +1917,7 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
-        Ok(to_value(&routine_from_record(&updated)))
+        Ok(to_value(&routine_from_record(&updated, "routines.update")?))
     }
 
     async fn pg_routines_remove(
@@ -1961,7 +1992,7 @@ impl RrsmStore {
                 parsed.routine_id.as_str(),
             ));
         };
-        Ok(to_value(&routine_from_record(&updated)))
+        Ok(to_value(&routine_from_record(&updated, procedure)?))
     }
 
     async fn pg_routine_history(
@@ -2119,6 +2150,55 @@ mod tests {
 
     fn store() -> RrsmStore {
         RrsmStore::new_seeded()
+    }
+
+    #[test]
+    fn a_routine_list_keeps_its_readable_rows() {
+        let readable = RoutineRecord {
+            id: "readable".into(),
+            space_id: "space".into(),
+            bot_id: "bot".into(),
+            user_id: "owner".into(),
+            thread_id: None,
+            name: "Routine".into(),
+            prompt: "Run routine".into(),
+            crons: vec!["@once".into()],
+            timezone: "UTC".into(),
+            active: true,
+            notify: true,
+            in_chat: false,
+            remember_items: false,
+            computer_prompt_hash: None,
+            webhook_enabled: false,
+            github_enabled: false,
+            message_provider: None,
+            email_senders: Some("owner".into()),
+            event_filters: json!({}),
+            model_provider: None,
+            model_id: None,
+            thinking_level: None,
+            watch: None,
+            watch_state: None,
+            last_run_at_ms: None,
+            next_run_at_ms: None,
+            ends_at_ms: None,
+            account_failures: 0,
+            failure_paused_at_ms: None,
+            failure_paused: false,
+            resume_on_restore: false,
+            member_user_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let unreadable = RoutineRecord {
+            id: "unreadable".into(),
+            email_senders: Some("unknown".into()),
+            ..readable.clone()
+        };
+        assert!(routine_from_record(&unreadable, "routines.list").is_err());
+        let listed = readable_routines(&[unreadable, readable], "routines.list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), "readable");
     }
 
     #[test]
