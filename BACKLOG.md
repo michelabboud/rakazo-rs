@@ -5,4 +5,4 @@
 - 2026-12-13 · H12 · durable skill teaching lifecycle is the next batch after the running lanes. · open
 - 2026-12-13 · C1 review · jobs that have used up their attempts are never pruned from `rakazo_jobs` in PostgreSQL (the pruner only covers in-memory records); callback rechecks will add more. · open
 - 2026-12-13 · C2 review · sign-up creates no organization, home space or membership rows; create them with the account and backfill existing ones. Blocks merging C2. · next
-- 2026-12-13 · C2 review · the worker gives the model only the run's own prompt, without the earlier conversation; compare with TypeScript and close the gap. · open, not yet verified
+- 2026-12-13 · C2 review · the worker gives the model only the run's own prompt: `AgentRunRequest.history` and `.instructions` are never filled (`bins/worker/src/dispatch.rs:608`), although the runtime supports both. Planned in `docs/fix-plan-0.2.11.md` step 02b. · open, confirmed in source
