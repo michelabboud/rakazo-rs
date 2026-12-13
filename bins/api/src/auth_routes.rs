@@ -75,8 +75,7 @@
 //! sealing key is wired here). Memory mode is unchanged when no PG
 //! backend is installed.
 //! TODO(wave-8+): session-create bootstrap hook (first space auto-create,
-//! `apps/api/src/auth/session-hooks.ts`); rate limits
-//! (`authRateLimitOptions`); encrypted-at-rest mobile codes.
+//! `apps/api/src/auth/session-hooks.ts`); encrypted-at-rest mobile codes.
 //!
 //! Wire shapes are serde structs (Better Auth field names); `rakazo-*`
 //! contracts carry no auth DTOs, so the camelCase names below are the
@@ -127,7 +126,10 @@ use rakazo_auth::{
 use rakazo_auth::{OidcConfig, check_user_data};
 use serde::{Deserialize, Serialize};
 
-use crate::auth_guard::{RequestAuthShape, SESSION_COOKIE_NAMES};
+use crate::{
+    auth_guard::{RequestAuthShape, SESSION_COOKIE_NAMES},
+    auth_rate_limit::{AuthRateLimits, AuthRouteError, MailKind, check_auth_request_limit},
+};
 
 #[path = "auth_mail.rs"]
 mod mail;
@@ -306,7 +308,10 @@ pub struct AuthError {
 }
 
 impl AuthError {
-    fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
+    const INVALID_CREDENTIALS_CODE: &str = "INVALID_EMAIL_OR_PASSWORD";
+    const ACCOUNT_DEACTIVATED_CODE: &str = "ACCOUNT_DEACTIVATED";
+
+    pub(crate) fn new(code: &'static str, message: impl Into<String>, status: u16) -> Self {
         Self {
             code,
             message: message.into(),
@@ -318,7 +323,7 @@ impl AuthError {
     /// identically so the route does not enumerate accounts.
     pub fn invalid_email_or_password() -> Self {
         Self::new(
-            "INVALID_EMAIL_OR_PASSWORD",
+            Self::INVALID_CREDENTIALS_CODE,
             "Invalid email or password",
             401,
         )
@@ -485,7 +490,7 @@ impl AuthError {
     /// Session-create hook for directory-deactivated accounts
     /// (index.ts session hook `ACCOUNT_DEACTIVATED`).
     pub fn account_deactivated() -> Self {
-        Self::new("ACCOUNT_DEACTIVATED", "This account is deactivated", 403)
+        Self::new(Self::ACCOUNT_DEACTIVATED_CODE, "This account is deactivated", 403)
     }
 
     pub fn registration_closed() -> Self {
@@ -2756,9 +2761,14 @@ pub struct AuthState {
     pub store: AuthStore,
     mail: AuthMailQueue,
     redirects: AuthResult<AuthRedirects>,
+    pub(crate) limits: AuthRateLimits,
 }
 
 impl AuthState {
+    pub(crate) fn check_request_origin(&self, headers: &HeaderMap) -> AuthResult<()> {
+        self.redirects()?.check_request_origin(headers)
+    }
+
     fn redirects(&self) -> AuthResult<&AuthRedirects> {
         self.redirects.as_ref().map_err(Clone::clone)
     }
@@ -3018,11 +3028,13 @@ async fn confirm_identity(
 async fn request_identity_code(
     State(state): State<AuthState>,
     headers: HeaderMap,
-) -> Result<Response, AuthError> {
+) -> Result<Response, AuthRouteError> {
     let (user, session) = require_session(&state.store, &headers).await?;
     if !state.store.email_enabled() || user.password_hash.is_some() {
-        return Err(AuthError::email_code_unavailable());
+        return Err(AuthError::email_code_unavailable().into());
     }
+    let email = normalize_email(&user.email)?;
+    state.limits.check_mail(MailKind::IdentityCode, &email).await?;
     let delivery = state.mail.reserve_identity()?;
     let now = now_ms();
     let code = generate_otp().map_err(|error| AuthError::internal(error.to_string()))?;
@@ -3121,18 +3133,19 @@ async fn send_verification_otp(
     State(state): State<AuthState>,
     headers: HeaderMap,
     Json(body): Json<SendVerificationOtpRequest>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, AuthRouteError> {
     // Rakazo keeps only sign-in codes open (TS `isUnusedEmailCodePath`,
     // index.ts:185-188 + hook :693): every other type is blocked with
     // Better Auth's NOT_FOUND before the handler — TS parity, not 501.
     match body.otp_type.as_deref() {
         Some("sign-in") | None => {}
         Some(_) => {
-            return Err(AuthError::route_not_found());
+            return Err(AuthError::route_not_found().into());
         }
     }
     SignupPolicy::check_address(&body.email)?;
     let email = normalize_email(&body.email)?;
+    state.limits.check_mail(MailKind::SignInCode, &email).await?;
     if let Ok(delivery) = state.mail.reserve() {
         let code = state
             .store
@@ -3164,7 +3177,7 @@ async fn sign_in_email_otp(
 async fn request_password_reset(
     State(state): State<AuthState>,
     Json(body): Json<RequestPasswordResetRequest>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, AuthRouteError> {
     let redirects = state.redirects()?;
     let target = match body.redirect_to.as_deref() {
         None | Some("") => redirects.web_url(RESET_PASSWORD_PATH)?,
@@ -3174,6 +3187,7 @@ async fn request_password_reset(
     };
     SignupPolicy::check_address(&body.email)?;
     let email = normalize_email(&body.email)?;
+    state.limits.check_mail(MailKind::PasswordReset, &email).await?;
     if let Ok(delivery) = state.mail.reserve() {
         let token = state
             .store
@@ -5995,12 +6009,22 @@ async fn auth_fallthrough(State(state): State<AuthState>, Path(rest): Path<Strin
 /// prefix already stripped by the router nest, exactly as the TS mount
 /// strips `/api/auth` from the pathname before the handler sees it.
 pub fn auth_router(store: AuthStore) -> Router {
-    auth_router_with_queue(store, AuthMailQueue::for_router(default_dev_mailer))
+    let limits = configured_limits(&store);
+    auth_router_with_limits(store, limits)
 }
 
 /// [`auth_router`] with an explicit mailer (tests inject the emulator).
 pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router {
-    auth_router_with_queue(store, AuthMailQueue::new(mailer))
+    let limits = configured_limits(&store);
+    auth_router_with_queue(store, AuthMailQueue::new(mailer), limits)
+}
+
+fn configured_limits(store: &AuthStore) -> AuthRateLimits {
+    AuthRateLimits::from_process(store).unwrap_or_else(|error| panic!("{error}"))
+}
+
+pub(crate) fn auth_router_with_limits(store: AuthStore, limits: AuthRateLimits) -> Router {
+    auth_router_with_queue(store, AuthMailQueue::for_router(default_dev_mailer), limits)
 }
 
 async fn password_auth_route(
@@ -6021,7 +6045,7 @@ async fn passkey_auth_route(
     Ok(next.run(request).await)
 }
 
-fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
+fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue, limits: AuthRateLimits) -> Router {
     let redirects = AuthRedirects::from_process(&store.base_url());
     let password_routes = Router::new()
         .route("/sign-up/email", post(password_registration::sign_up))
@@ -6072,6 +6096,12 @@ fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
             passkey_auth_route,
         ));
 
+    let state = AuthState {
+        store,
+        mail,
+        redirects,
+        limits,
+    };
     password_routes
         .merge(passkey_routes)
         .route("/verify-email", get(password_registration::verify_email))
@@ -6097,11 +6127,11 @@ fn auth_router_with_queue(store: AuthStore, mail: AuthMailQueue) -> Router {
                 .delete(scim_handler),
         )
         .route("/{*rest}", get(auth_fallthrough).post(auth_fallthrough))
-        .with_state(AuthState {
-            store,
-            mail,
-            redirects,
-        })
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            check_auth_request_limit,
+        ))
+        .with_state(state)
 }
 
 async fn scim_handler(
@@ -8499,8 +8529,8 @@ AQamIY4FCjPCPIckwY66AA==
         )
         .await;
         assert_eq!(body_json(refused).await["code"], "EMAIL_CODE_UNAVAILABLE");
-        // Unauthenticated is refused first.
-        let anon = post_json(&router, "/api/auth/request-identity-code", json!({})).await;
+        // Use a fresh quota to exercise the session check independently.
+        let anon = post_json(&app(store), "/api/auth/request-identity-code", json!({})).await;
         assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
     }
 

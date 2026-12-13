@@ -126,9 +126,10 @@ impl TrustedOrigins {
     }
 
     pub(super) fn refuses_cookie_request(&self, headers: &HeaderMap) -> bool {
-        if !headers.contains_key(COOKIE) {
-            return false;
-        }
+        headers.contains_key(COOKIE) && self.refuses_origin(headers)
+    }
+
+    pub(crate) fn refuses_origin(&self, headers: &HeaderMap) -> bool {
         let mut origins = headers.get_all(ORIGIN).iter();
         let Some(origin) = origins.next() else {
             return false;

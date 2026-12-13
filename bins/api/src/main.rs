@@ -67,11 +67,14 @@ async fn serve_until_shutdown(
 ) -> io::Result<()> {
     let (stop, stopped) = oneshot::channel();
     let server = async move {
-        axum::serve(listener, application)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
+        axum::serve(
+            listener,
+            application.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
     };
     tokio::pin!(server);
     let signal = tokio::select! {

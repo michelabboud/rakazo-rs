@@ -155,9 +155,10 @@ pub fn live_router(state: AppState) -> Router {
     try_live_router(state).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// Build the live router with validated browser origin settings.
+/// Build the live router with validated origin, proxy and rate limit settings.
 pub fn try_live_router(state: AppState) -> io::Result<Router> {
     let trusted_origins = TrustedOrigins::from_process()?;
+    let client_ip = crate::client_ip::ClientIpResolver::from_process()?;
     // H1: memory-mode appends derive search tokens when a content keyring
     // is configured (PG mode seals through `PgStore`'s own ring).
     let store = match rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
@@ -186,6 +187,7 @@ pub fn try_live_router(state: AppState) -> io::Result<Router> {
         }
         None => crate::auth_routes::AuthStore::new_in_memory(),
     };
+    let limits = crate::auth_rate_limit::AuthRateLimits::from_process(&auth_store)?;
     let guard = ProductSessionGuard::new(
         crate::auth_guard::SignedInGuard::new(session_actor_resolver_with_pg(
             auth_store.clone(),
@@ -253,11 +255,15 @@ pub fn try_live_router(state: AppState) -> io::Result<Router> {
         bts_store,
         bots2_store,
         Some(guard),
-        Some(auth_store),
+        Some((auth_store, limits)),
         Some(event_source),
         threads_state,
         public_state,
-    ))
+    )
+    .layer(middleware::from_fn_with_state(
+        client_ip,
+        crate::client_ip::resolve_client_ip,
+    )))
 }
 
 fn store_thread_resolver(
@@ -631,13 +637,23 @@ fn build_router(
     bts_store: rpc_bts::BtsStore,
     bots2_store: crate::rpc_bots2::Bots2Store,
     guard: Option<ProductSessionGuard>,
-    auth_store: Option<crate::auth_routes::AuthStore>,
+    auth: Option<(crate::auth_routes::AuthStore, crate::auth_rate_limit::AuthRateLimits)>,
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
     threads_state: threads_stream::ThreadsStreamState,
     public_state: public_api::PublicApiState,
 ) -> Router {
-    let account_auth = auth_store.clone();
-    let auth_store = auth_store.unwrap_or_else(crate::auth_routes::AuthStore::new_in_memory);
+    let account_auth = auth.as_ref().map(|(store, _)| store.clone());
+    let (auth_store, auth_router) = match auth {
+        Some((store, limits)) => {
+            let router = crate::auth_routes::auth_router_with_limits(store.clone(), limits);
+            (store, router)
+        }
+        None => {
+            let store = crate::auth_routes::AuthStore::new_in_memory();
+            let router = crate::auth_routes::auth_router(store.clone());
+            (store, router)
+        }
+    };
     let bots2_router = crate::rpc_bots2::router_with_auth(bots2_store, auth_store.clone());
     let bts_router = rpc_bts::router_with_state(rpc_bts::BtsState {
         store: bts_store.clone(),
@@ -712,7 +728,7 @@ fn build_router(
     let router = main
         .merge(subscribe_router)
         .merge(public_api::public_api_router(public_state))
-        .merge(Router::new().nest("/api/auth", crate::auth_routes::auth_router(auth_store)))
+        .merge(Router::new().nest("/api/auth", auth_router))
         .merge(crate::rpc_account::router_with_store(std::sync::Arc::new(
             account_store,
         )))

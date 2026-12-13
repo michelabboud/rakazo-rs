@@ -63,6 +63,10 @@ DATABASE_URL=postgres://rakazo_app:...@127.0.0.1:5432/rakazo \
 | `SIGNUPS_ENABLED` | `true` | Set to `false` to close public registration. Existing accounts and accounts provisioned through the directory can still sign in. |
 | `SIGNUP_ALLOWLIST` | unset | Comma-separated exact email addresses and domains prefixed with `@`. A domain entry matches that domain only. A nonempty list requires verified addresses for sessions, subject to the configured OpenID Connect (OIDC) bypass. Password sign-up with an allowlist requires outbound mail. |
 | `AUTH_PASSWORD_ENABLED` | `true` | Set to `false` to turn off password sign-up, password sign-in, password reset, email-code sign-in, and passkeys. Startup requires a complete OIDC configuration in this mode. |
+| `AUTH_RATE_LIMIT_ENABLED` | `true` | Enables client and email limits in every environment. Accepts `true`, `false`, `1`, or `0`, ignoring case and surrounding whitespace. Blank uses the default. Invalid or unreadable values stop startup. |
+| `TRUSTED_PROXIES` | Loopback IPs on a host and `local-networks` in a container | Proxy IPs, CIDR ranges or hostnames, separated by commas or whitespace. `local-networks` expands to the API's attached interface networks. Use `none` alone to disable forwarding trust. Invalid entries stop startup. |
+| `CLIENT_IP_HEADER` | `x-forwarded-for` | Header used for the forwarding chain reported by trusted proxies. Blank uses the default. Invalid names stop startup. |
+| `BETTER_AUTH_SECRET` | unset | Session signing secret. Required when request limits are enabled with `RAKAZO_STORE=postgres`. All API instances that share a database need the same value for email quotas. |
 
 For a closed server, temporarily set `SIGNUPS_ENABLED=true` and restart
 the API to create the first account. To restrict that opening, also set
@@ -76,6 +80,23 @@ On an open server, password sign-up signs the person in at once. With an
 allowlist, sign-up returns without a session and the browser shows the
 email instructions. Set the same `BETTER_AUTH_SECRET` on each API
 instance so the sign-up cookie remains valid across instances.
+
+Behind a reverse proxy, set `TRUSTED_PROXIES` to the addresses, narrow
+network ranges, or hostnames of the proxies that report the chain. The
+public-facing proxy should replace inbound forwarding values with the
+client address it observed. Each trusted proxy inside that boundary
+should append its observed peer. Set `CLIENT_IP_HEADER` if the proxies
+use another header with the same address-list format. Container defaults
+trust all attached networks, so configure an explicit list when any of
+those networks are shared with other workloads. Hostname lookups refresh
+on requests after 30 seconds and retain the last answer when a lookup fails.
+
+Authentication limits return 429 with a retry delay in seconds in both
+`Retry-After` and `X-Retry-After`. An unavailable limit store returns 503.
+In PostgreSQL mode, every API instance checks the same `"rateLimit"`
+table. After every 256 checks or on the first check at least 60 seconds
+after the last cleanup began, each active instance can remove up to 512
+expired auth counter rows. Cleanup skips rows locked by other requests.
 
 Set `WEB_ORIGIN` (or its legacy alias `RAKAZO_WEB_ORIGIN`) to the public
 web origin in production. It supplies the origin for default password
@@ -357,6 +378,12 @@ when it is unset, following the
 TEST_DATABASE_URL=postgres://rakazo_test:...@127.0.0.1:5432/rakazo_test \
   CARGO_BUILD_JOBS=4 cargo test --workspace
 ```
+
+The ignored API tests use a disposable test database. Run them with
+`cargo test --locked -p rakazo-api -- --ignored`, `TEST_DATABASE_URL`
+and any non-empty `BETTER_AUTH_SECRET`: the sign-in limits are on and
+need it. Counters live in the database, so give each test a fresh one,
+or set `AUTH_RATE_LIMIT_ENABLED=0` when several tests share a database.
 
 A skip-pass means "not run", never "passed against a live database".
 The Wave 8 gate requires the gated tests to actually run against a

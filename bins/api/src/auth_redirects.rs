@@ -1,5 +1,6 @@
 use std::env::{self, VarError};
 
+use axum::http::HeaderMap;
 use rakazo_contracts::account::EXACT_SIGN_IN_CALLBACK_URL;
 use url::Url;
 
@@ -57,6 +58,13 @@ impl AuthRedirects {
         self.web_origin
             .join(path)
             .map_err(|_| AuthError::internal("Invalid web destination"))
+    }
+
+    pub(super) fn check_request_origin(&self, headers: &HeaderMap) -> AuthResult<()> {
+        if self.trusted.refuses_origin(headers) {
+            return Err(AuthError::new("INVALID_ORIGIN", "Request origin is not allowed.", 403));
+        }
+        Ok(())
     }
 
     pub(super) fn target(&self, value: &str) -> Option<Url> {

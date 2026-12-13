@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
+use crate::auth_rate_limit::{AuthRouteError, MailKind, PasswordOutcome};
+
 use super::registration::SignupPolicy;
 use super::{
     AuthError, AuthResult, AuthState, AuthStore, SessionRecord, SignInEmailRequest,
@@ -405,15 +407,17 @@ pub(super) async fn sign_up(
     State(state): State<AuthState>,
     headers: HeaderMap,
     Json(body): Json<SignUpEmailRequest>,
-) -> AuthResult<Response> {
+) -> Result<Response, AuthRouteError> {
     let now = now_unix();
     let delivery = state.store.email_enabled();
     let mail = if delivery {
         // Both new and existing addresses reserve space before touching the store.
-        state
+        let email = state
             .store
             .signup_policy
-            .admit_password(&body.email, Some(&headers), true)?;
+            .admit_password(&body.email, Some(&headers), true)?
+            .into_string();
+        state.limits.check_mail(MailKind::Verification, &email).await?;
         Some(state.mail.reserve()?)
     } else {
         None
@@ -467,19 +471,41 @@ pub(super) async fn sign_up(
 pub(super) async fn sign_in(
     State(state): State<AuthState>,
     Json(body): Json<SignInEmailRequest>,
-) -> AuthResult<Response> {
+) -> Result<Response, AuthRouteError> {
+    SignupPolicy::check_address(&body.email)?;
+    let email = normalize_email(&body.email)?;
+    let attempt = state.limits.reserve_password(&email).await?;
     let now = now_unix();
-    match state
+    let sign_in = state
         .store
-        .password_sign_in(&body.email, &body.password, now)
-        .await?
-    {
+        .password_sign_in(&email, &body.password, now)
+        .await;
+    let outcome = match &sign_in {
+        Ok(_) => PasswordOutcome::Verified,
+        Err(error) if error.code == AuthError::INVALID_CREDENTIALS_CODE => {
+            PasswordOutcome::Failure
+        }
+        Err(error) if error.code == AuthError::ACCOUNT_DEACTIVATED_CODE => {
+            PasswordOutcome::Verified
+        }
+        Err(_) => PasswordOutcome::Unchecked,
+    };
+    if let Err(error) = state.limits.finish_password(attempt, outcome).await {
+        if let Ok(PasswordSignIn::SignedIn(_, token, _)) = &sign_in
+            && state.store.sign_out(token).await.is_err()
+        {
+            tracing::warn!("could not revoke an undelivered authentication session");
+        }
+        return Err(error.into());
+    }
+    match sign_in? {
         PasswordSignIn::SignedIn(user, token, _) => {
             Ok(signed_in_response(&state.store, user, token))
         }
         PasswordSignIn::VerificationRequired(user) => {
             let cookie = state.store.signup_cookie(&user.id, now, true)?;
             if state.store.email_enabled() {
+                state.limits.check_mail(MailKind::Verification, &email).await?;
                 let mail = state.mail.reserve()?;
                 mail.submit(Some(verification_email(&state, &user, now).await?));
             }
