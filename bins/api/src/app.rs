@@ -2,13 +2,14 @@
 //! and http/rpc-route.ts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, MatchedPath},
     http::{
-        Request, StatusCode,
+        HeaderMap, Request, StatusCode,
         header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER},
     },
     middleware::{self, Next},
@@ -19,7 +20,7 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
 use crate::{
-    auth_guard::{AuthGuardError, require_product_session},
+    auth_guard::{AuthGuardError, ProductSessionGuard, require_product_session},
     health, public_api, rpc, rpc_bts, threads_stream,
 };
 
@@ -172,8 +173,6 @@ pub fn live_router(state: AppState) -> Router {
         store.clone(),
         pg.clone(),
     ));
-    let resolver_store = store.clone();
-    let pg_resolver = pg.clone();
     // H8: the subscribe replay source follows the selected store — PG
     // events + LISTEN wakeups in Postgres mode, the in-memory log else.
     let event_source_dyn: std::sync::Arc<dyn crate::threads_stream::EventSource> =
@@ -201,34 +200,8 @@ pub fn live_router(state: AppState) -> Router {
             None => event_source.clone(),
         };
     let mut threads_state = threads_stream::ThreadsStreamState::new(event_source_dyn);
-    threads_state.resolve_thread = std::sync::Arc::new(move |target| {
-        let store = resolver_store.clone();
-        let pg = pg_resolver.clone();
-        Box::pin(async move {
-            let resolved = match &pg {
-                Some((pg_store, _)) => pg_store
-                    .resolve_subscribe_thread(
-                        target.bot_id.as_deref(),
-                        target.group_id.as_deref(),
-                        target.thread_id.as_deref(),
-                    )
-                    .await
-                    .ok()
-                    .flatten(),
-                None => store.resolve_subscribe_thread(
-                    target.bot_id.as_deref(),
-                    target.group_id.as_deref(),
-                    target.thread_id.as_deref(),
-                ),
-            };
-            let (thread_id, bot_id, space_id) = resolved?;
-            Some(threads_stream::ResolvedThread {
-                thread_id,
-                bot_id,
-                space_id,
-            })
-        })
-    });
+    threads_state.resolve_thread =
+        store_thread_resolver(store.clone(), pg.as_ref().map(|(pg, _)| pg.clone()));
     let bts_store = match &pg {
         Some((pg_store, _)) => rpc_bts::BtsStore::Postgres(pg_store.clone()),
         None => rpc_bts::BtsStore::Memory(store.clone()),
@@ -264,6 +237,46 @@ pub fn live_router(state: AppState) -> Router {
         threads_state,
         public_state,
     )
+}
+
+fn store_thread_resolver(
+    store: std::sync::Arc<crate::store::InMemoryStore>,
+    pg: Option<std::sync::Arc<crate::store_pg::PgStore>>,
+) -> threads_stream::ThreadResolver {
+    std::sync::Arc::new(move |target| {
+        let store = store.clone();
+        let pg = pg.clone();
+        Box::pin(async move {
+            let resolved = match &pg {
+                Some(pg_store) => pg_store
+                    .resolve_subscribe_thread(
+                        target.bot_id.as_deref(),
+                        target.group_id.as_deref(),
+                        target.thread_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        tracing::warn!(
+                            failure_class = "storage_unavailable",
+                            "subscribe target lookup failed"
+                        );
+                        threads_stream::SubscribeError::StorageUnavailable
+                    })?,
+                None => store.resolve_subscribe_thread(
+                    target.bot_id.as_deref(),
+                    target.group_id.as_deref(),
+                    target.thread_id.as_deref(),
+                ),
+            };
+            Ok(resolved.map(
+                |(thread_id, bot_id, space_id)| threads_stream::ResolvedThread {
+                    thread_id,
+                    bot_id,
+                    space_id,
+                },
+            ))
+        })
+    })
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -372,8 +385,10 @@ pub fn session_actor_resolver_with_pg(
         std::sync::Arc<crate::auth_store_pg::PgAuthStore>,
     )>,
 ) -> crate::auth_guard::ActorResolver {
+    let pg_auth = auth.pg_backend();
     crate::auth_guard::ActorResolver::from_fn(move |shape| {
         let auth = auth.clone();
+        let pg_auth = pg_auth.clone();
         let store = store.clone();
         let pg = pg.clone();
         async move {
@@ -387,10 +402,16 @@ pub fn session_actor_resolver_with_pg(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let resolved = auth
-                .resolve_session_token(&raw, now_unix)
-                .await
-                .map_err(|_| AuthGuardError::Internal)?;
+            let resolved = match auth.resolve_session_token(&raw, now_unix).await {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    let unavailable = match &pg_auth {
+                        Some(store) => session_storage_unavailable(store.pool()).await,
+                        None => false,
+                    };
+                    return Err(auth_lookup_failure("session", unavailable));
+                }
+            };
             let Some((user, session)) = resolved else {
                 return Ok(None);
             };
@@ -413,7 +434,9 @@ pub fn session_actor_resolver_with_pg(
                 .bind(&user.id)
                 .fetch_optional(pg_store.pool())
                 .await
-                .map_err(|_| AuthGuardError::Internal)?,
+                .map_err(|error| {
+                    auth_lookup_failure("space_membership", database_unavailable(&error))
+                })?,
                 None => store
                     .space_membership(space_id, &user.id)
                     .map(|member| (member, false)),
@@ -445,6 +468,68 @@ pub fn session_actor_resolver_with_pg(
             }))
         }
     })
+}
+
+const SESSION_STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn session_storage_unavailable(pool: &PgPool) -> bool {
+    // The auth store erases the database error type. Probe the same pool without session data.
+    match tokio::time::timeout(
+        SESSION_STORAGE_PROBE_TIMEOUT,
+        sqlx::query("SELECT 1").execute(pool),
+    )
+    .await
+    {
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) => database_unavailable(&error),
+        Err(_) => true,
+    }
+}
+
+fn database_unavailable(error: &sqlx::Error) -> bool {
+    // PostgreSQL codes from the TypeScript outage classifier.
+    matches!(
+        error,
+        sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+    ) || error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| {
+            matches!(
+                code.as_ref(),
+                "25006"
+                    | "53300"
+                    | "57P01"
+                    | "57P02"
+                    | "57P03"
+                    | "08000"
+                    | "08001"
+                    | "08003"
+                    | "08004"
+                    | "08006"
+            )
+        })
+}
+
+fn auth_lookup_failure(operation: &'static str, unavailable: bool) -> AuthGuardError {
+    if unavailable {
+        tracing::warn!(
+            operation,
+            failure_class = "storage_unavailable",
+            "authentication lookup failed"
+        );
+        AuthGuardError::StorageUnavailable
+    } else {
+        tracing::error!(
+            operation,
+            failure_class = "internal",
+            "authentication lookup failed"
+        );
+        AuthGuardError::Internal
+    }
 }
 
 /// H1 served search: BTS thread-history scan behind the misc2 provider
@@ -609,7 +694,7 @@ fn build_router(
     // Layer once after all mounts so new routes require an actor by default.
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(
-            guard,
+            ProductSessionGuard::from_process(guard),
             require_product_session,
         )),
         None => router,
@@ -655,6 +740,12 @@ async fn request_id_and_tracing(req: Request<Body>, next: Next) -> Response {
 /// `Retry-After` header off every error, `api.ts` `httpError`).
 const DATABASE_RETRY_AFTER_SECONDS: &str = "5";
 
+pub(crate) fn set_database_retry_after(headers: &mut HeaderMap) {
+    headers
+        .entry(RETRY_AFTER)
+        .or_insert(HeaderValue::from_static(DATABASE_RETRY_AFTER_SECONDS));
+}
+
 /// True when a client-visible message embeds serde/parse detail instead
 /// of TS's generic validation text (wave7 F5). Replace it with
 /// [`crate::rpc::VALIDATION_FAILED_MESSAGE`].
@@ -668,13 +759,20 @@ fn is_validation_leak(message: &str) -> bool {
 /// generic validation message, and `status` equal to the HTTP status
 /// actually answered (web reads the body status, mobile the HTTP one).
 /// Returns whether anything changed.
-fn normalize_error_object(obj: &mut Map<String, Value>, http_status: u16) -> bool {
+fn normalize_error_object(
+    obj: &mut Map<String, Value>,
+    http_status: u16,
+    procedure: Option<&str>,
+) -> bool {
     let mut changed = false;
-    if obj
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(is_validation_leak)
+    let message = obj.get("message").and_then(Value::as_str);
+    let redact = message.is_some_and(is_validation_leak);
+    if (redact || message == Some(rpc::VALIDATION_FAILED_MESSAGE))
+        && let Some(procedure) = procedure
     {
+        tracing::warn!(rpc_procedure = procedure, "RPC input validation failed");
+    }
+    if redact {
         obj.insert(
             "message".to_owned(),
             Value::String(crate::rpc::VALIDATION_FAILED_MESSAGE.to_owned()),
@@ -692,6 +790,10 @@ fn normalize_error_object(obj: &mut Map<String, Value>, http_status: u16) -> boo
 /// and passing successful and streaming responses through.
 async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
+    let matched_path = req.extensions().get::<MatchedPath>().cloned();
+    let procedure = matched_path
+        .as_ref()
+        .and_then(|path| path.as_str().strip_prefix("/rpc/"));
     let response = next.run(req).await;
     if !path.starts_with("/rpc/")
         || !(response.status().is_client_error() || response.status().is_server_error())
@@ -711,17 +813,14 @@ async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
                 .into_response();
         }
     };
-    if status == StatusCode::SERVICE_UNAVAILABLE
-        && !parts.headers.contains_key(RETRY_AFTER)
-        && let Ok(value) = HeaderValue::from_str(DATABASE_RETRY_AFTER_SECONDS)
-    {
-        parts.headers.insert(RETRY_AFTER, value);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        set_database_retry_after(&mut parts.headers);
     }
     let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
     let rebuilt: Option<Value> = match &parsed {
         Some(Value::Object(obj)) if obj.contains_key("code") => {
             let mut inner = obj.clone();
-            normalize_error_object(&mut inner, status.as_u16());
+            normalize_error_object(&mut inner, status.as_u16(), procedure);
             if !inner.contains_key("message") {
                 inner.insert(
                     "message".to_owned(),
@@ -738,7 +837,7 @@ async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
         }
         Some(Value::Object(obj)) => match obj.get("json").and_then(Value::as_object).cloned() {
             Some(mut inner) if inner.contains_key("code") => {
-                if normalize_error_object(&mut inner, status.as_u16()) {
+                if normalize_error_object(&mut inner, status.as_u16(), procedure) {
                     let mut outer = obj.clone();
                     outer.insert("json".to_owned(), Value::Object(inner));
                     Some(Value::Object(outer))
@@ -784,215 +883,4 @@ async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn store_kind_defaults_to_memory() {
-        assert_eq!(store_kind(None), StoreKind::Memory);
-        assert_eq!(store_kind(Some("")), StoreKind::Memory);
-        assert_eq!(store_kind(Some("memory")), StoreKind::Memory);
-        assert_eq!(store_kind(Some("bogus")), StoreKind::Memory);
-        assert_eq!(store_kind(Some("postgres")), StoreKind::Postgres);
-        assert_eq!(store_kind(Some(" postgres ")), StoreKind::Postgres);
-    }
-
-    #[test]
-    fn selected_pg_stores_none_without_pool_or_env() {
-        // No pool: never resolves, whatever the env says.
-        assert!(selected_pg_stores(&AppState::without_database()).is_none());
-    }
-
-    /// Smoke of the served binary's wiring: a session issued by
-    /// sign-up authorizes `bots.create`/`threads.send` through the
-    /// shared stores, and the send's `thread.message.created` event
-    /// is the subscribe stream's first replayed frame.
-    #[tokio::test]
-    async fn live_router_session_authorizes_bots_and_threads() {
-        use futures_util::StreamExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, live_router(AppState::without_database()))
-                .await
-                .unwrap();
-        });
-        let base = format!("http://{addr}");
-        let client = reqwest::Client::new();
-
-        // Unauthenticated guarded procedure stays a typed 401.
-        let denied = client
-            .post(format!("{base}/rpc/bots/create"))
-            .json(&serde_json::json!({"json": {"name": "Nope"}}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(denied.status(), 401);
-
-        // Sign-up issues the session the guard resolves (no secret
-        // configured: raw legacy presentation).
-        let signup = client
-            .post(format!("{base}/api/auth/sign-up/email"))
-            .json(&serde_json::json!({
-                "email": "live@example.com", "password": "correct-horse-1", "name": "Live"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(signup.status(), 200);
-        let token = signup.json::<serde_json::Value>().await.unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let cookie = format!("better-auth.session_token={token}");
-
-        // bots.create + list under the session cookie.
-        let created = client
-            .post(format!("{base}/rpc/bots/create"))
-            .header("cookie", &cookie)
-            .json(&serde_json::json!({"json": {"name": "LiveBot"}}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(created.status(), 200, "bots.create must accept the session");
-        let bot = created.json::<serde_json::Value>().await.unwrap()["json"].clone();
-        assert_eq!(bot["name"], "LiveBot");
-        let bot_id = bot["id"].as_str().unwrap().to_owned();
-
-        let listed = client
-            .post(format!("{base}/rpc/bots/list"))
-            .header("cookie", &cookie)
-            .json(&serde_json::json!({"json": {}}))
-            .send()
-            .await
-            .unwrap();
-        let names: Vec<String> = listed.json::<serde_json::Value>().await.unwrap()["json"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|b| b["name"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(names, vec!["LiveBot".to_owned()]);
-
-        // threads.send under the same session, then subscribe replays it.
-        let sent = client
-            .post(format!("{base}/rpc/threads/send"))
-            .header("cookie", &cookie)
-            .json(&serde_json::json!({"json": {"botId": bot_id, "text": "hello live"}}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(sent.status(), 200, "threads.send must accept the session");
-
-        let mut stream = client
-            .post(format!("{base}/rpc/threads/subscribe"))
-            .header("cookie", &cookie)
-            .json(&serde_json::json!({"json": {"botId": bot_id, "cursor": -1}}))
-            .send()
-            .await
-            .unwrap()
-            .bytes_stream();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .expect("first subscribe frame arrives")
-            .expect("stream item")
-            .expect("first subscribe frame bytes");
-        let text = String::from_utf8_lossy(&first);
-        assert!(
-            text.contains("thread.message.created") && text.contains("hello live"),
-            "first frame replays the send event: {text}"
-        );
-    }
-
-    async fn call_get(router: Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Value) {
-        use tower::ServiceExt;
-        let resp = router
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(uri)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (
-            status,
-            headers,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
-    }
-
-    #[tokio::test]
-    async fn wrap_preserves_data_and_validates_message() {
-        use axum::routing::get;
-        let router = Router::new()
-            .route(
-                "/rpc/bare",
-                get(|| async {
-                    (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "code": "FORBIDDEN",
-                            "message": "voice.status input is invalid: missing field `botId`",
-                            "status": 999,
-                            "data": {"reason": "stale"},
-                        })),
-                    )
-                }),
-            )
-            .layer(middleware::from_fn(wrap_rpc_error_envelope));
-        let (status, _headers, body) = call_get(router, "/rpc/bare").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        // Bare body wrapped, status aligned to HTTP, validation detail
-        // replaced, `data` payload preserved (wave7 F1/F4/F5).
-        assert_eq!(
-            body,
-            json!({"json": {"code": "FORBIDDEN", "message": "Input validation failed", "status": 403, "data": {"reason": "stale"}}})
-        );
-    }
-
-    #[tokio::test]
-    async fn wrap_synthesizes_not_found_and_retry_after() {
-        use axum::routing::get;
-        let router = Router::new()
-            .route(
-                "/rpc/down",
-                get(|| async {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"code": "SERVICE_UNAVAILABLE", "message": "db down", "status": 503})),
-                    )
-                }),
-            )
-            .layer(middleware::from_fn(wrap_rpc_error_envelope));
-        let (status, headers, body) = call_get(router.clone(), "/rpc/down").await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["json"]["code"], "SERVICE_UNAVAILABLE");
-        assert_eq!(
-            headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
-            Some(DATABASE_RETRY_AFTER_SECONDS)
-        );
-
-        let (status, _headers, body) = call_get(router, "/rpc/nope/deep/path").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(
-            body,
-            json!({"json": {"code": "NOT_FOUND", "message": "Procedure nope/deep/path not found", "status": 404}})
-        );
-    }
-
-    #[test]
-    fn parse_store_kind_rejects_unknown_values() {
-        assert_eq!(parse_store_kind(None), Ok(StoreKind::Memory));
-        assert_eq!(parse_store_kind(Some("")), Ok(StoreKind::Memory));
-        assert_eq!(parse_store_kind(Some("Memory")), Ok(StoreKind::Memory));
-        assert_eq!(parse_store_kind(Some("POSTGRES")), Ok(StoreKind::Postgres));
-        assert!(parse_store_kind(Some("sqlite")).is_err());
-    }
-}
+mod tests;

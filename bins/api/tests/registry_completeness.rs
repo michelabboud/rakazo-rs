@@ -20,10 +20,15 @@
 //! the path; only a 404 (`NOT_FOUND` gap or unmatched route) fails.
 
 use axum::{
+    Router,
     body::Body,
     http::{Method, Request, StatusCode},
+    routing::post,
 };
-use rakazo_api::{app::AppState, auth_guard::session_exemption};
+use rakazo_api::{
+    app::AppState,
+    auth_guard::{AUTH_SESSION_EXEMPT_PREFIX, NON_RPC_SESSION_EXEMPTIONS, session_exemption},
+};
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -584,7 +589,7 @@ async fn served_rpc_requires_session_before_parsing() {
     ];
     let app = rakazo_api::app::live_router(AppState::without_database());
     let mut failures = Vec::new();
-    let mut public_procedures = 0;
+    let mut public_procedures = Vec::new();
     for (method, path) in PROCEDURES
         .iter()
         .map(|&(path, _)| (Method::POST, path))
@@ -593,39 +598,17 @@ async fn served_rpc_requires_session_before_parsing() {
     {
         let uri = format!("/rpc/{path}");
         if session_exemption(&method, &uri).is_some() {
-            public_procedures += 1;
+            public_procedures.push((method, path));
             continue;
         }
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(&method)
-                    .uri(&uri)
-                    .header("content-type", "application/json")
-                    .body(Body::from("{"))
-                    .unwrap(),
-            )
-            .await
-            .expect("router oneshot");
-        let status = response.status();
-        if status != StatusCode::UNAUTHORIZED {
-            failures.push(format!("{method} {uri} returned {}", status.as_u16()));
-            continue;
-        }
-        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
-            .await
-            .expect("read authentication error");
-        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error");
-        if body["json"]["code"] != "UNAUTHORIZED" || body["json"]["status"] != 401 {
-            failures.push(format!(
-                "{method} {uri} returned the wrong authentication envelope"
-            ));
+        if let Err(failure) = check_session_required(&app, &method, &uri).await {
+            failures.push(failure);
         }
     }
     assert_eq!(
-        public_procedures, 1,
-        "TypeScript exposes one sessionless RPC"
+        public_procedures,
+        [(Method::POST, "health")],
+        "TypeScript exposes only the health RPC before sign-in"
     );
     assert!(
         failures.is_empty(),
@@ -633,6 +616,149 @@ async fn served_rpc_requires_session_before_parsing() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+async fn check_session_required(app: &Router, method: &Method, uri: &str) -> Result<(), String> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await
+        .expect("router oneshot");
+    let status = response.status();
+    if status != StatusCode::UNAUTHORIZED {
+        return Err(format!("{method} {uri} returned {}", status.as_u16()));
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .await
+        .map_err(|_| format!("{method} {uri} has an unreadable authentication envelope"))?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{method} {uri} has an invalid authentication envelope"))?;
+    if body["json"]["code"] != "UNAUTHORIZED" || body["json"]["status"] != 401 {
+        return Err(format!(
+            "{method} {uri} returned the wrong authentication envelope"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_check_detects_a_router_merged_after_the_guard() {
+    let app = rakazo_api::app::live_router(AppState::without_database());
+    let path = "/rpc/registry-test/example";
+    check_session_required(&app, &Method::POST, path)
+        .await
+        .unwrap();
+
+    let late_router = Router::new().route(path, post(|| async { StatusCode::NO_CONTENT }));
+    let app = app.merge(late_router);
+    assert_eq!(
+        check_session_required(&app, &Method::POST, path).await,
+        Err(format!("POST {path} returned 204")),
+    );
+}
+
+#[test]
+fn non_rpc_session_exemptions_match_the_inventory() {
+    let mut observed: Vec<_> = NON_RPC_SESSION_EXEMPTIONS
+        .iter()
+        .flat_map(|&(methods, paths, _)| {
+            methods
+                .iter()
+                .flat_map(move |&method| paths.iter().map(move |&path| (method, path)))
+        })
+        .collect();
+    let mut expected = [
+        ("GET", "/health"),
+        ("HEAD", "/health"),
+        ("GET", "/ready"),
+        ("HEAD", "/ready"),
+        ("GET", "/api/auth/callback/{id}"),
+        ("HEAD", "/api/auth/callback/{id}"),
+        ("POST", "/api/auth/callback/{id}"),
+        ("GET", "/api/v1/openapi.json"),
+        ("HEAD", "/api/v1/openapi.json"),
+        ("GET", "/api/v1/models"),
+        ("HEAD", "/api/v1/models"),
+        ("GET", "/api/v1/tasks/{id}"),
+        ("HEAD", "/api/v1/tasks/{id}"),
+        ("GET", "/api/v1/tasks/{id}/events"),
+        ("HEAD", "/api/v1/tasks/{id}/events"),
+        ("POST", "/api/v1/chat/completions"),
+        ("POST", "/api/v1/tasks"),
+        ("POST", "/api/v1/tasks/{id}/messages"),
+        ("GET", "/api/monitoring/config"),
+        ("HEAD", "/api/monitoring/config"),
+        ("POST", "/api/monitoring/tunnel"),
+    ];
+    observed.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(observed, expected);
+    for (method, path) in expected {
+        assert!(
+            session_exemption(&method.parse().unwrap(), path).is_some(),
+            "{method} {path}"
+        );
+    }
+    assert_eq!(AUTH_SESSION_EXEMPT_PREFIX, "/api/auth/");
+    for (method, path) in [
+        (Method::GET, "/api/auth/capabilities"),
+        (Method::POST, "/api/auth/sign-up/email"),
+        (Method::PATCH, "/api/auth/scim/v2/{*rest}"),
+        (Method::GET, "/api/auth/{*rest}"),
+    ] {
+        assert!(
+            session_exemption(&method, path).is_some(),
+            "{method} {path}"
+        );
+    }
+}
+
+#[test]
+fn session_exemptions_require_the_exact_method_and_route_pattern() {
+    for (method, path) in [
+        (Method::POST, "/rpc/%68ealth"),
+        (Method::POST, "/rpc/Health"),
+        (Method::POST, "/RPC/health"),
+        (Method::POST, "/rpc//health"),
+        (Method::POST, "/rpc/health/"),
+        (Method::GET, "/rpc/health"),
+        (Method::HEAD, "/rpc/health"),
+        (Method::POST, "/health"),
+        (Method::POST, "/ready"),
+        (Method::GET, "/%68ealth"),
+        (Method::GET, "/Health"),
+        (Method::GET, "//health"),
+        (Method::GET, "/health/"),
+        (Method::GET, "/API/auth/capabilities"),
+        (Method::GET, "/api/%61uth/capabilities"),
+        (Method::GET, "/api//auth/capabilities"),
+        (Method::GET, "/api/auth"),
+        (Method::GET, "/api/authentication/capabilities"),
+        (Method::GET, "/api/v1/tasks/task-id"),
+        (Method::POST, "/api/v1/tasks/{id}"),
+        (Method::GET, "/api/v1/chat/completions"),
+        (Method::GET, "/api/v1/openapi.json/"),
+        (Method::GET, "/api/monitoring/tunnel"),
+        (Method::POST, "/api/monitoring/config"),
+    ] {
+        assert_eq!(session_exemption(&method, path), None, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn wrong_method_cannot_use_the_health_exemption() {
+    let response = rakazo_api::app::live_router(AppState::without_database())
+        .oneshot(Request::get("/rpc/health").body(Body::empty()).unwrap())
+        .await
+        .expect("router oneshot");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

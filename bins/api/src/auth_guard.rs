@@ -15,8 +15,8 @@
 //!   so a member can switch out of a paused space. When membership did not
 //!   already report the pause (`spacePaused == None` here), the pause is
 //!   re-read through the injected lookup (`assertSpaceNotPaused` in TS).
-//! - A resolver database failure is an internal error, never a 401
-//!   (`actorFromMembership` in TS: only a missing membership is "no actor").
+//! - Resolver outages ask the client to retry. Missing sessions and memberships
+//!   are authorization failures.
 //!
 //! The live resolver in app.rs reads the same sessions the auth router issues.
 //! The static resolver supplies actor contexts for tests and scripted runs.
@@ -26,7 +26,7 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use axum::{
     Json,
     extract::{MatchedPath, Request, State},
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, StatusCode, Uri, header::AUTHORIZATION},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -34,6 +34,11 @@ use rakazo_auth::{raw_token_from_bearer, raw_token_from_cookie};
 use rakazo_contracts::ids::Actor;
 use serde::Serialize;
 use serde_json::json;
+
+use crate::app::set_database_retry_after;
+
+mod origins;
+use origins::TrustedOrigins;
 
 /// Header naming the space the actor acts in (web client sets it from the
 /// selected space; TS `request-session.ts:63`, `rpc.ts` `withSpaceHeaders`).
@@ -97,13 +102,7 @@ impl RequestAuthShape {
     /// plugin turns a signed bearer into the session cookie in TS; here the
     /// raw token is the presented credential the resolver verifies.
     pub fn bearer_token(&self) -> Option<&str> {
-        let token = self
-            .authorization_header
-            .as_deref()?
-            .trim()
-            .strip_prefix("Bearer ")?
-            .trim();
-        (!token.is_empty()).then_some(token)
+        self.authorization_header.as_deref().and_then(bearer_token)
     }
 
     /// Raw cookie value for the Better Auth session cookie, if present.
@@ -152,6 +151,11 @@ impl RequestAuthShape {
     }
 }
 
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let token = authorization.trim().strip_prefix("Bearer ")?.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 /// A presented session credential, still unverified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentedCredential<'a> {
@@ -187,8 +191,8 @@ pub enum AuthGuardError {
     /// code `SPACE_PAUSED`, message "This space is paused".
     #[error("This space is paused")]
     SpacePaused,
-    /// Resolver/membership lookup failed. TS keeps this a server error so a
-    /// database blip never looks like a rejected session.
+    #[error("Service Unavailable")]
+    StorageUnavailable,
     #[error("Authentication lookup failed")]
     Internal,
 }
@@ -198,6 +202,7 @@ impl AuthGuardError {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::SpacePaused => StatusCode::FORBIDDEN,
+            Self::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -207,6 +212,7 @@ impl AuthGuardError {
         match self {
             Self::Unauthorized => "UNAUTHORIZED",
             Self::SpacePaused => "SPACE_PAUSED",
+            Self::StorageUnavailable => "SERVICE_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         }
     }
@@ -222,6 +228,14 @@ impl AuthGuardError {
             status: self.status().as_u16(),
         }
     }
+
+    fn respond(&self, body: impl IntoResponse) -> Response {
+        let mut response = (self.status(), body).into_response();
+        if *self == Self::StorageUnavailable {
+            set_database_retry_after(response.headers_mut());
+        }
+        response
+    }
 }
 
 #[derive(Serialize)]
@@ -233,7 +247,7 @@ struct AuthGuardErrorBody<'a> {
 
 impl IntoResponse for AuthGuardError {
     fn into_response(self) -> Response {
-        (self.status(), Json(self.body())).into_response()
+        self.respond(Json(self.body()))
     }
 }
 
@@ -420,50 +434,122 @@ pub async fn signed_in_guard(
     Ok(next.run(request).await)
 }
 
+/// Mounted non-RPC route exemptions as (methods, patterns, reason).
+pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
+    (
+        &["GET", "HEAD"],
+        &["/health", "/ready"],
+        "Service probes run before sign-in",
+    ),
+    (
+        &["GET", "HEAD", "POST"],
+        &["/api/auth/callback/{id}"],
+        "Provider callbacks authenticate through the OAuth flow",
+    ),
+    (
+        &["GET", "HEAD"],
+        &["/api/v1/openapi.json"],
+        "Public API specification",
+    ),
+    (
+        &["GET", "HEAD"],
+        &[
+            "/api/v1/models",
+            "/api/v1/tasks/{id}",
+            "/api/v1/tasks/{id}/events",
+        ],
+        "Public API handlers validate their own API keys",
+    ),
+    (
+        &["POST"],
+        &[
+            "/api/v1/chat/completions",
+            "/api/v1/tasks",
+            "/api/v1/tasks/{id}/messages",
+        ],
+        "Public API handlers validate their own API keys",
+    ),
+    (
+        &["GET", "HEAD"],
+        &["/api/monitoring/config"],
+        "Pre-sign-in browser monitoring setup",
+    ),
+    (
+        &["POST"],
+        &[crate::monitoring::MONITORING_TUNNEL_PATH],
+        "Telemetry tunnel validates the destination against its configured collector",
+    ),
+];
+
+/// The mounted auth subsystem owns credential and session checks within this namespace.
+pub const AUTH_SESSION_EXEMPT_PREFIX: &str = "/api/auth/";
+
 /// Session exemptions for mounted routes, keyed by Axum's route pattern.
 pub fn session_exemption(method: &axum::http::Method, path: &str) -> Option<&'static str> {
-    match (method.as_str(), path) {
-        // TypeScript http/health.ts and routes/account.ts (os.health).
-        ("GET" | "HEAD", "/health" | "/ready") => Some("Service probes run before sign-in"),
-        ("POST", "/rpc/health") => Some("Public RPC liveness procedure"),
-        // TypeScript app.ts delegates this namespace to the auth subsystem.
-        ("GET" | "HEAD" | "POST", "/api/auth/callback/{id}") => {
-            Some("Provider callbacks authenticate through the OAuth flow")
+    if *method == axum::http::Method::POST && path == "/rpc/health" {
+        return Some("Public RPC liveness procedure");
+    }
+    NON_RPC_SESSION_EXEMPTIONS
+        .iter()
+        .find_map(|&(methods, paths, reason)| {
+            (methods.contains(&method.as_str()) && paths.contains(&path)).then_some(reason)
+        })
+        .or_else(|| {
+            path.starts_with(AUTH_SESSION_EXEMPT_PREFIX)
+                .then_some("The auth subsystem handles its own credentials and session checks")
+        })
+}
+
+#[derive(Clone)]
+pub(crate) struct ProductSessionGuard {
+    signed_in: SignedInGuard,
+    trusted_origins: TrustedOrigins,
+}
+
+impl ProductSessionGuard {
+    pub(crate) fn from_process(signed_in: SignedInGuard) -> Self {
+        Self {
+            signed_in,
+            trusted_origins: TrustedOrigins::from_process(),
         }
-        (_, path) if path.starts_with("/api/auth/") => {
-            Some("The auth subsystem handles its own credentials and session checks")
-        }
-        // TypeScript bot-access/public-api-routes.ts.
-        ("GET" | "HEAD", "/api/v1/openapi.json") => Some("Public API specification"),
-        ("GET" | "HEAD", "/api/v1/models" | "/api/v1/tasks/{id}" | "/api/v1/tasks/{id}/events")
-        | ("POST", "/api/v1/chat/completions" | "/api/v1/tasks" | "/api/v1/tasks/{id}/messages") => {
-            Some("Public API handlers validate their own API keys")
-        }
-        // TypeScript telemetry/monitoring.ts accepts reports before sign-in.
-        ("GET" | "HEAD", "/api/monitoring/config") => Some("Pre-sign-in browser monitoring setup"),
-        ("POST", crate::monitoring::MONITORING_TUNNEL_PATH) => {
-            Some("Telemetry tunnel validates the destination against its configured collector")
-        }
-        _ => None,
     }
 }
 
 /// Apply the signed-in guard to the assembled router before any handler extracts its body.
 pub(crate) async fn require_product_session(
-    state: State<SignedInGuard>,
+    State(guard): State<ProductSessionGuard>,
     request: Request,
     next: Next,
 ) -> Response {
-    if request
+    let path = request
         .extensions()
         .get::<MatchedPath>()
-        .is_some_and(|path| session_exemption(request.method(), path.as_str()).is_some())
+        .map(MatchedPath::as_str);
+    let exempt = path.is_some_and(|path| session_exemption(request.method(), path).is_some());
+    let is_rpc = path.is_some_and(|path| path.starts_with("/rpc/"));
+    let bearer = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token);
+    if (!exempt || is_rpc)
+        && bearer.is_none()
+        && guard
+            .trusted_origins
+            .refuses_cookie_request(request.headers())
     {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Request origin is not allowed." })),
+        )
+            .into_response();
+    }
+    if exempt {
         return next.run(request).await;
     }
-    match signed_in_guard(state, request, next).await {
+    match signed_in_guard(State(guard.signed_in), request, next).await {
         Ok(response) => response,
-        Err(error) => (error.status(), Json(json!({ "json": error.body() }))).into_response(),
+        Err(error) => error.respond(Json(json!({ "json": error.body() }))),
     }
 }
 
