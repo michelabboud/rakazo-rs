@@ -15,27 +15,30 @@
 //!   so a member can switch out of a paused space. When membership did not
 //!   already report the pause (`spacePaused == None` here), the pause is
 //!   re-read through the injected lookup (`assertSpaceNotPaused` in TS).
-//! - A resolver database failure is an internal error, never a 401
-//!   (`actorFromMembership` in TS: only a missing membership is "no actor").
+//! - Resolver outages ask the client to retry. Missing sessions and memberships
+//!   are authorization failures.
 //!
-//! Deferred (evidence-named, owned by the API binary integrator): the real
-//! Better Auth session read + membership/space-pause SQL behind
-//! `ActorResolver`. This module owns only the presented-credential shape,
-//! the guard decision, and the Axum middleware. The in-memory `static_map`
-//! resolver exists for tests and local scripted runs.
+//! The live resolver in app.rs reads the same sessions the auth router issues.
+//! The static resolver supplies actor contexts for tests and scripted runs.
 
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use axum::{
     Json,
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode, Uri},
+    extract::{MatchedPath, Request, State},
+    http::{HeaderMap, StatusCode, Uri, header::AUTHORIZATION},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use rakazo_auth::{raw_token_from_bearer, raw_token_from_cookie};
 use rakazo_contracts::ids::Actor;
 use serde::Serialize;
+use serde_json::json;
+
+use crate::app::set_database_retry_after;
+
+mod origins;
+pub(crate) use origins::TrustedOrigins;
 
 /// Header naming the space the actor acts in (web client sets it from the
 /// selected space; TS `request-session.ts:63`, `rpc.ts` `withSpaceHeaders`).
@@ -99,13 +102,7 @@ impl RequestAuthShape {
     /// plugin turns a signed bearer into the session cookie in TS; here the
     /// raw token is the presented credential the resolver verifies.
     pub fn bearer_token(&self) -> Option<&str> {
-        let token = self
-            .authorization_header
-            .as_deref()?
-            .trim()
-            .strip_prefix("Bearer ")?
-            .trim();
-        (!token.is_empty()).then_some(token)
+        self.authorization_header.as_deref().and_then(bearer_token)
     }
 
     /// Raw cookie value for the Better Auth session cookie, if present.
@@ -154,6 +151,11 @@ impl RequestAuthShape {
     }
 }
 
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let token = authorization.trim().strip_prefix("Bearer ")?.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 /// A presented session credential, still unverified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentedCredential<'a> {
@@ -189,10 +191,10 @@ pub enum AuthGuardError {
     /// code `SPACE_PAUSED`, message "This space is paused".
     #[error("This space is paused")]
     SpacePaused,
-    /// Resolver/membership lookup failed. TS keeps this a server error so a
-    /// database blip never looks like a rejected session.
-    #[error("authentication lookup failed: {0}")]
-    Internal(String),
+    #[error("Service Unavailable")]
+    StorageUnavailable,
+    #[error("Authentication lookup failed")]
+    Internal,
 }
 
 impl AuthGuardError {
@@ -200,7 +202,8 @@ impl AuthGuardError {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::SpacePaused => StatusCode::FORBIDDEN,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::StorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -209,16 +212,29 @@ impl AuthGuardError {
         match self {
             Self::Unauthorized => "UNAUTHORIZED",
             Self::SpacePaused => "SPACE_PAUSED",
-            Self::Internal(_) => "INTERNAL",
+            Self::StorageUnavailable => "SERVICE_UNAVAILABLE",
+            Self::Internal => "INTERNAL",
         }
     }
 
     pub fn message(&self) -> String {
-        match self {
-            Self::Unauthorized => "Unauthorized".to_owned(),
-            Self::SpacePaused => "This space is paused".to_owned(),
-            Self::Internal(detail) => detail.clone(),
+        self.to_string()
+    }
+
+    fn body(&self) -> AuthGuardErrorBody<'_> {
+        AuthGuardErrorBody {
+            code: self.code(),
+            message: self.message(),
+            status: self.status().as_u16(),
         }
+    }
+
+    fn respond(&self, body: impl IntoResponse) -> Response {
+        let mut response = (self.status(), body).into_response();
+        if *self == Self::StorageUnavailable {
+            set_database_retry_after(response.headers_mut());
+        }
+        response
     }
 }
 
@@ -231,13 +247,7 @@ struct AuthGuardErrorBody<'a> {
 
 impl IntoResponse for AuthGuardError {
     fn into_response(self) -> Response {
-        let status = self.status();
-        let body = AuthGuardErrorBody {
-            code: self.code(),
-            message: self.message(),
-            status: status.as_u16(),
-        };
-        (status, Json(body)).into_response()
+        self.respond(Json(self.body()))
     }
 }
 
@@ -325,24 +335,10 @@ impl ActorResolver {
 /// paused: scripted runs and unit tests only.
 pub type SpacePausedLookup = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// The dotted procedure path for a request URI: `/rpc/spaces/list` ->
-/// `spaces.list` (TS oRPC `path.join(".")`). Only the first two segments
-/// name a procedure; anything deeper still maps to that procedure.
+/// The dotted procedure path used by the TypeScript signed-in middleware.
 pub fn procedure_path_from_uri(uri: &Uri) -> String {
-    let segments: Vec<&str> = uri
-        .path()
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    let procedure: &[&str] = if segments.first() == Some(&"rpc") && segments.len() > 2 {
-        &segments[1..3]
-    } else if segments.first() == Some(&"rpc") {
-        &segments[1..]
-    } else {
-        &segments[..]
-    };
-    procedure.join(".")
+    let path = uri.path().trim_start_matches('/');
+    path.strip_prefix("rpc/").unwrap_or(path).replace('/', ".")
 }
 
 /// The `signedIn` decision itself (TS context.ts:695-704), without I/O
@@ -436,6 +432,129 @@ pub async fn signed_in_guard(
     let context = resolved.expect("actor present after signedIn check");
     request.extensions_mut().insert(context);
     Ok(next.run(request).await)
+}
+
+/// Mounted non-RPC route exemptions as (methods, patterns, reason).
+pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
+    (
+        &["GET", "HEAD"],
+        &["/health", "/ready"],
+        "Service probes run before sign-in",
+    ),
+    (
+        &["GET", "HEAD", "POST"],
+        &["/api/auth/callback/{id}"],
+        "Provider callbacks authenticate through the OAuth flow",
+    ),
+    (
+        &["GET", "HEAD"],
+        &["/api/v1/openapi.json"],
+        "Public API specification",
+    ),
+    (
+        &["GET", "HEAD"],
+        &[
+            "/api/v1/models",
+            "/api/v1/tasks/{id}",
+            "/api/v1/tasks/{id}/events",
+        ],
+        "Public API handlers validate their own API keys",
+    ),
+    (
+        &["POST"],
+        &[
+            "/api/v1/chat/completions",
+            "/api/v1/tasks",
+            "/api/v1/tasks/{id}/messages",
+        ],
+        "Public API handlers validate their own API keys",
+    ),
+    (
+        &["GET", "HEAD"],
+        &["/api/monitoring/config"],
+        "Pre-sign-in browser monitoring setup",
+    ),
+    (
+        &["POST"],
+        &[crate::monitoring::MONITORING_TUNNEL_PATH],
+        "Telemetry tunnel validates the destination against its configured collector",
+    ),
+];
+
+/// The mounted auth subsystem owns credential and session checks within this namespace.
+pub const AUTH_SESSION_EXEMPT_PREFIX: &str = "/api/auth/";
+
+/// Session exemptions for mounted routes, keyed by Axum's route pattern.
+pub fn session_exemption(method: &axum::http::Method, path: &str) -> Option<&'static str> {
+    if *method == axum::http::Method::POST && path == "/rpc/health" {
+        return Some("Public RPC liveness procedure");
+    }
+    NON_RPC_SESSION_EXEMPTIONS
+        .iter()
+        .find_map(|&(methods, paths, reason)| {
+            (methods.contains(&method.as_str()) && paths.contains(&path)).then_some(reason)
+        })
+        .or_else(|| {
+            path.starts_with(AUTH_SESSION_EXEMPT_PREFIX)
+                .then_some("The auth subsystem handles its own credentials and session checks")
+        })
+}
+
+#[derive(Clone)]
+pub(crate) struct ProductSessionGuard {
+    signed_in: SignedInGuard,
+    trusted_origins: TrustedOrigins,
+}
+
+impl ProductSessionGuard {
+    pub(crate) fn new(signed_in: SignedInGuard, trusted_origins: TrustedOrigins) -> Self {
+        Self {
+            signed_in,
+            trusted_origins,
+        }
+    }
+
+    pub(crate) fn resolver(&self) -> ActorResolver {
+        self.signed_in.resolver.clone()
+    }
+}
+
+/// Apply the signed-in guard to the assembled router before any handler extracts its body.
+pub(crate) async fn require_product_session(
+    State(guard): State<ProductSessionGuard>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let exempt = path.is_some_and(|path| session_exemption(request.method(), path).is_some());
+    let is_rpc = path.is_some_and(|path| path.starts_with("/rpc/"));
+    let bearer = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token);
+    if (!exempt || is_rpc)
+        && bearer.is_none()
+        && guard
+            .trusted_origins
+            .refuses_cookie_request(request.headers())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Request origin is not allowed." })),
+        )
+            .into_response();
+    }
+    if exempt {
+        return next.run(request).await;
+    }
+    match signed_in_guard(State(guard.signed_in), request, next).await {
+        Ok(response) => response,
+        Err(error) => error.respond(Json(json!({ "json": error.body() }))),
+    }
 }
 
 /// Builds a still-authorized probe for long-lived streams (TS rpc-route.ts
@@ -550,7 +669,7 @@ mod tests {
         );
         assert_eq!(
             procedure_path_from_uri(&"/rpc/spaces/list/extra".parse().unwrap()),
-            "spaces.list"
+            "spaces.list.extra"
         );
     }
 
@@ -785,9 +904,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolver_failure_is_internal_not_unauthorized() {
-        let resolver = ActorResolver::from_fn(|_shape| async {
-            Err(AuthGuardError::Internal("db down".to_owned()))
-        });
+        let resolver = ActorResolver::from_fn(|_shape| async { Err(AuthGuardError::Internal) });
         let app = guarded_app(SignedInGuard::new(resolver));
         let response = app
             .oneshot(request("/rpc/threads/subscribe", None, None))

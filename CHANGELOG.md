@@ -1,5 +1,14 @@
 # Changelog
 
+## checkpoint/0.2.50 — One sign-in guard over every served product route; clock-tolerant tests
+
+- **Sign-in (`bins/api/src/{app,auth_guard}.rs`):** every served product route now requires a signed-in member by default. The guard wraps the assembled router once, and the exempt routes are listed and pinned by a test, so a new route is protected unless it is exempted on purpose.
+- **Browser origins (`auth_guard/origins.rs`):** requests that carry the session cookie are accepted only from configured origins, with the same rules as TypeScript. An invalid `WEB_ORIGIN`, `RAKAZO_WEB_ORIGIN` or `BETTER_AUTH_URL` stops startup; a blank or malformed `API_URL` is ignored. The settings are in `RUNBOOK.md`. **Check `WEB_ORIGIN` before upgrading: a browser on an origin that is not configured is refused.**
+- **Storage outages:** session and subscribe lookups answer 503 with `Retry-After` when the database is unreachable and 500 for a permanent error. A request waits at most 10 seconds for a connection, as in TypeScript.
+- **Tests:** five tests relied on margins of a second or less against the system clock and failed when the host stepped it back; they now tolerate it.
+- **Verified gates:** clean build of all 14 crates at `ba2b0d0`: 1,365 passed, 1 failed, 41 ignored; Clippy with `-D warnings` clean. The failure was a new test that captured log output; it was rewritten in `d4d4bce`, which touches only `rakazo-api`, and that crate then passed completely (451 passed, 0 failed), Clippy included. PostgreSQL 18, each test on its own fresh database: 39 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure is the known `real_binaries_pg_api_worker_cli_fake_model_lifecycle`, see `BACKLOG.md`. The two queue tests passed 15 repeats each.
+- **Review:** independent deep reviews (Claude Opus 5.5) of `5b51345`, `5b04de5` and `8ed5311`; no blocking finding is open. `9d9c752` and `d4d4bce` follow from the last review and the test run and were checked by the coordinator.
+
 ## checkpoint/0.2.49 — Batch C, task C1: named queues, successor enqueue, safe outbound HTTP, callback signing
 
 - **Named queues (`crates/db/src/{queue,memory_queue}.rs`):** a claim without a queue selector now also takes jobs that carry a queue name, with at most one live claim per name. PostgreSQL serializes a name with a transaction advisory lock and rechecks live leases before granting one; a blocked name does not hold back other due jobs, and an expired lease frees its name.
@@ -9,6 +18,7 @@
 - **Verified gates:** `cargo test --workspace --locked`: 1,329 passed, 0 failed, 38 ignored. Clippy with `-D warnings`: clean. PostgreSQL 18, each test on its own fresh database: 36 passed, 1 failed, 1 not run (the backup drill needs its own database URL). The failure is `real_binaries_pg_api_worker_cli_fake_model_lifecycle`, which uses a seeded bot that has no thread row; it does not involve this change and is listed in `BACKLOG.md`.
 - **Not tested:** refusal of an untrusted certificate in `safe_http`; a fixture needs a new test dependency.
 - **Review:** one independent deep review (Claude Opus 5.5) of `68b048f`; its one required fix and two of its test gaps are in `c52f84a`.
+- **Correction (2026-12-13):** that test run reused compiled crates from another worktree, so it did not run the 10 unit tests of `safe_http` and `task_callback`. They passed in the full builds of `68b048f` (same source for both files) and of the sign-up lane, and all of it ran again from a clean build for 0.2.50.
 
 ## checkpoint/0.2.48 — Batch B: H2 remainder (PostgreSQL artifacts + sealed local object storage)
 

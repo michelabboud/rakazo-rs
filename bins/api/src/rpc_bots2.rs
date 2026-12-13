@@ -218,6 +218,11 @@ pub fn router_with_guard_pg(
     )
 }
 
+/// Keep identity confirmation on the same auth store as the app-wide guard.
+pub(crate) fn router_with_auth(store: Bots2Store, auth: AuthStore) -> Router {
+    build_router(Bots2State { store, auth }, None)
+}
+
 fn build_router(state: Bots2State, guard: Option<SignedInGuard>) -> Router {
     let mut router = Router::new();
     proc_route!(router, "/rpc/bots/archive", bots_archive);
@@ -4576,12 +4581,14 @@ mod tests {
             (StatusCode::FORBIDDEN, error.clone())
         );
 
-        // An expired proof also refuses, even with the right account and session.
+        // An expired proof also refuses, even with the right account and session. A minute keeps it
+        // expired when the host steps its clock back.
+        let expired_at = now.timestamp_millis() - 60_000;
         auth.create_verification(
             &rakazo_auth::identity_confirmation_key(&session.id),
             &user.id,
-            now.timestamp_millis() - 1,
-            now.timestamp_millis() - 2,
+            expired_at,
+            expired_at - 1,
         )
         .await
         .unwrap();
