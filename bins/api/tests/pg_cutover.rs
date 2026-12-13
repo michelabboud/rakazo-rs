@@ -54,7 +54,10 @@ async fn pg_cutover_http_flow_over_postgres() {
     // test, so the env selection cannot leak into sibling binaries
     // (and no other thread here reads the variable concurrently).
     // SAFETY: single-threaded access within this test binary.
-    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
+    }
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -234,7 +237,10 @@ async fn pg_cutover_http_flow_over_postgres() {
     // Cleanup this run's rows (shared QA database stays reusable).
     cleanup(&pool, &space_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
-    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
+    }
     pool.close().await;
 }
 
@@ -253,7 +259,10 @@ async fn pg_threads_send_creates_durable_run_and_job() {
         .filter(|v| !v.is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: single-threaded access within this test binary.
-    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
+    }
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -378,7 +387,10 @@ async fn pg_threads_send_creates_durable_run_and_job() {
 
     cleanup(&pool, &space_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
-    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
+    }
     pool.close().await;
 }
 
@@ -396,7 +408,10 @@ async fn pg_task_lookup_from_fresh_state() {
         .filter(|v| !v.is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     // SAFETY: single-threaded access within this test binary.
-    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
+    }
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -537,7 +552,10 @@ async fn pg_task_lookup_from_fresh_state() {
 
     cleanup(&pool, &space_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
-    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
+    }
     pool.close().await;
 }
 
@@ -593,6 +611,7 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
     // SAFETY: SERIAL-guarded; this binary's tests share process env.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var(
             "ENCRYPTION_KEY",
             "ab".repeat(32),
@@ -697,6 +716,7 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
     // SAFETY: same SERIAL-guarded env access as above.
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;

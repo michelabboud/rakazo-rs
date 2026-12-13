@@ -74,6 +74,7 @@ const ENSURE_MEMBER_THREADS: &str = concat!(
     r#"INSERT INTO threads (id, "spaceId", "userId", "memberBotId", "memberUserId")
        SELECT 'thread-' || gen_random_uuid(), b."spaceId", $2, b.id, $2
        FROM bots b WHERE b."spaceId" = $1 AND ($3 OR b."archivedAt" IS NULL)
+         AND ($5::text[] IS NULL OR b.id = ANY($5))
          AND ($4::text IS NULL OR b.id = $4) AND b."conversationMode" = 'private'
          AND "#,
     space_member_sql!("$1", "$2"),
@@ -94,6 +95,23 @@ pub(crate) async fn ensure_member_threads<'e>(
         .bind(user_id)
         .bind(include_archived)
         .bind(bot_id)
+        .bind(Option::<&[String]>::None)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn ensure_archived_member_threads(
+    conn: &mut PgConnection,
+    actor: &Actor,
+    bot_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(ENSURE_MEMBER_THREADS)
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .bind(true)
+        .bind(Option::<&str>::None)
+        .bind(bot_ids)
         .execute(conn)
         .await?;
     Ok(())

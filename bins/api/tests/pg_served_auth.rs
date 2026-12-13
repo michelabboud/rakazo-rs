@@ -39,7 +39,10 @@ async fn postgres_live_router_honors_space_pause_before_validation() {
         "TEST_DATABASE_URL is empty"
     );
     // SAFETY: this test is the only test in this binary and uses a current-thread runtime.
-    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
+    }
     pg_test_schema::with_schema(async |pool| {
         let app = live_router(AppState { database_url: Some(database_url), pool: Some(pool.clone()) });
         let run = format!(

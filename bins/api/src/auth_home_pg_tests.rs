@@ -555,7 +555,8 @@ async fn exercise_typescript_routes(pool: &PgPool, user_id: &str, email: &str) {
         .unwrap();
     sqlx::raw_sql(r#"
         INSERT INTO "threads" ("id", "spaceId", "botId", "userId")
-            VALUES ('bot-thread', 'ts-personal', 'archived-bot', 'ts-account');
+            VALUES ('active-thread', 'ts-personal', 'active-bot', 'ts-account'),
+                   ('bot-thread', 'ts-personal', 'archived-bot', 'ts-account');
         INSERT INTO "thread_reads" ("threadId", "userId", "spaceId", "snoozedUntil")
             VALUES ('bot-thread', 'ts-account', 'ts-personal', timestamp '2025-01-02 03:04:05');"#)
         .execute(pool)

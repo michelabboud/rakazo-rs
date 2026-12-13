@@ -63,12 +63,14 @@ async fn pg_mobile_handoff_exchange_across_restart_and_race() {
     // SAFETY: gated test owns the process env; set before routers build.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("BETTER_AUTH_SECRET", SECRET);
     }
     pg_test_schema::with_schema(async |pool| exercise(pool, url).await).await;
     // SAFETY: this test owns its process environment.
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
         std::env::remove_var("BETTER_AUTH_SECRET");
     }
 }

@@ -65,7 +65,10 @@ async fn pg_spaces_bots_http_flow_over_postgres() {
     // Single test in this binary: the env selection cannot leak into
     // sibling test binaries (separate processes).
     // SAFETY: single-threaded access within this test binary.
-    unsafe { std::env::set_var("RAKAZO_STORE", "postgres") };
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
+    }
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -625,7 +628,10 @@ async fn pg_spaces_bots_http_flow_over_postgres() {
     // Cleanup this run's rows (shared QA database stays reusable).
     cleanup(&pool, &default_space, &lab_id, &org_id, &user_id).await;
     // SAFETY: same single-test-binary access as the set above.
-    unsafe { std::env::remove_var("RAKAZO_STORE") };
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
+    }
     pool.close().await;
 }
 

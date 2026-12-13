@@ -417,7 +417,6 @@ struct Inner {
     phones: HashMap<String, PhoneRecord>,
     submissions: Vec<PluginSubmission>,
     ext_conversations: Vec<ExtRecord>,
-    policies: HashMap<String, SpacePolicy>,
     owners: HashMap<String, HashSet<String>>,
     overrides: HashMap<(String, String), Vec<SpaceSetting>>,
     trusted: HashMap<String, BTreeSet<String>>,
@@ -438,6 +437,7 @@ pub type ThreadSearchProvider =
 /// Seeded in-memory store for the misc groups (see module doc).
 pub struct Misc2Store {
     inner: Mutex<Inner>,
+    space_policy_store: Arc<crate::store::InMemoryStore>,
     thread_search: Option<ThreadSearchProvider>,
     pg_thread_search: Option<Arc<crate::store_pg::PgStore>>,
 }
@@ -696,7 +696,6 @@ impl Misc2Store {
                 },
                 answers: Vec::new(),
             }],
-            policies: HashMap::new(),
             owners,
             overrides: HashMap::new(),
             trusted: HashMap::new(),
@@ -709,10 +708,19 @@ impl Misc2Store {
             next_section: 1,
         };
         Self {
+            space_policy_store: Arc::new(crate::store::InMemoryStore::new()),
             thread_search: None,
             pg_thread_search: None,
             inner: Mutex::new(inner),
         }
+    }
+
+    pub(crate) fn with_memory_space_policy(
+        mut self,
+        store: Arc<crate::store::InMemoryStore>,
+    ) -> Self {
+        self.space_policy_store = store;
+        self
     }
 
     /// Wire the BTS thread-history search (H1 served path).
@@ -1833,12 +1841,10 @@ impl Misc2Store {
         Ok(json!(SearchQueryOutput { hits }))
     }
 
-    fn space_policy_view(inner: &Inner, actor: &Actor) -> SpacePolicyView {
-        let policy = inner
-            .policies
-            .get(actor.space_id.as_str())
-            .cloned()
-            .unwrap_or_else(SpacePolicy::no_policy);
+    fn space_policy_view(&self, inner: &Inner, actor: &Actor) -> SpacePolicyView {
+        let policy = self
+            .space_policy_store
+            .space_policy(actor.space_id.as_str());
         let can_edit = Self::is_owner(inner, actor);
         let tools = if can_edit {
             let mut entries: Vec<SpaceToolEntry> = vec![
@@ -1884,7 +1890,7 @@ impl Misc2Store {
 
     fn space_policy_get(&self, actor: &Actor) -> Result<Value, RpcError> {
         let inner = self.lock();
-        Ok(json!(Self::space_policy_view(&inner, actor)))
+        Ok(json!(self.space_policy_view(&inner, actor)))
     }
 
     fn space_policy_save(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
@@ -1930,7 +1936,7 @@ impl Misc2Store {
             }
             allowed_tools = Some(canonical);
         }
-        let mut inner = self.lock();
+        let inner = self.lock();
         if !Self::is_owner(&inner, actor) {
             return Err(forbidden());
         }
@@ -1939,10 +1945,9 @@ impl Misc2Store {
             model.provider = model.provider.trim().to_string();
         }
         policy.allowed_tools = allowed_tools;
-        inner
-            .policies
-            .insert(actor.space_id.as_str().to_string(), policy);
-        Ok(json!(Self::space_policy_view(&inner, actor)))
+        self.space_policy_store
+            .set_space_policy(actor.space_id.as_str(), policy);
+        Ok(json!(self.space_policy_view(&inner, actor)))
     }
 
     fn overrides_list(inner: &Inner, actor: &Actor) -> Vec<SpaceSetting> {

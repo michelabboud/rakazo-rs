@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use rakazo_contracts::{
     bots::Bot,
     ids::{Actor, ConversationMode},
-    spaces::GROUP_MEMBER_MIN,
+    spaces::{GROUP_MEMBER_MIN, Group},
     threads_message_blocks::MessageBlock,
 };
 
 use super::{
     BotRecord, GroupRecord, InMemoryStore, Inner, StoreError, StoreResult, ThreadRecord,
-    get_bot_record,
+    get_bot_record, member_bot_record,
 };
 
 pub(super) enum ChatTarget<'a> {
@@ -65,13 +65,19 @@ impl Inner {
                     })
                 })
                 .unwrap_or_default();
-            bot.unread = self
-                .reads
-                .get(&(bot.thread_id.clone(), user_id.to_owned()))
-                .is_some_and(|read| read.unread);
             bot.snoozed_until = None;
         }
+        bot.unread = self
+            .reads
+            .get(&(bot.thread_id.clone(), user_id.to_owned()))
+            .is_some_and(|read| read.unread);
         bot
+    }
+
+    fn active_group_bot(&self, group: &GroupRecord, bot_id: &str) -> bool {
+        self.bots.get(bot_id).is_some_and(|record| {
+            record.bot.space_id == group.space_id && record.bot.archived_at.is_none()
+        })
     }
 
     pub(super) fn group_chat_open(&self, group: &GroupRecord) -> bool {
@@ -79,13 +85,20 @@ impl Inner {
             && group
                 .member_bot_ids
                 .iter()
-                .filter(|id| {
-                    self.bots.get(*id).is_some_and(|record| {
-                        record.bot.space_id == group.space_id && record.bot.archived_at.is_none()
-                    })
-                })
+                .filter(|id| self.active_group_bot(group, id))
                 .count()
                 >= GROUP_MEMBER_MIN
+    }
+
+    pub(super) fn active_group_view(&self, group: &GroupRecord, user_id: &str) -> Group {
+        let mut view = self.full_group_dto(group);
+        view.members
+            .retain(|member| self.active_group_bot(group, member.bot_id.as_str()));
+        view.unread = self
+            .reads
+            .get(&(group.thread_id.clone(), user_id.to_owned()))
+            .is_some_and(|read| read.unread);
+        view
     }
 
     pub(super) fn visible_thread_target<'a>(
@@ -143,10 +156,7 @@ impl InMemoryStore {
         bot_id: &str,
         archived: bool,
     ) -> StoreResult<Bot> {
-        if !inner.is_member(actor) {
-            return Err(StoreError::NotFound);
-        }
-        let record = get_bot_record(inner, actor.space_id.as_str(), bot_id, archived)?;
+        let record = member_bot_record(inner, actor, bot_id, archived)?;
         let user_id = actor.user_id.as_str();
         if record.bot.conversation_mode == ConversationMode::Private {
             inner.member_thread(bot_id, user_id);

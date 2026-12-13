@@ -56,6 +56,7 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
     // SAFETY: single-test binary process; set before spawning routers.
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
         std::env::set_var("DATA_DIR", data_dir.to_str().unwrap());
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
@@ -207,6 +208,12 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
     assert_eq!(vers[1]["id"], v1_id);
     assert_eq!(vers[1]["version"], 1);
 
+    // The database clock can be ahead of the API's: a new file still shows.
+    sqlx::query(r#"UPDATE "artifacts" SET "createdAt" = now() + interval '1 hour' WHERE "id" = $1"#)
+        .bind(&v2_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let (st, list_space_res) = post_json(
         &client,
         &format!("{base_a}/rpc/artifacts/listSpace"),
@@ -335,6 +342,7 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
     let _ = std::fs::remove_dir_all(&data_dir);
     unsafe {
         std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
         std::env::remove_var("DATA_DIR");
         std::env::remove_var("ENCRYPTION_KEY");
     }

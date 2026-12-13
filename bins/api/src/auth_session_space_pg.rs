@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::auth_home_pg::{home_space_id, personal_slug};
+use crate::auth_home_pg::{home_space_id, personal_slug, set_workspace_system};
 
 const ORGANIZATION_LOOKUP_TABLES: &[&str] = &[
     "runs",
@@ -115,8 +115,9 @@ impl PgAuthStore {
         }
 
         let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-        self.set_workspace_lookup_context(
+        set_workspace_system(
             &mut tx,
+            &self.registration_rls_key,
             "select a session's initial organization",
             ORGANIZATION_LOOKUP_TABLES,
         )
@@ -142,40 +143,6 @@ impl PgAuthStore {
         };
         tx.commit().await?;
         Ok(space)
-    }
-
-    pub(crate) async fn set_workspace_lookup_context(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        reason: &str,
-        protected_tables: &[&str],
-    ) -> Result<(), sqlx::Error> {
-        let context = rakazo_db::DbContext::system(reason);
-        let settings = rakazo_db::settings_for(Some(&context), &self.registration_rls_key);
-        let [space, user, bypass, key] = settings.params();
-        sqlx::query(rakazo_db::LOCAL_SETTINGS_SQL)
-            .bind(space)
-            .bind(user)
-            .bind(bypass)
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
-        let restricted: bool = sqlx::query_scalar(
-            r#"SELECT to_regprocedure('app_rls_bypass()') IS NOT NULL
-                AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS rls_table(name)
-                            WHERE row_security_active(rls_table.name))"#,
-        )
-        .bind(protected_tables)
-        .fetch_one(&mut **tx)
-        .await?;
-        if restricted
-            && !sqlx::query_scalar::<_, bool>("SELECT app_rls_bypass()").fetch_one(&mut **tx).await?
-        {
-            return Err(sqlx::Error::Configuration(
-                "workspace lookup requires the database system context".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
