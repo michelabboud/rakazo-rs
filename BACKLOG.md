@@ -15,3 +15,7 @@
 - 2026-12-13 · public-tasks review · one storage error while renewing a run's lease aborts the turn, and the worker can then store the text "stopped" as the bot's reply and complete the run; check `lease_lost` before handling `Done` in `bins/worker/src/dispatch.rs` (heartbeat about 575, `Done` about 774). · next worker task, confirmed in source
 - 2026-12-13 · public-tasks review · `tick_routines_pg` enqueues `run.continue` after the `claim_due` transaction commits; a crash in between loses that routine occurrence. Enqueue inside the transaction. · next worker task
 - 2026-12-13 · registration review · test the sign-in transactions once with the real runtime database role; the test container connects as a superuser, so row-level security is never exercised there. · before any deployment
+- 2026-12-13 · worker review · the server has no model cards, so every hosted model without a stored limit uses the default context window and output limit; port the catalog lookup of `resolveRuntimeModel`. · after the worker conversation lane
+- 2026-12-13 · worker review · a routine reply posted after a queued message is missing from that message's run. · open
+- 2026-12-13 · worker review · at the upgrade to the version that commits routine wakes with their run, occurrences committed just before without a wake are failed by the sweep after about five minutes; say so in the release notes. · at that release
+- 2026-12-13 · registration review · the web sign-in page does not explain `verification=email-code`; only the mail does. · with the web client work
