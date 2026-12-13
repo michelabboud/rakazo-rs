@@ -1051,23 +1051,18 @@ impl PublicApiState {
                 return Err(PublicFailure::unauthorized("Invalid API key"));
             }
         };
-        // The directory turned the account off: its keys stop with its sessions.
-        let core_user = self.core.users.lock().await.get(&user_id).cloned();
-        match core_user {
-            Some(user) if !user.deactivated => {
-                return Ok(KeyCaller {
-                    user_id,
-                    email: user.email,
-                    key_id,
-                    persisted_key,
-                });
+        if !persisted_key && let Some(user) = self.core.users.lock().await.get(&user_id).cloned() {
+            if user.deactivated {
+                return Err(PublicFailure::unauthorized("Invalid API key"));
             }
-            // A seeded deactivated account stays refused even when the
-            // shared auth store also knows the user (same precedence as
-            // the directory check in TS `authenticate`).
-            Some(_) => return Err(PublicFailure::unauthorized("Invalid API key")),
-            None => {}
+            return Ok(KeyCaller {
+                user_id,
+                email: user.email,
+                key_id,
+                persisted_key,
+            });
         }
+        // Email verification belongs to password sign-in. A key requires an active account.
         if let Some(auth) = self
             .core
             .shared
@@ -1348,14 +1343,13 @@ impl PublicApiState {
         {
             return None;
         }
-        if shared.store.send_message(&actor, &input).is_err() {
-            tracing::debug!(bot_id = %bot.id, "public task: thread append skipped");
-            return None;
+        match shared.store.send_message_detailed(&actor, &input) {
+            Ok((_, message)) => message.map(|message| message.thread_id),
+            Err(_) => {
+                tracing::debug!("public task: chat append failed");
+                None
+            }
         }
-        shared
-            .store
-            .resolve_subscribe_thread(Some(&bot.id), None, None)
-            .map(|(thread_id, _, _)| thread_id)
     }
 
     async fn send_durable_task(

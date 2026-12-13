@@ -252,8 +252,8 @@ fn pg_error(err: PgStoreError) -> RpcError {
             message: "This chat moved. Refresh and try again.".into(),
             status: 409,
         },
-        PgStoreError::Db(detail) => {
-            tracing::warn!(error = %detail, "postgres store error");
+        PgStoreError::Db(_) => {
+            tracing::warn!("postgres store error");
             RpcError {
                 code: "INTERNAL_SERVER_ERROR",
                 message: "Internal Server Error".into(),
@@ -647,7 +647,14 @@ async fn spaces_list(
     run_rpc(async {
         let ctx = require_actor(&actor)?;
         let output: SpaceNavigation = match &state.store {
-            BtsStore::Memory(store) => store.list_spaces(&ctx.actor),
+            BtsStore::Memory(store) => {
+                if store.space_membership(ctx.actor.space_id.as_str(), ctx.actor.user_id.as_str())
+                    == Some(false)
+                {
+                    return Err(store_error(StoreError::NotFound));
+                }
+                store.list_spaces(&ctx.actor)
+            }
             BtsStore::Postgres(store) => store.list_spaces(&ctx.actor).await.map_err(pg_error)?,
         };
         respond(output)

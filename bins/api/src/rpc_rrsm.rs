@@ -61,14 +61,18 @@ use rakazo_contracts::{
 };
 use rakazo_core::routines::{is_one_shot_routine_cron, next_cron_date_with_offset};
 use rakazo_db::{
-    PgJobQueue, RoutinePatch, RoutineRecord, RoutineRepository, next_run_at_ms, test_run_nonce,
-    zone_offset_ms,
+    RoutinePatch, RoutineRecord, RoutineRepository, next_run_at_ms, test_run_nonce, zone_offset_ms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth_guard::ActorContext;
 use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
+use crate::{
+    auth_guard::ActorContext,
+    conversation_scope::{space_member_sql, thread_history_sql},
+    routine_conversations::{self, routine_visible_sql},
+    store_pg::{PgStore, PgStoreError},
+};
 
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
 
@@ -114,8 +118,7 @@ struct Inner {
 /// against it under the signed-in actor; runs/skills/models stay in memory.
 pub struct RrsmStore {
     inner: Mutex<Inner>,
-    pg: Option<RoutineRepository>,
-    jobs: Option<Arc<PgJobQueue>>,
+    pg: Option<(RoutineRepository, Arc<PgStore>)>,
 }
 
 impl Default for RrsmStore {
@@ -138,15 +141,12 @@ impl RrsmStore {
         Self {
             inner: Mutex::new(inner),
             pg: None,
-            jobs: None,
         }
     }
 
-    /// Attach the Postgres routine repository (and its job queue for the
-    /// test-run wakeup). Returns `self` for builder-style wiring in app.rs.
-    pub fn with_pg(mut self, repo: RoutineRepository, jobs: Arc<PgJobQueue>) -> Self {
-        self.pg = Some(repo);
-        self.jobs = Some(jobs);
+    /// Attach the durable routine and conversation stores.
+    pub fn with_pg(mut self, repo: RoutineRepository, chats: Arc<PgStore>) -> Self {
+        self.pg = Some((repo, chats));
         self
     }
 
@@ -1270,12 +1270,32 @@ fn unauthorized() -> RpcError {
     }
 }
 
-fn storage_error(procedure: &str, err: &rakazo_db::DbError) -> RpcError {
-    tracing::warn!(rpc_procedure = procedure, error = %err, "routine storage failed");
+fn storage_error(procedure: &str, _err: &rakazo_db::DbError) -> RpcError {
+    routine_storage_error(procedure)
+}
+
+fn routine_storage_error(procedure: &str) -> RpcError {
+    tracing::warn!(rpc_procedure = procedure, "routine storage failed");
     RpcError {
         code: "INTERNAL_SERVER_ERROR",
         message: "Routine storage failed".into(),
         status: 500,
+    }
+}
+
+fn routine_not_found() -> RpcError {
+    RpcError {
+        code: "NOT_FOUND",
+        message: "Not found".into(),
+        status: 404,
+    }
+}
+
+fn routine_chat_error(procedure: &str, error: PgStoreError) -> RpcError {
+    match error {
+        PgStoreError::NotFound => routine_not_found(),
+        PgStoreError::BadRequest(message) => RpcError::bad_request(message),
+        _ => routine_storage_error(procedure),
     }
 }
 
@@ -1435,50 +1455,48 @@ impl RrsmStore {
         procedure: &str,
         input: &Value,
     ) -> Result<Value, RpcError> {
-        let repo = self.pg.clone().expect("pg routines dispatch requires repo");
-        let space_id = ctx.actor.space_id.as_str().to_owned();
-        let user_id = ctx.actor.user_id.as_str().to_owned();
+        let (repo, chats) = self
+            .pg
+            .as_ref()
+            .expect("pg routines dispatch requires stores");
+        let actor = &ctx.actor;
+        let space_id = actor.space_id.as_str();
+        let user_id = actor.user_id.as_str();
         match procedure {
-            "list" => {
-                self.pg_routines_list(&repo, &space_id, &user_id, input)
-                    .await
-            }
+            "list" => self.pg_routines_list(repo, chats, actor, input).await,
             "listForMentions" => {
-                self.pg_routines_list_for_mentions(&repo, &space_id, &user_id, input)
+                self.pg_routines_list_for_mentions(repo, space_id, user_id, input)
                     .await
             }
-            "create" => {
-                self.pg_routines_create(&repo, &space_id, &user_id, input)
-                    .await
-            }
+            "create" => self.pg_routines_create(repo, actor, input).await,
             "update" => {
-                self.pg_routines_update(&repo, &space_id, &user_id, input)
+                self.pg_routines_update(repo, space_id, user_id, input)
                     .await
             }
             "remove" => {
-                self.pg_routines_remove(&repo, &space_id, &user_id, input)
+                self.pg_routines_remove(repo, space_id, user_id, input)
                     .await
             }
             "pause" => {
-                self.pg_routines_set_active(&repo, &space_id, &user_id, input, false)
+                self.pg_routines_set_active(repo, space_id, user_id, input, false)
                     .await
             }
             "resume" => {
-                self.pg_routines_set_active(&repo, &space_id, &user_id, input, true)
+                self.pg_routines_set_active(repo, space_id, user_id, input, true)
                     .await
             }
             "history" => {
-                self.pg_routine_history(&repo, &space_id, &user_id, input)
+                self.pg_routine_history(repo, space_id, user_id, input)
                     .await
             }
             "stopRun" => {
-                self.pg_routines_stop_run(&repo, &space_id, &user_id, input)
+                let parsed = parse(input, "routines.stopRun")?;
+                routine_conversations::stop_run(chats, actor, &parsed)
                     .await
+                    .map_err(|error| routine_chat_error("routines.stopRun", error))?;
+                Ok(to_value(&OkOutput { ok: true }))
             }
-            "testRun" => {
-                self.pg_routines_test_run(&repo, &space_id, &user_id, input)
-                    .await
-            }
+            "testRun" => self.pg_routines_test_run(repo, chats, actor, input).await,
             other => Err(RpcError::not_found(&format!("routines.{other}"))),
         }
     }
@@ -1486,56 +1504,55 @@ impl RrsmStore {
     async fn pg_routines_list(
         &self,
         repo: &RoutineRepository,
-        space_id: &str,
-        user_id: &str,
+        chats: &PgStore,
+        actor: &rakazo_contracts::ids::Actor,
         input: &Value,
     ) -> Result<Value, RpcError> {
+        use sqlx::Row;
         let parsed: RoutinesListInput = parse(input, "routines.list")?;
+        let bot = chats
+            .get_bot(actor, parsed.bot_id.as_str())
+            .await
+            .map_err(|error| routine_chat_error("routines.list", error))?;
         let rows = repo
-            .list_visible(space_id, user_id, Some(parsed.bot_id.as_str()))
+            .list_visible(
+                actor.space_id.as_str(),
+                actor.user_id.as_str(),
+                Some(&bot.id),
+            )
             .await
             .map_err(|e| storage_error("routines.list", &e))?;
         let mut routines: Vec<Routine> = rows.iter().map(routine_from_record).collect();
         if parsed.include_active_runs == Some(true) && !routines.is_empty() {
-            self.pg_attach_active_runs(repo, space_id, &mut routines)
-                .await?;
-        }
-        Ok(to_value(&routines))
-    }
-
-    /// Newest active run per routine, mirroring the memory list view.
-    async fn pg_attach_active_runs(
-        &self,
-        repo: &RoutineRepository,
-        space_id: &str,
-        routines: &mut [Routine],
-    ) -> Result<(), RpcError> {
-        use sqlx::Row;
-        let ids: Vec<String> = routines.iter().map(|r| r.id.as_str().to_owned()).collect();
-        let found = sqlx::query(
-            "SELECT id, \"routineId\" FROM runs \
-             WHERE \"spaceId\" = $1 AND \"routineId\" = ANY($2) \
-               AND status IN ('queued','leased','running','waiting_input','waiting_takeover') \
-             ORDER BY \"createdAt\" DESC",
-        )
-        .bind(space_id)
-        .bind(&ids)
-        .fetch_all(repo.pool())
-        .await
-        .map_err(|e| storage_error("routines.list", &rakazo_db::DbError::from(e)))?;
-        let mut active: HashMap<String, String> = HashMap::new();
-        for row in &found {
-            let routine_id: String = row.try_get("routineId").unwrap_or_default();
-            active
-                .entry(routine_id)
-                .or_insert_with(|| row.try_get("id").unwrap_or_default());
-        }
-        for routine in routines.iter_mut() {
-            if let Some(run_id) = active.get(routine.id.as_str()) {
-                routine.active_run_id = Id::new(run_id.clone()).ok();
+            let ids: Vec<_> = routines.iter().map(|r| r.id.as_str()).collect();
+            let error = |_| routine_storage_error("routines.list");
+            let found = sqlx::query(concat!(
+                r#"SELECT DISTINCT ON (r."routineId") r.id, r."routineId" FROM runs r
+                   JOIN threads t ON t.id = r."threadId" AND t."spaceId" = r."spaceId"
+                   JOIN routines rt ON rt.id = r."routineId" AND rt."spaceId" = r."spaceId" AND rt."botId" = r."botId"
+                   JOIN bots b ON b.id = r."botId" AND b."spaceId" = r."spaceId" AND b."archivedAt" IS NULL
+                   WHERE r."routineId" = ANY($3) AND r."botId" = $4
+                     AND r.status IN ('queued','leased','running','waiting_input','waiting_takeover')
+                     AND "#, thread_history_sql!("$1", "$2"), " AND ", routine_visible_sql!("$2"),
+                r#" ORDER BY r."routineId", r."createdAt" DESC, r.id DESC"#,
+            ))
+            .bind(actor.space_id.as_str()).bind(actor.user_id.as_str()).bind(&ids).bind(&bot.id)
+            .fetch_all(repo.pool()).await.map_err(error)?;
+            let active = found
+                .iter()
+                .map(|row| {
+                    Ok((
+                        row.try_get::<String, _>("routineId")?,
+                        row.try_get::<String, _>("id")?,
+                    ))
+                })
+                .collect::<Result<HashMap<_, _>, sqlx::Error>>()
+                .map_err(error)?;
+            for routine in &mut routines {
+                routine.active_run_id = active.get(routine.id.as_str()).map(|run_id| id(run_id));
             }
         }
-        Ok(())
+        Ok(to_value(&routines))
     }
 
     async fn pg_routines_list_for_mentions(
@@ -1551,8 +1568,19 @@ impl RrsmStore {
                 "routines.listForMentions: botIds must hold 1..={ROUTINE_MENTION_BATCH_MAX} ids"
             )));
         }
-        let mut out: Vec<ListForMentionsOutput> = Vec::with_capacity(parsed.bot_ids.len());
-        for bot_id in &parsed.bot_ids {
+        let ids: Vec<_> = parsed.bot_ids.iter().map(Id::as_str).collect();
+        let visible: Vec<String> = sqlx::query_scalar(concat!(
+            r#"SELECT id FROM bots WHERE "spaceId" = $1 AND id = ANY($3) AND "archivedAt" IS NULL AND "#,
+            space_member_sql!("$1", "$2"),
+        ))
+        .bind(space_id).bind(user_id).bind(ids)
+        .fetch_all(repo.pool()).await.map_err(|_| routine_storage_error("routines.listForMentions"))?;
+        let mut out: Vec<ListForMentionsOutput> = Vec::with_capacity(visible.len());
+        for bot_id in parsed
+            .bot_ids
+            .iter()
+            .filter(|id| visible.iter().any(|visible| visible == id.as_str()))
+        {
             let rows = repo
                 .list_visible(space_id, user_id, Some(bot_id.as_str()))
                 .await
@@ -1568,11 +1596,11 @@ impl RrsmStore {
     async fn pg_routines_create(
         &self,
         repo: &RoutineRepository,
-        space_id: &str,
-        user_id: &str,
+        actor: &rakazo_contracts::ids::Actor,
         input: &Value,
     ) -> Result<Value, RpcError> {
-        use sqlx::Row;
+        let space_id = actor.space_id.as_str();
+        let user_id = actor.user_id.as_str();
         let parsed: CreateRoutineInput = parse(input, "routines.create")?;
         if parsed.name.trim().is_empty() {
             return Err(RpcError::bad_request(
@@ -1611,29 +1639,7 @@ impl RrsmStore {
         if parsed.watch.is_some() && parsed.active {
             next_run_at = Some(now);
         }
-        // The bot must exist in this space; a private-mode bot's routines
-        // are assigned to their creator (TS `routineRowData` privateBot).
-        let mode_row =
-            sqlx::query("SELECT \"conversationMode\" FROM bots WHERE id = $1 AND \"spaceId\" = $2")
-                .bind(parsed.bot_id.as_str())
-                .bind(space_id)
-                .fetch_optional(repo.pool())
-                .await
-                .map_err(|e| storage_error("routines.create", &rakazo_db::DbError::from(e)))?;
-        let Some(mode_row) = mode_row else {
-            return Err(entity_not_found(
-                "routines.create",
-                "bot",
-                parsed.bot_id.as_str(),
-            ));
-        };
-        let mode: String = mode_row.try_get("conversationMode").unwrap_or_default();
-        let member_user_id = if mode == "shared" {
-            None
-        } else {
-            Some(user_id.to_owned())
-        };
-        let rec = RoutineRecord {
+        let mut rec = RoutineRecord {
             id: crate::store_pg::unique_id("routine"),
             space_id: space_id.to_owned(),
             bot_id: parsed.bot_id.as_str().to_owned(),
@@ -1672,15 +1678,14 @@ impl RrsmStore {
             failure_paused_at_ms: None,
             failure_paused: false,
             resume_on_restore: false,
-            member_user_id,
+            member_user_id: None,
             created_at_ms: now,
             updated_at_ms: now,
         };
-        let created = repo
-            .create(&rec)
+        rec.member_user_id = routine_conversations::create(repo.pool(), actor, &rec)
             .await
-            .map_err(|e| storage_error("routines.create", &e))?;
-        Ok(to_value(&routine_from_record(&created)))
+            .map_err(|error| routine_chat_error("routines.create", error))?;
+        Ok(to_value(&routine_from_record(&rec)))
     }
 
     async fn pg_routines_update(
@@ -1973,220 +1978,47 @@ impl RrsmStore {
                 "routines.history: limit must be between 1 and {ROUTINE_HISTORY_PAGE_SIZE}"
             )));
         }
-        let Some(_routine) = repo
-            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
-            .await
-            .map_err(|e| storage_error("routines.history", &e))?
-        else {
-            return Err(entity_not_found(
-                "routines.history",
-                "routine",
-                parsed.routine_id.as_str(),
-            ));
-        };
-        let rows = repo
-            .list_routine_runs(space_id, parsed.routine_id.as_str(), limit + 1)
-            .await
-            .map_err(|e| storage_error("routines.history", &e))?;
-        let before_ms = parsed.before.as_ref().map(|c| ms_of_iso(&c.created_at));
-        let filtered: Vec<_> = rows
-            .into_iter()
-            .filter(|row| match (&parsed.before, before_ms) {
-                (Some(cursor), Some(at)) => {
-                    row.created_at_ms < at
-                        || (row.created_at_ms == at && row.id.as_str() < cursor.id.as_str())
-                }
-                _ => true,
-            })
-            .collect();
-        let has_more = filtered.len() > limit as usize;
-        let page: Vec<RoutineRun> = filtered
-            .iter()
-            .take(limit as usize)
-            .map(|row| RoutineRun {
-                id: id(&row.id),
-                bot_id: id(&_routine.bot_id),
-                group_id: row
-                    .group_id
-                    .as_deref()
-                    .and_then(|g| Id::new(g.to_owned()).ok()),
-                status: serde_json::from_value(json!(row.status)).unwrap_or(RunStatus::Queued),
-                error: row.error.clone(),
-                created_at: iso(&iso_ms(row.created_at_ms)),
-                started_at: row.started_at_ms.map(|ms| iso(&iso_ms(ms))),
-                late_since: row.late_since_ms.map(|ms| iso(&iso_ms(ms))),
-                completed_at: row.completed_at_ms.map(|ms| iso(&iso_ms(ms))),
-                message_id: row
-                    .message_id
-                    .as_deref()
-                    .and_then(|m| Id::new(m.to_owned()).ok()),
-            })
-            .collect();
-        let next_cursor = if has_more {
-            page.last().map(|run| RoutineRunCursor {
-                id: run.id.clone(),
-                created_at: run.created_at.clone(),
-            })
-        } else {
-            None
-        };
-        Ok(to_value(&RoutineHistory {
-            runs: page,
-            next_cursor,
-        }))
-    }
-
-    async fn pg_routines_stop_run(
-        &self,
-        repo: &RoutineRepository,
-        space_id: &str,
-        user_id: &str,
-        input: &Value,
-    ) -> Result<Value, RpcError> {
-        let parsed: StopRunInput = parse(input, "routines.stopRun")?;
-        let Some(_routine) = repo
-            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
-            .await
-            .map_err(|e| storage_error("routines.stopRun", &e))?
-        else {
-            return Err(entity_not_found(
-                "routines.stopRun",
-                "routine",
-                parsed.routine_id.as_str(),
-            ));
-        };
-        // TS stops the run only when it belongs to this routine/bot and
-        // answers ok either way. The wakeup-job cancel lands with the
-        // scheduler claim swap (H7 slice 2).
-        sqlx::query(
-            "UPDATE runs SET status = 'cancelled', \"completedAt\" = $4, \"updatedAt\" = $4 \
-             WHERE id = $1 AND \"routineId\" = $2 AND \"botId\" = $3 \
-               AND status IN ('queued','leased','running','waiting_input','waiting_takeover')",
-        )
-        .bind(parsed.run_id.as_str())
-        .bind(parsed.routine_id.as_str())
-        .bind(parsed.bot_id.as_str())
-        .bind(chrono::DateTime::from_timestamp_millis(now_ms()).unwrap_or_default())
-        .execute(repo.pool())
-        .await
-        .map_err(|e| storage_error("routines.stopRun", &rakazo_db::DbError::from(e)))?;
-        Ok(to_value(&OkOutput { ok: true }))
+        let history =
+            routine_conversations::history(repo.pool(), space_id, user_id, &parsed, limit)
+                .await
+                .map_err(|error| routine_chat_error("routines.history", error))?;
+        Ok(to_value(&history))
     }
 
     async fn pg_routines_test_run(
         &self,
         repo: &RoutineRepository,
-        space_id: &str,
-        user_id: &str,
+        chats: &PgStore,
+        actor: &rakazo_contracts::ids::Actor,
         input: &Value,
     ) -> Result<Value, RpcError> {
-        use sqlx::Row;
         let parsed: TestRunInput = parse(input, "routines.testRun")?;
         if let Some(nonce) = &parsed.client_nonce
-            && (nonce.trim().is_empty() || nonce.chars().count() > 200)
+            && (nonce.trim().is_empty() || nonce.chars().count() > 200 || nonce.contains('\0'))
         {
             return Err(RpcError::bad_request(
                 "routines.testRun: clientNonce must hold 1..=200 characters",
             ));
         }
-        let Some(routine) = repo
-            .get_visible(space_id, parsed.routine_id.as_str(), user_id)
-            .await
-            .map_err(|e| storage_error("routines.testRun", &e))?
-        else {
-            return Err(entity_not_found(
-                "routines.testRun",
-                "routine",
+        let routine = repo
+            .get_visible(
+                actor.space_id.as_str(),
                 parsed.routine_id.as_str(),
-            ));
-        };
-        // Access checked first (TS): a retry cannot return a run for a bot
-        // the caller lost. Target thread: the routine's own chat, else the
-        // bot's DM thread, else its earliest thread.
-        let thread_id: Option<String> = match &routine.thread_id {
-            Some(thread) => Some(thread.clone()),
-            None => {
-                let row = sqlx::query(
-                    "SELECT id FROM threads WHERE \"botId\" = $1 AND \"groupId\" IS NULL \
-                     ORDER BY \"createdAt\" ASC, id ASC LIMIT 1",
-                )
-                .bind(&routine.bot_id)
-                .fetch_optional(repo.pool())
-                .await
-                .map_err(|e| storage_error("routines.testRun", &rakazo_db::DbError::from(e)))?;
-                match row {
-                    Some(row) => row.try_get("id").ok(),
-                    None => {
-                        let row = sqlx::query(
-                            "SELECT id FROM threads WHERE \"botId\" = $1 \
-                             ORDER BY \"createdAt\" ASC, id ASC LIMIT 1",
-                        )
-                        .bind(&routine.bot_id)
-                        .fetch_optional(repo.pool())
-                        .await
-                        .map_err(|e| {
-                            storage_error("routines.testRun", &rakazo_db::DbError::from(e))
-                        })?;
-                        row.and_then(|row| row.try_get("id").ok())
-                    }
-                }
-            }
-        };
-        let Some(thread_id) = thread_id else {
-            return Err(entity_not_found(
-                "routines.testRun",
-                "thread",
-                routine.bot_id.as_str(),
-            ));
-        };
-        let nonce_key = parsed
-            .client_nonce
-            .as_deref()
-            .map(|nonce| test_run_nonce(user_id, nonce));
-        let (run_id, group_id, created) = repo
-            .create_test_run(
-                space_id,
-                user_id,
-                &routine.id,
-                &routine.bot_id,
-                &thread_id,
-                &routine.prompt,
-                nonce_key.as_deref(),
-                &crate::store_pg::unique_id("task"),
-                &crate::store_pg::unique_id("run"),
-                routine.model_provider.as_deref(),
-                routine.model_id.as_deref(),
-                routine.thinking_level.as_deref(),
-                now_ms(),
+                actor.user_id.as_str(),
             )
             .await
-            .map_err(|e| storage_error("routines.testRun", &e))?;
-        if created && let Some(jobs) = &self.jobs {
-            // The queue table is installed by the worker/migration path;
-            // an API-only deployment still needs it for this wakeup
-            // (same CREATE IF NOT EXISTS the send transaction runs).
-            if let Err(err) = sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
-                .execute(repo.pool())
-                .await
-            {
-                tracing::warn!(error = %err, "job queue table ensure failed");
-            }
-            let job = rakazo_db::Job {
-                name: "run.continue".to_owned(),
-                payload: json!({ "runId": run_id }),
-                queue_name: None,
-                available_at: None,
-                max_attempts: None,
-                replace_key: Some(format!("run:{run_id}")),
-            };
-            if let Err(err) = jobs.enqueue(&job).await {
-                // The run is committed under its nonce; a retry finds it.
-                tracing::warn!(error = %err, run_id, "test run wakeup enqueue failed");
-            }
-        }
+            .map_err(|e| storage_error("routines.testRun", &e))?
+            .ok_or_else(routine_not_found)?;
+        let nonce = parsed
+            .client_nonce
+            .as_deref()
+            .map(|nonce| test_run_nonce(actor.user_id.as_str(), nonce));
+        let receipt = routine_conversations::test_run(chats, actor, &routine, nonce.as_deref())
+            .await
+            .map_err(|error| routine_chat_error("routines.testRun", error))?;
         Ok(to_value(&TestRunOutput {
-            run_id: id(&run_id),
-            group_id: group_id.and_then(|group| Id::new(group).ok()),
+            run_id: id(&receipt.run_id),
+            group_id: receipt.group_id.map(|group| id(&group)),
         }))
     }
 }

@@ -216,7 +216,8 @@ pub struct TaskPoll {
 
 // A joined run id is not a public task id. Resolve the task anchor from metadata
 // first. Event JSON is only needed when a viewer has access and the version changed.
-const READ_TASK_SQL: &str = r#"
+const READ_TASK_SQL: &str = concat!(
+    r#"
     WITH task_runs AS (
         SELECT run_id, bot_id, thread_id, space_id, user_id, status,
                COALESCE(created_at, updated_at) AS created_at, updated_at
@@ -230,13 +231,14 @@ const READ_TASK_SQL: &str = r#"
         ORDER BY (run_id = $1) DESC, created_at, run_id LIMIT 1
     ), scope AS (
         SELECT a.*, s.id AS scoped_space_id, s."pausedAt" IS NOT NULL AS paused,
-               b."archivedAt" IS NOT NULL AS archived, b."userId" AS bot_owner,
-               t."memberUserId" AS thread_member
+               b."archivedAt" IS NOT NULL AS archived
         FROM anchor a
         JOIN bots b ON b.id = a.bot_id AND b."conversationMode" = 'shared'
         JOIN spaces s ON s.id = COALESCE(a.space_id, b."spaceId") AND s.id = b."spaceId"
         JOIN threads t ON t.id = a.thread_id AND t."spaceId" = s.id
-        WHERE s."deletingAt" IS NULL
+        WHERE s."deletingAt" IS NULL AND "#,
+    crate::bot_chat_sql!("NULL"),
+    r#"
     ), scoped_runs AS (
         SELECT r.*, a.scoped_space_id
         FROM scope a
@@ -255,9 +257,8 @@ const READ_TASK_SQL: &str = r#"
         SELECT array_agg(
             CASE
                 WHEN a.run_id IS NULL
-                    OR (a.thread_member IS NOT NULL AND a.thread_member <> v.user_id)
                     OR (a.user_id IS NOT NULL AND a.user_id <> v.user_id)
-                    OR (m.id IS NULL AND (a.user_id IS NOT NULL OR a.bot_owner <> v.user_id))
+                    OR m.id IS NULL
                     OR (a.archived AND l.status NOT IN
                         ('waiting_input', 'waiting_takeover', 'completed', 'failed', 'cancelled'))
                 THEN 'missing'
@@ -289,7 +290,8 @@ const READ_TASK_SQL: &str = r#"
         OFFSET 0
     ) d ON true
     ORDER BY d.created_at, d.run_id
-"#;
+"#
+);
 
 /// The same scoped view serves one-time reads and shared polling. Grants and
 /// any new events are read from a single PostgreSQL statement snapshot.

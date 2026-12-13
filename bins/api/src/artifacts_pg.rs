@@ -32,6 +32,9 @@ use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Row};
 use crate::{
     artifact_storage::LocalArtifactStorage,
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
+    conversation_scope::{
+        Chat, conversation_visible_sql, lock_chat, lock_membership, resolve_chat, space_member_sql,
+    },
     pg_timestamp::utc_timestamp,
     rpc::RpcError,
     rpc_artifacts2::{
@@ -53,8 +56,8 @@ fn internal_error(message: &str) -> RpcError {
     }
 }
 
-fn db_err(context: &str, err: impl std::fmt::Display) -> RpcError {
-    tracing::warn!(context, error = %err, "postgres artifact error");
+fn db_err(context: &str, _err: impl std::fmt::Display) -> RpcError {
+    tracing::warn!(context, "postgres artifact error");
     internal_error("Internal server error")
 }
 
@@ -205,44 +208,28 @@ impl PgArtifactsStore {
         }
     }
 
-    async fn resolve_target_audience(
+    async fn artifact_chat(
         &self,
         actor: &ActorContext,
         bot_id: Option<&Id>,
         group_id: Option<&Id>,
-    ) -> Result<Option<String>, RpcError> {
-        let space_id = actor.actor.space_id.as_str();
-        if let Some(group) = group_id {
-            let exists: Option<String> = sqlx::query_scalar(
-                r#"SELECT "id" FROM "chat_groups" WHERE "id" = $1 AND "spaceId" = $2"#,
-            )
-            .bind(group.as_str())
-            .bind(space_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|err| db_err("resolve group target", err))?;
-            if exists.is_none() {
-                return Err(isolation_not_found());
-            }
-            return Ok(None);
-        }
-        let bot = bot_id.ok_or_else(isolation_not_found)?;
-        let mode: Option<String> = sqlx::query_scalar(
-            r#"SELECT "conversationMode" FROM "bots" WHERE "id" = $1 AND "spaceId" = $2"#,
+        expected_thread_id: Option<&Id>,
+    ) -> Result<Chat, RpcError> {
+        let chat = resolve_chat(
+            &self.pool,
+            &actor.actor,
+            bot_id.map(Id::as_str),
+            group_id.map(Id::as_str),
+            None,
+            false,
         )
-        .bind(bot.as_str())
-        .bind(space_id)
-        .fetch_optional(&self.pool)
         .await
-        .map_err(|err| db_err("resolve bot target", err))?;
-        let Some(mode) = mode else {
-            return Err(isolation_not_found());
-        };
-        Ok(if mode == "private" {
-            Some(actor.actor.user_id.as_str().to_owned())
-        } else {
-            None
-        })
+        .map_err(|err| db_err("resolve artifact chat", err))?
+        .ok_or_else(isolation_not_found)?;
+        if expected_thread_id.is_some_and(|expected| expected.as_str() != chat.thread_id) {
+            return Err(chat_moved());
+        }
+        Ok(chat)
     }
 
     fn verify_replay(
@@ -269,17 +256,20 @@ impl PgArtifactsStore {
         actor: &ActorContext,
         bot_id: Option<&Id>,
         group_id: Option<&Id>,
-        expected_member: Option<&str>,
+        chat: &Chat,
         nonce: &str,
     ) -> Result<Option<PgArtifactRow>, RpcError> {
         let sql = format!(
             r#"SELECT {ARTIFACT_COLS} FROM "artifacts"
-               WHERE "spaceId" = $1 AND "userId" = $2 AND "clientNonce" = $3"#
+               WHERE "spaceId" = $1 AND "userId" = $2 AND "clientNonce" = $3
+                 AND EXISTS (SELECT 1 FROM threads t WHERE t.id = $4 AND {visibility})"#,
+            visibility = conversation_visible_sql!("$1", "$2", "FALSE"),
         );
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(actor.actor.space_id.as_str())
             .bind(actor.actor.user_id.as_str())
             .bind(nonce)
+            .bind(&chat.thread_id)
             .fetch_optional(exec)
             .await
             .map_err(|err| db_err("find_replayed", err))?;
@@ -287,7 +277,7 @@ impl PgArtifactsStore {
             return Ok(None);
         };
         let found = PgArtifactRow::from_row(&row).map_err(|err| db_err("decode replay row", err))?;
-        Self::verify_replay(found, bot_id, group_id, expected_member).map(Some)
+        Self::verify_replay(found, bot_id, group_id, chat.member_user_id.as_deref()).map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -296,8 +286,7 @@ impl PgArtifactsStore {
         actor: &ActorContext,
         bot_id: Option<&Id>,
         group_id: Option<&Id>,
-        member_user_id: Option<&str>,
-        expected_thread_id: Option<&Id>,
+        chat: &Chat,
         name: String,
         description: Option<String>,
         mime_type: String,
@@ -323,6 +312,7 @@ impl PgArtifactsStore {
             )
             .await?;
 
+        let member_user_id = chat.member_user_id.as_deref();
         let tx_res: Result<(Artifact, bool), RpcError> = async {
             let mut tx = self
                 .pool
@@ -330,42 +320,18 @@ impl PgArtifactsStore {
                 .await
                 .map_err(|err| db_err("begin artifact tx", err))?;
 
-            if group_id.is_none()
-                && let Some(bot) = bot_id
+            if lock_membership(&mut tx, &actor.actor)
+                .await
+                .map_err(|err| db_err("lock artifact space membership", err))?
+                .is_none()
             {
-                let mode: Option<String> = sqlx::query_scalar(
-                    r#"SELECT "conversationMode" FROM "bots"
-                       WHERE "id" = $1 AND "spaceId" = $2 FOR SHARE"#,
-                )
-                .bind(bot.as_str())
-                .bind(space_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| db_err("lock bot mode", err))?;
-                let locked_member = match mode.as_deref() {
-                    Some("private") => Some(user_id),
-                    Some(_) => None,
-                    None => return Err(isolation_not_found()),
-                };
-                if locked_member != member_user_id {
-                    return Err(chat_moved());
-                }
+                return Err(isolation_not_found());
             }
-
-            if let Some(thread_id) = expected_thread_id {
-                let shown: Option<Option<String>> = sqlx::query_scalar(
-                    r#"SELECT "memberUserId" FROM "threads" WHERE "id" = $1 AND "spaceId" = $2"#,
-                )
-                .bind(thread_id.as_str())
-                .bind(space_id)
-                .fetch_optional(&mut *tx)
+            if !lock_chat(&mut tx, &actor.actor, &chat.thread_id, false)
                 .await
-                .map_err(|err| db_err("check expected thread", err))?;
-                if let Some(thread_member) = shown
-                    && thread_member.as_deref() != member_user_id
-                {
-                    return Err(chat_moved());
-                }
+                .map_err(|err| db_err("lock artifact chat", err))?
+            {
+                return Err(chat_moved());
             }
 
             let target_key = group_id
@@ -388,7 +354,7 @@ impl PgArtifactsStore {
                     actor,
                     bot_id,
                     group_id,
-                    member_user_id,
+                    chat,
                     nonce,
                 )
                 .await?
@@ -519,8 +485,13 @@ impl PgArtifactsStore {
         if let Some(nonce) = &parsed.client_nonce {
             validate_nonce(nonce)?;
         }
-        let member_user_id = self
-            .resolve_target_audience(actor, bot_id.as_ref(), group_id.as_ref())
+        let chat = self
+            .artifact_chat(
+                actor,
+                bot_id.as_ref(),
+                group_id.as_ref(),
+                parsed.expected_thread_id.as_ref(),
+            )
             .await?;
         if let Some(nonce) = &parsed.client_nonce
             && let Some(existing) = Self::find_replayed_with(
@@ -528,7 +499,7 @@ impl PgArtifactsStore {
                 actor,
                 bot_id.as_ref(),
                 group_id.as_ref(),
-                member_user_id.as_deref(),
+                &chat,
                 nonce,
             )
             .await?
@@ -554,8 +525,7 @@ impl PgArtifactsStore {
                 actor,
                 bot_id.as_ref(),
                 group_id.as_ref(),
-                member_user_id.as_deref(),
-                parsed.expected_thread_id.as_ref(),
+                &chat,
                 parsed.name,
                 description,
                 parsed.mime_type,
@@ -567,8 +537,8 @@ impl PgArtifactsStore {
         Ok(to_value(artifact))
     }
 
-    async fn find_visible(
-        &self,
+    async fn find_visible<'e>(
+        exec: impl PgExecutor<'e>,
         actor: &ActorContext,
         artifact_id: &Id,
         bot_id: Option<&Id>,
@@ -578,28 +548,24 @@ impl PgArtifactsStore {
             r#"SELECT {ARTIFACT_COLS} FROM "artifacts"
                WHERE "id" = $1
                  AND "spaceId" = $2
-                 AND ("memberUserId" IS NULL OR "memberUserId" = $3)"#
+                 AND ("memberUserId" IS NULL OR "memberUserId" = $3)
+                 AND {membership}
+                 AND ($4::text IS NULL OR ("botId" = $4 AND "groupId" IS NULL))
+                 AND ($5::text IS NULL OR "groupId" = $5)"#,
+            membership = space_member_sql!("$2", "$3"),
         );
         let row = sqlx::query(AssertSqlSafe(sql))
             .bind(artifact_id.as_str())
             .bind(actor.actor.space_id.as_str())
             .bind(actor.actor.user_id.as_str())
-            .fetch_optional(&self.pool)
+            .bind(bot_id.map(Id::as_str))
+            .bind(group_id.map(Id::as_str))
+            .fetch_optional(exec)
             .await
             .map_err(|err| db_err("find_visible artifact", err))?
             .ok_or_else(isolation_not_found)?;
         let parsed = PgArtifactRow::from_row(&row).map_err(|err| db_err("decode artifact", err))?;
         if is_step_screenshot(&parsed.mime_type) {
-            return Err(isolation_not_found());
-        }
-        let target_matches = match group_id {
-            Some(g) => parsed.group_id.as_deref() == Some(g.as_str()),
-            None => match bot_id {
-                Some(b) => parsed.bot_id.as_deref() == Some(b.as_str()) && parsed.group_id.is_none(),
-                None => true,
-            },
-        };
-        if !target_matches {
             return Err(isolation_not_found());
         }
         Ok(parsed)
@@ -628,34 +594,37 @@ impl PgArtifactsStore {
     async fn get(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: GetArtifactInput = parse(input, "artifacts.get")?;
         let (bot_id, group_id) = target_of(&parsed.target)?;
-        let row = self
-            .find_visible(
-                actor,
-                &parsed.artifact_id,
-                bot_id.as_ref(),
-                group_id.as_ref(),
-            )
+        self.artifact_chat(actor, bot_id.as_ref(), group_id.as_ref(), None)
             .await?;
+        let row = Self::find_visible(
+            &self.pool,
+            actor,
+            &parsed.artifact_id,
+            bot_id.as_ref(),
+            group_id.as_ref(),
+        )
+        .await?;
         self.read_with_content(actor, row).await
     }
 
     async fn get_by_id(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: ArtifactIdInput = parse(input, "artifacts.getById")?;
-        let row = self
-            .find_visible(actor, &parsed.artifact_id, None, None)
-            .await?;
+        let row = Self::find_visible(&self.pool, actor, &parsed.artifact_id, None, None).await?;
         self.read_with_content(actor, row).await
     }
 
     async fn list(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: ArtifactBotListInput = parse(input, "artifacts.list")?;
+        self.artifact_chat(actor, Some(&parsed.bot_id), None, None)
+            .await?;
         let sql = format!(
             r#"SELECT {ARTIFACT_COLS} FROM "artifacts"
                WHERE "spaceId" = $1
                  AND "botId" = $2
                  AND "groupId" IS NULL
-                 AND ("memberUserId" IS NULL OR "memberUserId" = $3)
-               ORDER BY "createdAt" DESC, "id" DESC"#
+                 AND ("memberUserId" IS NULL OR "memberUserId" = $3) AND {membership}
+               ORDER BY "createdAt" DESC, "id" DESC"#,
+            membership = space_member_sql!("$1", "$3"),
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(actor.actor.space_id.as_str())
@@ -685,6 +654,9 @@ impl PgArtifactsStore {
         let take = parsed.limit.unwrap_or(30).clamp(1, 60) as usize;
         let made_by_bots = parsed.made_by_bots.unwrap_or(false);
         let scope_bot = parsed.bot_id.clone();
+        if let Some(bot_id) = scope_bot.as_ref() {
+            self.artifact_chat(actor, Some(bot_id), None, None).await?;
+        }
         let mut as_of_dt = Utc::now();
         let mut as_of = iso_of(as_of_dt);
         let mut cursor_pos: Option<(String, String)> = None;
@@ -706,7 +678,8 @@ impl PgArtifactsStore {
                WHERE "spaceId" = $1
                  AND ("memberUserId" IS NULL OR "memberUserId" = $2)
                  AND "createdAt" <= $3
-                 AND ($4::text IS NULL OR "botId" = $4)"#
+                 AND ($4::text IS NULL OR "botId" = $4) AND {membership}"#,
+            membership = space_member_sql!("$1", "$2"),
         );
         let raw_rows = sqlx::query(AssertSqlSafe(sql))
             .bind(actor.actor.space_id.as_str())
@@ -782,16 +755,15 @@ impl PgArtifactsStore {
 
     async fn list_versions(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: ListVersionsInput = parse(input, "artifacts.listVersions")?;
-        let anchor = self
-            .find_visible(actor, &parsed.family_id, None, None)
-            .await?;
+        let anchor = Self::find_visible(&self.pool, actor, &parsed.family_id, None, None).await?;
         let root = anchor.family_id().to_owned();
         let sql = format!(
             r#"SELECT {ARTIFACT_COLS} FROM "artifacts"
                WHERE "spaceId" = $1
                  AND ("id" = $2 OR "rootArtifactId" = $2)
-                 AND ("memberUserId" IS NULL OR "memberUserId" = $3)
-               ORDER BY "version" DESC"#
+                 AND ("memberUserId" IS NULL OR "memberUserId" = $3) AND {membership}
+               ORDER BY "version" DESC"#,
+            membership = space_member_sql!("$1", "$3"),
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(actor.actor.space_id.as_str())
@@ -800,6 +772,9 @@ impl PgArtifactsStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|err| db_err("artifacts.listVersions", err))?;
+        if rows.is_empty() {
+            return Err(isolation_not_found());
+        }
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let r = PgArtifactRow::from_row(&row).map_err(|err| db_err("decode version", err))?;
@@ -818,30 +793,35 @@ impl PgArtifactsStore {
         let (bot_id, group_id) = target_of(&parsed.target)?;
         validate_nonce(&parsed.client_nonce)?;
         validate_marks(&parsed.marks)?;
-        let member_user_id = self
-            .resolve_target_audience(actor, bot_id.as_ref(), group_id.as_ref())
+        let chat = self
+            .artifact_chat(
+                actor,
+                bot_id.as_ref(),
+                group_id.as_ref(),
+                parsed.expected_thread_id.as_ref(),
+            )
             .await?;
         if let Some(existing) = Self::find_replayed_with(
             &self.pool,
             actor,
             bot_id.as_ref(),
             group_id.as_ref(),
-            member_user_id.as_deref(),
+            &chat,
             &parsed.client_nonce,
         )
         .await?
         {
             return Ok(to_value(existing.to_artifact()));
         }
-        let original = self
-            .find_visible(
-                actor,
-                &parsed.artifact_id,
-                bot_id.as_ref(),
-                group_id.as_ref(),
-            )
-            .await?;
-        if original.member_user_id.is_some() {
+        let original = Self::find_visible(
+            &self.pool,
+            actor,
+            &parsed.artifact_id,
+            bot_id.as_ref(),
+            group_id.as_ref(),
+        )
+        .await?;
+        if original.member_user_id.is_some() && original.member_user_id != chat.member_user_id {
             return Err(chat_moved());
         }
         if !is_attachment_image_mime_type(&original.mime_type)
@@ -871,8 +851,7 @@ impl PgArtifactsStore {
                 actor,
                 bot_id.as_ref(),
                 group_id.as_ref(),
-                member_user_id.as_deref(),
-                parsed.expected_thread_id.as_ref(),
+                &chat,
                 name,
                 None,
                 original.mime_type,
@@ -886,10 +865,19 @@ impl PgArtifactsStore {
 
     async fn remove(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: ArtifactIdInput = parse(input, "artifacts.remove")?;
-        let anchor = self
-            .find_visible(actor, &parsed.artifact_id, None, None)
-            .await?;
-        let root = anchor.family_id().to_owned();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| db_err("begin artifact removal", err))?;
+        if lock_membership(&mut tx, &actor.actor)
+            .await
+            .map_err(|err| db_err("lock artifact space membership", err))?
+            .is_none()
+        {
+            return Err(isolation_not_found());
+        }
+        let anchor = Self::find_visible(&mut *tx, actor, &parsed.artifact_id, None, None).await?;
         let keys: Vec<String> = sqlx::query_scalar(
             r#"DELETE FROM "artifacts"
                WHERE "spaceId" = $1
@@ -898,11 +886,14 @@ impl PgArtifactsStore {
                RETURNING "storageKey""#,
         )
         .bind(actor.actor.space_id.as_str())
-        .bind(&root)
+        .bind(anchor.family_id())
         .bind(actor.actor.user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|err| db_err("artifacts.remove", err))?;
+        tx.commit()
+            .await
+            .map_err(|err| db_err("commit artifact removal", err))?;
         for key in keys {
             self.storage
                 .remove_bytes(actor.actor.space_id.as_str(), &key)

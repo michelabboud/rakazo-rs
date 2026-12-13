@@ -250,7 +250,11 @@ async fn revoked_session_ends_stream_at_recheck() {
         bot_id: "bot_1".to_owned(),
         space_id: "space_1".to_owned(),
     };
-    let mut stream = Box::pin(follow_stream(state.clone(), resolved.clone(), -1).await);
+    let mut stream = Box::pin(
+        follow_stream(state.clone(), resolved.clone(), -1, None)
+            .await
+            .unwrap(),
+    );
     // No frame is yielded once the re-check fails (TS throws
     // UNAUTHORIZED out of withHeartbeats, ending the iteration).
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
@@ -260,7 +264,11 @@ async fn revoked_session_ends_stream_at_recheck() {
     let state = ThreadsStreamState::new(source)
         .with_heartbeat_interval(Duration::from_millis(10))
         .with_still_authorized(Arc::new(|| Box::pin(async { true })));
-    let mut stream = Box::pin(follow_stream(state.clone(), resolved.clone(), -1).await);
+    let mut stream = Box::pin(
+        follow_stream(state.clone(), resolved.clone(), -1, None)
+            .await
+            .unwrap(),
+    );
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
     assert!(matches!(first, Ok(Some(Ok(_)))), "heartbeat frame yielded");
 }

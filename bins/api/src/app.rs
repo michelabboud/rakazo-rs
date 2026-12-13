@@ -20,7 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 
 use crate::{
     auth_guard::{AuthGuardError, ProductSessionGuard, TrustedOrigins, require_product_session},
@@ -133,6 +133,9 @@ pub fn router_with_bts(
             TrustedOrigins::from_process().unwrap_or_else(|error| panic!("{error}"));
         ProductSessionGuard::new(guard, trusted_origins)
     });
+    let event_source = std::sync::Arc::new(threads_stream::InMemoryEventSource::new());
+    let mut threads_state = threads_stream::ThreadsStreamState::new(event_source.clone());
+    threads_state.resolve_thread = store_thread_resolver(store.clone(), None);
     build_router(
         state,
         store.clone(),
@@ -140,10 +143,8 @@ pub fn router_with_bts(
         crate::rpc_bots2::Bots2Store::Memory(store),
         guard,
         None,
-        None,
-        threads_stream::ThreadsStreamState::new(std::sync::Arc::new(
-            threads_stream::InMemoryEventSource::new(),
-        )),
+        Some(event_source),
+        threads_state,
         public_api::PublicApiState::empty(),
     )
 }
@@ -277,7 +278,7 @@ fn live_router_with_client_ip(
         bots2_store,
         Some(guard),
         Some((auth_store, limits)),
-        Some(event_source),
+        pg.is_none().then_some(event_source),
         threads_state,
         public_state,
     )
@@ -287,19 +288,29 @@ fn live_router_with_client_ip(
     )))
 }
 
-fn store_thread_resolver(
+pub(crate) fn store_thread_resolver(
     store: std::sync::Arc<crate::store::InMemoryStore>,
     pg: Option<std::sync::Arc<crate::store_pg::PgStore>>,
 ) -> threads_stream::ThreadResolver {
-    std::sync::Arc::new(move |target| {
+    std::sync::Arc::new(move |actor, target| {
         let store = store.clone();
         let pg = pg.clone();
         Box::pin(async move {
+            let Some(actor) = actor else {
+                return Ok(None);
+            };
             let resolved = match &pg {
-                Some(pg_store) => resolve_pg_subscribe_target(pg_store.pool(), target)
+                Some(pg_store) => pg_store
+                    .resolve_subscribe_thread(
+                        &actor,
+                        target.bot_id.as_deref(),
+                        target.group_id.as_deref(),
+                        target.thread_id.as_deref(),
+                    )
                     .await
                     .map_err(subscribe_target_lookup_failure)?,
                 None => store.resolve_subscribe_thread(
+                    &actor,
                     target.bot_id.as_deref(),
                     target.group_id.as_deref(),
                     target.thread_id.as_deref(),
@@ -316,39 +327,9 @@ fn store_thread_resolver(
     })
 }
 
-async fn resolve_pg_subscribe_target(
-    pool: &PgPool,
-    target: threads_stream::SubscribeTarget,
-) -> Result<Option<(String, String, String)>, sqlx::Error> {
-    use crate::store_pg::{
-        RESOLVE_SUBSCRIBE_BOT_SQL, RESOLVE_SUBSCRIBE_GROUP_SQL, RESOLVE_SUBSCRIBE_THREAD_SQL,
-    };
-
-    // Keep the original SQL error available for retry classification.
-    let (statement, id, read_bot_id) = match (
-        target.bot_id.as_deref(),
-        target.group_id.as_deref(),
-        target.thread_id.as_deref(),
-    ) {
-        (Some(id), _, _) => (RESOLVE_SUBSCRIBE_BOT_SQL, id, false),
-        (None, Some(id), _) => (RESOLVE_SUBSCRIBE_GROUP_SQL, id, false),
-        (None, None, Some(id)) => (RESOLVE_SUBSCRIBE_THREAD_SQL, id, true),
-        (None, None, None) => return Ok(None),
-    };
-    let Some(row) = sqlx::query(statement).bind(id).fetch_optional(pool).await? else {
-        return Ok(None);
-    };
-    let thread: String = row.try_get("thread_id")?;
-    let bot = if read_bot_id {
-        row.try_get("bot_id")?
-    } else {
-        target.bot_id
-    }
-    .unwrap_or_else(|| thread.clone());
-    Ok(Some((thread, bot, row.try_get("space_id")?)))
-}
-
-fn subscribe_target_lookup_failure(error: sqlx::Error) -> threads_stream::SubscribeError {
+pub(crate) fn subscribe_target_lookup_failure(
+    error: sqlx::Error,
+) -> threads_stream::SubscribeError {
     if database_unavailable(&error) {
         tracing::warn!(
             failure_class = "storage_unavailable",
@@ -626,39 +607,6 @@ fn auth_lookup_failure(operation: &'static str, unavailable: bool) -> AuthGuardE
 /// H1 served search: BTS thread-history scan behind the misc2 provider
 /// seam. The Postgres arm runs the bounded scan on a blocking thread
 /// (current-thread test runtimes fall back to no hits).
-fn thread_search_provider(
-    store: &crate::rpc_bts::BtsStore,
-) -> crate::rpc_misc2::ThreadSearchProvider {
-    match store {
-        crate::rpc_bts::BtsStore::Memory(memory) => {
-            let memory = memory.clone();
-            std::sync::Arc::new(move |actor, query| memory.search_thread_messages(actor, query))
-        }
-        crate::rpc_bts::BtsStore::Postgres(pg) => {
-            let pg = pg.clone();
-            std::sync::Arc::new(move |actor, query| {
-                let flavor = tokio::runtime::Handle::try_current()
-                    .map(|h| h.runtime_flavor())
-                    .ok();
-                if flavor != Some(tokio::runtime::RuntimeFlavor::MultiThread) {
-                    return Vec::new();
-                }
-                let actor = actor.clone();
-                let query = query.to_string();
-                let handle = tokio::runtime::Handle::current();
-                let pg = pg.clone();
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async move {
-                        pg.search_thread_messages(&actor, &query)
-                            .await
-                            .unwrap_or_default()
-                    })
-                })
-            })
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_router(
     state: AppState,
@@ -692,7 +640,7 @@ fn build_router(
     // meetings.ask reads transcripts from the same store as the meetings router.
     let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
     let fill_router = crate::rpc_registry_fill::router_with_store_and_auth(
-        store,
+        store.clone(),
         std::sync::Arc::new(
             crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone()),
         ),
@@ -706,10 +654,9 @@ fn build_router(
             if let Some(ring) = rakazo_auth::content_rows::ContentKeyRing::from_process_env() {
                 routine_repo = routine_repo.with_keyring(std::sync::Arc::new(ring));
             }
-            let store = std::sync::Arc::new(crate::rpc_rrsm::RrsmStore::new_seeded().with_pg(
-                routine_repo,
-                std::sync::Arc::new(rakazo_db::PgJobQueue::new(pool)),
-            ));
+            let store = std::sync::Arc::new(
+                crate::rpc_rrsm::RrsmStore::new_seeded().with_pg(routine_repo, pg_store.clone()),
+            );
             crate::rpc_rrsm::router_with_store(store)
         }
         rpc_bts::BtsStore::Memory(_) => crate::rpc_rrsm::router(),
@@ -717,7 +664,7 @@ fn build_router(
     let threads_store = crate::rpc_threads2::Threads2Store::new();
     let threads_store = match &bts_store {
         rpc_bts::BtsStore::Postgres(pg_store) => threads_store.with_pg(pg_store.clone()),
-        rpc_bts::BtsStore::Memory(_) => threads_store,
+        rpc_bts::BtsStore::Memory(_) => threads_store.with_memory(store),
     };
     // Account preferences and billing share the spending-window timezone.
     let billing_store = std::sync::Arc::new(crate::rpc_billing2::Billing2Store::new_seeded());
@@ -750,6 +697,15 @@ fn build_router(
         }
         None => threads_stream::threads_subscribe_router(threads_state),
     };
+    let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
+    let misc_store = match bts_store {
+        rpc_bts::BtsStore::Memory(memory) => {
+            misc_store.with_thread_search(std::sync::Arc::new(move |actor, query| {
+                memory.search_thread_messages(actor, query)
+            }))
+        }
+        rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg),
+    };
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -774,8 +730,7 @@ fn build_router(
         .merge(crate::rpc_messaging2::router())
         .merge(crate::rpc_pages2::router())
         .merge(crate::rpc_misc2::router_with_store(std::sync::Arc::new(
-            crate::rpc_misc2::Misc2Store::new_seeded()
-                .with_thread_search(thread_search_provider(&bts_store)),
+            misc_store,
         )))
         .merge(crate::rpc_skills2::router())
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))

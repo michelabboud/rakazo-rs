@@ -89,6 +89,11 @@ use rakazo_db::public_tasks::{
     PublicTaskStatus, TaskPoll, TaskSnapshot, TaskViewer, poll_public_task, read_public_task,
 };
 use sqlx::{PgConnection, PgPool, Row};
+
+use crate::conversation_scope::{
+    bot_chat_sql, conversation_visible_sql, ensure_member_threads, group_chat_sql, lock_chat,
+    lock_membership, resolve_chat, space_member_sql,
+};
 use tokio::sync::OnceCell;
 
 use crate::public_api::{PublicFailure, SeedBot};
@@ -126,7 +131,7 @@ impl std::error::Error for PgStoreError {}
 impl From<sqlx::Error> for PgStoreError {
     fn from(err: sqlx::Error) -> Self {
         if err.as_database_error().and_then(|db| db.code()).as_deref() == Some("23505") {
-            PgStoreError::Conflict(err.to_string())
+            PgStoreError::Conflict("A record already exists".into())
         } else {
             PgStoreError::Db(err.to_string())
         }
@@ -262,7 +267,8 @@ pub fn new_computer_kind(
 /// list query passes `TRUE` via the `GET_BOT_SQL` split instead — see
 /// [`get_bot_sql`]). Thread id, preview blocks, unread and snooze ride
 /// along as aliases decoded by `row_to_bot`.
-pub const BOT_SELECT: &str = r#"SELECT b."id" AS id, b."spaceId" AS space_id, b."userId" AS owner_id,
+pub const BOT_SELECT: &str = concat!(
+    r#"SELECT b."id" AS id, b."spaceId" AS space_id, b."userId" AS owner_id,
   b."name" AS name, b."description" AS description, b."instructions" AS instructions,
   b."instructionHistory"::text AS instruction_history_text,
   b."color" AS color, b."avatarSet" AS avatar_set, b."avatarSetPinned" AS avatar_set_pinned,
@@ -281,19 +287,24 @@ pub const BOT_SELECT: &str = r#"SELECT b."id" AS id, b."spaceId" AS space_id, b.
   t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text, lm."id" AS latest_message_id,
   COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
   FROM "bots" b
-  LEFT JOIN "threads" t ON t."botId" = b."id"
+  LEFT JOIN "threads" t ON COALESCE(t."botId", t."memberBotId") = b.id
+    AND "#,
+    bot_chat_sql!("$2"),
+    r#"
   LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
   LEFT JOIN LATERAL (
     SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
-  ) lm ON TRUE"#;
+  ) lm ON TRUE"#
+);
 
 /// `bots.list` (+ get with the id clause): tenant wall on `spaceId`,
 /// archived hidden unless $3, TS order pinned/position/createdAt/id.
 pub fn list_bots_sql() -> String {
     format!(
-        "{BOT_SELECT} WHERE b.\"spaceId\" = $1 AND ($3 OR b.\"archivedAt\" IS NULL) \
-         ORDER BY b.\"pinned\" DESC, b.\"position\" ASC, b.\"createdAt\" ASC, b.\"id\" ASC"
+        "{BOT_SELECT} WHERE b.\"spaceId\" = $1 AND ($3 OR b.\"archivedAt\" IS NULL) AND {} \
+         ORDER BY b.\"pinned\" DESC, b.\"position\" ASC, b.\"createdAt\" ASC, b.\"id\" ASC",
+        space_member_sql!("$1", "$2"),
     )
 }
 
@@ -301,7 +312,8 @@ pub fn list_bots_sql() -> String {
 pub fn get_bot_sql() -> String {
     format!(
         "{BOT_SELECT} WHERE b.\"spaceId\" = $1 AND b.\"id\" = $4 \
-         AND ($3 OR b.\"archivedAt\" IS NULL)"
+         AND ($3 OR b.\"archivedAt\" IS NULL) AND {}",
+        space_member_sql!("$1", "$2"),
     )
 }
 
@@ -334,9 +346,23 @@ pub const INSERT_BOT_SQL: &str = r#"INSERT INTO "bots"
    $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
    $28, $29, $30, $31, $32, $33, $34)"#;
 
+macro_rules! space_owner_role_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM regexp_split_to_table(sm.role, ',') AS assigned(value)
+                 WHERE btrim(assigned.value) = 'owner')"
+    };
+}
+
 /// Row-lock one bot inside its space (update/remove transactions).
-pub const LOCK_BOT_SQL: &str =
-    r#"SELECT "id" FROM "bots" WHERE "id" = $1 AND "spaceId" = $2 FOR UPDATE"#;
+pub const LOCK_BOT_SQL: &str = concat!(
+    r#"SELECT b.id FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
+       WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3 AND b."archivedAt" IS NULL
+         AND ((b."conversationMode" = 'shared' AND ($4::text IS NULL OR $4 = b."conversationMode"))
+              OR b."userId" = $3 OR "#,
+    space_owner_role_sql!(),
+    ")
+       FOR UPDATE OF b",
+);
 
 /// `bots.update` full-row write (every mutable column; the caller folds
 /// the input onto the locked current row in Rust, mirroring the
@@ -374,8 +400,13 @@ pub const UPDATE_BOT_POSITION_SQL: &str =
     r#"UPDATE "bots" SET "position" = $2 WHERE "id" = $1 AND "spaceId" = $3"#;
 
 /// `bots.remove` load (archived included, inside the actor's space).
-pub const BOT_FOR_REMOVAL_SQL: &str = r#"SELECT "id" AS id, "name" AS name
-  FROM "bots" WHERE "id" = $1 AND "spaceId" = $2 FOR UPDATE"#;
+pub const BOT_FOR_REMOVAL_SQL: &str = concat!(
+    r#"SELECT b.id, b.name FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
+       WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3
+         AND (b."userId" = $3 OR "#,
+    space_owner_role_sql!(),
+    ") FOR UPDATE OF b",
+);
 
 /// Every member of each group containing the bot, with the member's
 /// archived flag (the removal dissolve rule counts active members
@@ -402,8 +433,10 @@ pub const DELETE_GROUP_MEMBER_ROWS_SQL: &str =
     r#"DELETE FROM "chat_group_members" WHERE "groupId" = $1"#;
 
 /// Direct thread of a bot / group thread (removal cleanup targets).
-pub const BOT_THREAD_ID_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "botId" = $1"#;
-pub const GROUP_THREAD_ID_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "groupId" = $1"#;
+pub const BOT_THREAD_ID_SQL: &str = r#"SELECT id FROM threads
+    WHERE "spaceId" = $2 AND ("botId" = $1 OR "memberBotId" = $1) FOR UPDATE"#;
+pub const GROUP_THREAD_ID_SQL: &str = r#"SELECT id FROM threads
+    WHERE "groupId" = $1 AND "spaceId" = $2 FOR UPDATE"#;
 
 /// `bots.setComputer` switch lock (TS `lockBotForSettings`): the bot
 /// row inside the actor's space, non-archived, held for the switch.
@@ -534,21 +567,27 @@ pub const SPACE_MEMBER_COUNT_SQL: &str =
 
 /// Group rows of one space with thread, preview blocks and the
 /// actor's read state (the `BOT_SELECT` derivations for groups).
-pub const SPACE_GROUPS_SQL: &str = r#"SELECT g."id" AS id, g."name" AS name,
+pub const SPACE_GROUPS_SQL: &str = concat!(
+    r#"SELECT g."id" AS id, g."name" AS name,
   g."pinned" AS pinned, g."sectionId" AS section_id,
   g."createdAt" AS created_at, g."updatedAt" AS updated_at,
   g."spaceId" AS space_id, t."id" AS thread_id, lm."blocks"::text AS latest_blocks_text,
   lm."id" AS latest_message_id,
   COALESCE(tr."unread", FALSE) AS read_unread, tr."snoozedUntil" AS read_snoozed_until
   FROM "chat_groups" g
-  LEFT JOIN "threads" t ON t."groupId" = g."id"
+  JOIN "threads" t ON "#,
+    group_chat_sql!(),
+    r#"
   LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."userId" = $2
   LEFT JOIN LATERAL (
     SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
   ) lm ON TRUE
-  WHERE g."spaceId" = $1 AND g."archivedAt" IS NULL
-  ORDER BY g."id" ASC"#;
+  WHERE g."spaceId" = $1 AND "#,
+    space_member_sql!("$1", "$2"),
+    r#"
+  ORDER BY g."id" ASC"#
+);
 
 /// Members of one group with their bot's display fields.
 pub const GROUP_MEMBERS_SQL: &str = r#"SELECT m."botId" AS bot_id,
@@ -564,22 +603,13 @@ pub const SPACE_SECTIONS_SQL: &str = r#"SELECT "id" AS id, "name" AS name,
   FROM "bot_sections" WHERE "spaceId" = $1
   ORDER BY "position" ASC, "createdAt" ASC, "id" ASC"#;
 
-/// Bot target -> thread id. $3 includeArchived mirrors the in-memory
-/// resolver's archived filtering.
-pub const RESOLVE_BOT_THREAD_SQL: &str = r#"SELECT t."id" FROM "threads" t
-  JOIN "bots" b ON b."id" = t."botId"
-  WHERE t."botId" = $1 AND b."spaceId" = $2 AND ($3 OR b."archivedAt" IS NULL)"#;
-
-const PUBLIC_SEND_THREAD_SCOPE_SQL: &str = r#"SELECT t.id
-  FROM threads t JOIN bots b ON t."botId" = b.id AND t."spaceId" = b."spaceId"
-  WHERE b.id = $1 AND b."spaceId" = $2 AND b."archivedAt" IS NULL
-    AND b."conversationMode" = 'shared'
-    AND t."memberUserId" IS NULL AND t."memberBotId" IS NULL"#;
-
-/// Group target -> thread id (same archived rule on `chat_groups`).
-pub const RESOLVE_GROUP_THREAD_SQL: &str = r#"SELECT t."id" FROM "threads" t
-  JOIN "chat_groups" g ON g."id" = t."groupId"
-  WHERE t."groupId" = $1 AND t."spaceId" = $2 AND ($3 OR g."archivedAt" IS NULL)"#;
+const PUBLIC_SEND_THREAD_SCOPE_SQL: &str = concat!(
+    r#"SELECT t.id FROM threads t JOIN bots b ON t."botId" = b.id
+       WHERE b.id = $1 AND b."archivedAt" IS NULL AND b."conversationMode" = 'shared' AND "#,
+    bot_chat_sql!("$3"),
+    " AND t.\"spaceId\" = $2 AND ",
+    space_member_sql!("$2", "$3"),
+);
 
 /// Message rows with author email resolved. $5..$7 are the page window
 /// bounds built by the caller (before/around), kept in one select shape.
@@ -598,8 +628,9 @@ pub const MESSAGE_SELECT: &str = r#"SELECT m."id" AS id, m."threadId" AS thread_
 /// caller can compute `olderCursor` exactly like the in-memory page.
 pub fn thread_messages_before_sql() -> String {
     format!(
-        "{MESSAGE_SELECT} WHERE m.\"threadId\" = $1 AND ($2::integer IS NULL OR m.\"seq\" < $2) \
-         ORDER BY m.\"seq\" DESC LIMIT $3"
+        "{MESSAGE_SELECT} WHERE m.\"threadId\" = $1 AND ($2::integer IS NULL OR m.\"seq\" < $2)
+         AND {} ORDER BY m.\"seq\" DESC LIMIT $3",
+        conversation_visible_sql!("$4", "$5", "TRUE"),
     )
 }
 
@@ -607,13 +638,17 @@ pub fn thread_messages_before_sql() -> String {
 /// threadId, $2 minSeq, $3 maxSeq, $4 limit.
 pub fn thread_messages_around_sql() -> String {
     format!(
-        "{MESSAGE_SELECT} WHERE m.\"threadId\" = $1 AND m.\"seq\" >= $2 AND m.\"seq\" <= $3 \
-         ORDER BY m.\"seq\" ASC LIMIT $4"
+        "{MESSAGE_SELECT} WHERE m.\"threadId\" = $1 AND m.\"seq\" >= $2 AND m.\"seq\" <= $3
+         AND {} ORDER BY m.\"seq\" ASC LIMIT $4",
+        conversation_visible_sql!("$5", "$6", "TRUE"),
     )
 }
 /// Around lookup: seq for a message id inside the thread.
-pub const MESSAGE_SEQ_BY_ID_SQL: &str =
-    r#"SELECT "seq" FROM "messages" WHERE "id" = $1 AND "threadId" = $2"#;
+const MESSAGE_SEQ_BY_ID_SQL: &str = concat!(
+    r#"SELECT m.seq FROM messages m JOIN threads t ON t.id = m."threadId"
+       WHERE m.id = $1 AND t.id = $2 AND "#,
+    conversation_visible_sql!("$3", "$4", "$5"),
+);
 
 /// Latest seq in a thread (-1 when empty: TS seqs are zero-based),
 /// for markRead caps.
@@ -632,14 +667,6 @@ pub const UPSERT_READ_STATE_SQL: &str = r#"INSERT INTO "thread_reads"
   ON CONFLICT ("threadId", "userId") DO UPDATE SET
     "lastReadSeq" = EXCLUDED."lastReadSeq",
     "unread" = CASE WHEN $6 THEN FALSE ELSE "thread_reads"."unread" END"#;
-
-/// `threads.send` nonce replay probe: prior output for this nonce.
-pub const SEND_NONCE_SQL: &str = r#"SELECT "seq" AS seq, "runId" AS run_id
-  FROM "messages" WHERE "threadId" = $1 AND "clientNonce" = $2"#;
-
-/// Row-lock the thread inside the send transaction so seq allocation
-/// cannot race a concurrent send into the same thread.
-pub const LOCK_THREAD_SQL: &str = r#"SELECT "id" FROM "threads" WHERE "id" = $1 FOR UPDATE"#;
 
 /// Seq allocation step 1 (TS `nextMessageSeq` counter): read the
 /// counter and the current max seq under the thread lock. TS seqs are
@@ -691,25 +718,6 @@ pub const MARK_UNREAD_PLAIN_SQL: &str = r#"INSERT INTO "thread_reads"
   ON CONFLICT ("threadId", "userId") DO UPDATE SET
     "unread" = TRUE"#;
 
-/// Subscribe resolution by bot (no space wall: thread ids are global,
-/// mirroring the in-memory resolver the live stream mounts).
-pub const RESOLVE_SUBSCRIBE_BOT_SQL: &str = r#"SELECT t."id" AS thread_id,
-  t."spaceId" AS space_id
-  FROM "threads" t JOIN "bots" b ON b."id" = t."botId"
-  WHERE t."botId" = $1"#;
-
-/// Subscribe resolution by group (bot id falls back to the thread id,
-/// mirroring the in-memory resolver).
-pub const RESOLVE_SUBSCRIBE_GROUP_SQL: &str = r#"SELECT t."id" AS thread_id,
-  t."spaceId" AS space_id
-  FROM "threads" t JOIN "chat_groups" g ON g."id" = t."groupId"
-  WHERE t."groupId" = $1"#;
-
-/// Subscribe resolution by direct thread id.
-pub const RESOLVE_SUBSCRIBE_THREAD_SQL: &str = r#"SELECT t."id" AS thread_id,
-  t."spaceId" AS space_id, t."botId" AS bot_id
-  FROM "threads" t WHERE t."id" = $1"#;
-
 /// Session-resolver membership probes (PG twin of
 /// `InMemoryStore::space_membership`): no space row reads as `None`.
 pub const SPACE_EXISTS_SQL: &str = r#"SELECT EXISTS(SELECT 1 FROM "spaces" WHERE "id" = $1)"#;
@@ -745,16 +753,7 @@ impl From<sqlx::Error> for SendFailure {
 
 // A grant or pause change waits for an admitted public send to commit.
 async fn lock_public_send_scope(conn: &mut PgConnection, actor: &Actor) -> Result<(), SendFailure> {
-    let paused: Option<bool> = sqlx::query_scalar(
-        r#"SELECT s."pausedAt" IS NOT NULL
-           FROM spaces s JOIN space_members m ON m."spaceId" = s.id
-           WHERE s.id = $1 AND m."userId" = $2 AND s."deletingAt" IS NULL
-           FOR SHARE OF s, m"#,
-    )
-    .bind(actor.space_id.as_str())
-    .bind(actor.user_id.as_str())
-    .fetch_optional(conn)
-    .await?;
+    let paused = lock_membership(conn, actor).await?;
     match paused {
         Some(false) => Ok(()),
         Some(true) => Err(SendFailure::Denied(PublicFailure::space_paused())),
@@ -837,9 +836,21 @@ impl PgStore {
         }
     }
 
-    async fn ensure_runs_schema(&self) -> PgStoreResult<()> {
+    pub(crate) async fn ensure_runs_schema(&self) -> PgStoreResult<()> {
         self.runs_schema
             .get_or_try_init(|| rakazo_db::public_tasks::ensure_run_schema(&self.pool))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn ensure_queue_schema(&self) -> PgStoreResult<()> {
+        self.queue_schema
+            .get_or_try_init(|| async {
+                sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
+                    .execute(&self.pool)
+                    .await
+                    .map(|_| ())
+            })
             .await?;
         Ok(())
     }
@@ -945,10 +956,13 @@ impl PgStore {
 
     /// Current space key for writes, minting+persisting the first key when
     /// the space has none (TS `ContentKeyRing.current`).
-    async fn ensure_current_key(
+    pub(crate) async fn ensure_current_key(
         &self,
         space_id: &str,
     ) -> PgStoreResult<Option<rakazo_auth::content_crypto::DataKey>> {
+        if self.bad_encryption_config {
+            return Err(PgStoreError::Db("Message encryption is unavailable".into()));
+        }
         let Some(ring) = &self.content_ring else {
             return Ok(None);
         };
@@ -999,17 +1013,28 @@ impl PgStore {
             row_id: row_id.to_owned(),
             owner: owner.to_owned(),
         };
-        let opened = rakazo_db::content_read::open_json(
+        let opened = self.open_json_value(
             rakazo_db::content_read::ContentSource::Pool(&self.pool),
-            self.content_ring.as_deref(),
             space_id,
             &location,
             value,
-        )
-        .await
-        .map_err(|error| PgStoreError::Db(error.to_string()))?;
+        ).await?;
         serde_json::to_string(&opened)
             .map_err(|_| PgStoreError::Db("stored content could not be encoded".into()))
+    }
+
+    pub(crate) async fn open_json_value(
+        &self,
+        source: rakazo_db::content_read::ContentSource<'_>,
+        space_id: &str,
+        location: &rakazo_auth::content_crypto::ContentLocation,
+        value: serde_json::Value,
+    ) -> PgStoreResult<serde_json::Value> {
+        rakazo_db::content_read::open_json(
+            source, self.content_ring.as_deref(), space_id, location, value,
+        )
+        .await
+        .map_err(|error| PgStoreError::Db(error.to_string()))
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -1206,20 +1231,24 @@ impl PgStore {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             r#"SELECT m."id" AS id, m."threadId" AS thread_id, m."seq" AS seq,
-                      m."blocks"::text AS blocks_text, m."botId" AS bot_id,
+                      m."blocks"::text AS blocks_text, b.id AS bot_id,
                       b."name" AS bot_name, t."groupId" AS group_id,
                       g."name" AS group_name
                FROM "messages" m
                JOIN "threads" t ON t."id" = m."threadId"
-               LEFT JOIN "bots" b ON b."id" = m."botId"
+               LEFT JOIN "bots" b ON b.id = COALESCE(t."botId", t."memberBotId")
                LEFT JOIN "chat_groups" g ON g."id" = t."groupId"
-               WHERE t."spaceId" = $1
+               WHERE "#,
+            conversation_visible_sql!("$1", "$2", "FALSE"),
+            r#"
+                 AND NOT (m.blocks @> '[{"kind": "delivery"}]'::jsonb)
                ORDER BY m."createdAt" DESC, m."seq" DESC
                LIMIT 1000"#,
-        )
+        ))
         .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
         .fetch_all(&self.pool)
         .await?;
         let mut hits = Vec::new();
@@ -1240,6 +1269,13 @@ impl PgStore {
             let Ok(blocks) = serde_json::from_str::<serde_json::Value>(&opened) else {
                 continue;
             };
+            if blocks.as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block["kind"].as_str() == Some("delivery"))
+            }) {
+                continue;
+            }
             let text = rakazo_auth::content_rows::history_search_text(&blocks);
             if !rakazo_auth::content_rows::message_matches_search(&text, &terms) {
                 continue;
@@ -1274,8 +1310,19 @@ impl PgStore {
     pub async fn list_bots(&self, actor: &Actor) -> PgStoreResult<Vec<Bot>> {
         let mut tx = self.pool.begin().await?;
         crate::auth_home_pg::set_workspace_tenant(
-            &mut tx, actor.space_id.as_str(), actor.user_id.as_str(),
-        ).await?;
+            &mut tx,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+        )
+        .await?;
+        ensure_member_threads(
+            &mut *tx,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+            None,
+            false,
+        )
+        .await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(list_bots_sql()))
             .bind(actor.space_id.as_str())
             .bind(actor.user_id.as_str())
@@ -1294,8 +1341,19 @@ impl PgStore {
     pub async fn get_bot(&self, actor: &Actor, bot_id: &str) -> PgStoreResult<Bot> {
         let mut tx = self.pool.begin().await?;
         crate::auth_home_pg::set_workspace_tenant(
-            &mut tx, actor.space_id.as_str(), actor.user_id.as_str(),
-        ).await?;
+            &mut tx,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+        )
+        .await?;
+        ensure_member_threads(
+            &mut *tx,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+            Some(bot_id),
+            false,
+        )
+        .await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
             .bind(actor.space_id.as_str())
             .bind(actor.user_id.as_str())
@@ -1330,7 +1388,11 @@ impl PgStore {
         let space_id = actor.space_id.as_str();
         let spawn_key = input.spawn_key.clone().or_else(|| input.id.clone());
         let mut tx = self.pool.begin().await?;
-        crate::auth_home_pg::set_workspace_tenant(&mut tx, space_id, actor.user_id.as_str()).await?;
+        if lock_membership(&mut tx, actor).await?.is_none() {
+            return not_found();
+        }
+        crate::auth_home_pg::set_workspace_tenant(&mut tx, space_id, actor.user_id.as_str())
+            .await?;
         if let Some(key) = &spawn_key {
             let existing = sqlx::query(BOT_BY_SPAWN_KEY_SQL)
                 .bind(space_id)
@@ -1339,6 +1401,14 @@ impl PgStore {
                 .await?;
             if let Some(row) = existing {
                 let existing_id: String = row.try_get("id").map_err(db_err)?;
+                ensure_member_threads(
+                    &mut *tx,
+                    space_id,
+                    actor.user_id.as_str(),
+                    Some(&existing_id),
+                    true,
+                )
+                .await?;
                 let bot_row = sqlx::query(sqlx::AssertSqlSafe(get_bot_sql()))
                     .bind(space_id)
                     .bind(actor.user_id.as_str())
@@ -1346,12 +1416,11 @@ impl PgStore {
                     .bind(&existing_id)
                     .fetch_optional(&mut *tx)
                     .await?;
-                let bot = match bot_row.as_ref() {
-                    Some(row) => self.row_to_bot(row).await?,
-                    None => return not_found(),
-                };
                 tx.commit().await?;
-                return Ok(bot);
+                return match bot_row.as_ref() {
+                    Some(row) => self.row_to_bot(row).await,
+                    None => not_found(),
+                };
             }
         }
         let bot_id = input.id.clone().unwrap_or_else(|| new_id("bot"));
@@ -1416,6 +1485,14 @@ impl PgStore {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        ensure_member_threads(
+            &mut *tx,
+            space_id,
+            actor.user_id.as_str(),
+            Some(&bot_id),
+            false,
+        )
+        .await?;
         tx.commit().await?;
         self.get_bot(actor, &bot_id).await
     }
@@ -1456,9 +1533,15 @@ impl PgStore {
             }
         }
         let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none() {
+            return not_found();
+        }
+        let requested_mode = input.conversation_mode.as_ref().and_then(enum_to_text);
         let locked = sqlx::query(LOCK_BOT_SQL)
             .bind(&input.bot_id)
             .bind(space_id)
+            .bind(actor.user_id.as_str())
+            .bind(requested_mode)
             .fetch_optional(&mut *tx)
             .await?;
         if locked.is_none() {
@@ -1670,6 +1753,9 @@ impl PgStore {
         let space_id = actor.space_id.as_str();
         let now = Utc::now();
         let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none() {
+            return not_found();
+        }
         let bot_row = sqlx::query(BOT_FOR_SWITCH_SQL)
             .bind(bot_id)
             .bind(space_id)
@@ -1843,6 +1929,9 @@ impl PgStore {
             .map_err(|_| PgStoreError::BadRequest("botIds must be distinct".into()))?;
         let space_id = actor.space_id.as_str();
         let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none() {
+            return not_found();
+        }
         let rows = sqlx::query(ACTIVE_BOT_ORDER_SQL)
             .bind(space_id)
             .fetch_all(&mut *tx)
@@ -1893,9 +1982,13 @@ impl PgStore {
     ) -> PgStoreResult<RemoveBotOutput> {
         let space_id = actor.space_id.as_str();
         let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none() {
+            return not_found();
+        }
         let bot_row = sqlx::query(BOT_FOR_REMOVAL_SQL)
             .bind(&input.bot_id)
             .bind(space_id)
+            .bind(actor.user_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
         let bot_name_opt: Option<String> = match bot_row {
@@ -1936,6 +2029,7 @@ impl PgStore {
         for group_id in &removed_group_ids {
             let thread_row = sqlx::query(GROUP_THREAD_ID_SQL)
                 .bind(group_id)
+                .bind(space_id)
                 .fetch_optional(&mut *tx)
                 .await?;
             if let Some(thread_row) = thread_row {
@@ -1951,11 +2045,12 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await?;
         }
-        let thread_row = sqlx::query(BOT_THREAD_ID_SQL)
+        let thread_rows = sqlx::query(BOT_THREAD_ID_SQL)
             .bind(&input.bot_id)
-            .fetch_optional(&mut *tx)
+            .bind(space_id)
+            .fetch_all(&mut *tx)
             .await?;
-        if let Some(thread_row) = thread_row {
+        for thread_row in thread_rows {
             let thread_id: String = thread_row.try_get(0).map_err(db_err)?;
             Self::delete_thread_rows(&mut tx, &thread_id).await?;
         }
@@ -2011,31 +2106,10 @@ impl PgStore {
         group_id: Option<&str>,
         include_archived: bool,
     ) -> PgStoreResult<String> {
-        if let Some(bot_id) = bot_id {
-            let row = sqlx::query(RESOLVE_BOT_THREAD_SQL)
-                .bind(bot_id)
-                .bind(actor.space_id.as_str())
-                .bind(include_archived)
-                .fetch_optional(&self.pool)
-                .await?;
-            return match row {
-                Some(r) => r.try_get::<String, _>(0).map_err(db_err),
-                None => not_found(),
-            };
-        }
-        let Some(group_id) = group_id else {
-            return not_found();
-        };
-        let row = sqlx::query(RESOLVE_GROUP_THREAD_SQL)
-            .bind(group_id)
-            .bind(actor.space_id.as_str())
-            .bind(include_archived)
-            .fetch_optional(&self.pool)
-            .await?;
-        match row {
-            Some(r) => r.try_get::<String, _>(0).map_err(db_err),
-            None => not_found(),
-        }
+        resolve_chat(&self.pool, actor, bot_id, group_id, None, include_archived)
+            .await?
+            .map(|chat| chat.thread_id)
+            .ok_or(PgStoreError::NotFound)
     }
 
     /// `threads.messages` page (size 100, mirroring the in-memory page:
@@ -2061,21 +2135,27 @@ impl PgStore {
                 let row = sqlx::query(MESSAGE_SEQ_BY_ID_SQL)
                     .bind(message_id)
                     .bind(&thread_id)
+                    .bind(actor.space_id.as_str())
+                    .bind(actor.user_id.as_str())
+                    .bind(true)
                     .fetch_optional(&self.pool)
                     .await?;
                 target_seq = row
-                    .map(|r| i64::from(r.try_get::<i32, _>(0).unwrap_or(0)))
-                    .filter(|s| *s > 0);
+                    .map(|row| row.try_get::<i32, _>(0))
+                    .transpose()?
+                    .map(i64::from);
             }
             if let Some(target) = target_seq {
                 let half = THREAD_MESSAGE_PAGE_SIZE as i64 / 2;
                 let min_seq = (target - half).max(0);
-                let max_seq = target + half;
+                let max_seq = target.saturating_add(half);
                 let rows = sqlx::query(sqlx::AssertSqlSafe(thread_messages_around_sql()))
                     .bind(&thread_id)
                     .bind(clamp_i32(min_seq))
                     .bind(clamp_i32(max_seq))
                     .bind(THREAD_MESSAGE_PAGE_SIZE as i32)
+                    .bind(actor.space_id.as_str())
+                    .bind(actor.user_id.as_str())
                     .fetch_all(&self.pool)
                     .await?;
                 let mut page: Vec<ThreadMessage> = Vec::with_capacity(rows.len());
@@ -2089,7 +2169,9 @@ impl PgStore {
                     max_seq
                 };
                 let older_cursor = match page.first() {
-                    Some(first) if self.has_older(&thread_id, first.seq).await? => Some(first.seq),
+                    Some(first) if self.has_older(actor, &thread_id, first.seq).await? => {
+                        Some(first.seq)
+                    }
                     _ => None,
                 };
                 return Ok(ThreadMessagePage {
@@ -2105,6 +2187,8 @@ impl PgStore {
             .bind(&thread_id)
             .bind(before)
             .bind(THREAD_MESSAGE_PAGE_SIZE as i32 + 1)
+            .bind(actor.space_id.as_str())
+            .bind(actor.user_id.as_str())
             .fetch_all(&self.pool)
             .await?;
         let mut page: Vec<ThreadMessage> = Vec::with_capacity(rows.len());
@@ -2128,25 +2212,26 @@ impl PgStore {
         })
     }
 
-    async fn has_older(&self, thread_id: &str, seq: i64) -> PgStoreResult<bool> {
+    async fn has_older(&self, actor: &Actor, thread_id: &str, seq: i64) -> PgStoreResult<bool> {
         let row = sqlx::query(OLDER_MESSAGE_EXISTS_SQL)
             .bind(thread_id)
             .bind(clamp_i32(seq))
+            .bind(actor.space_id.as_str())
+            .bind(actor.user_id.as_str())
             .fetch_one(&self.pool)
             .await?;
         row.try_get::<bool, _>(0).map_err(db_err)
     }
 
-    /// Current read state for one thread/user (`None` = no row).
-    pub async fn read_state(
-        &self,
+    async fn read_state_in<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
         thread_id: &str,
         user_id: &str,
     ) -> PgStoreResult<Option<ReadState>> {
         let row = sqlx::query(READ_STATE_SQL)
             .bind(thread_id)
             .bind(user_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await?;
         match row {
             Some(r) => Ok(Some(ReadState {
@@ -2173,12 +2258,18 @@ impl PgStore {
                 false,
             )
             .await?;
+        let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none()
+            || !lock_chat(&mut tx, actor, &thread_id, false).await?
+        {
+            return not_found();
+        }
         let latest_row = sqlx::query(LATEST_SEQ_SQL)
             .bind(&thread_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         let latest_seq = i64::from(latest_row.try_get::<i32, _>(0).map_err(db_err)?);
-        let current = self.read_state(&thread_id, actor.user_id.as_str()).await?;
+        let current = Self::read_state_in(&mut *tx, &thread_id, actor.user_id.as_str()).await?;
         let advance: ReadAdvance =
             resolve_mark_read_advance(latest_seq, current.as_ref(), input.displayed_seq);
         if !advance.noop {
@@ -2189,9 +2280,10 @@ impl PgStore {
                 .bind(advance.clear_unread)
                 .bind(clamp_i32(advance.seq))
                 .bind(advance.clear_unread)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(MarkReadOutput {
             ok: true,
             unread_after_seq: advance.unread_after_seq,
@@ -2211,6 +2303,7 @@ impl PgStore {
         &self,
         actor: &Actor,
         input: &ThreadSendInput,
+        thread_id: &str,
     ) -> PgStoreResult<Vec<rakazo_contracts::threads::SendArtifactRef>> {
         let max_count = std::env::var("MAX_ATTACHMENTS_PER_MESSAGE")
             .ok()
@@ -2226,63 +2319,27 @@ impl PgStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut rows = if let Some(bot_id) = &input.target.bot_id {
-            let mode_row = sqlx::query(
-                r#"SELECT "conversationMode" AS mode FROM "bots"
-                   WHERE "id" = $1 AND "spaceId" = $2"#,
-            )
-            .bind(bot_id.as_str())
-            .bind(actor.space_id.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
-            let member: Option<String> = match mode_row {
-                Some(row) if row.try_get::<String, _>("mode").map_err(db_err).as_deref() == Ok("private") => {
-                    Some(actor.user_id.as_str().to_string())
-                }
-                _ => None,
-            };
-            sqlx::query(
-                r#"SELECT "id", "name", "mimeType", "size" FROM "artifacts"
-                   WHERE "id" = ANY($1) AND "botId" = $2 AND "groupId" IS NULL
-                     AND "spaceId" = $3
-                     AND (($4::text IS NOT NULL AND ("memberUserId" IS NULL OR "memberUserId" = $4))
-                          OR ($4::text IS NULL AND "memberUserId" IS NULL))"#,
-            )
-            .bind(&ids)
-            .bind(bot_id.as_str())
-            .bind(actor.space_id.as_str())
-            .bind(member.as_deref())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?
-        } else if let Some(group_id) = &input.target.group_id {
-            let member_rows = sqlx::query(
-                r#"SELECT "botId" AS bot_id FROM "chat_group_members" WHERE "groupId" = $1"#,
-            )
-            .bind(group_id.as_str())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
-            let member_bots: Vec<String> = member_rows
-                .iter()
-                .map(|r| r.try_get::<String, _>("bot_id").map_err(db_err))
-                .collect::<PgStoreResult<_>>()?;
-            sqlx::query(
-                r#"SELECT "id", "name", "mimeType", "size" FROM "artifacts"
-                   WHERE "id" = ANY($1) AND "spaceId" = $2 AND "memberUserId" IS NULL
-                     AND ("groupId" = $3 OR ("groupId" IS NULL AND "botId" = ANY($4)))"#,
-            )
-            .bind(&ids)
-            .bind(actor.space_id.as_str())
-            .bind(group_id.as_str())
-            .bind(&member_bots)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?
-        } else {
-            return Err(PgStoreError::NotFound);
-        };
+        let rows = sqlx::query(concat!(
+            r#"SELECT a.id, a.name, a."mimeType", a.size
+               FROM threads t JOIN artifacts a ON a."spaceId" = t."spaceId"
+               WHERE t.id = $1 AND a.id = ANY($2) AND "#,
+            conversation_visible_sql!("$3", "$4", "FALSE"),
+            r#" AND (a."memberUserId" IS NULL OR a."memberUserId" = t."memberUserId")
+                AND ((t."groupId" IS NULL AND a."groupId" IS NULL
+                      AND a."botId" = COALESCE(t."botId", t."memberBotId"))
+                     OR (t."groupId" IS NOT NULL AND (a."groupId" = t."groupId"
+                         OR (a."groupId" IS NULL AND EXISTS (
+                             SELECT 1 FROM chat_group_members gm JOIN bots b ON b.id = gm."botId"
+                             WHERE gm."groupId" = t."groupId" AND gm."botId" = a."botId"
+                               AND b."spaceId" = t."spaceId" AND b."archivedAt" IS NULL
+                         )))))"#,
+        ))
+        .bind(thread_id)
+        .bind(&ids)
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
         if rows.len() != ids.len() {
             return Err(PgStoreError::NotFound);
         }
@@ -2293,7 +2350,10 @@ impl PgStore {
         }
         let mut out = Vec::with_capacity(ids.len());
         for id in &ids {
-            let row = &rows[by_id[id]];
+            let row = by_id
+                .get(id)
+                .map(|index| &rows[*index])
+                .ok_or(PgStoreError::NotFound)?;
             out.push(rakazo_contracts::threads::SendArtifactRef {
                 id: row.try_get::<String, _>("id").map_err(db_err)?,
                 name: row.try_get::<String, _>("name").map_err(db_err)?,
@@ -2301,7 +2361,6 @@ impl PgStore {
                 size: i64::from(row.try_get::<i32, _>("size").map_err(db_err)?),
             });
         }
-        rows.clear();
         Ok(out)
     }
 
@@ -2316,17 +2375,21 @@ impl PgStore {
     /// propagates the original constraint failure).
     async fn load_send_receipt(
         &self,
-        space_id: &str,
+        conn: &mut PgConnection,
+        actor: &Actor,
         thread_id: &str,
         nonce: &str,
     ) -> PgStoreResult<Option<(ThreadSendOutput, Vec<(String, String)>)>> {
-        let message = sqlx::query(
-            r#"SELECT "id", "seq", "runId" FROM "messages"
-               WHERE "threadId" = $1 AND "clientNonce" = $2"#,
-        )
+        let message = sqlx::query(concat!(
+            r#"SELECT m.id, m.seq, m."runId" FROM messages m JOIN threads t ON t.id = m."threadId"
+               WHERE t.id = $1 AND m."clientNonce" = $2 AND "#,
+            conversation_visible_sql!("$3", "$4", "FALSE"),
+        ))
         .bind(thread_id)
         .bind(nonce)
-        .fetch_optional(&self.pool)
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .fetch_optional(&mut *conn)
         .await
         .map_err(db_err)?;
         let Some(message) = message else {
@@ -2338,30 +2401,37 @@ impl PgStore {
 
         // Latest creation events first; payloads may be sealed, so the
         // messageId match happens after opening (bounded scan).
-        let events = sqlx::query(
-            r#"SELECT "id", "payload"::text AS payload_text, "runId" AS event_run_id
-               FROM "events" WHERE "threadId" = $1 AND "type" = 'thread.message.created'
-               ORDER BY "seq" DESC LIMIT 20"#,
-        )
+        let events = sqlx::query(concat!(
+            r#"SELECT e.id, e.payload, e."runId" AS event_run_id
+               FROM events e JOIN threads t ON t.id = e."threadId" AND t."spaceId" = e."spaceId"
+               WHERE t.id = $1 AND e.type = 'thread.message.created' AND "#,
+            conversation_visible_sql!("$2", "$3", "FALSE"),
+            " ORDER BY e.seq DESC LIMIT 20",
+        ))
         .bind(thread_id)
-        .fetch_all(&self.pool)
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .fetch_all(&mut *conn)
         .await
         .map_err(db_err)?;
         let mut receipt_run_ids: Vec<String> = Vec::new();
         let mut receipt_event_run_id: Option<String> = None;
         for event in &events {
             let event_id: String = event.try_get("id").map_err(db_err)?;
-            let payload_text: String = event.try_get("payload_text").map_err(db_err)?;
-            let opened = match self
-                .open_json_column(space_id, "events", "payload", &event_id, thread_id, &payload_text)
-                .await
-            {
-                Ok(opened) => opened,
-                Err(_) => continue,
-            };
-            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&opened) else {
-                continue;
-            };
+            let payload = rakazo_db::content_read::open_json(
+                rakazo_db::content_read::ContentSource::Transaction(&mut *conn),
+                self.content_ring.as_deref(),
+                actor.space_id.as_str(),
+                &rakazo_auth::content_crypto::ContentLocation {
+                    table: "events".into(),
+                    column: "payload".into(),
+                    row_id: event_id,
+                    owner: thread_id.into(),
+                },
+                event.try_get("payload")?,
+            )
+            .await
+            .map_err(|error| PgStoreError::Db(error.to_string()))?;
             if payload.get("messageId").and_then(serde_json::Value::as_str) != Some(message_id.as_str()) {
                 continue;
             }
@@ -2372,7 +2442,7 @@ impl PgStore {
                     .map(str::to_owned)
                     .collect();
             }
-            receipt_event_run_id = event.try_get("event_run_id").ok().flatten();
+            receipt_event_run_id = event.try_get("event_run_id")?;
             break;
         }
 
@@ -2387,25 +2457,26 @@ impl PgStore {
             }
         }
         let mut existing: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        if !wanted.is_empty() {
-            match sqlx::query(
-                r#"SELECT run_id, status FROM public.rakazo_runs WHERE run_id = ANY($1)"#,
-            )
+        if !wanted.is_empty()
+            && (self.runs_schema.get().is_some()
+                || sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.rakazo_runs') IS NOT NULL")
+                    .fetch_one(&mut *conn)
+                    .await?)
+        {
+            let rows = sqlx::query(concat!(
+                r#"SELECT r.run_id, r.status FROM public.rakazo_runs r
+                   JOIN threads t ON t.id = r.thread_id AND (r.space_id IS NULL OR r.space_id = t."spaceId")
+                   WHERE r.run_id = ANY($1) AND t.id = $2 AND "#,
+                conversation_visible_sql!("$3", "$4", "FALSE"),
+            ))
             .bind(&wanted)
-            .fetch_all(&self.pool)
-            .await
-            {
-                Ok(rows) => {
-                    for row in &rows {
-                        existing.insert(
-                            row.try_get("run_id").map_err(db_err)?,
-                            row.try_get("status").map_err(db_err)?,
-                        );
-                    }
-                }
-                Err(sqlx::Error::Database(ref db))
-                    if db.code().as_deref() == Some("42P01") => {}
-                Err(e) => return Err(db_err(e)),
+            .bind(thread_id)
+            .bind(actor.space_id.as_str())
+            .bind(actor.user_id.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+            for row in rows {
+                existing.insert(row.try_get("run_id")?, row.try_get("status")?);
             }
         }
         let mut ordered: Vec<(String, String)> = receipt_run_ids
@@ -2436,6 +2507,23 @@ impl PgStore {
             },
             ordered,
         )))
+    }
+
+    async fn replay_send(
+        &self,
+        actor: &Actor,
+        thread_id: &str,
+        nonce: &str,
+    ) -> PgStoreResult<Option<SentMessage>> {
+        let receipt = {
+            let mut conn = self.pool.acquire().await?;
+            self.load_send_receipt(&mut conn, actor, thread_id, nonce).await?
+        };
+        let Some((receipt, runs)) = receipt else {
+            return Ok(None);
+        };
+        self.repair_receipt_wakes(thread_id, &runs).await?;
+        Ok(Some(SentMessage::replay(receipt)))
     }
 
     /// M1 replay side effects (TS `enqueueRunsNeedingContinue` +
@@ -2551,6 +2639,7 @@ impl PgStore {
             sqlx::query_scalar(PUBLIC_SEND_THREAD_SCOPE_SQL)
                 .bind(input.target.bot_id.as_deref())
                 .bind(actor.space_id.as_str())
+                .bind(actor.user_id.as_str())
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(PgStoreError::NotFound)?
@@ -2573,28 +2662,18 @@ impl PgStore {
         }
         if input.target.bot_id.is_some() {
             self.ensure_runs_schema().await?;
-            self.queue_schema
-                .get_or_try_init(|| async {
-                    sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
-                        .execute(&self.pool)
-                        .await
-                        .map(|_| ())
-                })
-                .await?;
+            self.ensure_queue_schema().await?;
         }
-        // M1: fast replay via the winner-receipt loader (full TS
-        // `replayExistingSend` semantics, not the raw message runId).
         if public.is_none()
             && let Some(nonce) = &input.client_nonce
-            && let Some((receipt, runs)) = self
-                .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
-                .await?
+            && let Some(replay) = self.replay_send(actor, &thread_id, nonce).await?
         {
-            self.repair_receipt_wakes(&thread_id, &runs).await?;
-            return Ok(SentMessage::replay(receipt));
+            return Ok(replay);
         }
         // H2: resolve attachments and quoted passages before writing.
-        let artifacts = self.resolve_send_artifacts_pg(actor, input).await?;
+        let artifacts = self
+            .resolve_send_artifacts_pg(actor, input, &thread_id)
+            .await?;
         let has_attachments = !artifacts.is_empty();
         // Load candidate parents (picked quotes + single parent) opened.
         let mut parent_ids: Vec<String> = Vec::new();
@@ -2605,25 +2684,23 @@ impl PgStore {
             parent_ids.push(single.clone());
         }
         parent_ids.dedup();
-        type ParentRow = (String, MessageRole, Vec<MessageBlock>, Option<String>, Option<String>);
-        let mut parent_rows: Vec<ParentRow> = Vec::new();
+        let mut parent_rows: Vec<(String, MessageRole, Vec<MessageBlock>)> = Vec::new();
         if !parent_ids.is_empty() {
-            let rows = sqlx::query(
-                r#"SELECT m."id" AS id, m."role" AS role, m."blocks"::text AS blocks_text,
-                          m."botId" AS bot_id, m."authorUserId" AS author_id,
-                          COALESCE(u."email", m."authorUserId") AS author_name
-                   FROM "messages" m
-                   LEFT JOIN "user" u ON u."id" = m."authorUserId"
-                   WHERE m."threadId" = $1 AND m."id" = ANY($2)"#,
-            )
+            let rows = sqlx::query(concat!(
+                r#"SELECT m.id, m.role, m.blocks::text AS blocks_text
+                   FROM messages m JOIN threads t ON t.id = m."threadId"
+                   WHERE t.id = $1 AND m.id = ANY($2) AND "#,
+                conversation_visible_sql!("$3", "$4", "FALSE"),
+            ))
             .bind(&thread_id)
             .bind(&parent_ids)
+            .bind(actor.space_id.as_str())
+            .bind(actor.user_id.as_str())
             .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+            .await?;
             for row in &rows {
-                let parent_id: String = row.try_get("id").map_err(db_err)?;
-                let blocks_text: String = row.try_get("blocks_text").map_err(db_err)?;
+                let parent_id: String = row.try_get("id")?;
+                let blocks_text: String = row.try_get("blocks_text")?;
                 let opened = self
                     .open_json_column(
                         actor.space_id.as_str(),
@@ -2634,30 +2711,17 @@ impl PgStore {
                         &blocks_text,
                     )
                     .await?;
-                let blocks: Vec<MessageBlock> = serde_json::from_str(&opened).unwrap_or_default();
-                let role_text: String = row.try_get("role").map_err(db_err)?;
-                let role: MessageRole = text_to_enum(&role_text).unwrap_or(MessageRole::User);
-                parent_rows.push((
-                    parent_id,
-                    role,
-                    blocks,
-                    row.try_get("bot_id").map_err(db_err)?,
-                    Some(format!(
-                        "{}:{}",
-                        row.try_get::<String, _>("author_id").map_err(db_err)?,
-                        row.try_get::<Option<String>, _>("author_name").map_err(db_err)?.unwrap_or_default()
-                    )),
-                ));
+                let blocks = serde_json::from_str(&opened)
+                    .map_err(|_| PgStoreError::Db("Invalid stored message blocks".into()))?;
+                let role = text_to_enum(&row.try_get::<String, _>("role")?)
+                    .ok_or_else(|| PgStoreError::Db("Invalid stored message role".into()))?;
+                parent_rows.push((parent_id, role, blocks));
             }
         }
         let (resolved_text, picked_quotes) = match &input.reply_quotes {
             Some(requested) => {
-                let rows: Vec<(String, MessageRole, Vec<MessageBlock>)> = parent_rows
-                    .iter()
-                    .map(|(id, role, blocks, _, _)| (id.clone(), *role, blocks.clone()))
-                    .collect();
                 let picked = rakazo_contracts::threads::pick_reply_quotes(
-                    &rows,
+                    &parent_rows,
                     requested,
                     input.text.as_deref(),
                     has_attachments,
@@ -2684,9 +2748,9 @@ impl PgStore {
         let (reply_to, reply_quote): (Option<String>, Option<String>) = match &requested_parent {
             None => (None, None),
             Some(parent_id) => {
-                match parent_rows.iter().find(|(id, _, _, _, _)| id == parent_id) {
+                match parent_rows.iter().find(|(id, _, _)| id == parent_id) {
                     None => (None, Some(String::new())),
-                    Some((_, role, blocks, _, _)) => {
+                    Some((_, role, blocks)) => {
                         let preview = rakazo_contracts::threads::message_reply_preview(
                             blocks,
                             *role,
@@ -2806,37 +2870,29 @@ impl PgStore {
         let mut tx = self.pool.begin().await?;
         if public.is_some() {
             lock_public_send_scope(&mut tx, actor).await?;
-            let thread = sqlx::query(LOCK_THREAD_SQL)
-                .bind(&thread_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if thread.is_none() {
+            if !lock_chat(&mut tx, actor, &thread_id, true).await? {
                 return Err(SendFailure::Denied(PublicFailure::bot_not_found()));
             }
-            let locked: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "{PUBLIC_SEND_THREAD_SCOPE_SQL} FOR NO KEY UPDATE OF b"
-            )))
-            .bind(input.target.bot_id.as_deref())
-            .bind(actor.space_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await?;
+            let locked: Option<String> = sqlx::query_scalar(PUBLIC_SEND_THREAD_SCOPE_SQL)
+                .bind(input.target.bot_id.as_deref())
+                .bind(actor.space_id.as_str())
+                .bind(actor.user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
             if locked.as_deref() != Some(thread_id.as_str()) {
                 return Err(SendFailure::Denied(PublicFailure::bot_not_found()));
             }
-        } else {
-            sqlx::query(LOCK_THREAD_SQL)
-                .bind(&thread_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        } else if lock_membership(&mut tx, actor).await?.is_none()
+            || !lock_chat(&mut tx, actor, &thread_id, input.target.bot_id.is_some()).await?
+        {
+            return Err(PgStoreError::NotFound.into());
         }
         // M1: recheck the nonce under the thread lock — the pre-lock
         // probe above races a concurrent retry with the same nonce,
         // which would otherwise double-insert (review M1).
         if public.is_none()
             && let Some(nonce) = &input.client_nonce
-            && let Some((receipt, runs)) = self
-                .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
-                .await?
+            && let Some((receipt, runs)) = self.load_send_receipt(&mut tx, actor, &thread_id, nonce).await?
         {
             tx.commit().await?;
             self.repair_receipt_wakes(&thread_id, &runs).await?;
@@ -2970,13 +3026,9 @@ impl PgStore {
                 && public.is_none()
                 && let Some(nonce) = &input.client_nonce
             {
-                drop(tx);
-                if let Some((receipt, runs)) = self
-                    .load_send_receipt(actor.space_id.as_str(), &thread_id, nonce)
-                    .await?
-                {
-                    self.repair_receipt_wakes(&thread_id, &runs).await?;
-                    return Ok(SentMessage::replay(receipt));
+                tx.rollback().await?;
+                if let Some(replay) = self.replay_send(actor, &thread_id, nonce).await? {
+                    return Ok(replay);
                 }
             }
             return Err(db_err(err).into());
@@ -3089,7 +3141,7 @@ impl PgStore {
         // `appendEventInTransaction` on send). Seq allocates from the
         // thread counter with the legacy max-seq guard, mirroring the
         // message seq allocation above; the row is locked by
-        // LOCK_THREAD_SQL. Payload seals under the events spec when a
+        // the chat admission query. Payload seals under the events spec when a
         // key is configured (H1b helpers).
         {
             let seq_row = sqlx::query(
@@ -3210,9 +3262,9 @@ impl PgStore {
                 id: actor.user_id.as_str().to_owned(),
                 name: actor.email.clone(),
             }),
-            reply_to_message_id: input.reply_to_message_id.clone(),
-            reply_quote: input.reply_quote.clone(),
-            reply_quotes: None,
+            reply_to_message_id: reply_to,
+            reply_quote,
+            reply_quotes: picked_quotes.filter(|quotes| !quotes.is_empty()),
             reply_preview: None,
             run_id: None,
             call_id: None,
@@ -3248,11 +3300,20 @@ impl PgStore {
                 false,
             )
             .await?;
+        let mut tx = self.pool.begin().await?;
+        if lock_membership(&mut tx, actor).await?.is_none()
+            || !lock_chat(&mut tx, actor, &thread_id, false).await?
+        {
+            return not_found();
+        }
         if let Some(message_id) = &input.message_id {
             let row = sqlx::query(MESSAGE_SEQ_BY_ID_SQL)
                 .bind(message_id)
                 .bind(&thread_id)
-                .fetch_optional(&self.pool)
+                .bind(actor.space_id.as_str())
+                .bind(actor.user_id.as_str())
+                .bind(false)
+                .fetch_optional(&mut *tx)
                 .await?;
             let seq_row = spi_ok(row)?;
             let seq: i32 = seq_row.try_get(0).map_err(db_err)?;
@@ -3261,12 +3322,12 @@ impl PgStore {
                 .bind(actor.user_id.as_str())
                 .bind(actor.space_id.as_str())
                 .bind(seq - 1)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         } else {
             let latest_row = sqlx::query(LATEST_SEQ_SQL)
                 .bind(&thread_id)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
             let latest: i32 = latest_row.try_get(0).map_err(db_err)?;
             sqlx::query(MARK_UNREAD_PLAIN_SQL)
@@ -3274,71 +3335,32 @@ impl PgStore {
                 .bind(actor.user_id.as_str())
                 .bind(actor.space_id.as_str())
                 .bind(latest)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
         }
+        tx.commit().await?;
         Ok(OkOutput { ok: true })
     }
 
-    /// Subscribe-stream resolution (PG twin of
-    /// `InMemoryStore::resolve_subscribe_thread`):
-    /// `(thread_id, bot_id, space_id)`, `None` for an unknown target.
+    /// Resolve a live target in the caller's current space, retaining SQL errors.
     pub async fn resolve_subscribe_thread(
         &self,
+        actor: &Actor,
         bot_id: Option<&str>,
         group_id: Option<&str>,
         thread_id: Option<&str>,
-    ) -> PgStoreResult<Option<(String, String, String)>> {
-        if let Some(bot_id) = bot_id {
-            let row = sqlx::query(RESOLVE_SUBSCRIBE_BOT_SQL)
-                .bind(bot_id)
-                .fetch_optional(&self.pool)
-                .await?;
-            return match row {
-                Some(r) => Ok(Some((
-                    r.try_get::<String, _>("thread_id").map_err(db_err)?,
-                    bot_id.to_owned(),
-                    r.try_get::<String, _>("space_id").map_err(db_err)?,
-                ))),
-                None => Ok(None),
-            };
-        }
-        if let Some(group_id) = group_id {
-            let row = sqlx::query(RESOLVE_SUBSCRIBE_GROUP_SQL)
-                .bind(group_id)
-                .fetch_optional(&self.pool)
-                .await?;
-            return match row {
-                Some(r) => {
-                    let tid: String = r.try_get("thread_id").map_err(db_err)?;
-                    Ok(Some((
-                        tid.clone(),
-                        tid,
-                        r.try_get::<String, _>("space_id").map_err(db_err)?,
-                    )))
-                }
-                None => Ok(None),
-            };
-        }
-        let Some(thread_id) = thread_id else {
-            return Ok(None);
-        };
-        let row = sqlx::query(RESOLVE_SUBSCRIBE_THREAD_SQL)
-            .bind(thread_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        match row {
-            Some(r) => {
-                let tid: String = r.try_get("thread_id").map_err(db_err)?;
-                let bot: Option<String> = r.try_get("bot_id").map_err(db_err)?;
-                Ok(Some((
-                    tid.clone(),
-                    bot.unwrap_or(tid),
-                    r.try_get::<String, _>("space_id").map_err(db_err)?,
-                )))
-            }
-            None => Ok(None),
-        }
+    ) -> Result<Option<(String, String, String)>, sqlx::Error> {
+        Ok(
+            resolve_chat(&self.pool, actor, bot_id, group_id, thread_id, false)
+                .await?
+                .map(|chat| {
+                    (
+                        chat.thread_id,
+                        chat.bot_id,
+                        actor.space_id.as_str().to_owned(),
+                    )
+                }),
+        )
     }
 
     /// `spaces.list` (TS `spaceNavigationDto` over the membership
@@ -3512,6 +3534,7 @@ impl PgStore {
     /// One space's bots (SpaceBot DTOs), groups, sections and member
     /// count — the shared assembly behind list/get/create.
     async fn space_parts(&self, actor: &Actor, space_id: &str) -> PgStoreResult<SpaceParts> {
+        ensure_member_threads(&self.pool, space_id, actor.user_id.as_str(), None, false).await?;
         let bot_rows = sqlx::query(sqlx::AssertSqlSafe(list_bots_sql()))
             .bind(space_id)
             .bind(actor.user_id.as_str())
@@ -3733,8 +3756,12 @@ fn spi_ok(row: Option<sqlx::postgres::PgRow>) -> PgStoreResult<sqlx::postgres::P
 }
 
 /// Whether any message sits below `seq` in the thread (around-page cursor).
-pub const OLDER_MESSAGE_EXISTS_SQL: &str =
-    r#"SELECT EXISTS(SELECT 1 FROM "messages" WHERE "threadId" = $1 AND "seq" < $2)"#;
+const OLDER_MESSAGE_EXISTS_SQL: &str = concat!(
+    r#"SELECT EXISTS (SELECT 1 FROM messages m JOIN threads t ON t.id = m."threadId"
+       WHERE t.id = $1 AND m.seq < $2 AND "#,
+    conversation_visible_sql!("$3", "$4", "TRUE"),
+    ")",
+);
 
 fn clamp_i32(v: i64) -> i32 {
     i32::try_from(v).unwrap_or(i32::MAX)
@@ -4152,57 +4179,6 @@ mod pg_tests {
         threads::ThreadTarget,
         threads_rpc::{MarkReadInput, ThreadMessagesInput},
     };
-    use sqlx::postgres::PgPoolOptions;
-
-    const SUBSET_DDL: &[&str] = &[
-        r#"CREATE TABLE IF NOT EXISTS "bots" (
-          "id" TEXT PRIMARY KEY, "spaceId" TEXT NOT NULL, "userId" TEXT NOT NULL,
-          "name" TEXT NOT NULL, "description" TEXT NOT NULL DEFAULT '',
-          "instructions" TEXT NOT NULL DEFAULT '',
-          "instructionHistory" JSONB NOT NULL DEFAULT '[]'::jsonb,
-          "color" TEXT NOT NULL, "avatarSet" TEXT NOT NULL DEFAULT 'organic',
-          "avatarSetPinned" BOOLEAN NOT NULL DEFAULT FALSE,
-          "notifyOnFinish" BOOLEAN NOT NULL DEFAULT TRUE,
-          "pinned" BOOLEAN NOT NULL DEFAULT FALSE,
-          "position" INTEGER NOT NULL DEFAULT 0, "sectionId" TEXT,
-          "archivedAt" TIMESTAMPTZ, "parentBotId" TEXT, "spawnKey" TEXT,
-          "memoryScope" TEXT, "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
-          "updatedAt" TIMESTAMPTZ NOT NULL, "voiceId" TEXT,
-          "autoSpeak" BOOLEAN NOT NULL DEFAULT FALSE, "modelProvider" TEXT,
-          "modelId" TEXT, "modelCredentialId" TEXT, "thinkingLevel" TEXT,
-          "disabledBuiltinTools" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-          "teamChatAmbientEnabled" BOOLEAN NOT NULL DEFAULT FALSE,
-          "teamChatRules" TEXT NOT NULL DEFAULT '',
-          "crossSpaceCommunication" BOOLEAN NOT NULL DEFAULT TRUE,
-          "dailyCheckIns" BOOLEAN NOT NULL DEFAULT TRUE,
-          "fleetManagement" BOOLEAN NOT NULL DEFAULT TRUE,
-          "replyMode" TEXT NOT NULL DEFAULT 'chat',
-          "conversationMode" TEXT NOT NULL DEFAULT 'shared',
-          CONSTRAINT "bots_spaceId_spawnKey_key" UNIQUE ("spaceId", "spawnKey"))"#,
-        r#"CREATE TABLE IF NOT EXISTS "threads" (
-          "id" TEXT PRIMARY KEY, "spaceId" TEXT NOT NULL, "botId" TEXT UNIQUE,
-          "groupId" TEXT UNIQUE, "userId" TEXT NOT NULL,
-          "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
-          "nextMessageSeq" INTEGER NOT NULL DEFAULT 0)"#,
-        r#"CREATE TABLE IF NOT EXISTS "messages" (
-          "id" TEXT PRIMARY KEY, "threadId" TEXT NOT NULL, "seq" INTEGER NOT NULL,
-          "role" TEXT NOT NULL, "blocks" JSONB NOT NULL, "botId" TEXT,
-          "authorUserId" TEXT, "replyToMessageId" TEXT, "replyQuote" TEXT,
-          "replyQuotes" JSONB, "runId" TEXT, "clientNonce" TEXT,
-          "searchTokens" INTEGER[] NOT NULL,
-          "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
-          CONSTRAINT "messages_threadId_seq_key" UNIQUE ("threadId", "seq"))"#,
-        r#"CREATE TABLE IF NOT EXISTS "thread_reads" (
-          "threadId" TEXT NOT NULL, "userId" TEXT NOT NULL, "spaceId" TEXT NOT NULL,
-          "unread" BOOLEAN NOT NULL DEFAULT FALSE,
-          "lastReadSeq" INTEGER NOT NULL DEFAULT -1, "snoozedUntil" TIMESTAMPTZ,
-          PRIMARY KEY ("threadId", "userId"))"#,
-        r#"CREATE TABLE IF NOT EXISTS "chat_groups" (
-          "id" TEXT PRIMARY KEY, "spaceId" TEXT NOT NULL, "archivedAt" TIMESTAMPTZ)"#,
-        r#"CREATE TABLE IF NOT EXISTS "user" (
-          "id" TEXT PRIMARY KEY, "email" TEXT NOT NULL UNIQUE)"#,
-    ];
-
     fn actor(space: &str, user: &str) -> Actor {
         Actor {
             user_id: Id::new(user.to_owned()).unwrap(),
@@ -4215,47 +4191,18 @@ mod pg_tests {
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
     async fn pg_bots_threads_roundtrip() {
-        let url = std::env::var("TEST_DATABASE_URL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(&url)
-            .await
-            .expect("connect TEST_DATABASE_URL");
-        for ddl in SUBSET_DDL {
-            sqlx::query(*ddl).execute(&pool).await.expect("subset DDL");
-        }
-        let store = PgStore::new(pool.clone());
+        crate::pg_test_schema::with_schema(async |pool| {
+        let store = PgStore::new(pool.clone()).with_content_ring(None);
         let nonce = new_id("pgtest");
         let space = format!("space-{nonce}");
         let user = format!("user-{nonce}");
         let act = actor(&space, &user);
-
-        let cleanup = |pool: PgPool, space: String| async move {
-            let _ = sqlx::query(
-                "DELETE FROM \"messages\" WHERE \"threadId\" IN \
-                 (SELECT \"id\" FROM \"threads\" WHERE \"spaceId\" = $1)",
-            )
-            .bind(&space)
-            .execute(&pool)
-            .await;
-            let _ = sqlx::query("DELETE FROM \"thread_reads\" WHERE \"spaceId\" = $1")
-                .bind(&space)
-                .execute(&pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM \"threads\" WHERE \"spaceId\" = $1")
-                .bind(&space)
-                .execute(&pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM \"bots\" WHERE \"spaceId\" = $1")
-                .bind(&space)
-                .execute(&pool)
-                .await;
-        };
-        cleanup(pool.clone(), space.clone()).await;
+        sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $1, $1)"#)
+            .bind(&space).execute(&pool).await.unwrap();
+        sqlx::query(
+            r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", "createdAt")
+               VALUES ($1, $2, $2, $1, now())"#,
+        ).bind(&user).bind(&space).execute(&pool).await.unwrap();
 
         let input = CreateBotInput {
             name: "Pg Bot".into(),
@@ -4355,8 +4302,7 @@ mod pg_tests {
             .await
             .expect("mark_read cap");
         assert_eq!(out.unread_after_seq, Some(-1));
-        let state = store
-            .read_state(&bot.thread_id, &user)
+        let state = PgStore::read_state_in(&pool, &bot.thread_id, &user)
             .await
             .expect("read_state")
             .expect("row");
@@ -4367,15 +4313,13 @@ mod pg_tests {
             .await
             .expect("mark_read all");
         assert_eq!(out.unread_after_seq, Some(0));
-        let state = store
-            .read_state(&bot.thread_id, &user)
+        let state = PgStore::read_state_in(&pool, &bot.thread_id, &user)
             .await
             .expect("read_state")
             .expect("row");
         assert_eq!(state.last_read_seq, 1);
         assert!(!state.unread, "caught up clears unread");
 
-        cleanup(pool.clone(), space.clone()).await;
-        pool.close().await;
+        }).await;
     }
 }

@@ -212,6 +212,46 @@ fn router_with_wait(pool: &PgPool, ring: &Arc<ContentKeyRing>, wait: Duration) -
     )
 }
 
+async fn email_verification_is_a_session_policy(f: &Fixture, ring: &Arc<ContentKeyRing>) {
+    let verified: bool = sqlx::query_scalar(r#"SELECT "emailVerified" FROM "user" WHERE id = $1"#)
+        .bind(&f.user)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(!verified);
+    for (mail_enabled, allowlist) in [
+        (false, vec!["example.test".to_owned()]),
+        (true, vec![]),
+        (true, vec!["example.test".to_owned()]),
+    ] {
+        let auth = AuthStore::new_in_memory()
+            .with_pg_backend(Arc::new(PgAuthStore::new(f.pool.clone())))
+            .with_signup_policy(true, allowlist)
+            .with_email_enabled(mail_enabled);
+        let state = PublicApiState::live(
+            Arc::new(InMemoryStore::new()),
+            auth,
+            Some(Arc::new(
+                PgStore::new(f.pool.clone()).with_content_ring(Some(ring.clone())),
+            )),
+            Some(f.pool.clone()),
+        );
+        let app = public_api_router(state);
+        assert_eq!(
+            call(&app, "GET", "/api/v1/models", &f.key, None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/v1/models", "missing", None)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
 async fn call(app: &Router, method: &str, path: &str, key: &str, body: Option<Value>) -> Response {
     app.clone()
         .oneshot(
@@ -583,6 +623,27 @@ async fn legacy_task_and_wait(f: &Fixture, ring: &Arc<ContentKeyRing>) {
         call(&app, "GET", &path, &f.other_key, None).await.status(),
         StatusCode::OK
     );
+    sqlx::query("DELETE FROM space_members WHERE id = $1")
+        .bind(&f.other)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for task in [&path, "/api/v1/tasks/missing"] {
+        assert_eq!(
+            call(&app, "GET", task, &f.other_key, None).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    sqlx::query(
+        r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", role, "createdAt")
+           VALUES ($1, $2, $3, $1, 'owner', now())"#,
+    )
+    .bind(&f.other)
+    .bind(&f.space)
+    .bind(&f.tag)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let answer = read_task(
         call(
             &app,
@@ -844,6 +905,7 @@ async fn pg_public_tasks_durable_scoped_and_atomic() {
         let f = test_fixture;
         let ring = ring();
         f.seed().await.expect("seed owned task fixtures");
+        email_verification_is_a_session_policy(&f, &ring).await;
         install_rejection(&f)
             .await
             .expect("install fixture enqueue rejection");
