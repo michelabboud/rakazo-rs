@@ -1,0 +1,91 @@
+apps/api/src/bot-access/public-api-routes.ts:153 app.get("/api/v1/openapi.json", (c) =>
+apps/api/src/bot-access/public-api-routes.ts:160 app.get(
+apps/api/src/bot-access/public-api-routes.ts:167 app.post(
+apps/api/src/bot-access/public-api-routes.ts:222 app.post(
+apps/api/src/bot-access/public-api-routes.ts:241 app.get(
+apps/api/src/bot-access/public-api-routes.ts:249 app.get(
+apps/api/src/bot-access/public-api-routes.ts:266 app.post(
+apps/api/src/content/shared-pages.ts:29 app.get(`${SHARED_PAGE_PATH_PREFIX}:token`, async (c) => {
+apps/api/src/content/shared-pages.ts:37 app.get(`${SHARED_PAGE_PATH_PREFIX}:token/images/:imageId`, async (c) => {
+apps/api/src/content/artifact-routes.ts:88 app.post(ARTIFACT_PATH, async (c) => {
+apps/api/src/content/artifact-routes.ts:138 app.get(`${ARTIFACT_PATH}/:artifactId`, async (c) => {
+apps/api/src/calls/voice.ts:931 app.post("/api/voice/speak", async (c) => {
+apps/api/src/calls/voice.ts:967 app.post("/api/voice/transcribe", async (c) => {
+apps/api/src/http/app-association.ts:25 app.get("/.well-known/apple-app-site-association", (c) => {
+apps/api/src/http/app-association.ts:29 app.get("/.well-known/assetlinks.json", (c) => {
+apps/api/src/app.ts:786 app.get(
+apps/api/src/app.ts:970 const runsStopped = Promise.all([runs?.stop(), phoneCalls.drain()]);
+apps/api/src/email/email-inbound.ts:88 app.post(INBOUND_EMAIL_PATH, async (c) => {
+apps/api/src/email/marketing-email.ts:73 app.get(UNSUBSCRIBE_PATH, (c) =>
+apps/api/src/email/marketing-email.ts:80 app.post(UNSUBSCRIBE_PATH, async (c) => {
+apps/api/src/integrations/plugin-submissions.ts:397 app.post(PLUGIN_SUBMISSION_PREVIEW_PATH, async (c) => {
+apps/api/src/integrations/plugin-submissions.ts:477 app.post(PLUGIN_SUBMISSIONS_PATH, async (c) => {
+apps/api/src/integrations/plugin-submissions.ts:554 app.get(INTEGRATION_CLAIM_CONFIRM_PATH, async (c) => {
+apps/api/src/integrations/plugin-submissions.ts:585 app.get(pluginShareImagePath(":id"), async (c) => {
+apps/api/src/integrations/plugin-submissions.ts:596 app.get(pluginSharePath(":id"), async (c) => {
+apps/api/src/integrations/plugin-submissions.ts:617 app.get(INTEGRATION_CLAIMS_PATH, async (c) =>
+apps/api/src/integrations/plugin-submissions.ts:623 app.get(APPROVED_PLUGINS_PATH, async (c) =>
+apps/api/src/content/page-app-routes.ts:119 app.get(PAGE_APP_API_PATH, (c) =>
+apps/api/src/content/page-app-routes.ts:129 app.get(`${PAGE_APP_API_PATH}/images/:imageId`, (c) =>
+apps/api/src/content/page-app-routes.ts:151 app.put(`${PAGE_APP_API_PATH}/state`, (c) =>
+apps/api/src/content/page-app-routes.ts:165 app.post(`${PAGE_APP_API_PATH}/source`, (c) =>
+apps/api/src/content/page-app-routes.ts:190 app.post(`${PAGE_APP_API_PATH}/source/follow`, (c) =>
+apps/api/src/content/page-app-routes.ts:223 app.put(`${PAGE_APP_API_PATH}/abilities`, (c) =>
+apps/api/src/content/page-app-routes.ts:232 app.post(`${PAGE_APP_API_PATH}/ask`, (c) =>
+apps/api/src/content/page-app-routes.ts:271 app.delete(PAGE_APP_API_PATH, (c) =>
+apps/api/src/content/page-app-routes.ts:278 app.get(`${PAGE_APP_API_PATH}/changes`, (c) =>
+apps/api/src/bot-access/mcp-route.ts:27 app.get(path, (c) =>
+apps/api/src/bot-access/mcp-route.ts:98 app.all(BOT_MCP_PATH, async (c) => {
+apps/api/src/content/page-web-app.ts:54 app.get("/api/v1/pages/:pageId/app.webmanifest", (c) =>
+apps/api/src/content/page-web-app.ts:85 app.get("/api/v1/pages/:pageId/app-icon/:file", (c) =>
+apps/api/src/webhooks/github-webhook.ts:233 app.post("/api/v1/bots/:botId/github", async (c) => {
+apps/api/src/devices/desktop-forwarding.ts:19 app.post(USER_DEVICE_FORWARD_PATH, async (c) => {
+apps/api/src/devices/desktop-forwarding.ts:30 app.post(USER_DEVICE_DISCONNECT_PATH, async (c) => {
+apps/api/src/bots/bot-avatar-file.ts:27 app.get(`${BOT_AVATAR_FILE_PATH}/:spaceId/:botId/:version`, async (c) => {
+apps/api/src/telemetry/monitoring.ts:55 app.get("/api/monitoring/config", async (c) => {
+apps/api/src/telemetry/monitoring.ts:69 app.post(MONITORING_TUNNEL_PATH, requestBodyLimit(MAX_MONITORING_ENVELOPE_BYTES), async (c) => {
+apps/api/src/telemetry/monitoring.ts:78 app.post(
+apps/api/src/meetings/calendar/calendar-routes.ts:105 app.get(DESKTOP_MEETING_CALENDAR_LAUNCH_PATH, async (c) => {
+apps/api/src/meetings/calendar/calendar-routes.ts:116 app.get(MEETING_CALENDAR_CALLBACK_PATH, async (c) => {
+apps/api/src/meetings/calendar/calendar-routes.ts:167 app.post("/api/meetings/calendar/webhook", async (c) => {
+apps/api/src/auth/user-devices.ts:185 app.post(USER_DEVICE_PAIR_PATH, async (c) => {
+apps/api/src/auth/user-devices.ts:266 app.get(USER_DEVICE_PATH, async (c) => {
+apps/api/src/auth/user-devices.ts:277 app.get(USER_DEVICE_CONNECT_PATH, (c) => c.json({ error: "Upgrade required" }, 426));
+apps/api/src/auth/user-devices.ts:279 app.get(`${BROWSER_EGRESS_BOTS_PATH}/:botId`, async (c) => {
+apps/api/src/auth/user-devices.ts:300 app.post(`${BROWSER_EGRESS_BOTS_PATH}/:botId`, async (c) => {
+apps/api/src/auth/user-devices.ts:377 app.delete(`${BROWSER_EGRESS_BOTS_PATH}/:botId`, async (c) => {
+apps/api/src/auth/user-devices.ts:422 app.post(USER_DEVICE_SESSION_PATH, async (c) => {
+apps/api/src/auth/user-devices.ts:462 app.delete(`${USER_DEVICE_PATH}/self`, async (c) => {
+apps/api/src/auth/user-devices.ts:469 app.delete(`${USER_DEVICE_PATH}/:deviceId`, async (c) => {
+apps/api/src/auth/first-account.ts:75 app.post("/api/auth/first-account", async (c) => {
+apps/api/src/telemetry/csp-report.ts:127 app.post(CSP_REPORT_PATH, async (c) => {
+apps/api/src/computers/screen-proxy.ts:10 app.post(SCREEN_TARGET_ENDPOINT, requestBodyLimit(16 * 1024), async (c) => {
+apps/api/src/http/health.ts:52 app.get("/ready", async (c) => {
+apps/api/src/http/health.ts:66 app.get("/health", (c) => c.json({ ok: true }));
+apps/api/src/http/health.ts:67 app.get("/internal/health", (c) => {
+apps/api/src/phone-calls/phone-call-routes.ts:34 app.post(PHONE_CALL_ROUTES.status, async (c) => {
+apps/api/src/phone-calls/phone-call-routes.ts:43 app.post(PHONE_CALL_ROUTES.inbound, async (c) => {
+apps/api/src/http/script-assets.ts:69 app.get(path, async (c) => {
+apps/api/src/webhooks/webhook.ts:42 app.post("/api/v1/bots/:botId/webhook", async (c) => {
+apps/api/src/bots/bot-export.ts:242 app.post("/api/bots/export", bodyLimit, async (c) => {
+apps/api/src/bots/bot-export.ts:268 app.get("/api/bots/export", async (c) => {
+apps/api/src/auth/auth-capabilities.ts:31 app.get("/api/auth/capabilities", async (c) => {
+apps/api/src/account/account-export.ts:298 app.get("/api/account/export", async (c) => {
+apps/api/src/computers/local-settings.ts:58 app.post(LOCAL_COMPUTER_HOST_PATH, async (c) => {
+apps/api/src/computers/local-settings.ts:86 app.all("/api/desktop-settings/rpc/*", (c) => c.json({ error: "Unavailable" }, 403));
+apps/api/src/account/audit-export.ts:21 app.get("/api/audit-events/export", async (c) => {
+apps/api/src/account/account-import.ts:1287 app.post("/api/account/import", async (c) => {
+apps/api/src/billing/billing-webhook.ts:23 app.post(BILLING_WEBHOOK_PATH, async (c) => {
+apps/api/src/billing/billing-webhook.ts:53 app.get(BILLING_RETURN_PATH, async (c) => {
+apps/api/src/meetings/meeting-routes.ts:55 app.post("/api/meetings/events", async (c) => {
+apps/api/src/meetings/media/meeting-media-bridge.ts:86 app.get(MEETING_MEDIA_PATH, (c) =>
+apps/api/src/meetings/media/meeting-media-bridge.ts:95 app.get(`${MEETING_MEDIA_PATH}/tile.css`, (c) =>
+apps/api/src/meetings/media/meeting-media-bridge.ts:98 app.get(
+apps/api/src/meetings/media/meeting-media-bridge.ts:105 app.get(`${MEETING_MEDIA_PATH}/bridge.js`, (c) =>
+apps/api/src/meetings/media/meeting-media-bridge.ts:108 app.get(`${MEETING_MEDIA_PATH}/audio-worklet.js`, (c) =>
+apps/api/src/meetings/media/meeting-media-bridge.ts:111 app.get(`${MEETING_MEDIA_PATH}/session`, async (c) => {
+apps/api/src/meetings/media/meeting-media-bridge.ts:134 app.post(`${MEETING_MEDIA_PATH}/status`, async (c) => {
+apps/api/src/meetings/media/meeting-media-bridge.ts:147 app.post(`${MEETING_MEDIA_PATH}/turn`, async (c) => {
+apps/api/src/messaging/messaging-webhook.ts:11 app.all(`${MESSAGING_WEBHOOK_BASE_PATH}/:provider`, async (c) => {
+apps/api/src/messaging/messaging-webhook.ts:18 app.post("/api/v1/phone/webhook", async (c) => {
+apps/api/src/messaging/messaging-webhook.ts:27 app.get("/api/v1/messaging/install/slack/callback", (c) => {
