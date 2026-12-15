@@ -590,4 +590,171 @@ mod tests {
         }
         assert!(gaps.is_empty(), "unresolved (404) table names: {}", gaps.join(", "));
     }
+
+    async fn pg_seed_effects_user(pool: &sqlx::PgPool) {
+        sqlx::query(
+            "INSERT INTO organization (id, name, slug, \"createdAt\") \
+             VALUES ('org-a', 'Org A', 'org-a', '2024-01-01T00:00:00Z'::timestamptz)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO \"user\" (id, name, email, \"updatedAt\") \
+             VALUES ('u-member', 'Member', 'u-member@example.invalid', now())",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO spaces (id, \"organizationId\", name, \"isDefault\") \
+             VALUES ('space-a-default', 'org-a', 'Space A', true)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO member (id, \"organizationId\", \"userId\", role, \"createdAt\") \
+             VALUES ('m-member', 'org-a', 'u-member', 'member', '2024-01-01T00:02:00Z'::timestamptz)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn pg_count(pool: &sqlx::PgPool, table: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table}"
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn pg_wait_count(pool: &sqlx::PgPool, table: &str, want: i64) {
+        for _ in 0..100 {
+            if pg_count(pool, table).await == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            pg_count(pool, table).await,
+            want,
+            "timed out waiting for {table} rows"
+        );
+    }
+
+    fn pg_actor() -> Actor {
+        Actor {
+            user_id: Id::new("u-member").unwrap(),
+            space_id: Id::new("space-a-default").unwrap(),
+            email: "u-member@example.invalid".into(),
+            is_deployment_owner: false,
+        }
+    }
+
+    fn pg_caller() -> Caller {
+        Caller {
+            ip: Some("203.0.113.7".into()),
+            user_agent: Some("TestAgent/1.0".into()),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn pg_after_success_writes_security_and_audit_rows() {
+        crate::pg_test_schema::with_schema(async |pool| {
+            pg_seed_effects_user(&pool).await;
+            after_success(
+                &pool,
+                &pg_caller(),
+                &pg_actor(),
+                "vault.put",
+                &json!({"scope": "space", "spaceId": "space-a-default", "destination": {"name": "cred-1", "value": "SECRET"}}),
+                &json!({}),
+            )
+            .await;
+            pg_wait_count(&pool, "security_events", 1).await;
+            pg_wait_count(&pool, "audit_events", 1).await;
+
+            let security: (String, serde_json::Value) =
+                sqlx::query_as("SELECT type, metadata FROM security_events")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(security.0, "credential.changed");
+            assert_eq!(security.1["name"], "cred-1");
+            assert!(
+                !security.1.to_string().contains("SECRET"),
+                "destination value never reaches metadata: {}",
+                security.1
+            );
+
+            let audit: (String, Option<String>) =
+                sqlx::query_as("SELECT \"organizationId\", \"actorLabel\" FROM audit_events")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(audit.0, "org-a");
+            assert_eq!(audit.1.as_deref(), Some("u-member@example.invalid"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn pg_after_success_removed_false_skips_security_but_sends_roster() {
+        crate::pg_test_schema::with_schema(async |pool| {
+            pg_seed_effects_user(&pool).await;
+            let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+                .await
+                .unwrap();
+            listener.listen("rakazo_events").await.unwrap();
+
+            // A13: removed=false suppresses the security event entirely.
+            after_success(
+                &pool,
+                &pg_caller(),
+                &pg_actor(),
+                "vault.remove",
+                &json!({"scope": "space", "spaceId": "space-a-default", "name": "cred-1"}),
+                &json!({"removed": false}),
+            )
+            .await;
+            // Roster is not suppressed by removed=false: bots.remove is
+            // the ActorSpace roster carrier, and input ids are ignored.
+            after_success(
+                &pool,
+                &pg_caller(),
+                &pg_actor(),
+                "bots.remove",
+                &json!({"spaceId": "decoy-space", "userId": "decoy-user"}),
+                &json!({"removed": false}),
+            )
+            .await;
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut got_roster = false;
+            while !got_roster {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for roster topic");
+                let notification = tokio::time::timeout(remaining, listener.recv())
+                    .await
+                    .expect("roster timeout")
+                    .unwrap();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(notification.payload()).unwrap();
+                if parsed["topic"].as_str() == Some("roster-space:space-a-default") {
+                    assert_eq!(parsed["payload"].as_str(), Some(""));
+                    got_roster = true;
+                }
+            }
+            // The roster arrives after the awaited security decision, so
+            // the zero counts below are settled, not racy.
+            assert_eq!(pg_count(&pool, "security_events").await, 0);
+            assert_eq!(pg_count(&pool, "audit_events").await, 0);
+        })
+        .await;
+    }
 }
