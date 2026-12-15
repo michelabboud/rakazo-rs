@@ -34,6 +34,7 @@ pub mod queue_pg;
 pub mod routines;
 pub mod run_cancellation;
 pub mod row_security;
+pub mod schema_compare;
 pub mod schema_export;
 pub mod security_events;
 pub mod space_changes;
@@ -83,6 +84,7 @@ pub use row_security::{
     WRAPPED_OPERATION_MAX_WAIT_MS, WRAPPED_OPERATION_TIMEOUT_MS, connection_credentials,
     is_row_security_model, restore_rls_params, rls_bypass_key, settings_for,
 };
+pub use schema_compare::SchemaDescription;
 pub use schema_export::{BASE_SCHEMA_SQL, BASE_TABLE_COUNT};
 pub use space_keys::{SharedKeyRing, ensure_current_key, load_space_keys};
 
