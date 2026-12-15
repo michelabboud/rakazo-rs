@@ -2409,6 +2409,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rakazo-model-access"
+version = "0.1.0"
+
+[[package]]
 name = "rakazo-page-kit"
 version = "0.1.0"
 dependencies = [

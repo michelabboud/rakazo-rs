@@ -9,6 +9,7 @@ members = [
   "crates/memory",
   "crates/logging",
   "crates/page-kit",
+  "crates/model-access",
   "bins/api",
   "bins/worker",
   "bins/supervisor",

@@ -1,5 +1,16 @@
 # Changelog
 
+## checkpoint/0.2.61 — Schema comparison and the empty model-access crate
+
+- **Comparing schemas:** the database crate can now describe a database's tables, columns, indexes, constraints, triggers, functions, policies, row-security switches and sequences as sorted lines, and show what differs between two databases. Migration-history tables are left out. This is the tool the schema landing uses to prove a Rust-made database matches a TypeScript-made one (OPS-1 B7).
+- **Empty crate:** `crates/model-access` exists as an empty library, created by the foundation before any package runs. MOD-8 fills it later; until then no package can grow model access in the wrong layer.
+
+## checkpoint/0.2.60 — Organization change signals, security log and audit foundation
+
+- **Change signals:** organization, space, page, vault and preference changes publish the same signals TypeScript publishes, in the same order, with the same text limits.
+- **Security and audit logs:** the writers store the same events TypeScript stores, and a system transaction proves the server's own access still works before it begins.
+- **Verified gates:** database library 89 passed, 3 ignored; PostgreSQL 18 suite 19 passed and 2 API tests passed, each on its own throwaway schema; Clippy with `-D warnings` clean. An independent dual review (Ari) found defects that were fixed before this checkpoint.
+
 ## checkpoint/0.2.58 — Archive, restore, copy and import bots on PostgreSQL
 
 - **Bots, groups and templates:** with PostgreSQL, opening, archiving, restoring, duplicating and importing bots, importing groups, sharing and reviewing templates, webhook keys, bot email addresses and browser routing settings use the stored rows and the caller's rights of that moment. Something the caller may not see answers as if it did not exist.
