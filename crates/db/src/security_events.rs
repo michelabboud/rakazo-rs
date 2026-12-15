@@ -97,25 +97,25 @@ const CONTENT_KEY_PARTS: &[&str] = &[
     "email",
 ];
 
-fn bounded(value: Option<&str>, max_chars: usize) -> Option<String> {
+fn bounded(value: Option<&str>, max_units: usize) -> Option<String> {
     let value = value.filter(|v| !v.is_empty())?;
-    Some(value.chars().take(max_chars).collect())
+    Some(crate::text_limits::take_utf16(value, max_units))
 }
 
 /// The A3 metadata filter shared by both writers (TS `securityEventMetadata`):
 /// at most 16 kept keys, keys over 64 characters or naming content or a
 /// secret dropped, strings cut to 200 characters, booleans, nulls and
 /// finite numbers kept, everything else dropped, then redacted.
-/// Iteration follows the map's own order (alphabetical in this workspace);
-/// stored JSONB is unordered, so only the 16-key cap can differ from TS
-/// insertion order.
+/// Iteration follows the map's insertion order (serde_json
+/// `preserve_order` in this workspace), as TS `Object.entries` does, so
+/// the 16-key cap keeps the same keys TS keeps.
 pub fn event_metadata(metadata: &Map<String, Value>) -> Map<String, Value> {
     let mut kept = Map::new();
     for (key, value) in metadata {
         if kept.len() >= MAX_METADATA_KEYS {
             break;
         }
-        if key.chars().count() > MAX_METADATA_KEY_CHARS {
+        if crate::text_limits::utf16_len(key) > MAX_METADATA_KEY_CHARS {
             continue;
         }
         let lower = key.to_lowercase();
@@ -126,7 +126,10 @@ pub fn event_metadata(metadata: &Map<String, Value>) -> Map<String, Value> {
             Value::String(text) => {
                 kept.insert(
                     key.clone(),
-                    Value::String(text.chars().take(MAX_METADATA_STRING_CHARS).collect()),
+                    Value::String(crate::text_limits::take_utf16(
+                        text,
+                        MAX_METADATA_STRING_CHARS,
+                    )),
                 );
             }
             Value::Bool(_) | Value::Null => {
@@ -204,22 +207,22 @@ pub async fn record(pool: &PgPool, event: &SecurityEvent<'_>) {
     );
     if FAILURE_TYPES.contains(&event.kind) {
         tracing::warn!(
-            security_event_type = log_fields.0,
-            user_id = log_fields.1,
-            space_id = log_fields.2,
-            client_ip = log_fields.3,
-            user_agent = log_fields.4,
-            security_event_metadata = %metadata_json,
+            "security.event.type" = log_fields.0,
+            "security.event.userId" = log_fields.1,
+            "security.event.spaceId" = log_fields.2,
+            "security.event.ip" = log_fields.3,
+            "security.event.userAgent" = log_fields.4,
+            "security.event.metadata" = %metadata_json,
             "security.event"
         );
     } else {
         tracing::info!(
-            security_event_type = log_fields.0,
-            user_id = log_fields.1,
-            space_id = log_fields.2,
-            client_ip = log_fields.3,
-            user_agent = log_fields.4,
-            security_event_metadata = %metadata_json,
+            "security.event.type" = log_fields.0,
+            "security.event.userId" = log_fields.1,
+            "security.event.spaceId" = log_fields.2,
+            "security.event.ip" = log_fields.3,
+            "security.event.userAgent" = log_fields.4,
+            "security.event.metadata" = %metadata_json,
             "security.event"
         );
     }
@@ -339,6 +342,20 @@ mod tests {
         for dropped in ["password", "api_key", "apikey", "email", "nested", "list"] {
             assert!(!kept.contains_key(dropped), "{dropped} must be dropped");
         }
+    }
+
+    #[test]
+    fn metadata_limits_count_utf16_units() {
+        // 33 supplementary-plane chars = 66 UTF-16 units: over the 64-unit
+        // key limit even though the char count is only 33.
+        let astral_key = "\u{1F511}".repeat(33);
+        let kept = event_metadata(&map_of(&[
+            (&astral_key, Value::String("x".into())),
+            ("note", Value::String("\u{1F511}".repeat(150))),
+        ]));
+        assert!(!kept.contains_key(&astral_key));
+        let note = kept.get("note").and_then(Value::as_str).unwrap();
+        assert_eq!(crate::text_limits::utf16_len(note), 200);
     }
 
     #[test]

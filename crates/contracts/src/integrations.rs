@@ -1959,7 +1959,7 @@ pub enum DeviceFlowPollOutput {
     Expired,
     Denied,
     Connected {
-        install: CapabilityInstall,
+        install: Box<CapabilityInstall>,
     },
 }
 

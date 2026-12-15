@@ -950,7 +950,9 @@ impl Misc2Store {
             organization: false,
             install: install.clone(),
         });
-        Ok(json!(DeviceFlowPollOutput::Connected { install }))
+        Ok(json!(DeviceFlowPollOutput::Connected {
+            install: Box::new(install),
+        }))
     }
 
     fn catalog_search(&self, input: &Value) -> Result<Value, RpcError> {

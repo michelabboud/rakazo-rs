@@ -7,7 +7,8 @@
 //! the security event first (awaited), then the roster signal, then the
 //! space-change signals — each fire-and-forget after its write. A failed
 //! call sends nothing; the security write itself never fails the answer.
-//! Until ACC-1 mounts it, only tests call `after_success`.
+//! Until ACC-1 mounts it, nothing calls `after_success`; tests exercise
+//! its helper functions.
 
 use axum::http::{header, HeaderMap};
 use serde_json::{Map, Value};

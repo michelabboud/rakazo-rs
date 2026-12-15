@@ -145,9 +145,9 @@ const VAULT_TARGETS: &[&str] = &["vault_credential", "bot_secret"];
 const VAULT_FIELDS_FOR_OTHERS: &[&str] = &["procedure", "kind", "scope", "tool"];
 const GUEST_ROLE: &str = "guest";
 
-fn bounded(value: Option<&str>, max_chars: usize) -> Option<String> {
+fn bounded(value: Option<&str>, max_units: usize) -> Option<String> {
     let value = value.filter(|v| !v.is_empty())?;
-    Some(value.chars().take(max_chars).collect())
+    Some(crate::text_limits::take_utf16(value, max_units))
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
@@ -277,78 +277,70 @@ fn destinations(facts: &Facts, event: &AuditEvent) -> Vec<Destination> {
     landings
 }
 
-fn is_outsider(facts: &Facts) -> bool {
-    facts.vault_owner_checked
-        && (facts.vault_owner_role.is_none()
-            || facts.vault_owner_role.as_deref() == Some(GUEST_ROLE))
-}
-
-/// Read everything [`destinations`] needs, in the TS order, on a
-/// transaction that already carries system context. Never switches
-/// context itself. Each query names the space, user or organization it
-/// reads about.
+/// Read everything [`destinations`] needs in one statement, on a
+/// transaction that already carries system context, so every fact comes
+/// from one snapshot even under READ COMMITTED (plan step 2). Never
+/// switches context itself. Each subquery names the space, user or
+/// organization it reads about; the TS loader's gates are WHERE
+/// conditions on the bound ids.
 pub async fn load_facts(tx: &mut PgConnection, event: &AuditEvent) -> Result<Facts, sqlx::Error> {
-    let mut facts = Facts::default();
     let person = person_id(event).map(str::to_owned);
-    if let Some(space_id) = nonempty(event.space_id.as_deref()) {
-        let row = sqlx::query("SELECT \"organizationId\", name FROM spaces WHERE id = $1")
-            .bind(space_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(row) = row {
-            facts.space_organization_id = Some(crate::pg_row::column(&row, "organizationId")?);
-            facts.space_name = Some(crate::pg_row::column(&row, "name")?);
-        }
-    }
-    if let Some(person_id) = &person {
-        facts.person_email = sqlx::query_scalar::<_, String>(
-            "SELECT email FROM \"user\" WHERE id = $1",
-        )
-        .bind(person_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    }
-    if nonempty(event.space_id.as_deref()).is_none()
-        && nonempty(event.organization_id.as_deref()).is_none()
-        && let Some(person_id) = &person
-    {
-        facts.non_guest_organization_ids = sqlx::query_scalar::<_, String>(
-            "SELECT \"organizationId\" FROM member WHERE \"userId\" = $1 AND role <> $2",
-        )
-        .bind(person_id)
-        .bind(GUEST_ROLE)
-        .fetch_all(&mut *tx)
-        .await?;
-    }
     let owner = owner_id(event);
-    if facts.space_organization_id.is_some()
-        && let Some(owner_id) = &owner
-    {
-        facts.vault_owner_checked = true;
-        facts.vault_owner_role = sqlx::query_scalar::<_, String>(
-            "SELECT role FROM member WHERE \"organizationId\" = $1 AND \"userId\" = $2",
-        )
-        .bind(facts.space_organization_id.as_deref().unwrap_or_default())
-        .bind(owner_id)
-        .fetch_optional(&mut *tx)
+    let row = sqlx::query(
+        "SELECT \
+           (SELECT s.\"organizationId\" FROM spaces s WHERE s.id = $1) AS space_org, \
+           (SELECT s.name FROM spaces s WHERE s.id = $1) AS space_name, \
+           (SELECT u.email FROM \"user\" u WHERE u.id = $2) AS person_email, \
+           COALESCE((SELECT jsonb_agg(m.\"organizationId\") FROM member m \
+             WHERE $1 IS NULL AND $4 IS NULL AND $2 IS NOT NULL \
+               AND m.\"userId\" = $2 AND m.role <> $7), '[]'::jsonb) AS non_guest, \
+           (SELECT m.role FROM member m \
+             WHERE $3 IS NOT NULL AND EXISTS (SELECT 1 FROM spaces s WHERE s.id = $1) \
+               AND m.\"organizationId\" = (SELECT s.\"organizationId\" FROM spaces s WHERE s.id = $1) \
+               AND m.\"userId\" = $3) AS owner_role, \
+           ($3 IS NOT NULL AND EXISTS (SELECT 1 FROM spaces s WHERE s.id = $1)) AS owner_checked, \
+           (SELECT m.\"organizationId\" FROM member m \
+             WHERE $3 IS NOT NULL AND $5 \
+               AND ($6 OR (EXISTS (SELECT 1 FROM spaces s WHERE s.id = $1) \
+                 AND ((SELECT m2.role FROM member m2 \
+                       WHERE m2.\"organizationId\" = (SELECT s.\"organizationId\" FROM spaces s WHERE s.id = $1) \
+                         AND m2.\"userId\" = $3) IS NULL \
+                   OR (SELECT m2.role FROM member m2 \
+                       WHERE m2.\"organizationId\" = (SELECT s.\"organizationId\" FROM spaces s WHERE s.id = $1) \
+                         AND m2.\"userId\" = $3) = $7))) \
+               AND EXISTS (SELECT 1 FROM spaces s \
+                 WHERE s.\"organizationId\" = m.\"organizationId\" AND s.\"isDefault\" AND s.\"deletingAt\" IS NULL) \
+               AND EXISTS (SELECT 1 FROM regexp_split_to_table(m.role, ',') AS assigned(value) \
+                 WHERE regexp_replace(assigned.value, '^\\s+|\\s+$', '', 'g') = 'owner') \
+             ORDER BY m.\"createdAt\" ASC, m.\"organizationId\" ASC LIMIT 1) AS oldest_owned",
+    )
+        .bind(nonempty(event.space_id.as_deref()))
+        .bind(person.as_deref())
+        .bind(owner.as_deref())
+        .bind(nonempty(event.organization_id.as_deref()))
+        .bind(is_own_item(event, owner.as_deref()))
+        .bind(event.actor.actor_type == AuditActorType::User)
+        .bind(GUEST_ROLE)
+        .fetch_one(&mut *tx)
         .await?;
-    }
-    if owner.is_some()
-        && is_own_item(event, owner.as_deref())
-        && (is_outsider(&facts) || event.actor.actor_type == AuditActorType::User)
-        && let Some(owner_id) = &owner
-    {
-        facts.oldest_owned_organization_id = sqlx::query_scalar::<_, String>(
-            "SELECT m.\"organizationId\" FROM member m \
-             WHERE m.\"userId\" = $1 \
-               AND EXISTS (SELECT 1 FROM spaces s WHERE s.\"organizationId\" = m.\"organizationId\" AND s.\"isDefault\" AND s.\"deletingAt\" IS NULL) \
-               AND EXISTS (SELECT 1 FROM regexp_split_to_table(m.role, ',') AS assigned(value) WHERE btrim(assigned.value) = 'owner') \
-             ORDER BY m.\"createdAt\" ASC, m.\"organizationId\" ASC LIMIT 1",
-        )
-        .bind(owner_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    }
+    let non_guest: Value = crate::pg_row::column(&row, "non_guest")?;
+    let facts = Facts {
+        space_organization_id: crate::pg_row::column(&row, "space_org")?,
+        space_name: crate::pg_row::column(&row, "space_name")?,
+        person_email: crate::pg_row::column(&row, "person_email")?,
+        non_guest_organization_ids: non_guest
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        vault_owner_role: crate::pg_row::column(&row, "owner_role")?,
+        vault_owner_checked: crate::pg_row::column(&row, "owner_checked")?,
+        oldest_owned_organization_id: crate::pg_row::column(&row, "oldest_owned")?,
+    };
     Ok(facts)
 }
 
@@ -471,8 +463,7 @@ async fn insert_rows(
 }
 
 /// Append one audit event in its own system transaction. Returns whether
-/// a row landed. Never fails the caller: a failed write (including no
-/// landing organization, which writes nothing silently) is logged here.
+/// a row landed. Never fails the caller: a failed write is logged here.
 /// An event with no destination writes nothing and returns false with no
 /// log line, as in TS.
 pub async fn record(pool: &PgPool, event: &AuditEvent) -> bool {

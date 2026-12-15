@@ -541,7 +541,7 @@ fn render(event: &ProductEvent) -> Event {
 }
 
 enum FeedWake {
-    Event(ProductEvent),
+    Event(Box<ProductEvent>),
     Wake,
     Lagged,
     Closed,
@@ -550,7 +550,7 @@ enum FeedWake {
 async fn recv_feed(feed: &mut SubscribeFeed) -> FeedWake {
     match feed {
         SubscribeFeed::Broadcast(receiver) => match receiver.recv().await {
-            Ok(event) => FeedWake::Event(event),
+            Ok(event) => FeedWake::Event(Box::new(event)),
             Err(broadcast::error::RecvError::Lagged(_)) => FeedWake::Lagged,
             Err(broadcast::error::RecvError::Closed) => FeedWake::Closed,
         },
@@ -606,7 +606,7 @@ pub async fn follow_stream(
                         FeedWake::Event(event) => {
                             if event.seq > follow.scanned_through {
                                 follow.scanned_through = event.seq;
-                                follow.pending.push_back(event);
+                                follow.pending.push_back(*event);
                             }
                         }
                         FeedWake::Wake | FeedWake::Lagged => {

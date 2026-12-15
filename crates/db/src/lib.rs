@@ -39,6 +39,7 @@ pub mod security_events;
 pub mod space_changes;
 pub mod space_keys;
 pub mod system_tx;
+pub(crate) mod text_limits;
 
 pub use branch_db::{
     BRANCH_DATABASE_COMMENT, CatalogDatabase, PrunePlan, branch_data_dir, branch_data_root,

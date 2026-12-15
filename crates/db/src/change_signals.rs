@@ -33,29 +33,42 @@ fn roster_topics(spaces: &[&str], users: &[&str]) -> Vec<(String, String)> {
 /// Signal a roster change to the given spaces and people. Spawns the
 /// publishing work and returns at once; the caller commits first.
 pub fn roster(pool: &PgPool, spaces: &[&str], users: &[&str]) {
-    let topics = roster_topics(spaces, users);
-    if topics.is_empty() {
-        return;
+    // Each topic retries on its own (TS roster-changes): one failing or
+    // slow topic never delays or drops the others.
+    for topic in roster_topics(spaces, users) {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            publish_with_retry(&pool, "roster signal", vec![topic]).await;
+        });
     }
-    let pool = pool.clone();
-    tokio::spawn(async move {
-        publish_with_retry(&pool, "roster signal", topics).await;
-    });
 }
 
 async fn publish_all(pool: &PgPool, envelopes: &[String]) -> Result<(), sqlx::Error> {
+    // Attempt every envelope (TS Promise.all): one failure must not
+    // suppress later recipients in the same attempt. The first error is
+    // what the retry loop judges.
+    let mut first_error: Option<sqlx::Error> = None;
     for envelope in envelopes {
-        sqlx::query("SELECT pg_notify('rakazo_events', $1)")
+        if let Err(error) = sqlx::query("SELECT pg_notify('rakazo_events', $1)")
             .bind(envelope)
             .execute(pool)
-            .await?;
+            .await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
-/// Publish every topic, restarting the whole set on a connection error,
-/// with 250 ms doubling to 2 s until the 15 s budget ends. One warning
-/// at give-up, naming the source and never the ids.
+/// Publish the topics, restarting the set on a connection error, with
+/// 250 ms doubling to 2 s until the 15 s budget ends. The deadline is
+/// checked before every attempt, so a sleep that lands on the deadline
+/// never starts another attempt. One warning at give-up, naming the
+/// source and never the ids.
 async fn publish_with_retry(pool: &PgPool, source: &str, topics: Vec<(String, String)>) {
     let envelopes: Vec<String> = topics
         .iter()
@@ -65,7 +78,14 @@ async fn publish_with_retry(pool: &PgPool, source: &str, topics: Vec<(String, St
         .collect();
     let deadline = tokio::time::Instant::now() + RETRY_BUDGET;
     let mut delay = RETRY_MIN_DELAY;
+    let mut last_error: Option<String> = None;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            if let Some(error) = &last_error {
+                tracing::warn!(class = "notification", source = source, error = %error, "{} not published", source);
+            }
+            return;
+        }
         match publish_all(pool, &envelopes).await {
             Ok(()) => return,
             Err(error) => {
@@ -74,6 +94,7 @@ async fn publish_with_retry(pool: &PgPool, source: &str, topics: Vec<(String, St
                     tracing::warn!(class = "notification", source = source, error = %error, "{} not published", source);
                     return;
                 }
+                last_error = Some(error.to_string());
                 tokio::time::sleep(delay.min(deadline - now)).await;
                 delay = (delay * 2).min(RETRY_MAX_DELAY);
             }
@@ -135,7 +156,14 @@ pub fn organization(pool: &PgPool, organization_id: &str, also: &[&str]) {
 pub async fn organization_now(pool: &PgPool, organization_id: &str, also: &[&str]) {
     let deadline = tokio::time::Instant::now() + RETRY_BUDGET;
     let mut delay = RETRY_MIN_DELAY;
+    let mut last_error: Option<String> = None;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            if let Some(error) = &last_error {
+                tracing::warn!(class = "notification", source = "organization signal", error = %error, "organization signal not published");
+            }
+            return;
+        }
         match organization_attempt(pool, organization_id, also).await {
             Ok(()) => return,
             Err(error) => {
@@ -144,6 +172,7 @@ pub async fn organization_now(pool: &PgPool, organization_id: &str, also: &[&str
                     tracing::warn!(class = "notification", source = "organization signal", error = %error, "organization signal not published");
                     return;
                 }
+                last_error = Some(error.to_string());
                 tokio::time::sleep(delay.min(deadline - now)).await;
                 delay = (delay * 2).min(RETRY_MAX_DELAY);
             }

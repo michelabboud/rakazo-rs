@@ -81,11 +81,18 @@ pub async fn begin<'pool>(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
-    let function_exists: bool =
-        sqlx::query_scalar("SELECT to_regprocedure('app_rls_bypass()') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-    if function_exists {
+    // Proof is owed only where row security actually narrows this caller
+    // (an owner role with no FORCE ROW LEVEL sees the rows anyway); the
+    // guarded shape follows set_workspace_system (bins/api).
+    let restricted: bool = sqlx::query_scalar(
+        r#"SELECT to_regprocedure('app_rls_bypass()') IS NOT NULL
+            AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS rls_table(name)
+                        WHERE row_security_active(rls_table.name))"#,
+    )
+    .bind(["audit_events", "security_events"].to_vec())
+    .fetch_one(&mut *tx)
+    .await?;
+    if restricted {
         let bypassed: bool = sqlx::query_scalar("SELECT app_rls_bypass()")
             .fetch_one(&mut *tx)
             .await?;
