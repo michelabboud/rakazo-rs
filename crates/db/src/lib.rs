@@ -13,7 +13,9 @@
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
 pub mod api_keys;
+pub mod audit_events;
 pub mod branch_db;
+pub mod change_signals;
 pub mod content_migration;
 pub mod content_read;
 mod conversation_scope;
@@ -33,7 +35,10 @@ pub mod routines;
 pub mod run_cancellation;
 pub mod row_security;
 pub mod schema_export;
+pub mod security_events;
+pub mod space_changes;
 pub mod space_keys;
+pub mod system_tx;
 
 pub use branch_db::{
     BRANCH_DATABASE_COMMENT, CatalogDatabase, PrunePlan, branch_data_dir, branch_data_root,

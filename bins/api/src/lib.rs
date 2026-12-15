@@ -28,6 +28,7 @@ pub mod rpc_billing2;
 pub mod rpc_bots2;
 pub mod rpc_bts;
 pub mod rpc_computer2;
+mod rpc_effects;
 pub mod rpc_mail2;
 pub mod rpc_mcp2;
 pub mod rpc_meetings2;
