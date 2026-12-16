@@ -330,9 +330,9 @@ pub fn rls_bypass_key(connection_string: Option<&str>) -> String {
     }
 }
 
-/// HMAC-SHA256 (RFC 2104) hex digest. Pure implementation mirroring
+/// HMAC-SHA256 (RFC 2104) raw digest. Pure implementation mirroring
 /// `createHmac("sha256", password)`.
-fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut key_block = [0u8; BLOCK];
     if key.len() > BLOCK {
@@ -345,7 +345,12 @@ fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let inner_hash = sha256(&inner);
     let mut outer: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
     outer.extend_from_slice(&inner_hash);
-    to_hex(&sha256(&outer))
+    sha256(&outer)
+}
+
+/// HMAC-SHA256 (RFC 2104) hex digest (`createHmac("sha256", ...)`).
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    to_hex(&hmac_sha256(key, message))
 }
 
 fn to_hex(bytes: &[u8]) -> String {

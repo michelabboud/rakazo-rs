@@ -1,5 +1,10 @@
 # Changelog
 
+## checkpoint/0.2.69 — Runtime login provisioning
+
+- **Runtime role:** creating or updating the login named in the runtime database address, the `rakazo_app` group grants (including no updates to the audit tables and the queue policy), a SCRAM verifier instead of the plaintext password, and registering the login's bypass-key digest. A superuser or bypass-RLS login is reported and left alone; a password change takes effect on the next provision and rotates the stored digest.
+- **Verified:** five live tests pass (audit tables refuse updates, rotation, pre-created member login, superuser warning, missing login), plus the verifier's known-answer unit test; Clippy clean, ratchet green.
+
 ## checkpoint/0.2.68 — Tenant transactions, paused-space refusal, audit switch
 
 - **Tenant transactions:** the shared tenant entry point — a read-only snapshot transaction for pure reads and a locking transaction at the caller's isolation level, with distinct refusals for non-members, paused spaces and deleting spaces.

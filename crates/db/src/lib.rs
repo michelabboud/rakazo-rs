@@ -34,6 +34,7 @@ pub mod queue_pg;
 pub mod routines;
 pub mod run_cancellation;
 pub mod row_security;
+pub mod runtime_role;
 pub mod schema_compare;
 pub mod schema_export;
 pub mod security_events;

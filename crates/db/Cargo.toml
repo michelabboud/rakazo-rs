@@ -19,3 +19,5 @@ rakazo-core = { path = "../core" }
 rakazo-auth = { path = "../auth" }
 rakazo-contracts = { path = "../contracts" }
 rakazo-logging = { path = "../logging" }
+unicode-normalization = "0.1.26"
+getrandom = "0.3"

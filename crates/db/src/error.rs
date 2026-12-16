@@ -35,6 +35,9 @@ pub enum DbError {
     ContentMigrationScan { table: &'static str, operation: &'static str },
     #[error("content migration could not read or process {table} row '{row_id}' ({field})")]
     ContentMigrationRow { table: &'static str, row_id: String, field: &'static str },
+    /// A plain operator-facing message (the migrate program's refusals).
+    #[error("{0}")]
+    Message(String),
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
