@@ -1,5 +1,9 @@
 # Changelog
 
+## checkpoint/0.2.63 — Schema export script replaced
+
+- **Export from a migrated database:** `scripts/export-schema.sh` replaces the old Python exporter. It dumps a TypeScript-migrated database, writes the base head with the last migration, its fingerprint and the object counts, and refreshes the matching constants block. It refuses to run without finished migration rows, and on any failure the previous files stay untouched.
+
 ## checkpoint/0.2.62 — Ratchet baselines reconciled
 
 - **Checks green again:** the line-count and comment ratchets pass on the current tree. Seven files that grew past 1,000 lines since the baselines were frozen are now listed, and five comment allowances that no longer match the files are lowered or removed. No code changed.

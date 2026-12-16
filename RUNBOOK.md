@@ -313,7 +313,7 @@ Notes on shared state:
 - **Schema:** do not run TS Prisma migrations and Rust migrations
   against each other mid-cutover. The exported base schema is a
   snapshot of the TS schema; if the TS database has newer migrations,
-  re-export (`python3 scripts/export-schema.py`) before cutover.
+  re-export (`scripts/export-schema.sh`) before cutover.
 
 ## Backup and restore
 

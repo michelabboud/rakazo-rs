@@ -1,7 +1,7 @@
 //! TS source: ~/projects/rakazo/packages/db/prisma/schema.prisma
 //! TS source: ~/projects/rakazo/packages/db/prisma/migrations/
 //!
-//! Base schema exported from the Prisma schema by `scripts/export-schema.py`:
+//! Base schema exported from the Prisma schema by `scripts/export-schema.sh`:
 //! one CREATE TABLE per model (182) with `@@map` names, embedded so the db
 //! crate carries the SQLx base migration (`migrations/0001_base.sql`)
 //! without a runtime file lookup. Regenerate with the python script; do not
