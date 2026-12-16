@@ -39,7 +39,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Finished, not rolled back, ordered by name (transfer-selection.ts:123-131).
 if ! psql "$URL" -At -F' ' -v ON_ERROR_STOP=1 -c \
-  "SELECT migration_name, checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY migration_name" \
+  "SELECT migration_name, checksum FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY migration_name COLLATE \"C\"" \
   > "$TMP/list.txt" 2> "$TMP/psql.err"; then
   echo "export-schema: fingerprint query failed (is this a TS-migrated database?)" >&2
   exit 1
@@ -81,9 +81,17 @@ if ! pg_dump --schema-only --no-owner --no-privileges \
   exit 2
 fi
 
-# Strip psql meta-commands (B6) and pg_dump session SETs; the head below
-# installs the one SET the base needs, scoped to the apply transaction.
-grep -vE '^\\|^SET |set_config\(' "$TMP/dump.sql" > "$TMP/body.sql" || true
+# Strip psql meta-commands (B6), pg_dump session SETs, comments, grants,
+# owner clauses, and CREATE SCHEMA public (a fresh database already has
+# it; creating it inside the apply transaction would abort). The head
+# below installs the one SET the base needs, scoped to the apply txn.
+grep -vE '^\\|^SET |^SELECT pg_catalog\.set_config\(.search_path., .., false\);$|^-- |^GRANT |^REVOKE |^ALTER .* OWNER TO .+;$|^CREATE SCHEMA public;$|^COMMENT ON SCHEMA public IS .standard public schema.;$' "$TMP/dump.sql" > "$TMP/body.sql" || true
+
+# Post-filter gate (OPS-1 W5): no forbidden line may survive into the body.
+if grep -qE '^\\\\|^SET |^SELECT pg_catalog\.set_config\(.search_path., .., false\);$|^GRANT |^REVOKE |^ALTER .* OWNER TO |^CREATE SCHEMA public;$' "$TMP/body.sql"; then
+  echo "export-schema: filtered dump still contains a forbidden line; refusing to publish" >&2
+  exit 2
+fi
 
 check_count() {
   local expected="$1" pattern="$2" label="$3"
@@ -108,12 +116,16 @@ check_count "$foreign_keys" 'FOREIGN KEY' foreign_keys
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rakazo_app') THEN
-        CREATE ROLE rakazo_app NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+        BEGIN
+            CREATE ROLE rakazo_app NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE EXCEPTION 'Could not create role rakazo_app; the migration role needs CREATEROLE, or create it NOLOGIN NOBYPASSRLS yourself';
+        END;
     END IF;
-EXCEPTION WHEN insufficient_privilege THEN
-    RAISE EXCEPTION 'Could not create role rakazo_app; the migration role needs CREATEROLE, or create it NOLOGIN NOBYPASSRLS yourself' USING ERRCODE = '42501';
 END $$;
+
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
 SET check_function_bodies = false;
 
 HEAD

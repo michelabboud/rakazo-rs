@@ -82,7 +82,7 @@ pub fn checksum_of(sql: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// The migrations this crate ships: the embedded 182-table base schema.
+/// The migrations this crate ships: the embedded 183-table base schema.
 pub fn base_migrations() -> Vec<Migration> {
     vec![Migration::new(BASE_MIGRATION_NAME, BASE_SCHEMA_SQL)]
 }
@@ -331,13 +331,14 @@ mod tests {
     }
 
     #[test]
-    fn base_migrations_is_the_182_table_base() {
+    fn base_migrations_is_the_183_table_base() {
         let migrations = base_migrations();
         assert_eq!(migrations.len(), 1);
         assert_eq!(migrations[0].name, BASE_MIGRATION_NAME);
         assert_eq!(migrations[0].sql, BASE_SCHEMA_SQL);
         assert_eq!(
-            migrations[0].sql.matches("CREATE TABLE \"").count(),
+            migrations[0].sql.matches("CREATE TABLE public.").count()
+                + migrations[0].sql.matches("CREATE TABLE rakazo_private.").count(),
             crate::schema_export::BASE_TABLE_COUNT
         );
         assert!(!crate::deferred::is_deferred(&migrations[0].sql));

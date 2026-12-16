@@ -1,5 +1,10 @@
 # Changelog
 
+## checkpoint/0.2.64 — Real TypeScript base schema
+
+- **Full base dump:** the embedded base schema is now a schema-only dump of a database migrated by all 422 TypeScript migrations, replacing the 182-table model sketch. It carries every constraint, index, trigger, function and policy TypeScript leaves behind: 183 tables, 211 policies, 32 triggers, 32 functions and 301 foreign keys. The head records the last migration and a fingerprint over all finished migrations, and creates the restricted runtime role.
+- **Verified:** the dump applies verbatim to a fresh database and reproduces those counts exactly; the database library tests pass (95 passed, 3 ignored) and Clippy is clean.
+
 ## checkpoint/0.2.63 — Schema export script replaced
 
 - **Export from a migrated database:** `scripts/export-schema.sh` replaces the old Python exporter. It dumps a TypeScript-migrated database, writes the base head with the last migration, its fingerprint and the object counts, and refreshes the matching constants block. It refuses to run without finished migration rows, and on any failure the previous files stay untouched.

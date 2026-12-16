@@ -85,7 +85,11 @@ pub use row_security::{
     is_row_security_model, restore_rls_params, rls_bypass_key, settings_for,
 };
 pub use schema_compare::SchemaDescription;
-pub use schema_export::{BASE_SCHEMA_SQL, BASE_TABLE_COUNT};
+pub use schema_export::{
+    BASE_SCHEMA_SQL, BASE_TABLE_COUNT, BASE_TS_FINGERPRINT, BASE_TS_FOREIGN_KEY_COUNT,
+    BASE_TS_FUNCTION_COUNT, BASE_TS_MIGRATION, BASE_TS_MIGRATION_COUNT, BASE_TS_MIGRATIONS,
+    BASE_TS_POLICY_COUNT, BASE_TS_TABLE_COUNT, BASE_TS_TRIGGER_COUNT,
+};
 pub use space_keys::{SharedKeyRing, ensure_current_key, load_space_keys};
 
 /// Identifies the originating TypeScript module for this crate.
