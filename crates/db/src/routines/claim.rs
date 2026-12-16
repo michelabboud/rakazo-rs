@@ -93,7 +93,16 @@ impl RoutineRepository {
     pub async fn claim_due(&self, now_ms: i64, limit: i64) -> Result<RoutineClaimOutcome> {
         let now_dt = from_epoch_millis(now_ms)?;
         self.ensure_runs_schema().await?;
-        let mut tx = self.pool.begin().await?;
+        // S5: the claim reads RLS tables (routines, spaces) and writes
+        // the rakazo_runs mirror; as the runtime login a bare
+        // transaction sees nothing, so the claim runs as a system
+        // transaction (every query still names its space/user).
+        let mut tx = crate::system_tx::begin(
+            &self.pool,
+            "claim due routine fires",
+            crate::system_tx::Isolation::ReadCommitted,
+        )
+        .await?;
         let rows = read_due_routines(&mut tx, now_dt, limit).await?;
         let mut outcome = RoutineClaimOutcome::default();
         for due in rows {

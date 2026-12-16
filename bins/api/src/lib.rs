@@ -18,6 +18,7 @@ pub mod meeting_answers;
 pub mod plugin_preview_client;
 pub mod monitoring;
 mod pg_timestamp;
+pub mod postgres_startup;
 pub mod public_api;
 pub mod release_freshness;
 mod routine_conversations;

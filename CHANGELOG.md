@@ -1,5 +1,13 @@
 # Changelog
 
+## checkpoint/0.2.70 — The migrate program and Rust-owned schema steps
+
+- **Adoption:** a database the TypeScript migrations made is adopted by recording the base step without running it, after comparing finished migration names and checksums and warning on schema differences; empty databases are created from the base, and foreign or mismatched databases are refused unchanged. The TypeScript migration table is never written.
+- **Own steps:** migrations 0010 (the Rust queue, run mirror, effect receipts and queue-owner tables with their row-level security) and 0011 (the two queue trigger functions write to the queue their owner row names) ship in the runner; a step waits five seconds for locks and retries lock conflicts, and the queue policy is re-applied by every runtime-role provision so fresh databases are covered.
+- **Program and startup gate:** `rakazo_migrate` (with `--check`) adopts, applies steps, provisions the runtime login and registers its key; the API and worker refuse to start on an outdated database, naming the missing steps, and only warn on steps from a newer release. Runtime schema creation is gone from both starts.
+- **Reader audit:** the routine claim, the worker run store, effect receipts and public task reads run in system transactions, since the new tables carry row-level security and those paths have no tenant context; context-less reads now see nothing, as intended.
+- **Verified:** nine new live adopt tests (empty and TS-made databases, four refusals, lock retry, queue triggers, departed-member disconnect), the program run end-to-end, plus the full db, worker (18) and API (77 + integration) live suites; Clippy clean, ratchet green.
+
 ## checkpoint/0.2.69 — Runtime login provisioning
 
 - **Runtime role:** creating or updating the login named in the runtime database address, the `rakazo_app` group grants (including no updates to the audit tables and the queue policy), a SCRAM verifier instead of the plaintext password, and registering the login's bypass-key digest. A superuser or bypass-RLS login is reported and left alone; a password change takes effect on the next provision and rotates the stored digest.

@@ -27,6 +27,8 @@ use crate::{
     health, public_api, rpc, rpc_bts, threads_stream,
 };
 
+pub use crate::postgres_startup::prepare_postgres;
+
 /// TS `MAX_RPC_REQUEST_BYTES` (http/request-body-limit.ts): 16 MiB.
 pub const MAX_RPC_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
@@ -391,51 +393,21 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-const SEED_BOT_NAME: &str = "Chief";
+pub(crate) const SEED_BOT_NAME: &str = "Chief";
 
-struct DevelopmentIdentity {
-    user_id: String,
-    email: String,
-    key: String,
+pub(crate) struct DevelopmentIdentity {
+    pub(crate) user_id: String,
+    pub(crate) email: String,
+    pub(crate) key: String,
 }
 
-fn development_identity() -> Option<DevelopmentIdentity> {
+pub(crate) fn development_identity() -> Option<DevelopmentIdentity> {
     let key = env_nonempty("RAKAZO_SEED_API_KEY")?;
     Some(DevelopmentIdentity {
         user_id: env_nonempty("RAKAZO_SEED_USER_ID").unwrap_or_else(|| "user_1".to_owned()),
         email: env_nonempty("RAKAZO_SEED_USER_EMAIL").unwrap_or_else(|| "owner@example.com".to_owned()),
         key,
     })
-}
-
-/// Complete the data upgrade before the binary starts serving signed-in routes.
-pub async fn prepare_postgres(pool: &PgPool) -> io::Result<()> {
-    let homes = crate::auth_home_pg::backfill_homes(pool)
-        .await
-        .map_err(|error| postgres_startup_error("personal space backfill", error))?;
-    tracing::info!(
-        homes_created = homes.created,
-        accounts_skipped = homes.skipped,
-        "backfilled PostgreSQL personal spaces"
-    );
-    if let Some(seed) = development_identity() {
-        let email = crate::auth_routes::normalize_email(&seed.email)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid development user email"))?;
-        crate::auth_home_pg::seed_development_identity(pool, &seed.user_id, &email, SEED_BOT_NAME)
-            .await
-            .map_err(|error| postgres_startup_error("development identity seed", error))?;
-    }
-    Ok(())
-}
-
-fn postgres_startup_error(operation: &str, error: sqlx::Error) -> io::Error {
-    let detail = match &error {
-        sqlx::Error::Configuration(_) => "invalid database or workspace configuration".to_owned(),
-        _ if database_unavailable(&error) => "database unavailable".to_owned(),
-        _ => error.as_database_error().and_then(|error| error.code())
-            .map_or_else(|| "database operation failed".to_owned(), |code| format!("SQLSTATE {code}")),
-    };
-    io::Error::other(format!("PostgreSQL {operation} failed: {detail}"))
 }
 
 /// The development key lives for the lifetime of the configured process.

@@ -21,6 +21,7 @@
 //! session advisory lock.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use sqlx::Row;
 use sqlx::postgres::PgConnection;
@@ -287,23 +288,37 @@ async fn run_locked(
     })
 }
 
+/// Waits between lock-conflict retries of a one-transaction step (M5).
+const LOCK_RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
+
+fn is_lock_conflict(error: &sqlx::Error) -> bool {
+    matches!(
+        error.as_database_error().and_then(|db| db.code()).as_deref(),
+        Some("40P01" | "55P03")
+    )
+}
+
 async fn apply_one(
     conn: &mut PgConnection,
     migration: &Migration,
 ) -> std::result::Result<(), sqlx::Error> {
     let checksum = migration.checksum();
     if is_one_transaction(&migration.sql) {
-        let mut tx = conn.begin().await?;
-        // Migration SQL is trusted embedded/caller DDL, never user input.
-        sqlx::raw_sql(AssertSqlSafe(migration.sql.as_str()))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(RECORD_MIGRATION_SQL)
-            .bind(&migration.name)
-            .bind(&checksum)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        // M5: a step waits at most 5 s for a lock; a lock conflict
+        // (40P01/55P03) on a one-transaction step retries after 2 s and
+        // after 10 s, so the old release keeps running beside this run.
+        let mut waits = LOCK_RETRY_WAITS.iter();
+        loop {
+            match apply_one_transaction(conn, migration, &checksum).await {
+                Ok(()) => return Ok(()),
+                Err(error) => match waits.next() {
+                    Some(wait) if is_lock_conflict(&error) => {
+                        tokio::time::sleep(*wait).await;
+                    }
+                    _ => return Err(error),
+                },
+            }
+        }
     } else {
         // Migration SQL is trusted embedded/caller DDL, never user input.
         sqlx::raw_sql(AssertSqlSafe(migration.sql.as_str()))
@@ -316,6 +331,27 @@ async fn apply_one(
             .await?;
     }
     Ok(())
+}
+
+async fn apply_one_transaction(
+    conn: &mut PgConnection,
+    migration: &Migration,
+    checksum: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    // Migration SQL is trusted embedded/caller DDL, never user input.
+    sqlx::raw_sql(AssertSqlSafe(migration.sql.as_str()))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(RECORD_MIGRATION_SQL)
+        .bind(&migration.name)
+        .bind(checksum)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 #[cfg(test)]

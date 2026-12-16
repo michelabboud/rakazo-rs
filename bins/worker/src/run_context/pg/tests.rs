@@ -67,6 +67,11 @@ impl Fixture {
         let thread = format!("{prefix}_thread");
         let owner = format!("{prefix}_owner");
         let member = format!("{prefix}_member");
+        sqlx::query(r#"INSERT INTO organization (id,slug,name,"createdAt") VALUES ($1,$1,'Context Org',now())"#)
+            .bind(&space)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(r#"INSERT INTO spaces (id,"organizationId",name) VALUES ($1,$1,'Context')"#)
             .bind(&space)
             .execute(&pool)
@@ -75,6 +80,8 @@ impl Fixture {
         for (user, name) in [(&owner, "Riley"), (&member, "Alex")] {
             sqlx::query(r#"INSERT INTO "user" (id,name,email,timezone,"updatedAt") VALUES ($1,$2,$3,'Pacific/Auckland',now())"#)
                 .bind(user).bind(name).bind(format!("{user}@example.invalid")).execute(&pool).await.unwrap();
+            sqlx::query(r#"INSERT INTO member (id,"organizationId","userId",role,"createdAt") VALUES ($1,$2,$3,'member',now())"#)
+                .bind(format!("m_{user}")).bind(&space).bind(user).execute(&pool).await.unwrap();
             sqlx::query(
                 r#"INSERT INTO space_members (id,"spaceId","organizationId","userId","createdAt")
                            VALUES ($1,$2,$2,$1,$3)"#,
@@ -143,14 +150,16 @@ impl Fixture {
     ) {
         sqlx::query(
             r#"INSERT INTO tasks (id,"spaceId","botId","threadId","userId",prompt,status,"updatedAt")
-               VALUES ($1,$2,$3,$4,$5,'Task','queued',$6)"#,
+               VALUES ($1,$2,$3,$4,$5,'Task','queued',$6)
+               ON CONFLICT (id) DO NOTHING"#,
         )
         .bind(&run.run_id).bind(&self.space).bind(&self.bot).bind(&run.thread_id)
         .bind(user).bind(baseline(0)).execute(&self.pool).await.unwrap();
         sqlx::query(
             r#"INSERT INTO runs (id,"spaceId","botId","threadId","userId","taskId",status,trigger,
                                  "delegatedFromRunId","createdAt","updatedAt")
-               VALUES ($1,$2,$3,$4,$5,$1,'queued',$6,$7,$8,$8)"#,
+               VALUES ($1,$2,$3,$4,$5,$1,'queued',$6,$7,$8,$8)
+               ON CONFLICT (id) DO NOTHING"#,
         )
         .bind(&run.run_id).bind(&self.space).bind(&self.bot).bind(&run.thread_id)
         .bind(user).bind(trigger).bind(origin).bind(baseline(0)).execute(&self.pool).await.unwrap();
@@ -295,6 +304,7 @@ async fn pg_history_has_a_bounded_window_and_uses_only_contiguous_compaction() {
         assert!(!gap.history.iter().any(|row| row.content.contains("Earlier decisions")));
         assert_eq!(gap.history.first().unwrap().content, "Earlier 5");
         let attached = db.user_text(&db.thread, 207, &db.owner, None, "Use the short version").await;
+        db.canonical_run(&run, &db.owner, "user", None).await;
         sqlx::query(r#"INSERT INTO steering_messages (id,"messageId","botId","userId","runId")
                        VALUES ($1,$2,$3,$4,$5)"#)
             .bind(db.id("attached")).bind(attached).bind(&db.bot).bind(&db.owner).bind(&run.run_id)
@@ -1029,10 +1039,27 @@ async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_se
             .bind(&db.bot).bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
         assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
 
+        // The real schema forbids a dangling credential reference, so
+        // the missing organization connection is a credential whose
+        // secret cannot be read.
+        let missing_secret = db.id("secret_missing_connection");
+        let missing_credential = format!("organization:{}", db.id("missing_connection"));
+        sqlx::query(r#"INSERT INTO secrets (id,"userId",kind,ciphertext) VALUES ($1,$2,'model','unreadable')"#)
+            .bind(&missing_secret).bind(&db.owner).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO user_model_credentials (id,"userId",provider,label,"secretId","updatedAt")
+                       VALUES ($1,$2,'openai','Missing connection',$3,now())"#)
+            .bind(&missing_credential).bind(&db.owner).bind(&missing_secret)
+            .execute(&db.pool).await.unwrap();
         sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
-            .bind(&db.bot).bind(format!("organization:{}", db.id("missing_connection")))
+            .bind(&db.bot).bind(&missing_credential)
             .execute(&db.pool).await.unwrap();
         assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
+            .bind(&db.bot).bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
+        sqlx::query("DELETE FROM user_model_credentials WHERE id=$1")
+            .bind(&missing_credential).execute(&db.pool).await.unwrap();
+        sqlx::query("DELETE FROM secrets WHERE id=$1")
+            .bind(&missing_secret).execute(&db.pool).await.unwrap();
 
         sqlx::query("UPDATE user_model_credentials SET provider='openai-compatible' WHERE id=$1")
             .bind(db.id("credential_member")).execute(&db.pool).await.unwrap();

@@ -50,11 +50,16 @@ pub(crate) async fn with_schema(exercise: impl AsyncFnOnce(sqlx::PgPool)) {
         })
         .connect_lazy_with(options.database(&dbname));
     let result = AssertUnwindSafe(async {
-        // No-op on a template copy (0001_base is already recorded), kept
-        // so the fixture matches the migrated-template contract.
-        rakazo_db::migrate::migrate_all(&pool)
-            .await
-            .expect("migrate test database");
+        // No-op on a template copy (every shipped step is already
+        // recorded), kept so the fixture matches the
+        // migrated-template contract.
+        rakazo_db::migrate::migrate_with(
+            &pool,
+            &rakazo_db::own_migrations::shipped_migrations(),
+            None,
+        )
+        .await
+        .expect("migrate test database");
         exercise(pool.clone()).await;
     })
     .catch_unwind()
@@ -129,9 +134,13 @@ pub(crate) async fn with_two_pools(exercise: impl AsyncFnOnce(sqlx::PgPool, sqlx
     let first = make_pool();
     let second = make_pool();
     let result = AssertUnwindSafe(async {
-        rakazo_db::migrate::migrate_all(&first)
-            .await
-            .expect("migrate test database");
+        rakazo_db::migrate::migrate_with(
+            &first,
+            &rakazo_db::own_migrations::shipped_migrations(),
+            None,
+        )
+        .await
+        .expect("migrate test database");
         exercise(first.clone(), second.clone()).await;
     })
     .catch_unwind()
@@ -158,11 +167,19 @@ pub(crate) async fn with_two_pools(exercise: impl AsyncFnOnce(sqlx::PgPool, sqlx
     }
 }
 
-/// The shared template database name for the current base dump.
+/// The shared template database name for the current shipped steps:
+/// the TS fingerprint plus a digest over every shipped migration's
+/// SQL, so a new Rust step (0010+) rebuilds the template instead of
+/// reusing one that lacks it.
 fn template_name() -> String {
+    let shipped_sql: String = rakazo_db::own_migrations::shipped_migrations()
+        .iter()
+        .map(|m| m.sql.as_str())
+        .collect();
     format!(
-        "rakazo_test_template_{}",
-        &rakazo_db::BASE_TS_FINGERPRINT[..16]
+        "rakazo_test_template_{}_{}",
+        &rakazo_db::BASE_TS_FINGERPRINT[..8],
+        &rakazo_db::migrate::checksum_of(&shipped_sql)[..8]
     )
 }
 
@@ -202,9 +219,13 @@ async fn ensure_template(options: &sqlx::postgres::PgConnectOptions) -> String {
             .connect_with(options.clone().database(&template))
             .await
             .expect("connect template database");
-        rakazo_db::migrate::migrate_all(&pool)
-            .await
-            .expect("migrate template database");
+        rakazo_db::migrate::migrate_with(
+            &pool,
+            &rakazo_db::own_migrations::shipped_migrations(),
+            None,
+        )
+        .await
+        .expect("migrate template database");
         pool.close().await;
     }
     sqlx::query("SELECT pg_advisory_unlock(hashtextextended('rakazo_test_template', 0))")

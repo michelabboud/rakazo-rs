@@ -164,18 +164,24 @@ pub async fn build_queue_and_run_store(
         QueueKind::Memory => Ok((Arc::new(WorkerQueue::memory()), Arc::new(RunStore::new()))),
         QueueKind::Pg => {
             let url = config.database_url.as_deref().unwrap_or_default();
-            let pg = crate::queue::connect_pg(url, config.pool_max)
-                .await
-                .map_err(|e| format!("job queue unreachable: {e}"))?;
-            pg.migrate()
-                .await
-                .map_err(|e| format!("job queue schema install failed: {e}"))?;
             let pool = crate::queue::connect_pool(url, config.pool_max)
                 .await
                 .map_err(|e| format!("run store unreachable: {e}"))?;
-            crate::run_store::ensure_run_schema(&pool)
+            // M6: refuse an outdated database before anything runs;
+            // the Rust tables ship in migration 0010 (OPS-2 S2), so
+            // the runtime schema installs are gone from the start.
+            let currency = rakazo_db::own_migrations::ensure_current(&pool)
                 .await
-                .map_err(|e| format!("run store schema install failed: {e}"))?;
+                .map_err(|e| format!("database currency check failed: {e}"))?;
+            for unknown in &currency.unknown {
+                tracing::warn!(step = %unknown, "recorded migration step this release does not know; continuing");
+            }
+            if let Some(text) = currency.refusal() {
+                return Err(text);
+            }
+            let pg = crate::queue::connect_pg(url, config.pool_max)
+                .await
+                .map_err(|e| format!("job queue unreachable: {e}"))?;
             tracing::info!("stores: Postgres lease queue + rakazo_runs (single mode)");
             Ok((Arc::new(WorkerQueue::pg(pg)), Arc::new(RunStore::pg(pool))))
         }
@@ -375,10 +381,8 @@ async fn receipts_for_run(
     match store {
         RunStore::Pg(pg) => {
             let repo = EffectReceiptRepository::new(pg.pool().clone());
-            // Idempotent install; a failure surfaces on first read/write.
-            if let Err(error) = repo.ensure_schema().await {
-                tracing::warn!(%error, "effect receipt schema ensure failed");
-            }
+            // OPS-2 S2: tool_effect_receipts ships in migration 0010;
+            // the runtime installer stays in rakazo-db for tests.
             Arc::new(PgEffectReceipts {
                 repo,
                 run_id: run_id.to_owned(),

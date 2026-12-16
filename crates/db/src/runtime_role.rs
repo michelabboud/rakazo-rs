@@ -271,13 +271,27 @@ async fn grant_runtime_rights(owner: &PgPool) -> Result<()> {
 /// the job queue (TS `grantJobQueue`): the graphile-worker schema is
 /// installed by the job queue migration, so its grants cannot live in
 /// the base dump. Recreated on each run for every RLS table that does
-/// not already carry exactly this policy.
+/// not already carry exactly this policy. The same policy on the Rust
+/// queue table and the trigger functions' read access to
+/// `rakazo_queue_owner` (OPS-2 S3/S5) are applied here too, for the
+/// same reason: on a fresh database the `rakazo_app` group does not
+/// exist yet when step 0010 runs, and this provision runs after it.
 async fn grant_job_queue(owner: &PgPool) -> Result<()> {
     sqlx::query(
         "DO $$ \
          DECLARE \
            queue_table regclass; \
          BEGIN \
+           IF to_regclass('public.rakazo_jobs') IS NOT NULL THEN \
+             EXECUTE 'DROP POLICY IF EXISTS rakazo_app_queue ON public.rakazo_jobs'; \
+             EXECUTE 'CREATE POLICY rakazo_app_queue ON public.rakazo_jobs \
+                      FOR ALL TO rakazo_app USING (true) WITH CHECK (true)'; \
+           END IF; \
+           IF to_regclass('public.rakazo_queue_owner') IS NOT NULL THEN \
+             EXECUTE 'DROP POLICY IF EXISTS rakazo_queue_owner_read ON public.rakazo_queue_owner'; \
+             EXECUTE 'CREATE POLICY rakazo_queue_owner_read ON public.rakazo_queue_owner \
+                      FOR SELECT TO rakazo_app USING (true)'; \
+           END IF; \
            IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'graphile_worker') THEN \
              RETURN; \
            END IF; \

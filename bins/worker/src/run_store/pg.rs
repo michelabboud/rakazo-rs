@@ -36,6 +36,42 @@ impl PgRunStore {
         ensure_run_schema(&self.pool).await
     }
 
+    // S5: rakazo_runs carries tenant RLS from migration 0010 and the
+    // worker reads/writes runs across spaces with no tenant context,
+    // so every operation runs in a system transaction.
+    async fn begin_system(
+        &self,
+        reason: &'static str,
+    ) -> StoreResult<sqlx::Transaction<'_, sqlx::Postgres>> {
+        rakazo_db::system_tx::begin(
+            &self.pool,
+            reason,
+            rakazo_db::system_tx::Isolation::ReadCommitted,
+        )
+        .await
+        .map_err(db_err)
+    }
+
+    async fn get_in<'e>(
+        &self,
+        exec: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+        run_id: &str,
+    ) -> StoreResult<Option<RunRecord>> {
+        let row = sqlx::query(
+            "SELECT run_id, bot_id, thread_id, prompt, model_provider, model_id, script, \
+                    status, status_history, fence, events, checkpoint \
+             FROM public.rakazo_runs WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(exec)
+        .await
+        .map_err(db_err)?;
+        match row {
+            Some(row) => Ok(Some(decode_record(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Insert (or replace) a run record, as seeded by `enqueue_run`.
     pub async fn create(&self, record: RunRecord) -> StoreResult<()> {
         let script = record.script.as_ref().map(encode).transpose()?;
@@ -47,6 +83,7 @@ impl PgRunStore {
                 .collect::<Vec<_>>()
         );
         let events = encode(&record.events)?;
+        let mut tx = self.begin_system("insert a run record").await?;
         sqlx::query(
             "INSERT INTO public.rakazo_runs \
              (run_id, bot_id, thread_id, prompt, model_provider, model_id, script, status, status_history, fence, events, checkpoint) \
@@ -69,34 +106,28 @@ impl PgRunStore {
         .bind(record.fence)
         .bind(events)
         .bind(&record.checkpoint)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
     pub async fn get(&self, run_id: &str) -> StoreResult<Option<RunRecord>> {
-        let row = sqlx::query(
-            "SELECT run_id, bot_id, thread_id, prompt, model_provider, model_id, script, \
-                    status, status_history, fence, events, checkpoint \
-             FROM public.rakazo_runs WHERE run_id = $1",
-        )
-        .bind(run_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        match row {
-            Some(row) => Ok(Some(decode_record(&row)?)),
-            None => Ok(None),
-        }
+        let mut tx = self.begin_system("read a run record").await?;
+        let record = self.get_in(&mut *tx, run_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(record)
     }
 
     pub async fn status(&self, run_id: &str) -> StoreResult<Option<RunStatus>> {
+        let mut tx = self.begin_system("read a run status").await?;
         let row = sqlx::query("SELECT status FROM public.rakazo_runs WHERE run_id = $1")
             .bind(run_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         match row {
             Some(row) => Ok(Some(status_parse(
                 &column::<String>(&row, "status").map_err(db_err)?,
@@ -106,16 +137,19 @@ impl PgRunStore {
     }
 
     pub async fn len(&self) -> StoreResult<usize> {
+        let mut tx = self.begin_system("count runs").await?;
         let row = sqlx::query("SELECT count(*) AS n FROM public.rakazo_runs")
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(column::<i64>(&row, "n").map_err(db_err)?.max(0) as usize)
     }
 
     pub async fn transition(&self, run_id: &str, to: RunStatus) -> StoreResult<()> {
+        let mut tx = self.begin_system("transition a run").await?;
         let mut record = self
-            .get(run_id)
+            .get_in(&mut *tx, run_id)
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         assert_transition(record.status, to)?;
@@ -139,12 +173,13 @@ impl PgRunStore {
         .bind(next_fence(expected_fence))
         .bind(status_str(from))
         .bind(expected_fence)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(StoreError::ConcurrentTransition);
         }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -163,8 +198,9 @@ impl PgRunStore {
     }
 
     async fn record_raw(&self, run_id: &str, kind: &str, payload: Value) -> StoreResult<()> {
+        let mut tx = self.begin_system("record a run event").await?;
         let mut record = self
-            .get(run_id)
+            .get_in(&mut *tx, run_id)
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         let seq = record.events.len() as u64;
@@ -177,9 +213,10 @@ impl PgRunStore {
         sqlx::query("UPDATE public.rakazo_runs SET events=$2, updated_at=now() WHERE run_id=$1")
             .bind(run_id)
             .bind(events)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -192,8 +229,9 @@ impl PgRunStore {
         to: RunStatus,
         expected_fence: i64,
     ) -> StoreResult<bool> {
+        let mut tx = self.begin_system("transition a run (fenced)").await?;
         let mut record = self
-            .get(run_id)
+            .get_in(&mut *tx, run_id)
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         if record.fence != expected_fence {
@@ -219,9 +257,10 @@ impl PgRunStore {
         .bind(&history)
         .bind(record.fence)
         .bind(expected_fence)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -233,8 +272,9 @@ impl PgRunStore {
         expected_fence: i64,
         checkpoint: Value,
     ) -> StoreResult<bool> {
+        let mut tx = self.begin_system("pause a run for approval").await?;
         let mut record = self
-            .get(run_id)
+            .get_in(&mut *tx, run_id)
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         if record.fence != expected_fence {
@@ -261,9 +301,10 @@ impl PgRunStore {
         .bind(record.fence)
         .bind(&checkpoint)
         .bind(expected_fence)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(done.rows_affected() > 0)
     }
 
@@ -300,8 +341,9 @@ impl PgRunStore {
         payload: Value,
         expected_fence: i64,
     ) -> StoreResult<bool> {
+        let mut tx = self.begin_system("record a run event (fenced)").await?;
         let mut record = self
-            .get(run_id)
+            .get_in(&mut *tx, run_id)
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         if record.fence != expected_fence {
@@ -321,29 +363,33 @@ impl PgRunStore {
         .bind(run_id)
         .bind(events)
         .bind(expected_fence)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(done.rows_affected() > 0)
     }
 
     /// Heartbeat: refresh `updated_at` only while the fence is current.
     pub async fn touch_fenced(&self, run_id: &str, expected_fence: i64) -> StoreResult<bool> {
+        let mut tx = self.begin_system("touch a run (fenced)").await?;
         let done = sqlx::query(
             "UPDATE public.rakazo_runs SET updated_at=now() WHERE run_id=$1 AND fence=$2",
         )
         .bind(run_id)
         .bind(expected_fence)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(done.rows_affected() > 0)
     }
 
     /// Advance the fence for a reclaiming lease, returning the new fence.
     pub async fn bump_fence(&self, run_id: &str, expected_fence: i64) -> StoreResult<Option<i64>> {
+        let mut tx = self.begin_system("bump a run fence").await?;
         let record = self
-            .get(run_id)
+            .get_in(&mut *tx, run_id)
             .await?
             .ok_or_else(|| StoreError::UnknownRun(run_id.to_string()))?;
         if record.fence != expected_fence {
@@ -360,9 +406,10 @@ impl PgRunStore {
         .bind(expected_fence)
         .bind(new_fence)
         .bind(rakazo_db::public_tasks::RUN_ATTEMPT_RESET_EVENT)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok((done.rows_affected() > 0).then_some(new_fence))
     }
 }

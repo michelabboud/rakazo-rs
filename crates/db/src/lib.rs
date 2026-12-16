@@ -12,6 +12,7 @@
 //! Postgres lease job queue with its in-memory twin. Postgres is the only
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
+pub mod adopt;
 pub mod api_keys;
 pub mod audit_events;
 pub mod branch_db;
@@ -25,6 +26,7 @@ pub mod error;
 pub mod memory_queue;
 pub mod messaging_outbound;
 pub mod migrate;
+pub mod own_migrations;
 pub mod pg_row;
 pub mod pg_timestamp;
 pub mod pool;

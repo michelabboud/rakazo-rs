@@ -19,19 +19,22 @@ async fn pg_context_uses_both_timestamp_layouts_and_rejects_unreadable_dates() {
         .await
         .unwrap();
     for prisma in [false, true] {
-        let schema: String = sqlx::query_scalar(
+        // The real base dump names its schemas explicitly, so each
+        // layout gets its own database instead of a scratch schema.
+        let dbname: String = sqlx::query_scalar(
             "SELECT 'context_dates_' || replace(gen_random_uuid()::text, '-', '')",
         )
         .fetch_one(&admin)
         .await
         .unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{dbname}\"")))
             .execute(&admin)
             .await
             .unwrap();
         let options = options
             .clone()
-            .options([("search_path", schema.as_str()), ("TimeZone", NON_UTC)]);
+            .database(&dbname)
+            .options([("TimeZone", NON_UTC)]);
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options.clone())
@@ -65,10 +68,12 @@ async fn pg_context_uses_both_timestamp_layouts_and_rejects_unreadable_dates() {
         .catch_unwind()
         .await;
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{dbname}\" WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
         match checked {
             Ok(Ok(())) => {}
             Ok(Err(payload)) | Err(payload) => resume_unwind(payload),

@@ -897,7 +897,6 @@ fn configured_send_keyring(
 pub struct PgStore {
     pool: PgPool,
     runs_schema: Arc<OnceCell<()>>,
-    queue_schema: Arc<OnceCell<()>>,
     /// The deployment's content key ring. Only an absent key enables plaintext sends.
     content_ring: Option<Arc<ContentKeyRing>>,
     bad_encryption_config: bool,
@@ -912,28 +911,20 @@ impl PgStore {
         Self {
             pool,
             runs_schema: Arc::default(),
-            queue_schema: Arc::default(),
             bad_encryption_config: configured.is_err(),
             content_ring: configured.ok().flatten(),
         }
     }
 
+    // OPS-2 S2: the Rust tables ship in migration 0010 and the
+    // PostgreSQL start refuses an outdated database (M6), so these
+    // are no-ops kept as call-site seams. The runtime creators in
+    // rakazo-db stay for tests and memory mode.
     pub(crate) async fn ensure_runs_schema(&self) -> PgStoreResult<()> {
-        self.runs_schema
-            .get_or_try_init(|| rakazo_db::public_tasks::ensure_run_schema(&self.pool))
-            .await?;
         Ok(())
     }
 
     pub(crate) async fn ensure_queue_schema(&self) -> PgStoreResult<()> {
-        self.queue_schema
-            .get_or_try_init(|| async {
-                sqlx::raw_sql(rakazo_db::CREATE_JOBS_TABLE_SQL)
-                    .execute(&self.pool)
-                    .await
-                    .map(|_| ())
-            })
-            .await?;
         Ok(())
     }
 
@@ -945,13 +936,25 @@ impl PgStore {
     ) -> Result<TaskSnapshot, PublicFailure> {
         let read = tokio::time::timeout(rakazo_db::error::CHECKOUT_TIMEOUT, async {
             self.ensure_runs_schema().await?;
-            read_public_task(&self.pool, task_id, user_id, key_id)
+            // S5: the read joins rakazo_runs, which carries tenant
+            // RLS from 0010; a public-task read is cross-space server
+            // work, so it runs in a system transaction.
+            let mut tx = rakazo_db::system_tx::begin(
+                &self.pool,
+                "read a public task snapshot",
+                rakazo_db::system_tx::Isolation::ReadCommitted,
+            )
+            .await
+            .map_err(db_err)?;
+            let read = read_public_task(&mut *tx, task_id, user_id, key_id)
                 .await
-                .map_err(db_err)
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            Ok(read)
         })
         .await
         .map_err(|_| public_storage_failure("read", "timeout"))?
-        .map_err(|_| public_storage_failure("read", "database"))?;
+        .map_err(|_: PgStoreError| public_storage_failure("read", "database"))?;
         PublicFailure::scoped_task(read)
     }
 
@@ -963,13 +966,23 @@ impl PgStore {
     ) -> Result<TaskPoll, PublicFailure> {
         tokio::time::timeout(rakazo_db::error::CHECKOUT_TIMEOUT, async {
             self.ensure_runs_schema().await?;
-            poll_public_task(&self.pool, task_id, viewers, version)
+            // S5: same system-transaction read as read_public_task.
+            let mut tx = rakazo_db::system_tx::begin(
+                &self.pool,
+                "poll a public task snapshot",
+                rakazo_db::system_tx::Isolation::ReadCommitted,
+            )
+            .await
+            .map_err(db_err)?;
+            let poll = poll_public_task(&mut *tx, task_id, viewers, version)
                 .await
-                .map_err(db_err)
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            Ok(poll)
         })
         .await
         .map_err(|_| public_storage_failure("poll", "timeout"))?
-        .map_err(|_| public_storage_failure("poll", "database"))
+        .map_err(|_: PgStoreError| public_storage_failure("poll", "database"))
     }
 
     pub(crate) async fn list_public_bots(&self, user_id: &str) -> PgStoreResult<Vec<SeedBot>> {

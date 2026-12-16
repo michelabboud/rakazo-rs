@@ -44,9 +44,9 @@ async fn pg_private_routine_uses_its_creators_chat_and_waits_if_it_becomes_hidde
         let outcome = repo.claim_due(due.timestamp_millis(), 1).await.unwrap();
         assert_eq!(outcome.skipped_no_thread, 1);
         assert!(outcome.fires.is_empty());
-        let next: Option<DateTime<Utc>> = sqlx::query_scalar(r#"SELECT "nextRunAt" FROM routines WHERE id=$1"#)
+        let next: Option<chrono::NaiveDateTime> = sqlx::query_scalar(r#"SELECT "nextRunAt" FROM routines WHERE id=$1"#)
             .bind(&hidden).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(next, Some(due));
+        assert_eq!(next, Some(due.naive_utc()));
 
         // A waiting occurrence leaves the batch to routines that can run.
         let later = due + chrono::Duration::hours(1);

@@ -51,21 +51,38 @@ impl EffectReceiptRepository {
         Ok(())
     }
 
+    // S5: tool_effect_receipts carries a system-only RLS policy from
+    // migration 0010; the worker has no tenant context, so reads and
+    // writes run in a system transaction.
+
     /// The recorded result for one effect, if it already completed.
     pub async fn get(&self, run_id: &str, effect_key: &str) -> Result<Option<JsonValue>> {
+        let mut tx = crate::system_tx::begin(
+            &self.pool,
+            "read an effect receipt",
+            crate::system_tx::Isolation::ReadCommitted,
+        )
+        .await?;
         let row = sqlx::query(
             "SELECT result FROM public.tool_effect_receipts WHERE run_id = $1 AND effect_key = $2",
         )
         .bind(run_id)
         .bind(effect_key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(DbError::from)?;
+        tx.commit().await?;
         row.as_ref().map(read_result).transpose()
     }
 
     /// Record a completed effect. First writer wins; duplicates are no-ops.
     pub async fn record(&self, run_id: &str, effect_key: &str, result: &JsonValue) -> Result<()> {
+        let mut tx = crate::system_tx::begin(
+            &self.pool,
+            "record an effect receipt",
+            crate::system_tx::Isolation::ReadCommitted,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO public.tool_effect_receipts (run_id, effect_key, result) VALUES ($1,$2,$3) \
              ON CONFLICT (run_id, effect_key) DO NOTHING",
@@ -73,9 +90,10 @@ impl EffectReceiptRepository {
         .bind(run_id)
         .bind(effect_key)
         .bind(result)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(DbError::from)?;
+        tx.commit().await?;
         Ok(())
     }
 }
