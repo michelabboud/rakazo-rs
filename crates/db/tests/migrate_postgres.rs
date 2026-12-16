@@ -1,19 +1,20 @@
 //! Gated integration test for the SQLx migration runner (`migrate_all`):
 //! runs only when TEST_DATABASE_URL is set (point it at a disposable
-//! Postgres, e.g. `postgres:18-alpine`); when unset it passes as skipped,
-//! mirroring `queue_pg_postgres.rs`.
+//! Postgres, e.g. `postgres:18-alpine`, whose role needs CREATEDB); when
+//! unset it passes as skipped, mirroring `queue_pg_postgres.rs`.
 //!
-//! The base migration is applied into a unique throwaway schema (the
-//! connection URL gains `-c search_path=<schema>`), so the test never
-//! touches the `public` schema of a shared database: fresh schema ->
-//! `migrate_all` -> 182 base tables exist -> second run is a no-op. The
-//! schema is dropped at the end.
+//! The base migration is applied into a unique throwaway database, so
+//! the test never touches a shared database: fresh database ->
+//! `migrate_all` -> every base table exists -> second run is a no-op.
+//! The database is dropped at the end. (The base dump is
+//! schema-qualified for `public`/`rakazo_private`, so the old
+//! throwaway-schema isolation via search_path no longer works.)
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rakazo_db::{BASE_TABLE_COUNT, migrate_all};
 use sqlx::AssertSqlSafe;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 fn nonce() -> String {
     let nanos = SystemTime::now()
@@ -23,39 +24,12 @@ fn nonce() -> String {
     format!("{}-{}", std::process::id(), nanos)
 }
 
-/// Appends `-c search_path=<schema>` to the connection URL's `options`
-/// parameter, mirroring `deferred::with_lock_timeout`.
-fn with_search_path(url: &str, schema: &str) -> String {
-    let token = format!("-c+search_path%3D{schema}");
-    let (base, fragment) = match url.split_once('#') {
-        Some((b, f)) => (b, format!("#{f}")),
-        None => (url, String::new()),
-    };
-    let Some((head, query)) = base.split_once('?') else {
-        return format!("{base}?options={token}{fragment}");
-    };
-    let mut parts: Vec<String> = query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
-    match parts.iter_mut().find(|p| p.starts_with("options=")) {
-        Some(p) => {
-            p.push('+');
-            p.push_str(&token);
-        }
-        None => parts.push(format!("options={token}")),
-    }
-    format!("{head}?{}{fragment}", parts.join("&"))
-}
-
-async fn base_table_count(pool: &sqlx::PgPool, schema: &str) -> i64 {
+async fn base_table_count(pool: &sqlx::PgPool) -> i64 {
     sqlx::query_scalar::<_, i64>(
         "SELECT count(*)::bigint FROM information_schema.tables \
-         WHERE table_schema = $1 AND table_type = 'BASE TABLE' \
+         WHERE table_schema IN ('public', 'rakazo_private') AND table_type = 'BASE TABLE' \
          AND table_name NOT IN ('rakazo_schema_migrations', '_deferred_migrations')",
     )
-    .bind(schema)
     .fetch_one(pool)
     .await
     .expect("count base tables")
@@ -70,33 +44,35 @@ async fn migrate_all_fresh_then_noop() {
         .filter(|v| !v.is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
 
-    let schema = format!("rakazo_migtest_{}", nonce().replace('-', "_"));
+    let dbname = format!("rakazo_migtest_{}", nonce().replace('-', "_"));
+    let options: PgConnectOptions = url.parse().expect("parse TEST_DATABASE_URL");
     let admin = PgPoolOptions::new()
         .max_connections(2)
-        .connect(&url)
+        .connect_with(options.clone())
         .await
         .expect("connect TEST_DATABASE_URL");
-    // `schema` is generated above from [a-z0-9_], never user input.
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+    // `dbname` is generated above from [a-z0-9_], never user input.
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{dbname}\"")))
         .execute(&admin)
         .await
-        .expect("create throwaway schema");
+        .expect("create throwaway database");
 
-    let scoped_url = with_search_path(&url, &schema);
     let pool = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&scoped_url)
+        .connect_with(options.database(&dbname))
         .await
-        .expect("connect with search_path");
+        .expect("connect throwaway database");
 
-    // Fresh schema: the base migration applies exactly once.
+    let expected_tables = i64::try_from(BASE_TABLE_COUNT).expect("table count fits i64");
+
+    // Fresh database: the base migration applies exactly once.
     let first = migrate_all(&pool).await.expect("first migrate_all");
     assert_eq!(first.applied_now, vec!["0001_base"]);
     assert!(first.already_applied.is_empty());
     assert!(first.held_back.is_empty());
     assert_eq!(
-        base_table_count(&pool, &schema).await,
-        i64::try_from(BASE_TABLE_COUNT).expect("table count fits i64"),
+        base_table_count(&pool).await,
+        expected_tables,
         "base migration created every model table"
     );
 
@@ -113,12 +89,20 @@ async fn migrate_all_fresh_then_noop() {
     assert!(second.applied_now.is_empty(), "second run applies nothing");
     assert_eq!(second.already_applied, vec!["0001_base"]);
     assert!(second.held_back.is_empty());
-    assert_eq!(base_table_count(&pool, &schema).await, 182);
+    assert_eq!(base_table_count(&pool).await, expected_tables);
 
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&dbname)
+    .execute(&admin)
+    .await
+    .expect("terminate throwaway backends");
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{dbname}\"")))
         .execute(&admin)
         .await
-        .expect("drop throwaway schema");
+        .expect("drop throwaway database");
     admin.close().await;
 }

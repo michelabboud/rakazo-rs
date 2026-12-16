@@ -17,7 +17,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-async fn with_schema<F, Fut>(exercise: F)
+async fn with_database<F, Fut>(exercise: F)
 where
     F: FnOnce(PgPool, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -30,21 +30,21 @@ where
         .connect_with(options.clone())
         .await
         .unwrap();
-    let schema: String =
+    let dbname: String =
         sqlx::query_scalar("SELECT 'row_decoding_' || replace(gen_random_uuid()::text, '-', '')")
             .fetch_one(&admin)
             .await
             .unwrap();
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{dbname}\"")))
         .execute(&admin)
         .await
         .unwrap();
     let pool = PgPoolOptions::new().max_connections(4).connect_lazy_with(
-        options.options([("search_path", schema.as_str()), ("TimeZone", NON_UTC)]),
+        options.database(&dbname).options([("TimeZone", NON_UTC)]),
     );
     let check = tokio::spawn({
         let pool = pool.clone();
-        let schema = schema.clone();
+        let dbname = dbname.clone();
         async move {
             let zone: String = sqlx::query_scalar("SHOW TimeZone")
                 .fetch_one(&pool)
@@ -53,13 +53,21 @@ where
             // SQL that mixes both column types relies on the driver selecting UTC.
             assert_eq!(zone, "UTC");
             migrate_all(&pool).await.unwrap();
-            exercise(pool, schema).await;
+            exercise(pool, dbname).await;
         }
     })
     .await;
     pool.close().await;
-    cleanup_public_rows(&admin, &schema).await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+    cleanup_public_rows(&admin, &dbname).await;
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&dbname)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{dbname}\"")))
         .execute(&admin)
         .await
         .unwrap();
@@ -115,7 +123,7 @@ async fn sql(pool: &PgPool, statement: &'static str) {
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_api_key_reads_both_timestamp_types_and_enforces_expiry() {
     for prisma in [false, true] {
-        with_schema(async move |pool, _| {
+        with_database(async move |pool, _| {
             if prisma {
                 sql(&pool, r#"ALTER TABLE api_keys
                     ALTER "createdAt" TYPE timestamp(3) USING "createdAt" AT TIME ZONE 'UTC',
@@ -124,6 +132,7 @@ async fn pg_api_key_reads_both_timestamp_types_and_enforces_expiry() {
                     ALTER "expiresAt" TYPE timestamp(3) USING "expiresAt" AT TIME ZONE 'UTC'"#).await;
             }
 
+            sql(&pool, r#"INSERT INTO "user" (id, email, name, "updatedAt") VALUES ('owner', 'owner@example.invalid', 'Owner', now())"#).await;
             let reading = read_non_utc(&pool).await;
             let repo = ApiKeyRepository::new(reading.clone());
             let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
@@ -174,9 +183,10 @@ async fn pg_api_key_reads_both_timestamp_types_and_enforces_expiry() {
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_content_migration_stops_at_an_unreadable_row_and_resumes() {
     for table in ["messages", "events", "tasks"] {
-        with_schema(async move |pool, _| {
+        with_database(async move |pool, _| {
+            seed_parents(&pool).await;
             sql(&pool, r#"
-                INSERT INTO threads (id, "spaceId", "userId") VALUES ('thread', 'space', 'owner');
+                INSERT INTO threads (id, "spaceId", "userId", "botId") VALUES ('thread', 'space', 'owner', 'bot');
                 INSERT INTO messages (id, "threadId", seq, role, "searchTokens", blocks)
                 VALUES ('a', 'thread', 1, 'user', '{}', '[{"kind":"text","text":"first message"}]'),
                        ('b', 'thread', 2, 'user', '{}', '[{"kind":"text","text":"second message"}]'),
@@ -239,15 +249,40 @@ async fn seed_conversation(pool: &PgPool) {
     sql(
         pool,
         r#"
+        INSERT INTO organization (id, slug, name, "createdAt")
+            VALUES ('org', 'org', 'Org', now());
         INSERT INTO "user" (id, email, name, "updatedAt")
             VALUES ('owner', 'owner@example.invalid', 'Owner', now());
         INSERT INTO spaces (id, "organizationId", name) VALUES ('space', 'org', 'Space');
+        INSERT INTO member (id, "organizationId", "userId", role, "createdAt")
+            VALUES ('member-owner', 'org', 'owner', 'admin', now());
         INSERT INTO space_members (id, "spaceId", "organizationId", "userId", "createdAt")
             VALUES ('member', 'space', 'org', 'owner', now());
         INSERT INTO bots (id, "spaceId", "userId", name, color, "conversationMode", "updatedAt")
             VALUES ('bot', 'space', 'owner', 'Bot', 'blue', 'shared', now());
         INSERT INTO threads (id, "spaceId", "userId", "botId")
             VALUES ('thread', 'space', 'owner', 'bot');
+        INSERT INTO tasks (id, "spaceId", "threadId", "botId", "userId", status, prompt, "updatedAt")
+            VALUES ('task', 'space', 'thread', 'bot', 'owner', 'queued', 'fixture task', now());
+    "#,
+    )
+    .await;
+}
+
+/// Parent rows the FK-bearing seed inserts reference: the organization,
+/// the owner user, the space, and the bot. Tests that insert their own
+/// threads/tasks/messages seed only these and keep their own rows.
+async fn seed_parents(pool: &PgPool) {
+    sql(
+        pool,
+        r#"
+        INSERT INTO organization (id, slug, name, "createdAt")
+            VALUES ('org', 'org', 'Org', now());
+        INSERT INTO "user" (id, email, name, "updatedAt")
+            VALUES ('owner', 'owner@example.invalid', 'Owner', now());
+        INSERT INTO spaces (id, "organizationId", name) VALUES ('space', 'org', 'Space');
+        INSERT INTO bots (id, "spaceId", "userId", name, color, "conversationMode", "updatedAt")
+            VALUES ('bot', 'space', 'owner', 'Bot', 'blue', 'shared', now());
     "#,
     )
     .await;
@@ -257,7 +292,7 @@ async fn seed_conversation(pool: &PgPool) {
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_routines_read_both_timestamp_types_and_skip_an_unreadable_due_row() {
     for prisma in [false, true] {
-        with_schema(async move |pool, prefix| {
+        with_database(async move |pool, prefix| {
             PgJobQueue::new(pool.clone()).migrate().await.unwrap();
             ensure_run_schema(&pool).await.unwrap();
             if prisma {
@@ -355,7 +390,7 @@ async fn pg_routines_read_both_timestamp_types_and_skip_an_unreadable_due_row() 
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_outbound_reads_both_types_and_settles_a_readable_row_after_a_skip() {
     for prisma in [false, true] {
-        with_schema(async move |pool, prefix| {
+        with_database(async move |pool, prefix| {
             PgJobQueue::new(pool.clone()).migrate().await.unwrap();
             if prisma {
                 sql(&pool, r#"
@@ -371,6 +406,7 @@ async fn pg_outbound_reads_both_types_and_settles_a_readable_row_after_a_skip() 
                 "#).await;
             }
             let prior = DateTime::from_timestamp_millis((Utc::now() + TimeDelta::hours(1)).timestamp_millis()).unwrap();
+            seed_parents(&pool).await;
             sqlx::query(r#"INSERT INTO messaging_identities
                 (id, provider, address, "userId", "spaceId", "botId", "lastInboundAt", "updatedAt")
                 VALUES ('linked', 'fixture', 'recipient', 'owner', 'space', 'bot', $1, $1)"#)
@@ -445,7 +481,7 @@ async fn pg_outbound_reads_both_types_and_settles_a_readable_row_after_a_skip() 
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_public_task_grant_uses_api_key_expiry_and_rejects_an_unreadable_snapshot() {
     for prisma in [false, true] {
-        with_schema(async move |pool, prefix| {
+        with_database(async move |pool, prefix| {
             seed_conversation(&pool).await;
             ensure_run_schema(&pool).await.unwrap();
             if prisma {
@@ -477,11 +513,12 @@ async fn pg_public_task_grant_uses_api_key_expiry_and_rejects_an_unreadable_snap
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_content_reencryption_uses_the_current_key_after_opening_an_old_row() {
-    with_schema(async |pool, _| {
+    with_database(async |pool, _| {
+        seed_parents(&pool).await;
         sql(
             &pool,
             r#"
-            INSERT INTO threads (id, "spaceId", "userId") VALUES ('thread', 'space', 'owner');
+            INSERT INTO threads (id, "spaceId", "userId", "botId") VALUES ('thread', 'space', 'owner', 'bot');
             INSERT INTO messages (id, "threadId", seq, role, "searchTokens", blocks)
                 VALUES ('message', 'thread', 1, 'user', '{}', '[{"kind":"text","text":"first message"}]');
         "#,

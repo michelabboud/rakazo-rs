@@ -1,5 +1,11 @@
 # Changelog
 
+## checkpoint/0.2.65 — Live tests run on the real base schema
+
+- **Fresh database per test:** the PostgreSQL suites that apply the base schema now each create and drop their own database instead of a throwaway schema, because the real dump names its schemas explicitly. Seed rows now insert the parent rows the real foreign keys require.
+- **Schema comparison fixed:** describing a database with sequences no longer fails on the sequence data type.
+- **Verified:** the full live suite passes on the real base — organization foundation 19, row decoding 6, routine order, migration, schema comparison, queues and realtime — plus 95 library tests; Clippy clean.
+
 ## checkpoint/0.2.64 — Real TypeScript base schema
 
 - **Full base dump:** the embedded base schema is now a schema-only dump of a database migrated by all 422 TypeScript migrations, replacing the 182-table model sketch. It carries every constraint, index, trigger, function and policy TypeScript leaves behind: 183 tables, 211 policies, 32 triggers, 32 functions and 301 foreign keys. The head records the last migration and a fingerprint over all finished migrations, and creates the restricted runtime role.

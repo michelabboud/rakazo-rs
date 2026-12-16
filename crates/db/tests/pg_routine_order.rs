@@ -13,33 +13,44 @@ async fn pg_routine_batches_visit_member_threads_in_the_same_order() {
     let admin = PgPoolOptions::new().connect_with(options.clone()).await.expect("connect TEST_DATABASE_URL");
     PgJobQueue::new(admin.clone()).migrate().await.unwrap();
     rakazo_db::public_tasks::ensure_run_schema(&admin).await.unwrap();
-    let schema: String = sqlx::query_scalar("SELECT 'routine_order_' || replace(gen_random_uuid()::text, '-', '')")
+    let dbname: String = sqlx::query_scalar("SELECT 'routine_order_' || replace(gen_random_uuid()::text, '-', '')")
         .fetch_one(&admin).await.unwrap();
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{dbname}\"")))
         .execute(&admin).await.unwrap();
     let pool = PgPoolOptions::new().max_connections(2)
-        .connect_lazy_with(options.options([("search_path", schema.as_str())]));
+        .connect_lazy_with(options.database(&dbname));
 
-    let checked = tokio::spawn(check_claims(pool.clone(), schema.clone())).await;
+    let checked = tokio::spawn(check_claims(pool.clone(), dbname.clone())).await;
     pool.close().await;
-    let prefix = format!("run-routine-{schema}-");
+    let prefix = format!("run-routine-{dbname}-");
     sqlx::query("DELETE FROM public.rakazo_jobs WHERE starts_with(payload->>'runId', $1)")
         .bind(&prefix).execute(&admin).await.unwrap();
     sqlx::query("DELETE FROM public.rakazo_runs WHERE starts_with(run_id, $1)")
         .bind(&prefix).execute(&admin).await.unwrap();
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()")
+        .bind(&dbname).execute(&admin).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{dbname}\"")))
         .execute(&admin).await.unwrap();
     checked.unwrap();
 }
 
 async fn check_claims(pool: PgPool, prefix: String) {
     rakazo_db::migrate_all(&pool).await.unwrap();
+    PgJobQueue::new(pool.clone()).migrate().await.unwrap();
+    rakazo_db::public_tasks::ensure_run_schema(&pool).await.unwrap();
     let now = chrono::DateTime::UNIX_EPOCH;
+    sqlx::query(r#"INSERT INTO organization (id,slug,name,"createdAt") VALUES ('org','org','Org',now())"#)
+        .execute(&pool).await.unwrap();
     sqlx::query(r#"INSERT INTO spaces (id,"organizationId",name) VALUES ('space','org','Routine order')"#)
         .execute(&pool).await.unwrap();
     sqlx::query(
         r#"INSERT INTO "user" (id,name,email,"updatedAt")
            VALUES ('a','A','a@example.invalid',$1), ('b','B','b@example.invalid',$1)"#,
+    )
+    .bind(now).execute(&pool).await.unwrap();
+    sqlx::query(
+        r#"INSERT INTO member (id,"organizationId","userId",role,"createdAt")
+           VALUES ('ma','org','a','member',$1), ('mb','org','b','member',$1)"#,
     )
     .bind(now).execute(&pool).await.unwrap();
     sqlx::query(

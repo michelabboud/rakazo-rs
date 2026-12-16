@@ -238,7 +238,7 @@ pub async fn describe(conn: &mut PgConnection) -> Result<SchemaDescription> {
 
     // Sequences.
     let query = format!(
-        "SELECT schemaname, sequencename, data_type, start_value::text, \
+        "SELECT schemaname, sequencename, data_type::text, start_value::text, \
            increment_by::text, min_value::text, max_value::text, cache_size::text, \
            cycle::text \
          FROM pg_sequences WHERE schemaname IN {COUNTED_SCHEMAS}"

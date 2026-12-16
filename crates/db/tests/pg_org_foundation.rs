@@ -6,16 +6,18 @@
 //! `#[ignore]`d and runs only when `TEST_DATABASE_URL` is set (point it
 //! at a disposable Postgres, e.g. the rakazo-pg18-test container); when
 //! unset the suite passes as skipped. Each test migrates a fresh
-//! throwaway schema via `migrate_all` (the 0001 base) and drops it after,
-//! pass or panic. NOTIFY is database-wide, so run with
-//! `--test-threads=1` and collect by unique topic prefix.
+//! throwaway database via `migrate_all` (the 0001 base) and drops it
+//! after, pass or panic. NOTIFY is database-wide, so run with
+//! `--test-threads=1` and collect by unique topic prefix. (The base
+//! dump is schema-qualified for `public`/`rakazo_private`, so the old
+//! throwaway-schema isolation no longer works; a dedicated database
+//! per test replaces it.)
 //!
 //! Runnable today on the base schema: items 1, 2, 3, 4b, 5, 6, 7, 8a,
 //! 9 (record-level substitute), 10, 11, and the system_tx begin branches.
-//! Production proof branches (a real `app_rls_bypass()` with RLS lands
-//! with the schema lane) and the append-only refusal are not asserted
-//! here; the stub-function tests below pin the guard logic against
-//! schema-local stand-ins instead.
+//! The stub-function tests below pin the guard logic by replacing the
+//! base dump's `public.app_rls_bypass()` inside the throwaway database
+//! only.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -41,10 +43,12 @@ fn test_url() -> String {
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test")
 }
 
-/// Run one test body against a fresh migrated throwaway schema, dropping
-/// the schema afterwards even when the body panics. Copied from
+/// Run one test body against a fresh migrated throwaway database,
+/// dropping the database afterwards even when the body panics. The
+/// exercise receives the database name as its second argument (unique
+/// prefix for lock names, roles and run ids). Copied from
 /// pg_row_decoding.rs, prefix `org_foundation_`, TimeZone pinned to UTC.
-async fn with_schema<F, Fut>(exercise: F)
+async fn with_database<F, Fut>(exercise: F)
 where
     F: FnOnce(PgPool, String) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -54,30 +58,38 @@ where
         .connect_with(options.clone())
         .await
         .unwrap();
-    let schema: String =
+    let dbname: String =
         sqlx::query_scalar("SELECT 'org_foundation_' || replace(gen_random_uuid()::text, '-', '')")
             .fetch_one(&admin)
             .await
             .unwrap();
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{dbname}\"")))
         .execute(&admin)
         .await
         .unwrap();
     let pool = PgPoolOptions::new().max_connections(4).connect_lazy_with(
-        options.options([("search_path", schema.as_str()), ("TimeZone", "UTC")]),
+        options.database(&dbname).options([("TimeZone", "UTC")]),
     );
     let check = tokio::spawn({
         let pool = pool.clone();
-        let schema = schema.clone();
+        let dbname = dbname.clone();
         async move {
             migrate_all(&pool).await.unwrap();
-            exercise(pool, schema).await;
+            exercise(pool, dbname).await;
         }
     })
     .await;
     pool.close().await;
-    cleanup_public_rows(&admin, &schema).await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+    cleanup_public_rows(&admin, &dbname).await;
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&dbname)
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{dbname}\"")))
         .execute(&admin)
         .await
         .unwrap();
@@ -337,7 +349,7 @@ fn metadata_keys(row: &AuditRow) -> BTreeSet<String> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn roster_listen_wire_topics_empty_payload_no_dedup() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         let mut listener = connect_listener(&pool).await;
         roster(&pool, &["acc1-s1", "acc1-s2"], &["acc1-u1"]);
         let got = collect_matching(&mut listener, 3, "roster-").await;
@@ -370,7 +382,7 @@ async fn roster_listen_wire_topics_empty_payload_no_dedup() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn organization_now_signals_non_guests_once() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-a", "2024-01-01T00:00:00Z").await;
         for (id, name) in [
             ("u-owner", "Owner"),
@@ -413,7 +425,7 @@ async fn organization_now_signals_non_guests_once() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn organization_now_guest_only_org_and_also_nonmember() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-gonly", "2024-01-01T00:00:00Z").await;
         seed_user(&pool, "u-guest9", "Guest Nine", "u-guest9@example.invalid").await;
         seed_member(&pool, "m-g9", "org-gonly", "u-guest9", "guest", "2024-01-01T00:00:00Z").await;
@@ -441,7 +453,7 @@ async fn organization_now_guest_only_org_and_also_nonmember() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn organization_now_rereads_membership_each_call() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-reread", "2024-01-01T00:00:00Z").await;
         for id in ["u-owner", "u-member", "u-new9"] {
             seed_user(&pool, id, id, &format!("{id}@example.invalid")).await;
@@ -486,7 +498,7 @@ async fn organization_now_rereads_membership_each_call() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn vault_scope_publish_reaches_listener() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         let mut listener = connect_listener(&pool).await;
         publish(&pool, &vault_scope("acc3-u1"), SpaceChangeKind::Vault).await;
         publish(&pool, &pages_scope("acc3-u1"), SpaceChangeKind::Pages).await;
@@ -533,7 +545,7 @@ async fn vault_scope_publish_reaches_listener() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn security_record_writes_audit_for_full_member_and_skips_failed_signin() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-a", "2024-01-01T00:00:00Z").await;
         seed_user(&pool, "u-member", "Member", "u-member@example.invalid").await;
         seed_space(&pool, "space-a-default", "org-a", "Space A", true, None).await;
@@ -621,7 +633,7 @@ fn four_keys() -> BTreeSet<String> {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn audit_destinations_no_space_and_explicit_org() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         for org in ["org-a", "org-b", "org-c"] {
             seed_org(&pool, org, "2024-01-01T00:00:00Z").await;
         }
@@ -667,7 +679,7 @@ async fn audit_destinations_no_space_and_explicit_org() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn guest_outsider_vault_row_is_withheld_without_label() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-a", "2024-01-01T00:00:00Z").await;
         seed_user(&pool, "u-guest6", "Guest Six", "u-guest6@example.invalid").await;
         seed_space(&pool, "space-6", "org-a", "Space Six", false, None).await;
@@ -723,7 +735,7 @@ async fn guest_outsider_vault_row_is_withheld_without_label() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn user_own_account_item_without_personal_org_lands_withheld() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-a", "2024-01-01T00:00:00Z").await;
         seed_user(&pool, "u-own6b", "Own", "u-own6b@example.invalid").await;
         seed_space(&pool, "space-6b", "org-a", "Space Six B", true, None).await;
@@ -766,7 +778,7 @@ async fn user_own_account_item_without_personal_org_lands_withheld() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn audit_account_vault_own_action_oldest_owned_only() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         for org in ["org-space7", "org-dead7", "org-old7", "org-newer7"] {
             seed_org(&pool, org, "2024-01-01T00:00:00Z").await;
         }
@@ -827,7 +839,7 @@ async fn audit_account_vault_own_action_oldest_owned_only() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn audit_account_vault_bot_for_guest_two_rows_shared_created_at() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         for org in ["org-space7b", "org-old7b", "org-newer7b"] {
             seed_org(&pool, org, "2024-01-01T00:00:00Z").await;
         }
@@ -893,7 +905,7 @@ async fn audit_account_vault_bot_for_guest_two_rows_shared_created_at() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn record_in_rollback_invisible_commit_visible() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org8-a", "2024-01-01T00:00:00Z").await;
         seed_org(&pool, "org8-b", "2024-01-01T00:00:00Z").await;
         seed_user(&pool, "u8", "User Eight", "u8@example.invalid").await;
@@ -983,7 +995,7 @@ async fn record_in_rollback_invisible_commit_visible() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn tool1_audit_rows_keep_their_shape_and_missing_space_drops() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         seed_org(&pool, "org-tool1", "2024-01-01T00:00:00Z").await;
         seed_user(&pool, "u-tool1", "Tool User", "u-tool1@example.invalid").await;
         seed_space(&pool, "sp-tool1", "org-tool1", "Tool Space", true, None).await;
@@ -1034,7 +1046,7 @@ async fn tool1_audit_rows_keep_their_shape_and_missing_space_drops() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn serializable_conflict_is_retryable_and_repeat_succeeds() {
-    with_schema(|pool, _schema| async move {
+    with_database(|pool, _schema| async move {
         sqlx::query(
             "CREATE TABLE org1_conflict_probe (id TEXT PRIMARY KEY, grp TEXT NOT NULL, v INTEGER NOT NULL)",
         )
@@ -1120,7 +1132,7 @@ async fn serializable_conflict_is_retryable_and_repeat_succeeds() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn lock_name_blocks_second_transaction_until_commit() {
-    with_schema(|pool, schema| async move {
+    with_database(|pool, schema| async move {
         let name = format!("org-foundation-lock-{schema}");
         let mut holder = begin(&pool, "lock holder", Isolation::ReadCommitted)
             .await
@@ -1186,14 +1198,14 @@ async fn lock_name_blocks_second_transaction_until_commit() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn system_tx_begin_proceeds_without_bypass_function_on_base_schema() {
-    with_schema(|pool, _schema| async move {
+async fn system_tx_begin_proceeds_on_base_schema() {
+    with_database(|pool, _schema| async move {
         let exists: bool =
             sqlx::query_scalar("SELECT to_regprocedure('app_rls_bypass()') IS NOT NULL")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(!exists, "premise: the 0001 base defines no app_rls_bypass()");
+        assert!(exists, "premise: the 0001 base defines app_rls_bypass()");
 
         let mut tx = begin(&pool, "begin absent-function probe", Isolation::ReadCommitted)
             .await
@@ -1226,8 +1238,9 @@ async fn system_tx_begin_proceeds_without_bypass_function_on_base_schema() {
         assert_eq!(one, 1);
         tx.rollback().await.unwrap();
 
-        // Function absent + RLS enabled: the guard skips the proof and
-        // begin still proceeds (no-function databases keep working).
+        // RLS enabled on audit_events: the superuser owner pool still
+        // skips the proof (row security does not apply to it) and begin
+        // proceeds.
         sqlx::query("ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY")
             .execute(&pool)
             .await
@@ -1243,7 +1256,7 @@ async fn system_tx_begin_proceeds_without_bypass_function_on_base_schema() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn system_tx_begin_applies_isolation_level_and_local_utc() {
-    with_schema(|pool, schema| async move {
+    with_database(|pool, schema| async move {
         let options: PgConnectOptions = test_url().parse().expect("parse TEST_DATABASE_URL");
 
         // A serializable session default discriminates the ReadCommitted
@@ -1258,7 +1271,7 @@ async fn system_tx_begin_applies_isolation_level_and_local_utc() {
                     Ok(())
                 })
             })
-            .connect_with(options.clone().options([("search_path", schema.as_str())]))
+            .connect_with(options.clone().database(&schema))
             .await
             .unwrap();
         let mut tx = begin(&serial_pool, "isolation rc probe", Isolation::ReadCommitted)
@@ -1295,12 +1308,7 @@ async fn system_tx_begin_applies_isolation_level_and_local_utc() {
                     Ok(())
                 })
             })
-            .connect_with(
-                options.options([
-                    ("search_path", schema.as_str()),
-                    ("TimeZone", "UTC"),
-                ]),
-            )
+            .connect_with(options.database(&schema).options([("TimeZone", "UTC")]))
             .await
             .unwrap();
         let zone: String = sqlx::query_scalar("SHOW TimeZone")
@@ -1330,12 +1338,12 @@ async fn system_tx_begin_applies_isolation_level_and_local_utc() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn system_tx_begin_errors_when_bypass_function_returns_false() {
-    with_schema(|pool, schema| async move {
-        // Schema-local constant stub in the throwaway schema only (never
-        // public): the real TS body needs rakazo_private.rls_bypass_keys,
-        // which the 0001 base does not carry.
+    with_database(|pool, schema| async move {
+        // Constant stub replacing the base dump's function inside this
+        // throwaway database only: the real TS body reads
+        // rakazo_private.rls_bypass_keys.
         sqlx::query(
-            "CREATE FUNCTION app_rls_bypass() RETURNS boolean LANGUAGE sql STABLE AS $$SELECT false$$",
+            "CREATE OR REPLACE FUNCTION app_rls_bypass() RETURNS boolean LANGUAGE sql STABLE AS $$SELECT false$$",
         )
         .execute(&pool)
         .await
@@ -1349,7 +1357,7 @@ async fn system_tx_begin_errors_when_bypass_function_returns_false() {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(exists, "premise: schema-local stub resolves via search_path");
+        assert!(exists, "premise: stub resolves");
         let proved: bool = sqlx::query_scalar("SELECT app_rls_bypass()")
             .fetch_one(&pool)
             .await
@@ -1371,7 +1379,7 @@ async fn system_tx_begin_errors_when_bypass_function_returns_false() {
         .await
         .unwrap();
         sqlx::query(AssertSqlSafe(format!(
-            "GRANT USAGE ON SCHEMA {schema} TO {role}"
+            "GRANT USAGE ON SCHEMA public TO {role}"
         )))
         .execute(&pool)
         .await
@@ -1381,7 +1389,7 @@ async fn system_tx_begin_errors_when_bypass_function_returns_false() {
             .expect("parse TEST_DATABASE_URL")
             .username(&role)
             .password("probe-pw")
-            .options([("search_path", schema.as_str())]);
+            .database(&schema);
         let restricted_pool = PgPoolOptions::new()
             .max_connections(2)
             .connect_with(restricted_options)
@@ -1405,7 +1413,7 @@ async fn system_tx_begin_errors_when_bypass_function_returns_false() {
         assert_eq!(one, 1, "pool still usable after a refused begin");
         restricted_pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
-            "REVOKE ALL ON SCHEMA {schema} FROM {role}"
+            "REVOKE ALL ON SCHEMA public FROM {role}"
         )))
         .execute(&pool)
         .await
@@ -1421,9 +1429,9 @@ async fn system_tx_begin_errors_when_bypass_function_returns_false() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn system_tx_begin_proceeds_when_bypass_function_returns_true() {
-    with_schema(|pool, schema| async move {
+    with_database(|pool, schema| async move {
         sqlx::query(
-            "CREATE FUNCTION app_rls_bypass() RETURNS boolean LANGUAGE sql STABLE AS $$SELECT true$$",
+            "CREATE OR REPLACE FUNCTION app_rls_bypass() RETURNS boolean LANGUAGE sql STABLE AS $$SELECT true$$",
         )
         .execute(&pool)
         .await
@@ -1445,7 +1453,7 @@ async fn system_tx_begin_proceeds_when_bypass_function_returns_true() {
         .await
         .unwrap();
         sqlx::query(AssertSqlSafe(format!(
-            "GRANT USAGE ON SCHEMA {schema} TO {role}"
+            "GRANT USAGE ON SCHEMA public TO {role}"
         )))
         .execute(&pool)
         .await
@@ -1455,7 +1463,7 @@ async fn system_tx_begin_proceeds_when_bypass_function_returns_true() {
             .expect("parse TEST_DATABASE_URL")
             .username(&role)
             .password("probe-pw")
-            .options([("search_path", schema.as_str())]);
+            .database(&schema);
         let restricted_pool = PgPoolOptions::new()
             .max_connections(2)
             .connect_with(restricted_options)
@@ -1489,7 +1497,7 @@ async fn system_tx_begin_proceeds_when_bypass_function_returns_true() {
         }
         restricted_pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
-            "REVOKE ALL ON SCHEMA {schema} FROM {role}"
+            "REVOKE ALL ON SCHEMA public FROM {role}"
         )))
         .execute(&pool)
         .await
