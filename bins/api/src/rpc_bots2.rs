@@ -1957,7 +1957,7 @@ fn pg_inbound_email_domain() -> Option<String> {
 /// Published inbound origin for webhook URLs (TS
 /// `env.publishedInboundOrigin` from the ingress provider's
 /// `INGRESS_PUBLIC_URL`, packages/adapters ingress-factory.ts).
-fn pg_published_inbound_origin() -> Option<String> {
+pub(crate) fn pg_published_inbound_origin() -> Option<String> {
     std::env::var("INGRESS_PUBLIC_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -1972,7 +1972,7 @@ fn pg_published_inbound_origin() -> Option<String> {
 /// Admin roster for the PG twin (TS `RAKAZO_ADMIN_EMAILS`, env.ts:
 /// comma/whitespace list, lowercased; `isAdmin` matches the actor's
 /// verified email — the session email stands in, as in memory).
-fn pg_admin_emails() -> Vec<String> {
+pub(crate) fn pg_admin_emails() -> Vec<String> {
     std::env::var("RAKAZO_ADMIN_EMAILS")
         .unwrap_or_default()
         .split(|c: char| c == ',' || c.is_whitespace())

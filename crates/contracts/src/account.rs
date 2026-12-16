@@ -104,6 +104,36 @@ pub fn is_valid_time_zone(value: &str) -> bool {
     )
 }
 
+/// TS `LAB_FEATURES` (contracts labs.ts), fixed rail order.
+pub const LAB_FEATURES: [&str; 5] = ["mail", "calendar", "board", "collections", "brief_updates"];
+
+/// TS `resolveLabs`: the stored features this release still knows,
+/// plus the features the deployment turns on for everyone, in
+/// `LAB_FEATURES` order.
+pub fn resolve_labs(stored: &[String], deployment: &[String]) -> Vec<String> {
+    LAB_FEATURES
+        .iter()
+        .filter(|feature| {
+            deployment.iter().any(|d| d == *feature) || stored.iter().any(|s| s == *feature)
+        })
+        .map(|f| (*f).to_owned())
+        .collect()
+}
+
+/// TS `toggleStoredLab`: filter the feature out, re-append it at
+/// the end when enabled; other stored names (even unknown ones) stay.
+pub fn toggle_stored_lab(stored: &[String], feature: &str, enabled: bool) -> Vec<String> {
+    let mut next: Vec<String> = stored
+        .iter()
+        .filter(|s| s.as_str() != feature)
+        .cloned()
+        .collect();
+    if enabled {
+        next.push(feature.to_owned());
+    }
+    next
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppLocale {
     #[serde(rename = "en")]

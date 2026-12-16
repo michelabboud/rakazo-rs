@@ -58,7 +58,8 @@ use rakazo_contracts::{
         ExportManifestBot, FirstBotOutput, HealthOutput, Me, OkOutput, OnboardingChecklist,
         OnboardingChecklistStep, OnboardingChecklistStepId, OnboardingStartOutput,
         PreferencesUpdateInput, SIGNUP_SURVEY_REASON_MAX, SIGNUP_SURVEY_SOURCE_MAX, SignupSurvey,
-        UrlOutput, is_valid_time_zone, signup_survey_asks_team_size,
+        LAB_FEATURES, UrlOutput, is_valid_time_zone, resolve_labs, signup_survey_asks_team_size,
+        toggle_stored_lab,
     },
     bots::{Bot, FIRST_BOT_SPAWN_KEY},
     bots_avatar::{BOT_COLOR_LIST, BotAvatarSet, resolve_bot_avatar_set},
@@ -89,8 +90,6 @@ pub const MAX_API_KEYS_PER_ACCOUNT: usize = 50;
 const API_KEY_NAME_LIMIT: usize = 64;
 /// TS `AI_PRIVACY_URL` (contracts account/ai-consent.ts).
 const AI_PRIVACY_URL: &str = "https://rakazo.com/privacy/";
-/// TS `LAB_FEATURES` (contracts labs.ts), fixed rail order.
-const LAB_FEATURES: [&str; 5] = ["mail", "calendar", "board", "collections", "brief_updates"];
 /// TS `ONBOARDING_CHECKLIST_REWARD_CENTS`: every step pays 200.
 const CHECKLIST_REWARD_CENTS: i64 = 200;
 /// TS onboarding checklist eligibility window: 30 days.
@@ -721,33 +720,12 @@ fn ensure_user_locked(inner: &mut Inner, actor: &Actor) -> UserRecord {
         .clone()
 }
 
-/// TS `resolveLabs` with no deployment labs: known stored features only.
-fn resolve_labs(stored: &[String]) -> Vec<String> {
-    LAB_FEATURES
-        .iter()
-        .filter(|f| stored.iter().any(|s| s == *f))
-        .map(|f| (*f).to_owned())
-        .collect()
-}
-
-/// TS `toggleStoredLab`: filter the feature out, re-append when enabled.
-fn toggle_stored_lab(stored: &[String], feature: &str, enabled: bool) -> Vec<String> {
-    let mut next: Vec<String> = stored
-        .iter()
-        .filter(|s| s.as_str() != feature)
-        .cloned()
-        .collect();
-    if enabled {
-        next.push(feature.to_owned());
-    }
-    next
-}
 
 /// TS `meDto` (routes/shared.ts) over the seeded record. Deployment-wide
 /// knobs (nav links, wallet provider, meetings, experiments) are the
 /// offline defaults documented in the module header.
 fn me_dto(user: &UserRecord, actor: &Actor) -> Me {
-    let labs = resolve_labs(&user.labs);
+    let labs = resolve_labs(&user.labs, &[]);
     Me {
         meetings_enabled: None,
         inbound_origin: None,

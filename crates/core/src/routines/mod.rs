@@ -2,5 +2,6 @@
 //! Routine schedule semantics (cron presets, formatting, next-run math). No IO.
 
 pub mod schedule;
+pub mod timezone_move;
 
 pub use schedule::*;

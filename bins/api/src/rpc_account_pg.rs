@@ -40,6 +40,9 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "approvalRules/remove",
     "autoReview/get",
     "autoReview/set",
+    "me",
+    "preferences/update",
+    "preferences/adoptTimezone",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -58,6 +61,9 @@ pub(crate) struct AccountPg {
     /// Whether a model can check actions (ACC-5 G3); the env-only
     /// implementation until the models area replaces it.
     pub reviewer: Arc<dyn crate::rpc_approvals_pg::ReviewerAvailability>,
+    /// Deployment env settings for the account area (ACC-3),
+    /// read once here; a bad value refuses startup.
+    pub account: Arc<crate::account_settings::AccountSettings>,
 }
 
 impl AccountPg {
@@ -72,6 +78,7 @@ impl AccountPg {
                     .filter(|value| !value.trim().is_empty())
             })
             .unwrap_or_else(|| crate::auth_guard::origins::DEFAULT_WEB_ORIGIN.to_owned());
+        let account = Arc::new(crate::account_settings::read_account_settings());
         let api_key_limit = crate::rpc_api_keys_pg::max_api_keys_from_env();
         Self {
             pool,
@@ -80,6 +87,7 @@ impl AccountPg {
             web_origin,
             api_key_limit,
             reviewer: crate::rpc_approvals_pg::env_reviewer(),
+            account,
         }
     }
 }
@@ -150,6 +158,18 @@ pub(crate) async fn dispatch(
         "approvalRules/remove" => Some(crate::rpc_approvals_pg::remove(pg, call).await),
         "autoReview/get" => Some(crate::rpc_approvals_pg::auto_review_get(pg, call).await),
         "autoReview/set" => Some(crate::rpc_approvals_pg::auto_review_set(pg, call).await),
+        "me" => match crate::rpc_me_pg::me(pg, call.context).await {
+            Ok(value) => Some(
+                serde_json::to_value(value).map_err(|_| crate::rpc::RpcError {
+                    code: "INTERNAL_SERVER_ERROR",
+                    message: "Account storage failed".into(),
+                    status: 500,
+                }),
+            ),
+            Err(error) => Some(Err(error)),
+        },
+        "preferences/update" => Some(crate::rpc_me_pg::update(pg, call).await),
+        "preferences/adoptTimezone" => Some(crate::rpc_me_pg::adopt(pg, call).await),
         _ => None,
     }
 }

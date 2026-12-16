@@ -14,6 +14,8 @@
 
 pub mod adopt;
 pub mod approval_settings;
+pub mod account_preferences;
+pub mod account_timezone;
 pub mod api_keys;
 pub mod audit_events;
 pub mod branch_db;
