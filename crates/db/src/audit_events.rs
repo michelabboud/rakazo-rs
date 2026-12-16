@@ -525,14 +525,55 @@ fn log_write_failed(event: &AuditEvent, error: &sqlx::Error) {
     );
 }
 
-/// Append one audit event inside the caller's transaction. The
-/// transaction must already carry system context (for example from
-/// [`crate::system_tx::begin`]); this function never switches context.
+/// Append one audit event inside the caller's transaction. The audit
+/// tables are system-only rows, so this switches the transaction to
+/// the system context (with the caller's explicit bypass `key`) for
+/// the insert and restores the previous settings afterwards, so a
+/// tenant transaction can record without losing its own context.
 /// Errors propagate so the surrounding change rolls back with the event.
-pub async fn record_in(tx: &mut PgConnection, event: &AuditEvent) -> Result<(), sqlx::Error> {
-    let facts = load_facts(tx, event).await?;
-    let landings = destinations(&facts, event);
-    insert_rows(tx, event, &facts, &landings).await
+pub async fn record_in(
+    tx: &mut PgConnection,
+    bypass_key: &str,
+    event: &AuditEvent,
+) -> Result<(), sqlx::Error> {
+    use crate::row_security::{DbContext, LOCAL_SETTINGS_SQL, settings_for};
+
+    let saved: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT current_setting('app.space_id', true), current_setting('app.user_id', true), \
+         current_setting('app.rls_bypass', true), current_setting('app.rls_bypass_key', true)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let context = DbContext::system("append an audit event inside a tenant transaction");
+    let settings = settings_for(Some(&context), bypass_key);
+    let [space_id, user_id, bypass, key] = settings.params();
+    sqlx::query(LOCAL_SETTINGS_SQL)
+        .bind(space_id)
+        .bind(user_id)
+        .bind(bypass)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+    let result = async {
+        let facts = load_facts(&mut *tx, event).await?;
+        let landings = destinations(&facts, event);
+        insert_rows(&mut *tx, event, &facts, &landings).await
+    }
+    .await;
+    let [space, user, saved_bypass, saved_key] = [
+        saved.0.as_deref().unwrap_or_default(),
+        saved.1.as_deref().unwrap_or_default(),
+        saved.2.as_deref().unwrap_or_default(),
+        saved.3.as_deref().unwrap_or_default(),
+    ];
+    let _ = sqlx::query(LOCAL_SETTINGS_SQL)
+        .bind(space)
+        .bind(user)
+        .bind(saved_bypass)
+        .bind(saved_key)
+        .execute(&mut *tx)
+        .await;
+    result
 }
 
 #[cfg(test)]

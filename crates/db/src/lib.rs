@@ -40,6 +40,7 @@ pub mod security_events;
 pub mod space_changes;
 pub mod space_keys;
 pub mod system_tx;
+pub mod tenant;
 pub(crate) mod text_limits;
 
 pub use branch_db::{

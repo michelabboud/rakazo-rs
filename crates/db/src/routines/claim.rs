@@ -147,6 +147,14 @@ impl RoutineRepository {
             let last_run_before_end =
                 ends_ms.is_some() && raw_next.is_some() && successor.is_none() && !one_shot_only;
             let active_next = successor.is_some() || last_run_before_end;
+            // Per-fire savepoint: a space paused after selection makes
+            // the runs insert raise RKZ01; rolling back to here undoes
+            // the schedule advance too, so the routine stays due and
+            // no attempt is consumed.
+            sqlx::query("SAVEPOINT claim_fire")
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
             let advanced = sqlx::query(
                 r#"UPDATE routines
                    SET "lastRunAt" = $2, "nextRunAt" = $3, active = $4, "updatedAt" = $5
@@ -191,7 +199,7 @@ impl RoutineRepository {
             .execute(&mut *tx)
             .await
             .map_err(DbError::from)?;
-            let inserted: Option<String> = sqlx::query_scalar(
+            let inserted = sqlx::query_scalar::<_, String>(
                 r#"INSERT INTO runs (id, "spaceId", "botId", "threadId", "taskId", "userId", status, trigger,
                      "modelProvider", "modelId", "thinkingLevel", "clientNonce", "routineId", "createdAt", "updatedAt")
                    VALUES ($1,$2,$3,$4,$5,$6,'queued','routine',$7,$8,$9,$10,$11,$12,$13)
@@ -212,14 +220,29 @@ impl RoutineRepository {
             .bind(now_dt)
             .bind(now_dt)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(DbError::from)?;
+            .await;
+            let inserted = match inserted {
+                Ok(inserted) => inserted,
+                Err(error) if crate::error::is_space_paused(&error) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT claim_fire")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(DbError::from)?;
+                    sqlx::query("RELEASE SAVEPOINT claim_fire")
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(DbError::from)?;
+                    outcome.skipped_paused += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             // Nonce replay (a racing claim already fired this slot):
             // resolve the winner so the caller wakes that run.
             let fired_run_id = match inserted {
                 Some(id) => id,
                 None => {
-                    sqlx::query_scalar(
+                    sqlx::query_scalar::<_, String>(
                         r#"SELECT id FROM runs WHERE "spaceId" = $1 AND "clientNonce" = $2"#,
                     )
                     .bind(&space_id)
@@ -242,6 +265,10 @@ impl RoutineRepository {
                 },
             )
             .await?;
+            sqlx::query("RELEASE SAVEPOINT claim_fire")
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::from)?;
             outcome.fires.push(DueFire {
                 routine_id,
                 run_id: fired_run_id,

@@ -1,5 +1,12 @@
 # Changelog
 
+## checkpoint/0.2.68 — Tenant transactions, paused-space refusal, audit switch
+
+- **Tenant transactions:** the shared tenant entry point — a read-only snapshot transaction for pure reads and a locking transaction at the caller's isolation level, with distinct refusals for non-members, paused spaces and deleting spaces.
+- **Paused-space refusal:** the shared SQLSTATE check for the database trigger that refuses runs in paused spaces; routine claiming wraps each firing in a savepoint so a refusal rolls the schedule advance back and the routine stays due.
+- **Audit recording inside tenant transactions:** recording an audit event now switches the transaction to the system context with an explicit bypass key for the insert and restores the tenant settings afterwards.
+- **Verified:** five new tenant tests plus the organization (19) and routine-order suites pass live; library tests and Clippy clean, ratchet green.
+
 ## checkpoint/0.2.67 — Template test databases and a legacy digest fix
 
 - **Template databases:** every PostgreSQL API test now runs against its own database copied from a shared template built once from the real base schema, instead of a throwaway schema in a shared database. Seed rows insert the parent rows the real foreign keys and check constraints require, and test queries read the real `timestamp(3)` columns as timezone-less values.

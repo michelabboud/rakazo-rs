@@ -22,7 +22,7 @@ pub enum Isolation {
 }
 
 impl Isolation {
-    fn begin_sql(self) -> &'static str {
+    pub(crate) fn begin_sql(self) -> &'static str {
         match self {
             Isolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
             Isolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",

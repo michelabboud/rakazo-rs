@@ -346,6 +346,12 @@ fn metadata_keys(row: &AuditRow) -> BTreeSet<String> {
         .collect()
 }
 
+
+fn bypass_key(pool: &PgPool) -> String {
+    use sqlx::ConnectOptions as _;
+    rakazo_db::row_security::rls_bypass_key(Some(pool.connect_options().to_url_lossy().as_str()))
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn roster_listen_wire_topics_empty_payload_no_dedup() {
@@ -963,7 +969,7 @@ async fn record_in_rollback_invisible_commit_visible() {
         let mut tx = begin(&pool, "audit record_in rollback probe", Isolation::ReadCommitted)
             .await
             .unwrap();
-        record_in(&mut tx, &event).await.unwrap();
+        record_in(&mut tx, &bypass_key(&pool), &event).await.unwrap();
         let in_tx: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
             .fetch_one(&mut *tx)
             .await
@@ -975,7 +981,7 @@ async fn record_in_rollback_invisible_commit_visible() {
         let mut tx = begin(&pool, "audit record_in commit probe", Isolation::ReadCommitted)
             .await
             .unwrap();
-        record_in(&mut tx, &event).await.unwrap();
+        record_in(&mut tx, &bypass_key(&pool), &event).await.unwrap();
         tx.commit().await.unwrap();
         let rows = audit_rows(&pool).await;
         assert_eq!(rows.len(), 2);
@@ -1031,7 +1037,7 @@ async fn tool1_audit_rows_keep_their_shape_and_missing_space_drops() {
         let mut tx = begin(&pool, "tool1 rollback probe", Isolation::ReadCommitted)
             .await
             .unwrap();
-        record_in(&mut tx, &event).await.unwrap();
+        record_in(&mut tx, &bypass_key(&pool), &event).await.unwrap();
         tx.rollback().await.unwrap();
         assert_eq!(audit_count(&pool).await, 1, "rolled-back record_in leaves no row");
 

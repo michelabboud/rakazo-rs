@@ -868,6 +868,10 @@ pub struct RoutineClaimOutcome {
     pub fires: Vec<DueFire>,
     pub skipped_past_end: u32,
     pub skipped_no_thread: u32,
+    /// Due in a space paused between selection and firing: the run
+    /// insert was refused (RKZ01), the schedule advance rolled back,
+    /// and the routine stays due for a later sweep.
+    pub skipped_paused: u32,
 }
 
 /// One `runs` row as the routine history view reads it.
