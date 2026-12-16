@@ -1,5 +1,10 @@
 # Changelog
 
+## checkpoint/0.2.66 — Base schema acceptance tests
+
+- **Seven acceptance tests:** the embedded base applies to an empty database with exactly the counted objects (183 tables, 211 policies, 32 triggers, 32 functions, 301 foreign keys) and the leases sequence; a second database applies cleanly while the runtime role exists; unqualified names resolve on the same connection afterwards; the schema comparison against a TypeScript-migrated database is empty apart from migration-history tables; the comparison finds a dropped index, a changed default, a missing policy and a changed function body; deleting a bot cascades its threads and a message without a thread is refused; and the baked-in migration list matches the TypeScript folder checksum for checksum.
+- **Verified:** all seven pass live, Clippy clean, ratchet check green.
+
 ## checkpoint/0.2.65 — Live tests run on the real base schema
 
 - **Fresh database per test:** the PostgreSQL suites that apply the base schema now each create and drop their own database instead of a throwaway schema, because the real dump names its schemas explicitly. Seed rows now insert the parent rows the real foreign keys require.
