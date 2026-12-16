@@ -1,5 +1,11 @@
 # Changelog
 
+## checkpoint/0.2.72 — Computer procedures run as the runtime login (T2)
+
+- **Stop guard:** stopping a bot computer now claims the stop like the TypeScript handler (state/provider/kind still name the snapshot, no maintenance, no other bot's unexpired execution lease), refuses while another bot has an active run on the same computer with the claim reverted, expires the stopping bot's execution leases, and settles a gone sandbox with the gone end reason. Quarantined computers only stop the sandbox, never becoming auto-startable again.
+- **Runtime login:** every computer-store transaction (status, boot, stop, takeover, release, heartbeat, quota reservation and the delegation mirror) runs in a system transaction, and boot resolves bot existence and space inside one, so PostgreSQL mode no longer silently delegates real bots to the seeded store. Reset, recover and update still ride the delegation mirror; their full replace semantics remain a later package.
+- **Verified:** the existing computer lifecycle test plus a new runtime-login test (boot as the runtime login, stop refused while another bot's canonical run is active, stop proceeds once it settles) pass live; API library tests and Clippy clean, ratchet green.
+
 ## checkpoint/0.2.71 — Finished runs recorded in the main run table (T5)
 
 - **Canonical settlement:** worker completion and failure now record the terminal outcome in the main `runs` table (status, error, completed time, lease cleared) together with its attempts and task rows, in the same transaction as the run mirror and under the same fence, so a superseded worker never settles a foreign lease. Mirror-only legacy runs keep working.

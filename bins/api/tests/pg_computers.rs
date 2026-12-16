@@ -299,3 +299,153 @@ async fn pg_computer_lifecycle_runs_and_control() {
     }
     }).await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_stop_refuses_while_another_bot_run_is_active_as_runtime_login() {
+    use sqlx::ConnectOptions as _;
+    pg_test_schema::with_schema(async move |pool| {
+        let run = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let space = format!("space_pgs_{run}");
+        let user = format!("user_pgs_{run}");
+        let bot1 = format!("bot_pgs1_{run}");
+        let bot2 = format!("bot_pgs2_{run}");
+        seed_bot(&pool, &run, &bot1, &user, &space).await;
+        seed_bot(&pool, &run, &bot2, &user, &space).await;
+
+        // The runtime login owns every computer-store transaction
+        // (T2): boot through it, then stop must refuse while bot2 has
+        // an active canonical run on the same computer (T5 landed
+        // canonical settlement, so the guard reads true state).
+        let login = format!("pgs_app_{run}");
+        let password = format!("pw-{run}");
+        let options = (*pool.connect_options()).clone();
+        let runtime_url = options
+            .clone()
+            .username(&login)
+            .password(&password)
+            .to_url_lossy()
+            .to_string();
+        rakazo_db::runtime_role::provision_runtime_role(&pool, &runtime_url)
+            .await
+            .unwrap();
+        let runtime_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options.username(&login).password(&password))
+            .await
+            .unwrap();
+        let store = PgComputerStore::new(
+            runtime_pool.clone(),
+            Arc::new(BootSupervisor(FakeSupervisor::new())),
+        );
+        let a = actor(&user, &space);
+
+        let booted = store
+            .dispatch_pg("computer", "boot", &json!({"botId": bot1}), &a)
+            .await
+            .unwrap();
+        assert_eq!(booted["state"], "running", "{booted}");
+        let row_id: String =
+            sqlx::query_scalar(r#"SELECT "id" FROM "computers" WHERE "homeKey" = $1"#)
+                .bind(&bot1)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        // bot2 shares the computer and has an active run in a shared thread.
+        sqlx::query(r#"UPDATE "bots" SET "computerId" = $1 WHERE "id" = $2"#)
+            .bind(&row_id)
+            .bind(&bot2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let thread = format!("thread_pgs_{run}");
+        sqlx::query(
+            r#"INSERT INTO "threads" (id, "spaceId", "userId", "botId") VALUES ($1, $2, $3, $4)"#,
+        )
+        .bind(&thread)
+        .bind(&space)
+        .bind(&user)
+        .bind(&bot2)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let task = format!("task_pgs_{run}");
+        sqlx::query(
+            r#"INSERT INTO "tasks" (id, "spaceId", "threadId", "botId", "userId", status, prompt, "updatedAt")
+               VALUES ($1, $2, $3, $4, $5, 'running', 'fixture', now())"#,
+        )
+        .bind(&task)
+        .bind(&space)
+        .bind(&thread)
+        .bind(&bot2)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let other_run = format!("run_pgs_{run}");
+        sqlx::query(
+            r#"INSERT INTO "runs" (id, "spaceId", "botId", "threadId", "taskId", "userId", status, trigger, "updatedAt")
+               VALUES ($1, $2, $3, $4, $5, $6, 'running', 'user', now())"#,
+        )
+        .bind(&other_run)
+        .bind(&space)
+        .bind(&bot2)
+        .bind(&thread)
+        .bind(&task)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let refused = store
+            .dispatch_pg("computer", "stop", &json!({"botId": bot1}), &a)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, 409, "{refused:?}");
+        assert_eq!(
+            refused.message, "Other Team bots are still using this computer",
+            "{refused:?}"
+        );
+        let state: String = sqlx::query_scalar(r#"SELECT "state" FROM "computers" WHERE "id" = $1"#)
+            .bind(&row_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(state, "running", "the claim reverted after the refusal");
+
+        // The other run settles (T5 canonical state), then stop proceeds.
+        sqlx::query(r#"UPDATE "runs" SET status = 'completed', "completedAt" = now() WHERE id = $1"#)
+            .bind(&other_run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stopped = store
+            .dispatch_pg("computer", "stop", &json!({"botId": bot1}), &a)
+            .await
+            .unwrap();
+        assert_eq!(stopped["state"], "stopped", "{stopped}");
+
+        drop(store);
+        runtime_pool.close().await;
+        let admin_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+        let admin = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS \"{login}\"")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    })
+    .await;
+}

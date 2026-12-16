@@ -1954,6 +1954,22 @@ impl PgComputerStore {
         Ok(count)
     }
 
+    /// System transaction for every computer-store operation: the
+    /// procedures act across the actor's space rows and bot links as
+    /// the runtime login, where a bare transaction sees nothing (T2).
+    async fn begin_system(
+        &self,
+        reason: &'static str,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, RpcError> {
+        rakazo_db::system_tx::begin(
+            &self.pool,
+            reason,
+            rakazo_db::system_tx::Isolation::ReadCommitted,
+        )
+        .await
+        .map_err(pg_db_err)
+    }
+
     /// TS `ensureComputerRecord` dedicated path: reserve the bot's
     /// row under the per-user quota advisory lock when a cap is set.
     async fn ensure_record(
@@ -1963,7 +1979,7 @@ impl PgComputerStore {
         bot_space_id: &str,
     ) -> Result<String, RpcError> {
         let limit = computer_user_limit()?;
-        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let mut tx = self.begin_system("reserve a bot computer").await?;
         if limit > 0 {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))")
                 .bind(actor.user_id.as_str())
@@ -2018,11 +2034,16 @@ impl PgComputerStore {
         Ok(id)
     }
 
-    async fn bot_space(&self, bot_id: &str, fallback: &str) -> Result<String, RpcError> {
+    async fn bot_space(
+        &self,
+        exec: &mut sqlx::PgConnection,
+        bot_id: &str,
+        fallback: &str,
+    ) -> Result<String, RpcError> {
         let space: Option<String> =
             sqlx::query_scalar(r#"SELECT "spaceId" FROM "bots" WHERE "id" = $1"#)
                 .bind(bot_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *exec)
                 .await
                 .map_err(pg_db_err)?;
         Ok(space.unwrap_or_else(|| fallback.to_owned()))
@@ -2035,7 +2056,7 @@ impl PgComputerStore {
     async fn pg_status(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.status")?;
         let viewer = actor.user_id.as_str();
-        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let mut tx = self.begin_system("read computer status").await?;
         let Some((row_id, mut record)) = self
             .load_record(&mut tx, actor, parsed.bot_id.as_str(), false)
             .await?
@@ -2074,22 +2095,38 @@ impl PgComputerStore {
     async fn pg_boot(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.boot")?;
         let viewer = actor.user_id.as_str();
-        let bot_exists: Option<String> =
-            sqlx::query_scalar(r#"SELECT "id" FROM "bots" WHERE "id" = $1"#)
-                .bind(parsed.bot_id.as_str())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(pg_db_err)?;
+        // Existence and space resolve inside a system transaction: as
+        // the runtime login a pool-direct read sees nothing and every
+        // boot would silently delegate to the seeded store (T2).
+        let (bot_exists, bot_space) = {
+            let mut read_tx = self.begin_system("resolve a bot computer space").await?;
+            let bot_exists: Option<String> =
+                sqlx::query_scalar(r#"SELECT "id" FROM "bots" WHERE "id" = $1"#)
+                    .bind(parsed.bot_id.as_str())
+                    .fetch_optional(&mut *read_tx)
+                    .await
+                    .map_err(pg_db_err)?;
+            let bot_space = match &bot_exists {
+                Some(_) => {
+                    self.bot_space(
+                        &mut read_tx,
+                        parsed.bot_id.as_str(),
+                        actor.space_id.as_str(),
+                    )
+                    .await?
+                }
+                None => String::new(),
+            };
+            read_tx.rollback().await.ok();
+            (bot_exists, bot_space)
+        };
         if bot_exists.is_none() {
             // Fixture/seeded bots keep working through delegation.
             return self.inner.dispatch_as("computer", "boot", input, viewer).await;
         }
-        let bot_space = self
-            .bot_space(parsed.bot_id.as_str(), actor.space_id.as_str())
-            .await?;
         self.ensure_record(actor, parsed.bot_id.as_str(), &bot_space)
             .await?;
-        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let mut tx = self.begin_system("boot a bot computer").await?;
         let (row_id, snapshot) = self
             .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
             .await?
@@ -2141,35 +2178,120 @@ impl PgComputerStore {
     async fn pg_stop(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
         let parsed: BotIdInput = parse(input, "computer.stop")?;
         let viewer = actor.user_id.as_str();
-        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let mut tx = self.begin_system("stop a bot computer").await?;
         let Some((row_id, snapshot)) = self
-            .load_record(&mut tx, actor, parsed.bot_id.as_str(), false)
+            .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
             .await?
         else {
             tx.rollback().await.ok();
             return Err(entity_not_found("computer.stop", "bot", parsed.bot_id.as_str()));
         };
         assert_not_another_persons_control(&snapshot, viewer)?;
+        // A repeated Stop must not turn an unsafe guest back into an
+        // auto-startable one (TS): quarantined stops the sandbox only.
+        if snapshot.state == ComputerState::Quarantined {
+            if snapshot.provider_ref.is_some() {
+                let call = self.call_for(&snapshot, viewer);
+                self.supervisor
+                    .stop(&call)
+                    .await
+                    .map_err(|e| machine_error(&e))?;
+            }
+            tx.rollback().await.ok();
+            return Ok(self.status_value(&snapshot, viewer));
+        }
         if matches!(snapshot.state, ComputerState::Booting | ComputerState::Suspending) {
             tx.rollback().await.ok();
             return Err(conflict("Computer is busy"));
         }
-        let call = self.call_for(&snapshot, viewer);
-        self.supervisor
-            .stop(&call)
-            .await
-            .map_err(|e| machine_error(&e))?;
-        let mut record = snapshot;
-        if record.state != ComputerState::Quarantined {
-            record.state = ComputerState::Stopped;
-            clear_control(&mut record);
+        // Claim the stop (TS suspending claim): the row still names the
+        // snapshot state/provider/kind, carries no maintenance, and no
+        // other bot holds an unexpired execution lease on it.
+        let claimed = sqlx::query(
+            r#"UPDATE "computers" SET "state" = 'suspending', "updatedAt" = now()
+               WHERE "id" = $1 AND "state" = $2
+                 AND "providerRef" IS NOT DISTINCT FROM $3
+                 AND "kind" = $4 AND "maintenanceId" IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM "computer_execution_leases" l
+                                 WHERE l."computerId" = $1 AND l."botId" <> $5
+                                   AND l."expiresAt" > now())"#,
+        )
+        .bind(&row_id)
+        .bind(computer_state_text(snapshot.state))
+        .bind(snapshot.provider_ref.as_deref())
+        .bind(snapshot.kind.as_str())
+        .bind(parsed.bot_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_db_err)?;
+        if claimed.rows_affected() != 1 {
+            tx.rollback().await.ok();
+            return Err(conflict("Computer is busy"));
         }
+        // Another bot's active run on this computer refuses the stop
+        // (T5 landed canonical settlement, so `runs` reads true
+        // terminal state). The claim reverts, as in TS.
+        let other_run: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM "runs" r
+                 JOIN "bots" b ON b."id" = r."botId" AND b."computerId" = $1
+                 JOIN "threads" t ON t."id" = r."threadId" AND t."memberUserId" IS NULL
+                 WHERE r."botId" <> $2
+                   AND r.status IN ('queued', 'leased', 'running', 'waiting_input', 'waiting_takeover')
+                   AND (r.trigger <> 'helper'
+                        OR (r."computerUseStartedAt" IS NOT NULL AND r."leaseExpiresAt" > now()))
+               )"#,
+        )
+        .bind(&row_id)
+        .bind(parsed.bot_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg_db_err)?;
+        if other_run {
+            sqlx::query(
+                r#"UPDATE "computers" SET "state" = $2, "updatedAt" = now()
+                   WHERE "id" = $1 AND "state" = 'suspending'"#,
+            )
+            .bind(&row_id)
+            .bind(computer_state_text(snapshot.state))
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_db_err)?;
+            tx.commit().await.map_err(pg_db_err)?;
+            return Err(conflict("Other Team bots are still using this computer"));
+        }
+        // Expire this bot's execution leases (TS epoch expiry).
+        sqlx::query(
+            r#"UPDATE "computer_execution_leases"
+               SET "expiresAt" = timestamp '1970-01-01 00:00:00', "updatedAt" = now()
+               WHERE "computerId" = $1 AND "botId" = $2"#,
+        )
+        .bind(&row_id)
+        .bind(parsed.bot_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_db_err)?;
+        // Sandbox stop; an already-gone sandbox still settles, with
+        // the gone end reason (TS). Other failures roll the claim back.
+        let mut end_reason = "stopped";
+        if snapshot.provider_ref.is_some() {
+            let call = self.call_for(&snapshot, viewer);
+            match self.supervisor.stop(&call).await {
+                Ok(()) => {}
+                Err(SupervisorError::Gone(_)) => end_reason = "gone",
+                Err(error) => return Err(machine_error(&error)),
+            }
+        }
+        let mut record = snapshot;
+        record.state = ComputerState::Stopped;
+        clear_control(&mut record);
         self.save_record(&mut tx, &row_id, &record, false).await?;
         sqlx::query(
-            r#"UPDATE "computer_runs" SET "endedAt" = now(), "endReason" = 'stopped'
+            r#"UPDATE "computer_runs" SET "endedAt" = now(), "endReason" = $2
                WHERE "computerId" = $1 AND "endedAt" IS NULL"#,
         )
         .bind(&row_id)
+        .bind(end_reason)
         .execute(&mut *tx)
         .await
         .map_err(pg_db_err)?;
@@ -2181,7 +2303,7 @@ impl PgComputerStore {
         {
             let parsed: TakeoverInput = parse(input, "computer.takeover")?;
             let viewer = actor.user_id.as_str().to_owned();
-            let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+            let mut tx = self.begin_system("take computer control").await?;
             let Some((row_id, mut record)) = self
                 .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
                 .await?
@@ -2235,7 +2357,7 @@ impl PgComputerStore {
     async fn pg_release(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
         let parsed: ReleaseComputerInput = parse(input, "computer.release")?;
         let viewer = actor.user_id.as_str();
-        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let mut tx = self.begin_system("release computer control").await?;
         let Some((row_id, mut record)) = self
             .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
             .await?
@@ -2292,7 +2414,7 @@ impl PgComputerStore {
     async fn pg_heartbeat(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
         let parsed: HeartbeatInput = parse(input, "computer.heartbeat")?;
         let viewer = actor.user_id.as_str();
-        let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+        let mut tx = self.begin_system("heartbeat computer control").await?;
         let Some((row_id, mut record)) = self
             .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
             .await?
@@ -2335,7 +2457,7 @@ impl PgComputerStore {
             .and_then(|v| Id::new(v.to_owned()).ok());
         let mut mirrored_row: Option<String> = None;
         if let Some(bot_id) = &bot_id {
-            let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+            let mut tx = self.begin_system("mirror computer state for delegation").await?;
             if let Some((row_id, record)) = self
                 .load_record(&mut tx, actor, bot_id.as_str(), false)
                 .await?
@@ -2352,7 +2474,7 @@ impl PgComputerStore {
         if let (Some(row_id), Some(bot_id)) = (mirrored_row, bot_id)
             && let Some(record) = self.inner.record_snapshot(&bot_id)
         {
-            let mut tx = self.pool.begin().await.map_err(pg_db_err)?;
+            let mut tx = self.begin_system("persist delegated computer state").await?;
             self.save_record(&mut tx, &row_id, &record, false).await?;
             tx.commit().await.map_err(pg_db_err)?;
         }
