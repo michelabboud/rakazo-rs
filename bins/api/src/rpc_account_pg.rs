@@ -28,7 +28,13 @@ use crate::client_ip::ClientIp;
 use crate::rpc::RpcError;
 
 /// Procedures this area answers; anything else passes through.
-pub(crate) const PROCEDURES: &[&str] = &["security/events"];
+pub(crate) const PROCEDURES: &[&str] = &[
+    "security/events",
+    "apiKeys/create",
+    "apiKeys/list",
+    "apiKeys/revoke",
+    "apiKeys/settingsPage",
+];
 
 /// State the area handlers need (ACC-1 step 5).
 /// State for the account procedures (ACC-2+ helpers read these
@@ -40,6 +46,9 @@ pub(crate) struct AccountPg {
     pub auth: AuthStore,
     pub keys: Option<Arc<ContentKeyRing>>,
     pub web_origin: String,
+    /// `MAX_API_KEYS_PER_ACCOUNT`, read once here (ACC-4 K3); a bad
+    /// value refuses startup in `max_api_keys_from_env`.
+    pub api_key_limit: i64,
 }
 
 impl AccountPg {
@@ -54,11 +63,13 @@ impl AccountPg {
                     .filter(|value| !value.trim().is_empty())
             })
             .unwrap_or_else(|| crate::auth_guard::origins::DEFAULT_WEB_ORIGIN.to_owned());
+        let api_key_limit = crate::rpc_api_keys_pg::max_api_keys_from_env();
         Self {
             pool,
             auth,
             keys,
             web_origin,
+            api_key_limit,
         }
     }
 }
@@ -119,6 +130,10 @@ pub(crate) async fn dispatch(
 ) -> Option<Result<Value, RpcError>> {
     match name {
         "security/events" => Some(security_events(pg, call).await),
+        "apiKeys/create" => Some(crate::rpc_api_keys_pg::create(pg, call).await),
+        "apiKeys/list" => Some(crate::rpc_api_keys_pg::list(pg, call).await),
+        "apiKeys/revoke" => Some(crate::rpc_api_keys_pg::revoke(pg, call).await),
+        "apiKeys/settingsPage" => Some(crate::rpc_api_keys_pg::settings_page(pg, call).await),
         _ => None,
     }
 }

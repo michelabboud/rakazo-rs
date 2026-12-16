@@ -1,5 +1,12 @@
 # Changelog
 
+## checkpoint/0.2.75 — Personal API keys on Postgres (ACC-4)
+
+- **Identity gate:** `apiKeys/create` now requires a recent identity confirmation of this session (403 `IDENTITY_CONFIRMATION_REQUIRED`, "Confirm it's you") for every account, however it was created; the confirmation is read on the pool before the transaction, and the name check still comes first.
+- **Limit:** `MAX_API_KEYS_PER_ACCOUNT` (blank = 50, else 1 to 2147483647) is read once into the account settings at startup and a bad value refuses the start; at the limit a create answers 409 `CONFLICT`. The count and insert stay under the locked user row, so racing creates cannot pass the limit together.
+- **Signals and page:** a create and a revoke each publish the account's preferences signal after the commit; `settingsPage` resolves `/account/api-keys` against the configured web origin. The middleware-owned security events are unchanged (ACC-1 harness moved to `vault/remove`).
+- **Verified:** eight live tests in `pg_api_keys.rs` (confirmation gate incl. another session, expired proof, another person's proof and a directly inserted account; limit 2 with a racing pair; other-person revoke still authenticates; signal exactly once per create and revoke; settings page URL; list order and secrecy; signed-out 401s; bad limit refuses the build) plus the full API live library suite (80) and unit tests (490); Clippy clean, ratchet green.
+
 ## checkpoint/0.2.74 — Call-events middleware and the account area on Postgres (ACC-1)
 
 - **After-success effects:** one middleware now runs the credential and security-setting audit table (all 49 TypeScript entries), the roster signals and the space-change signals after a successful procedure call, in the TypeScript order, with the security write awaited before the answer goes out. Handlers no longer record these effects themselves; webhook rotation keeps exactly one audit row, written by the middleware.

@@ -26,6 +26,7 @@ mod routine_conversations;
 pub mod rpc;
 pub mod rpc_account;
 pub(crate) mod rpc_account_pg;
+pub(crate) mod rpc_api_keys_pg;
 pub mod rpc_artifacts2;
 pub mod rpc_billing2;
 pub mod rpc_bots2;

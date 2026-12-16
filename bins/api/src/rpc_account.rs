@@ -194,7 +194,7 @@ fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
-fn conflict(message: impl Into<String>) -> RpcError {
+pub(crate) fn conflict(message: impl Into<String>) -> RpcError {
     RpcError {
         code: "CONFLICT",
         message: message.into(),
@@ -1273,7 +1273,7 @@ impl AccountStore {
         }
     }
 
-    fn api_key_dto(record: &rakazo_auth::api_keys::StoredApiKey) -> ApiKeyDto {
+    pub(crate) fn api_key_dto(record: &rakazo_auth::api_keys::StoredApiKey) -> ApiKeyDto {
         ApiKeyDto {
             id: id_of(&record.id),
             name: record.name.clone().unwrap_or_default(),
@@ -1283,7 +1283,7 @@ impl AccountStore {
         }
     }
 
-    fn api_key_name(input: &Value) -> Result<String, RpcError> {
+    pub(crate) fn api_key_name(input: &Value) -> Result<String, RpcError> {
         let parsed: rakazo_contracts::account::ApiKeyCreateInput = parse(input, "apiKeys.create")?;
         let name = parsed.name.trim();
         if name.is_empty() || name.chars().count() > API_KEY_NAME_LIMIT {
@@ -1338,7 +1338,7 @@ impl AccountStore {
 
     /// Mint one BA-form api key for `user_id` (shared by the memory and
     /// Postgres issuance paths; entropy from the OS like TS plugin).
-    fn mint_api_key(
+    pub(crate) fn mint_api_key(
         user_id: &str,
         name: &str,
     ) -> Result<rakazo_auth::api_keys::CreatedApiKey, String> {
@@ -2544,7 +2544,7 @@ async fn handle_envelope(
     }
 }
 
-fn api_key_storage_error() -> RpcError {
+pub(crate) fn api_key_storage_error() -> RpcError {
     RpcError {
         code: "INTERNAL_SERVER_ERROR",
         message: "API key storage failed".to_string(),
@@ -2552,7 +2552,7 @@ fn api_key_storage_error() -> RpcError {
     }
 }
 
-fn api_key_session_error(error: crate::auth_routes::AuthError) -> RpcError {
+pub(crate) fn api_key_session_error(error: crate::auth_routes::AuthError) -> RpcError {
     if error.status == 401 {
         RpcError::unauthorized()
     } else {

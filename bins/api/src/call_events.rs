@@ -457,11 +457,13 @@ mod tests {
             let (_org, space, user) = seed_space(&pool, &tag).await;
             let router = harness(pool.clone(), test_actor(&user, &space), true);
 
-            // Audited: one security row + one audit row, kind resolves.
+            // Audited: one security row + one audit row, kind
+            // resolves. (apiKeys.* moved to the account area in
+            // ACC-4; vault.remove stays handler-owned here.)
             let (status, _body) = call(
                 &router,
-                "/rpc/apiKeys/revoke",
-                json!({"id": "k1"}),
+                "/rpc/vault/remove",
+                json!({"scope": "space", "name": "k1"}),
             )
             .await;
             assert_eq!(status, StatusCode::OK);
@@ -474,8 +476,8 @@ mod tests {
             .unwrap();
             assert_eq!(security.len(), 1, "{security:?}");
             assert_eq!(security[0].0, "credential.deleted");
-            assert_eq!(security[0].1["kind"], "api_key");
-            assert_eq!(security[0].1["id"], "k1");
+            assert_eq!(security[0].1["kind"], "vault_credential");
+            assert_eq!(security[0].1["name"], "k1");
             let audit: Vec<String> = sqlx::query_scalar(
                 r#"SELECT action FROM "audit_events" WHERE "actorId" = $1"#,
             )
@@ -549,8 +551,8 @@ mod tests {
                 .bind(&user).fetch_one(&pool).await.unwrap();
             let (status, _) = call(
                 &router,
-                "/rpc/apiKeys/revoke",
-                json!({"id": "k2", "fail": true}),
+                "/rpc/vault/remove",
+                json!({"scope": "space", "name": "k2", "fail": true}),
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -593,9 +595,9 @@ mod tests {
             let request = |router: Router| async move {
                 let response = router
                     .oneshot(
-                        Request::post("/rpc/apiKeys/revoke")
+                        Request::post("/rpc/vault/remove")
                             .header("content-type", "application/json")
-                            .body(Body::from(json!({"json": {"id": "k1"}}).to_string()))
+                            .body(Body::from(json!({"json": {"scope": "space", "name": "k1"}}).to_string()))
                             .unwrap(),
                     )
                     .await
