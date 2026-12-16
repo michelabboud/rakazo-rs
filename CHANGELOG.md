@@ -1,5 +1,12 @@
 # Changelog
 
+## checkpoint/0.2.71 — Finished runs recorded in the main run table (T5)
+
+- **Canonical settlement:** worker completion and failure now record the terminal outcome in the main `runs` table (status, error, completed time, lease cleared) together with its attempts and task rows, in the same transaction as the run mirror and under the same fence, so a superseded worker never settles a foreign lease. Mirror-only legacy runs keep working.
+- **Sweep isolation:** the failed-run sweep settles one run per savepoint, so one poison row (for example a paused space) rolls back only itself instead of blocking the batch.
+- **System transactions:** bot completion persistence, the failure sweep, ineligible-run cancellation, the repeatable-read context load and messaging delivery recording now run in system transactions, since a bare transaction as the runtime login sees nothing on the access-controlled tables.
+- **Verified:** worker live suite 19/19 including a terminal-transition canonical settle test, a runtime-login canonical settle test (own-space settles, foreign space sees nothing, second settle is a no-op), the full db suites; Clippy clean, ratchet green.
+
 ## checkpoint/0.2.70 — The migrate program and Rust-owned schema steps
 
 - **Adoption:** a database the TypeScript migrations made is adopted by recording the base step without running it, after comparing finished migration names and checksums and warning on schema differences; empty databases are created from the base, and foreign or mismatched databases are refused unchanged. The TypeScript migration table is never written.

@@ -1084,3 +1084,46 @@ async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_se
         assert_eq!(request.model.context_window, None);
     }).await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_terminal_transition_records_the_canonical_run() {
+    with_fixture(|db| async move {
+        let run = db
+            .run("settle", &db.thread, &db.owner, "user", 5, "Settle me")
+            .await;
+        db.canonical_run(&run, &db.owner, "user", None).await;
+        sqlx::query(r#"UPDATE runs SET status = 'running' WHERE id = $1"#)
+            .bind(&run.run_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE public.rakazo_runs SET status = 'running' WHERE run_id = $1")
+            .bind(&run.run_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let store = crate::run_store::PgRunStore::new(db.pool.clone());
+        assert!(
+            store
+                .transition_fenced(&run.run_id, RunStatus::Completed, 0)
+                .await
+                .unwrap()
+        );
+        let row: (String, bool) = sqlx::query_as(
+            r#"SELECT status, "completedAt" IS NOT NULL FROM runs WHERE id = $1"#,
+        )
+        .bind(&run.run_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("completed".to_owned(), true), "T5: canonical run settled");
+        let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+            .bind(&run.run_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(task_status, "completed");
+    })
+    .await;
+}

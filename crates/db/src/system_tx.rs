@@ -61,14 +61,18 @@ pub async fn lock_name(tx: &mut PgConnection, name: &str) -> Result<(), sqlx::Er
 /// settings above already took effect, following the guarded probe in
 /// `set_workspace_system` (bins/api). Where the function exists, a false
 /// result is a configuration error.
-pub async fn begin<'pool>(
-    pool: &'pool PgPool,
+/// Apply the system context (settings plus UTC) transaction-locally
+/// on a transaction the caller began itself, for shapes [`begin`]
+/// does not offer (a repeatable-read read-only snapshot). The bypass
+/// proof stays with [`begin`]; callers here do not touch the audited
+/// tables the proof samples.
+pub async fn apply_system_context(
+    tx: &mut PgConnection,
+    connection_url: &str,
     reason: &str,
-    isolation: Isolation,
-) -> Result<Transaction<'pool, Postgres>, sqlx::Error> {
-    let mut tx = pool.begin_with(isolation.begin_sql()).await?;
+) -> Result<(), sqlx::Error> {
     let context = DbContext::system(reason);
-    let key = rls_bypass_key(Some(pool.connect_options().to_url_lossy().as_str()));
+    let key = rls_bypass_key(Some(connection_url));
     let settings = settings_for(Some(&context), &key);
     let [space_id, user_id, bypass, bypass_key] = settings.params();
     sqlx::query(LOCAL_SETTINGS_SQL)
@@ -81,6 +85,21 @@ pub async fn begin<'pool>(
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
+    Ok(())
+}
+
+pub async fn begin<'pool>(
+    pool: &'pool PgPool,
+    reason: &str,
+    isolation: Isolation,
+) -> Result<Transaction<'pool, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin_with(isolation.begin_sql()).await?;
+    apply_system_context(
+        &mut tx,
+        pool.connect_options().to_url_lossy().as_str(),
+        reason,
+    )
+    .await?;
     // Proof is owed only where row security actually narrows this caller
     // (an owner role with no FORCE ROW LEVEL sees the rows anyway); the
     // guarded shape follows set_workspace_system (bins/api).

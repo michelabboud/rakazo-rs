@@ -52,6 +52,29 @@ impl PgRunStore {
         .map_err(db_err)
     }
 
+    /// T5: record a terminal outcome in the canonical runs table in
+    /// the same transaction (the mirror fence is already held).
+    async fn settle_canonical_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: &str,
+        outcome: RunStatus,
+    ) -> StoreResult<()> {
+        if matches!(
+            outcome,
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+        ) {
+            rakazo_db::run_cancellation::settle_canonical_run(
+                &mut *tx,
+                run_id,
+                status_str(outcome),
+                None,
+            )
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     async fn get_in<'e>(
         &self,
         exec: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
@@ -179,6 +202,7 @@ impl PgRunStore {
         if result.rows_affected() == 0 {
             return Err(StoreError::ConcurrentTransition);
         }
+        Self::settle_canonical_in(&mut tx, run_id, to).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -260,6 +284,9 @@ impl PgRunStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if done.rows_affected() > 0 {
+            Self::settle_canonical_in(&mut tx, run_id, to).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(done.rows_affected() > 0)
     }
@@ -304,6 +331,18 @@ impl PgRunStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if done.rows_affected() > 0 {
+            // Non-terminal mirror: canonical status follows the pause,
+            // completedAt stays unset (T5).
+            sqlx::query(
+                "UPDATE runs SET status = 'waiting_input', \"updatedAt\" = statement_timestamp() \
+                 WHERE id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')",
+            )
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(done.rows_affected() > 0)
     }

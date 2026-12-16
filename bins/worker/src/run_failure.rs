@@ -176,78 +176,116 @@ async fn settle_pg_failures(
     target: FailureTarget<'_>,
     message: &str,
 ) -> Result<usize, FailureStorageError> {
-    let mut query = QueryBuilder::new("WITH candidates AS (");
+    // A system transaction: the sweep spans every space (S5 audit).
+    let mut tx = rakazo_db::system_tx::begin(
+        pool,
+        "settle failed runs",
+        rakazo_db::system_tx::Isolation::ReadCommitted,
+    )
+    .await?;
+    let mut candidates = QueryBuilder::new(
+        "SELECT r.run_id, r.fence FROM public.rakazo_runs r WHERE ",
+    );
     match target {
         FailureTarget::Attempt { run_id, fence } => {
-            query
-                .push("SELECT run_id, fence FROM public.rakazo_runs WHERE status = 'running' AND run_id = ")
+            candidates
+                .push("r.status = 'running' AND r.run_id = ")
                 .push_bind(run_id)
-                .push(" AND fence = ")
+                .push(" AND r.fence = ")
                 .push_bind(fence);
         }
         FailureTarget::Abandoned => {
             // Match the dispatched run ID, including jobs detached from their key.
-            query
-                .push(
-                    "SELECT r.run_id, r.fence FROM public.rakazo_runs r
-                       WHERE r.status IN ('queued', 'leased', 'running')
-                         AND r.updated_at <= statement_timestamp() - make_interval(secs => ",
-                )
+            candidates
+                .push("r.status IN ('queued', 'leased', 'running') AND r.updated_at <= statement_timestamp() - make_interval(secs => ")
                 .push_bind(ABANDONED_RUN_GRACE_SECS)
-                .push(
-                    "::bigint) AND NOT EXISTS (
-                           SELECT FROM public.rakazo_jobs j WHERE j.task = ",
-                )
+                .push("::bigint) AND NOT EXISTS (SELECT FROM public.rakazo_jobs j WHERE j.task = ")
                 .push_bind(RUN_CONTINUE_TASK)
-                .push(
-                    " AND j.payload->'runId' = to_jsonb(r.run_id)
-                           AND (j.attempts < j.max_attempts OR
-                                j.locked_at > statement_timestamp() - make_interval(secs => ",
-                )
+                .push(" AND j.payload->'runId' = to_jsonb(r.run_id) AND (j.attempts < j.max_attempts OR j.locked_at > statement_timestamp() - make_interval(secs => ")
                 .push_bind(LEASE_SECS)
                 .push("::bigint))) ORDER BY r.updated_at, r.run_id LIMIT ")
-                .push_bind(RECONCILE_BATCH_SIZE)
-                .push(" FOR UPDATE OF r SKIP LOCKED");
+                .push_bind(RECONCILE_BATCH_SIZE);
         }
     }
-    query
-        .push(
-            ") UPDATE public.rakazo_runs r
-               SET status = 'failed', fence = r.fence + 1, updated_at = statement_timestamp(),
-                   status_history = r.status_history || '[\"failed\"]'::jsonb,
-                   events = r.events || jsonb_build_array(jsonb_build_object(
-                       'seq', jsonb_array_length(r.events), 'kind', 'error',
-                       'payload', jsonb_build_object('type', 'error', 'message', ",
-        )
-        .push_bind(message)
-        .push(
-            "::text)))
-               FROM candidates c
-               WHERE r.run_id = c.run_id AND r.fence = c.fence
-                 AND r.status IN ('queued', 'leased', 'running')
-               RETURNING r.run_id",
-        );
-
-    // Commit the terminal event and its delivery job together, even if the worker stops.
-    let mut tx = pool.begin().await?;
-    let failed = query
-        .build_query_scalar::<String>()
+    candidates.push(" FOR UPDATE OF r SKIP LOCKED");
+    let candidate_rows: Vec<(String, i64)> = candidates
+        .build_query_as()
         .fetch_all(&mut *tx)
         .await?;
-    for run_id in &failed {
-        let reply = messaging_reply_job(run_id);
-        sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
-            .bind(reply.name)
-            .bind(reply.payload)
-            .bind(reply.queue_name)
-            .bind(reply.available_at)
-            .bind(reply.max_attempts)
-            .bind(reply.replace_key)
-            .execute(&mut *tx)
-            .await?;
+
+    // One savepoint per run (T5): a poison row (for example a paused
+    // space refusing the canonical settle) rolls back only itself and
+    // never blocks the rest of the sweep.
+    let mut settled = 0usize;
+    for (run_id, fence) in &candidate_rows {
+        sqlx::query("SAVEPOINT settle_run").execute(&mut *tx).await?;
+        let outcome = settle_one_failed_run(&mut tx, run_id, *fence, message).await;
+        match outcome {
+            Ok(true) => {
+                sqlx::query("RELEASE SAVEPOINT settle_run")
+                    .execute(&mut *tx)
+                    .await?;
+                settled += 1;
+            }
+            Ok(false) => {
+                sqlx::query("RELEASE SAVEPOINT settle_run")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT settle_run")
+                    .execute(&mut *tx)
+                    .await;
+                let _ = sqlx::query("RELEASE SAVEPOINT settle_run")
+                    .execute(&mut *tx)
+                    .await;
+                tracing::warn!(run_id = %run_id, error = %error, "settling one failed run failed; continuing the sweep");
+            }
+        }
     }
     tx.commit().await?;
-    Ok(failed.len())
+    Ok(settled)
+}
+
+/// Settle one candidate failed, mirror it into the canonical tables,
+/// and enqueue its drawn-out failure notice in the same transaction
+/// (the reply job the sweep owes a finished run).
+async fn settle_one_failed_run(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: &str,
+    fence: i64,
+    message: &str,
+) -> Result<bool, FailureStorageError> {
+    let updated = sqlx::query(
+        "UPDATE public.rakazo_runs r
+           SET status = 'failed', fence = r.fence + 1, updated_at = statement_timestamp(),
+               status_history = r.status_history || '[\"failed\"]'::jsonb,
+               events = r.events || jsonb_build_array(jsonb_build_object(
+                   'seq', jsonb_array_length(r.events), 'kind', 'error',
+                   'payload', jsonb_build_object('type', 'error', 'message', $3::text)))
+         WHERE r.run_id = $1 AND r.fence = $2
+           AND r.status IN ('queued', 'leased', 'running')",
+    )
+    .bind(run_id)
+    .bind(fence)
+    .bind(message)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    rakazo_db::run_cancellation::settle_canonical_run(tx, run_id, "failed", Some(message)).await?;
+    let reply = messaging_reply_job(run_id);
+    sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
+        .bind(reply.name)
+        .bind(reply.payload)
+        .bind(reply.queue_name)
+        .bind(reply.available_at)
+        .bind(reply.max_attempts)
+        .bind(reply.replace_key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(true)
 }
 
 #[cfg(test)]

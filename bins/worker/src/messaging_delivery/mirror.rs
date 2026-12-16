@@ -582,7 +582,15 @@ impl MessagingDelivery {
 
         let mut created: Vec<String> = Vec::new();
         if !rows.is_empty() {
-            let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+            // Delivery rows span spaces; as the runtime login a bare
+            // transaction sees nothing (S5 audit, T5).
+            let mut tx = rakazo_db::system_tx::begin(
+                &pool,
+                "record messaging outbound rows",
+                rakazo_db::system_tx::Isolation::ReadCommitted,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             let recorded: HashSet<String> = if first_keys.is_empty() {
                 HashSet::new()
             } else {

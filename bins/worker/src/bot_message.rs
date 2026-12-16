@@ -44,7 +44,16 @@ pub async fn persist_bot_completion(
     expected_fence: i64,
     text: &str,
 ) -> Result<bool, String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    // The completion reads threads/runs/messages across the run's
+    // space; as the runtime login a bare transaction sees nothing
+    // (S5 audit, T5).
+    let mut tx = rakazo_db::system_tx::begin(
+        pool,
+        "persist a bot completion message",
+        rakazo_db::system_tx::Isolation::ReadCommitted,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     // Lock order mirrors TS createThreadMessageInTransaction: the
     // thread row first (seq allocation), then the run row (lease
     // assert) — the same order the API send path takes.
@@ -245,6 +254,10 @@ pub async fn persist_bot_completion(
         tx.rollback().await.map_err(|e| e.to_string())?;
         return Ok(false);
     }
+    // T5: the canonical runs row settles in the same transaction.
+    rakazo_db::run_cancellation::settle_canonical_run(&mut tx, run_id, "completed", None)
+        .await
+        .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
 
     let notify_payload = serde_json::json!({

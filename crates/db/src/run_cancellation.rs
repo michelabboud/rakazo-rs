@@ -46,6 +46,45 @@ macro_rules! settle_stopped_runs {
     };
 }
 
+/// Record one terminal outcome in the canonical `runs`, `attempts`
+/// and `tasks` rows (the TS `finalizeRun` terminal update): status,
+/// error (failed only), `completedAt`, and the lease fields cleared.
+/// Returns `false` when the run has no canonical row or already
+/// finished, so legacy mirror-only runs settle unchanged. The caller
+/// holds the mirror fence (the `rakazo_runs` row lock or its fence
+/// predicate in the same transaction), which is the foreign-lease
+/// guard: a superseded worker never reaches this write.
+pub async fn settle_canonical_run(
+    conn: &mut PgConnection,
+    run_id: &str,
+    outcome: &str,
+    error: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    debug_assert!(FINAL_STATUSES.contains(&outcome));
+    sqlx::query_scalar(
+        r#"WITH canonical AS (
+               UPDATE runs r
+               SET status = $2, error = $3, "completedAt" = statement_timestamp(),
+                   "updatedAt" = statement_timestamp(), "leaseOwner" = NULL, "leaseExpiresAt" = NULL
+               WHERE r.id = $1
+                 AND r.status NOT IN ('completed', 'failed', 'cancelled')
+               RETURNING r.id, r."taskId"
+           ), attempts_settled AS (
+               UPDATE attempts a SET status = $2, error = $3, "finishedAt" = statement_timestamp()
+               FROM canonical c WHERE a."runId" = c.id AND a.status = 'running'
+           ), tasks_settled AS (
+               UPDATE tasks t SET status = $2, "updatedAt" = statement_timestamp()
+               FROM canonical c WHERE t.id = c."taskId"
+           )
+           SELECT EXISTS (SELECT FROM canonical)"#,
+    )
+    .bind(run_id)
+    .bind(outcome)
+    .bind(error)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 /// The caller has already authorized the run and locked its thread. A run the worker
 /// already finished keeps that result, and `false` means there is nothing to announce.
 /// Commit in both cases.
@@ -132,7 +171,14 @@ pub async fn cancel_ineligible_attempt(
 ) -> Result<bool, sqlx::Error> {
     let mut payload = thread_payload.clone();
     payload["type"] = serde_json::json!("cancelled");
-    let mut tx = pool.begin().await?;
+    // The eligibility read spans runs/spaces/user of any space; as
+    // the runtime login a bare transaction sees nothing (S5 audit).
+    let mut tx = crate::system_tx::begin(
+        pool,
+        "cancel an ineligible run attempt",
+        crate::system_tx::Isolation::ReadCommitted,
+    )
+    .await?;
     // Send and cancel take the thread lock before touching run rows.
     let locked_thread: Option<String> = sqlx::query_scalar(
         r#"SELECT t.id FROM public.rakazo_runs w

@@ -138,10 +138,15 @@ pub(super) async fn load(
     ring: Option<&ContentKeyRing>,
     model_secret_key: Option<&str>,
 ) -> Result<Turn, ContextError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    // A repeatable-read snapshot across the run's space; the system
+    // context makes it readable as the runtime login (S5 audit, T5).
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
+    use sqlx::ConnectOptions as _;
+    let connection_url = pool.connect_options().to_url_lossy().to_string();
+    rakazo_db::system_tx::apply_system_context(&mut tx, &connection_url, "load a run turn")
+    .await?;
     let have_canonical_schema: bool =
         sqlx::query_scalar("SELECT to_regclass('threads') IS NOT NULL")
             .fetch_one(&mut *tx)

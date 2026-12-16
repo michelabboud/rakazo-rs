@@ -695,6 +695,153 @@ async fn queue_triggers_write_rust_jobs_by_owner() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn canonical_settle_records_terminal_outcome_as_runtime_login() {
+    with_fresh_db(|pool, dbname| async move {
+        migrate_with(&pool, &shipped_migrations(), None)
+            .await
+            .unwrap();
+        let seed = seed_trigger_family(&pool).await;
+        let login = format!("adopt_app_{}", nonce().replace('-', "_"));
+        let password = format!("pw-{}", nonce());
+        let url = runtime_url(&login, &password, &dbname);
+        provision_runtime_role(&pool, &url).await.unwrap();
+        let runtime = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(
+                test_options()
+                    .username(&login)
+                    .password(&password)
+                    .database(&dbname),
+            )
+            .await
+            .unwrap();
+
+        // A running canonical run with its attempt and task.
+        insert_messaging_run(&pool, &seed, "run-settle").await;
+        sqlx::query(
+            "INSERT INTO tasks (id, \"spaceId\", \"threadId\", \"botId\", \"userId\", status, prompt, \"updatedAt\") \
+             VALUES ($1, $2, $3, $4, $5, 'running', 'fixture', now()) \
+             ON CONFLICT (id) DO UPDATE SET status = 'running'",
+        )
+        .bind(&seed.task)
+        .bind(&seed.space)
+        .bind(&seed.thread)
+        .bind(&seed.bot)
+        .bind(&seed.user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE runs SET status = 'running', \"taskId\" = $2, \"leaseOwner\" = 'worker-1', \"leaseFence\" = 3 \
+             WHERE id = $1",
+        )
+        .bind("run-settle")
+        .bind(&seed.task)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO attempts (id, \"runId\", fence, status) VALUES ('att-1', 'run-settle', 3, 'running')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Foreign-space context: the tenant policy hides the row.
+        let mut conn = runtime.acquire().await.unwrap();
+        let mut foreign = conn.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.space_id', 'elsewhere', true)")
+            .execute(&mut *foreign)
+            .await
+            .unwrap();
+        assert!(
+            !rakazo_db::run_cancellation::settle_canonical_run(
+                &mut foreign,
+                "run-settle",
+                "completed",
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        drop(foreign);
+
+        // Own-space context settles runs, attempts and tasks (T5).
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.space_id', $1, true)")
+            .bind(&seed.space)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            rakazo_db::run_cancellation::settle_canonical_run(
+                &mut tx,
+                "run-settle",
+                "completed",
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        // Already terminal: a second settle changes nothing.
+        assert!(
+            !rakazo_db::run_cancellation::settle_canonical_run(
+                &mut tx,
+                "run-settle",
+                "failed",
+                Some("late failure"),
+            )
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
+        drop(conn);
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM runs WHERE id = 'run-settle'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "completed");
+        let cleared: bool = sqlx::query_scalar(
+            "SELECT \"completedAt\" IS NOT NULL AND \"leaseOwner\" IS NULL AND error IS NULL \
+             FROM runs WHERE id = 'run-settle'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(cleared);
+        let attempt: String =
+            sqlx::query_scalar("SELECT status FROM attempts WHERE id = 'att-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempt, "completed");
+        let task_status: String =
+            sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+                .bind(&seed.task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(task_status, "completed");
+
+        runtime.close().await;
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(test_options())
+            .await
+            .unwrap();
+        sqlx::query(AssertSqlSafe(format!("DROP ROLE IF EXISTS \"{login}\"")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn departed_member_schedules_calendar_disconnect_job() {
     with_fresh_db(|pool, _| async move {
         migrate_with(&pool, &shipped_migrations(), None)
