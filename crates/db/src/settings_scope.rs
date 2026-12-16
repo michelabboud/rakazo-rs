@@ -11,7 +11,7 @@ use crate::error::Result;
 /// The setting enums, re-exported so db callers name one path.
 pub use rakazo_contracts::spaces::{SettingsScope, SpaceSetting};
 
-fn setting_name(setting: SpaceSetting) -> &'static str {
+pub(crate) fn setting_name(setting: SpaceSetting) -> &'static str {
     match setting {
         SpaceSetting::Models => "models",
         SpaceSetting::Voice => "voice",

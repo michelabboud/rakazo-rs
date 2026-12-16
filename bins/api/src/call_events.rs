@@ -533,7 +533,7 @@ mod tests {
             let (status, _) = call(
                 &router,
                 "/rpc/spaceSettings/setOverride",
-                json!({"setting": "fastMode", "enabled": true}),
+                json!({"setting": "confirmations", "enabled": true}),
             )
             .await;
             assert_eq!(status, StatusCode::OK);

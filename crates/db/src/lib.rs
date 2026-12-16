@@ -45,6 +45,8 @@ pub mod schema_export;
 pub mod security_events;
 pub mod space_changes;
 pub mod space_keys;
+pub mod space_overrides;
+pub mod space_policy;
 pub mod settings_scope;
 pub mod system_tx;
 pub mod tenant;

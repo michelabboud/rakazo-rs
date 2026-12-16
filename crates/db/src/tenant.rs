@@ -73,8 +73,12 @@ impl Tenant<'_> {
         self,
         pool: &PgPool,
     ) -> Result<(Transaction<'_, Postgres>, Membership), TenantError> {
-        self.begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", MembershipLock::Read)
-            .await
+        self.begin_with(
+            pool,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            MembershipLock::Read,
+        )
+        .await
     }
 
     /// A tenant transaction at `isolation` that shares the space and
@@ -86,6 +90,20 @@ impl Tenant<'_> {
         isolation: Isolation,
     ) -> Result<(Transaction<'_, Postgres>, Membership), TenantError> {
         self.begin_with(pool, isolation.begin_sql(), MembershipLock::Share)
+            .await
+    }
+
+    /// A tenant transaction at `isolation` whose membership check
+    /// takes no row locks. For callers that lock the member row
+    /// `FOR UPDATE` themselves (TS `lockSpaceSettings`): sharing
+    /// that row first would deadlock the upgrade against a
+    /// concurrent writer doing the same.
+    pub async fn begin_write(
+        self,
+        pool: &PgPool,
+        isolation: Isolation,
+    ) -> Result<(Transaction<'_, Postgres>, Membership), TenantError> {
+        self.begin_with(pool, isolation.begin_sql(), MembershipLock::Read)
             .await
     }
 

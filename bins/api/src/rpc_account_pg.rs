@@ -43,6 +43,10 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "me",
     "preferences/update",
     "preferences/adoptTimezone",
+    "spaceSettings/overrides",
+    "spaceSettings/setOverride",
+    "spacePolicy/get",
+    "spacePolicy/save",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -170,6 +174,12 @@ pub(crate) async fn dispatch(
         },
         "preferences/update" => Some(crate::rpc_me_pg::update(pg, call).await),
         "preferences/adoptTimezone" => Some(crate::rpc_me_pg::adopt(pg, call).await),
+        "spaceSettings/overrides" => Some(crate::rpc_space_settings_pg::overrides(pg, call).await),
+        "spaceSettings/setOverride" => {
+            Some(crate::rpc_space_settings_pg::set_override(pg, call).await)
+        }
+        "spacePolicy/get" => Some(crate::rpc_space_settings_pg::policy_get(pg, call).await),
+        "spacePolicy/save" => Some(crate::rpc_space_settings_pg::policy_save(pg, call).await),
         _ => None,
     }
 }

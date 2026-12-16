@@ -27,6 +27,8 @@ use rakazo_db::approval_settings::{
     MemberScope, find_preference, read_effective, remove_rule, save_preference, save_rule,
 };
 
+use rakazo_db::tenant::Tenant;
+
 use crate::rpc::RpcError;
 use crate::rpc_account_pg::{AccountPg, Call, preferences_changed};
 
@@ -103,7 +105,10 @@ fn map_error(error: ApprovalSettingsError) -> RpcError {
             status: 409,
         },
         ApprovalSettingsError::NotMember => RpcError::unauthorized(),
-        ApprovalSettingsError::Storage(_) => storage_error(),
+        ApprovalSettingsError::Storage(error) => {
+            tracing::error!("approval settings storage failed: {error}");
+            storage_error()
+        }
     }
 }
 
@@ -140,11 +145,14 @@ fn to_output<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
 /// repeatable-read snapshot.
 pub(crate) async fn effective(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
     let scope = scope_of(call);
-    let mut tx = pg
-        .pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .read(&pg.pool)
         .await
-        .map_err(|_| storage_error())?;
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     let (target, rules, preference) = read_effective(&mut tx, &scope).await.map_err(map_error)?;
     let preference = preference.unwrap_or(DEFAULT_AUTO_REVIEW_PREFERENCE);
     to_output(ApprovalEffectiveOutput {
@@ -161,7 +169,14 @@ pub(crate) async fn effective(pg: &AccountPg, call: &Call<'_>) -> Result<Value, 
 pub(crate) async fn list(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
     let scope = scope_of(call);
     let requested = parse_scope(call.input, "approvalRules.list")?;
-    let mut tx = pg.pool.begin().await.map_err(|_| storage_error())?;
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .read(&pg.pool)
+        .await
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     let (_target, rules) = rakazo_db::approval_settings::list_rules(&mut tx, &scope, requested)
         .await
         .map_err(map_error)?;
@@ -199,11 +214,14 @@ pub(crate) async fn set(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcErr
         match_kind,
         match_value,
     };
-    let mut tx = pg
-        .pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .begin_write(&pg.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
         .await
-        .map_err(|_| storage_error())?;
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     let saved = save_rule(
         &mut tx,
         &scope,
@@ -214,7 +232,10 @@ pub(crate) async fn set(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcErr
     )
     .await
     .map_err(map_error)?;
-    tx.commit().await.map_err(|_| storage_error())?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("approval settings commit failed: {e}");
+        storage_error()
+    })?;
     preferences_changed(pg, scope.user_id);
     to_output(saved)
 }
@@ -223,11 +244,14 @@ pub(crate) async fn set(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcErr
 pub(crate) async fn remove(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
     let scope = scope_of(call);
     let parsed: ApprovalRuleRemoveInput = parse(call.input, "approvalRules.remove")?;
-    let mut tx = pg
-        .pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .begin_write(&pg.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
         .await
-        .map_err(|_| storage_error())?;
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     remove_rule(
         &mut tx,
         &scope,
@@ -237,7 +261,10 @@ pub(crate) async fn remove(pg: &AccountPg, call: &Call<'_>) -> Result<Value, Rpc
     )
     .await
     .map_err(map_error)?;
-    tx.commit().await.map_err(|_| storage_error())?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("approval settings commit failed: {e}");
+        storage_error()
+    })?;
     preferences_changed(pg, scope.user_id);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -261,7 +288,14 @@ fn settings_output(
 pub(crate) async fn auto_review_get(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
     let scope = scope_of(call);
     let requested = parse_scope(call.input, "autoReview.get")?;
-    let mut tx = pg.pool.begin().await.map_err(|_| storage_error())?;
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .read(&pg.pool)
+        .await
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     let (_target, preference) = find_preference(&mut tx, &scope, requested)
         .await
         .map_err(map_error)?;
@@ -286,11 +320,14 @@ pub(crate) async fn auto_review_set(pg: &AccountPg, call: &Call<'_>) -> Result<V
             skip_approvals: parsed.skip_approvals,
         },
     };
-    let mut tx = pg
-        .pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .begin_write(&pg.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
         .await
-        .map_err(|_| storage_error())?;
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     save_preference(
         &mut tx,
         &scope,
@@ -301,9 +338,19 @@ pub(crate) async fn auto_review_set(pg: &AccountPg, call: &Call<'_>) -> Result<V
     )
     .await
     .map_err(map_error)?;
-    tx.commit().await.map_err(|_| storage_error())?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("approval settings commit failed: {e}");
+        storage_error()
+    })?;
     preferences_changed(pg, scope.user_id);
-    let mut tx = pg.pool.begin().await.map_err(|_| storage_error())?;
+    let tenant = Tenant {
+        space_id: scope.space_id,
+        user_id: scope.user_id,
+    };
+    let (mut tx, _membership) = tenant
+        .read(&pg.pool)
+        .await
+        .map_err(|e| crate::rpc_space_settings_pg::tenant_error(&e))?;
     let (_target, preference) = find_preference(&mut tx, &scope, parsed.scope)
         .await
         .map_err(map_error)?;
