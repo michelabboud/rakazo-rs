@@ -1,5 +1,12 @@
 # Changelog
 
+## checkpoint/0.2.74 — Call-events middleware and the account area on Postgres (ACC-1)
+
+- **After-success effects:** one middleware now runs the credential and security-setting audit table (all 49 TypeScript entries), the roster signals and the space-change signals after a successful procedure call, in the TypeScript order, with the security write awaited before the answer goes out. Handlers no longer record these effects themselves; webhook rotation keeps exactly one audit row, written by the middleware.
+- **Auth audit:** failed sign-ins, failed sign-ups and rate-limited auth answers are recorded in Postgres mode with the answer bytes unchanged.
+- **Account area:** the account router mounts on Postgres with the call-events layers inside the session guard, resolving the actor from the stored session.
+- **Verified:** three new live call-events tests (byte-identical audited call, roster signal, auth failure audit), the webhook scope tests updated to the middleware contract, the full API live library suite (80), unit tests (488); Clippy clean, ratchet green.
+
 ## checkpoint/0.2.73 — Scratchpad and trusted link sites on Postgres (T6)
 
 - **Example area:** `scratchpad.*` (list, create, update, remove) and `trustedLinkSites.*` (list, trust, remove) now run over Postgres when a pool is wired, with the TypeScript semantics: shared items for shared bots, member-scoped items for private bots, status filters with done hidden by default, the locked-bot edit assert for shared rows (creator or Space owner), the chat-moved conflict on a stale conversation mode, and trust naming only the web site of a URL.

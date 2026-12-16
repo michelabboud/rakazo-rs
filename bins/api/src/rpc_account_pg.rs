@@ -1,0 +1,190 @@
+//! The account area mount (ACC-1): a middleware that answers the
+//! account procedures that need Postgres (`security/events` today)
+//! and passes everything else down the chain untouched. Area
+//! dispatches sit inside the signed-in guard, so the actor context
+//! is present; the area runs without a transaction of its own — each
+//! handler opens what it needs through `rakazo-db`.
+//! TS source: apps/api/src/routes/account.ts (security.events).
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Request, State},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+use rakazo_auth::content_rows::ContentKeyRing;
+use rakazo_db::security_events::Caller;
+
+use crate::app::MAX_RPC_REQUEST_BYTES;
+use crate::auth_guard::ActorContext;
+use crate::auth_routes::AuthStore;
+use crate::client_ip::ClientIp;
+use crate::rpc::RpcError;
+
+/// Procedures this area answers; anything else passes through.
+pub(crate) const PROCEDURES: &[&str] = &["security/events"];
+
+/// State the area handlers need (ACC-1 step 5).
+/// State for the account procedures (ACC-2+ helpers read these
+/// fields; ACC-1 itself only needs the pool).
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct AccountPg {
+    pub pool: PgPool,
+    pub auth: AuthStore,
+    pub keys: Option<Arc<ContentKeyRing>>,
+    pub web_origin: String,
+}
+
+impl AccountPg {
+    pub(crate) fn new(pool: PgPool, auth: AuthStore) -> Self {
+        let keys = ContentKeyRing::from_process_env().map(Arc::new);
+        let web_origin = std::env::var("WEB_ORIGIN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var("RAKAZO_WEB_ORIGIN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or_else(|| crate::auth_guard::origins::DEFAULT_WEB_ORIGIN.to_owned());
+        Self {
+            pool,
+            auth,
+            keys,
+            web_origin,
+        }
+    }
+}
+
+/// One area call: the signed-in context, the network caller and the
+/// parsed input (envelope unwrapped).
+#[allow(dead_code)]
+pub(crate) struct Call<'a> {
+    pub context: &'a ActorContext,
+    pub caller: &'a Caller,
+    pub input: &'a Value,
+}
+
+fn bad_input(field: &str) -> RpcError {
+    RpcError::bad_request(format!("security.events input is invalid: {field}"))
+}
+
+fn security_events_input(input: &Value) -> Result<(), RpcError> {
+    if let Some(object) = input.as_object() {
+        if let Some(value) = object.get("type")
+            && !value.is_string()
+        {
+            return Err(bad_input("type"));
+        }
+        for (field, max) in [("ip", 64usize), ("userId", 128), ("cursor", 128)] {
+            if let Some(value) = object.get(field)
+                && !value.as_str().is_some_and(|s| s.chars().count() <= max)
+            {
+                return Err(bad_input(field));
+            }
+        }
+        if let Some(value) = object.get("limit")
+            && !value.as_u64().is_some_and(|n| (1..=500).contains(&n))
+        {
+            return Err(bad_input("limit"));
+        }
+    }
+    Ok(())
+}
+
+/// `security/events`: the signed-in caller is always refused; the
+/// endpoint exists so the client learns that before it asks for rows
+/// (TS always-FORBIDDEN handler, ACC-1 A7).
+async fn security_events(_pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
+    security_events_input(call.input)?;
+    Err(RpcError {
+        code: "FORBIDDEN",
+        message: "Forbidden".into(),
+        status: 403,
+    })
+}
+
+/// Dispatch one area procedure; `None` means not this area's.
+pub(crate) async fn dispatch(
+    pg: &AccountPg,
+    name: &str,
+    call: &Call<'_>,
+) -> Option<Result<Value, RpcError>> {
+    match name {
+        "security/events" => Some(security_events(pg, call).await),
+        _ => None,
+    }
+}
+
+/// Announce that one person's preferences changed (ACC-1 step 5):
+/// fire-and-forget, exactly like the TS publish.
+#[allow(dead_code)]
+pub(crate) fn preferences_changed(pg: &AccountPg, user_id: &str) {
+    let pool = pg.pool.clone();
+    let scope = rakazo_db::space_changes::preferences_scope(user_id);
+    tokio::spawn(async move {
+        rakazo_db::space_changes::publish(
+            &pool,
+            &scope,
+            rakazo_contracts::spaces::SpaceChangeKind::Preferences,
+        )
+        .await;
+    });
+}
+
+fn error_response(error: RpcError) -> Response {
+    let status = axum::http::StatusCode::from_u16(error.status)
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        Json(json!({ "code": error.code, "message": error.message })),
+    )
+        .into_response()
+}
+
+/// The area middleware: only `PROCEDURES` are read and answered here;
+/// every other request flows down untouched (body unread).
+pub(crate) async fn area(State(pg): State<AccountPg>, request: Request, next: Next) -> Response {
+    let name = request
+        .uri()
+        .path()
+        .strip_prefix("/rpc/")
+        .map(|rest| rest.trim_matches('/').to_owned());
+    let Some(name) = name.filter(|name| PROCEDURES.contains(&name.as_str())) else {
+        return next.run(request).await;
+    };
+    let Some(context) = request.extensions().get::<ActorContext>().cloned() else {
+        return next.run(request).await;
+    };
+    let caller = crate::rpc_effects::caller(
+        request.headers(),
+        request.extensions().get::<ClientIp>().copied(),
+    );
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_RPC_REQUEST_BYTES)
+        .await
+        .unwrap_or_default();
+    let input: Value = serde_json::from_slice(&bytes)
+        .map(|value: Value| value.get("json").cloned().unwrap_or(value))
+        .unwrap_or(Value::Null);
+    let call = Call {
+        context: &context,
+        caller: &caller,
+        input: &input,
+    };
+    match dispatch(&pg, &name, &call).await {
+        Some(Ok(value)) => Json(json!({ "json": value })).into_response(),
+        Some(Err(error)) => error_response(error),
+        None => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+    }
+}

@@ -7,10 +7,9 @@
 //! the security event first (awaited), then the roster signal, then the
 //! space-change signals — each fire-and-forget after its write. A failed
 //! call sends nothing; the security write itself never fails the answer.
-//! Until ACC-1 mounts it, nothing calls `after_success`; tests exercise
-//! its helper functions.
+//! The call-events middleware (`call_events.rs`) is the only caller.
 
-use axum::http::{header, HeaderMap};
+use axum::http::{HeaderMap, header};
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 
@@ -26,7 +25,9 @@ use crate::client_ip::ClientIp;
 #[allow(dead_code)] // called by call_events.rs (ACC-1)
 pub(crate) fn caller(headers: &HeaderMap, client_ip: Option<ClientIp>) -> Caller {
     Caller {
-        ip: client_ip.and_then(|client| client.0).map(|addr| addr.to_string()),
+        ip: client_ip
+            .and_then(|client| client.0)
+            .map(|addr| addr.to_string()),
         user_agent: headers
             .get(header::USER_AGENT)
             .and_then(|value| value.to_str().ok())
@@ -88,7 +89,10 @@ const ROSTER: &[(&str, RosterScope)] = &[
     ("botSections.create", RosterScope::ActorSpace),
     ("botSections.update", RosterScope::ActorSpace),
     ("botSections.remove", RosterScope::ActorSpace),
-    ("externalConversations.updatePolicy", RosterScope::ActorSpace),
+    (
+        "externalConversations.updatePolicy",
+        RosterScope::ActorSpace,
+    ),
     ("organizations.create", RosterScope::ActorOnly),
     ("organizations.remove", RosterScope::ActorOnly),
     ("threads.markRead", RosterScope::ActorOnly),
@@ -99,7 +103,10 @@ const ROSTER: &[(&str, RosterScope)] = &[
     ("spaces.remove", RosterScope::NamedSpace),
     ("spaces.members.leave", RosterScope::NamedSpace),
     ("spaces.members.add", RosterScope::SpaceMembers),
-    ("organizations.members.remove", RosterScope::OrgMembersRemove),
+    (
+        "organizations.members.remove",
+        RosterScope::OrgMembersRemove,
+    ),
     ("organizations.invitations.accept", RosterScope::ActorOnly),
     ("spaces.members.remove", RosterScope::SpaceMembers),
     ("spaces.invites.accept", RosterScope::InviteAccept),
@@ -181,77 +188,17 @@ pub(crate) fn space_changes_for(procedure: &str) -> &'static [SpaceChangeKind] {
         .unwrap_or(&[])
 }
 
-struct AuditedProcedure {
-    procedure: &'static str,
-    event_type: &'static str,
-    kind: Option<&'static str>,
-    fields: &'static [&'static str],
-}
+mod audited;
 
-/// The ORG-1 share of TS `AUDITED_PROCEDURES` (A12). The other 39
-/// entries belong to ACC-1 and are added there.
-const AUDITED_A12: &[AuditedProcedure] = &[
-    AuditedProcedure {
-        procedure: "organizations.vault.signIn",
-        event_type: "credential.changed",
-        kind: Some("organization_login_session"),
-        fields: &["loginId"],
-    },
-    AuditedProcedure {
-        procedure: "organizations.vault.revokeSession",
-        event_type: "credential.deleted",
-        kind: Some("organization_login_session"),
-        fields: &["loginId"],
-    },
-    AuditedProcedure {
-        procedure: "organizations.vault.remove",
-        event_type: "credential.deleted",
-        kind: Some("organization_login_session"),
-        fields: &["loginId"],
-    },
-    AuditedProcedure {
-        procedure: "vault.put",
-        event_type: "credential.changed",
-        kind: Some("vault_credential"),
-        fields: &["scope", "destination.name"],
-    },
-    AuditedProcedure {
-        procedure: "vault.remove",
-        event_type: "credential.deleted",
-        kind: Some("vault_credential"),
-        fields: &["scope", "name"],
-    },
-    AuditedProcedure {
-        procedure: "botSecrets.put",
-        event_type: "credential.changed",
-        kind: Some("bot_secret"),
-        fields: &["botId", "destination.name"],
-    },
-    AuditedProcedure {
-        procedure: "botSecrets.remove",
-        event_type: "credential.deleted",
-        kind: Some("bot_secret"),
-        fields: &["botId", "name"],
-    },
-    AuditedProcedure {
-        procedure: "agentSecrets.put",
-        event_type: "credential.changed",
-        kind: Some("agent_secret"),
-        fields: &[],
-    },
-    AuditedProcedure {
-        procedure: "agentSecrets.remove",
-        event_type: "credential.deleted",
-        kind: Some("agent_secret"),
-        fields: &["id"],
-    },
-    AuditedProcedure {
-        procedure: "spaceSettings.setOverride",
-        event_type: "approval.policy.changed",
-        kind: None,
-        fields: &["setting", "enabled"],
-    },
-];
+use audited::AUDITED_PROCEDURES;
+
+/// Whether the call-events middleware tracks this dotted procedure
+/// name (any of the three effect tables).
+pub(crate) fn tracks(procedure: &str) -> bool {
+    AUDITED_PROCEDURES.iter().any(|e| e.procedure == procedure)
+        || ROSTER.iter().any(|(name, _)| *name == procedure)
+        || SPACE_CHANGES.iter().any(|(name, _)| *name == procedure)
+}
 
 /// The parts of a security event this module decides; `after_success`
 /// fills in the caller and the actor's ids.
@@ -270,7 +217,9 @@ pub(crate) fn security_event_for(
     input: &Value,
     output: &Value,
 ) -> Option<SecurityDraft> {
-    let entry = AUDITED_A12.iter().find(|e| e.procedure == procedure)?;
+    let entry = AUDITED_PROCEDURES
+        .iter()
+        .find(|e| e.procedure == procedure)?;
     let removed_false = output
         .as_object()
         .and_then(|object| object.get("removed"))
@@ -279,10 +228,7 @@ pub(crate) fn security_event_for(
         return None;
     }
     let mut metadata = Map::new();
-    metadata.insert(
-        "procedure".to_owned(),
-        Value::String(procedure.to_owned()),
-    );
+    metadata.insert("procedure".to_owned(), Value::String(procedure.to_owned()));
     if let Some(kind) = entry.kind {
         metadata.insert("kind".to_owned(), Value::String(kind.to_owned()));
     }
@@ -302,6 +248,20 @@ pub(crate) fn security_event_for(
                 _ => {}
             }
         }
+    }
+    if procedure == "deployment.update" {
+        let mut keys: Vec<&str> = input
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        metadata.insert("changed".to_owned(), Value::String(keys.join(",")));
+    }
+    if procedure == "mcp.assignments.approve" {
+        metadata.insert("decision".to_owned(), Value::String("allow".to_owned()));
+    }
+    if procedure == "mcp.assignments.dismiss" {
+        metadata.insert("decision".to_owned(), Value::String("deny".to_owned()));
     }
     Some(SecurityDraft {
         event_type: entry.event_type,
@@ -372,9 +332,7 @@ mod tests {
         assert_eq!(ROSTER.len(), 41);
         let names: HashSet<&str> = ROSTER.iter().map(|(name, _)| *name).collect();
         assert_eq!(names.len(), 41);
-        let count = |scope: RosterScope| {
-            ROSTER.iter().filter(|(_, s)| *s == scope).count()
-        };
+        let count = |scope: RosterScope| ROSTER.iter().filter(|(_, s)| *s == scope).count();
         assert_eq!(count(RosterScope::ActorSpace), 27);
         assert_eq!(count(RosterScope::ActorOnly), 7);
         assert_eq!(count(RosterScope::NamedSpace), 3);
@@ -426,13 +384,9 @@ mod tests {
         assert_eq!(accept.space_ids, ["out_space"]);
         assert_eq!(accept.user_ids, ["actor_u"]);
 
-        let numeric = roster_change_for(
-            "spaces.rename",
-            &actor,
-            &json!({"spaceId": 42}),
-            &json!({}),
-        )
-        .unwrap();
+        let numeric =
+            roster_change_for("spaces.rename", &actor, &json!({"spaceId": 42}), &json!({}))
+                .unwrap();
         assert!(numeric.space_ids.is_empty());
         assert_eq!(numeric.user_ids, ["actor_u"]);
     }
@@ -453,18 +407,30 @@ mod tests {
     fn unknown_procedure_produces_nothing() {
         let actor = actor();
         for name in ["nope.missing", "bots/create", "bots.Create"] {
-            assert!(roster_change_for(name, &actor, &json!({}), &json!({})).is_none(), "{name}");
+            assert!(
+                roster_change_for(name, &actor, &json!({}), &json!({})).is_none(),
+                "{name}"
+            );
             assert!(space_changes_for(name).is_empty(), "{name}");
-            assert!(security_event_for(name, &json!({}), &json!({})).is_none(), "{name}");
+            assert!(
+                security_event_for(name, &json!({}), &json!({})).is_none(),
+                "{name}"
+            );
         }
     }
 
+    /// Audited procedures the router does not resolve yet (ACC-1
+    /// step 1). Verified empty: every table name resolves.
+    const NOT_YET: &[&str] = &[];
+
     #[test]
-    fn a12_table_has_10_unique_entries_without_webhook_rotation() {
-        assert_eq!(AUDITED_A12.len(), 10);
-        let names: HashSet<&str> = AUDITED_A12.iter().map(|e| e.procedure).collect();
-        assert_eq!(names.len(), 10);
-        assert!(!names.contains("bots.rotateWebhookSecret"));
+    fn audited_table_has_49_unique_entries() {
+        assert_eq!(AUDITED_PROCEDURES.len(), 49);
+        let names: HashSet<&str> = AUDITED_PROCEDURES.iter().map(|e| e.procedure).collect();
+        assert_eq!(names.len(), 49);
+        assert!(names.contains("bots.rotateWebhookSecret"));
+        // Rotation is audited here (ACC-1 trap): its handler writes no
+        // event of its own, the middleware alone records it.
     }
 
     #[test]
@@ -508,7 +474,10 @@ mod tests {
         )
         .unwrap();
         assert!(!filtered.metadata.contains_key("botId"));
-        assert_eq!(filtered.metadata.get("name").and_then(Value::as_str), Some("cred"));
+        assert_eq!(
+            filtered.metadata.get("name").and_then(Value::as_str),
+            Some("cred")
+        );
     }
 
     #[test]
@@ -528,7 +497,12 @@ mod tests {
             );
         }
         let actor = actor();
-        let roster = roster_change_for("bots.remove", &actor, &json!({}), &json!({"removed": false}));
+        let roster = roster_change_for(
+            "bots.remove",
+            &actor,
+            &json!({}),
+            &json!({"removed": false}),
+        );
         assert!(roster.is_some());
     }
 
@@ -536,10 +510,7 @@ mod tests {
     fn caller_extracts_ip_and_user_agent() {
         let mut headers = HeaderMap::new();
         headers.insert(header::USER_AGENT, "TestAgent/1.0".parse().unwrap());
-        let with_ip = caller(
-            &headers,
-            Some(ClientIp(Some("127.0.0.1".parse().unwrap()))),
-        );
+        let with_ip = caller(&headers, Some(ClientIp(Some("127.0.0.1".parse().unwrap()))));
         assert_eq!(with_ip.ip.as_deref(), Some("127.0.0.1"));
         assert_eq!(with_ip.user_agent.as_deref(), Some("TestAgent/1.0"));
 
@@ -567,7 +538,7 @@ mod tests {
 
         let mut names: Vec<&str> = ROSTER.iter().map(|(name, _)| *name).collect();
         names.extend(SPACE_CHANGES.iter().map(|(name, _)| *name));
-        names.extend(AUDITED_A12.iter().map(|entry| entry.procedure));
+        names.extend(AUDITED_PROCEDURES.iter().map(|entry| entry.procedure));
         let unique: HashSet<&str> = names.iter().copied().collect();
         let mut gaps: Vec<String> = Vec::new();
         for name in unique {
@@ -588,7 +559,13 @@ mod tests {
                 gaps.push(name.to_owned());
             }
         }
-        assert!(gaps.is_empty(), "unresolved (404) table names: {}", gaps.join(", "));
+        gaps.sort();
+        let mut expected: Vec<String> = NOT_YET.iter().map(|s| (*s).to_owned()).collect();
+        expected.sort();
+        assert_eq!(
+            gaps, expected,
+            "unresolved (404) table names must be exactly the NOT_YET list"
+        );
     }
 
     async fn pg_seed_effects_user(pool: &sqlx::PgPool) {
@@ -623,12 +600,10 @@ mod tests {
     }
 
     async fn pg_count(pool: &sqlx::PgPool, table: &str) -> i64 {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM {table}"
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap()
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn pg_wait_count(pool: &sqlx::PgPool, table: &str, want: i64) {

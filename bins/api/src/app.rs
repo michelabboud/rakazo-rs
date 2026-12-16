@@ -732,11 +732,15 @@ fn build_router(
             misc_store.with_pg_thread_search(pg.clone()).with_pg_pool(pg.pool().clone())
         }
     };
+    // ACC-1: capture the events pool before `state` moves into the
+    // main router; it mounts the call-events layers below.
+    let events_pool = state.pool.clone();
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
         .route("/rpc/{domain}/{procedure}", post(rpc::handle_rpc))
         .with_state(state);
+    let auth_router = crate::call_events::layer_auth(auth_router, &events_pool);
     let router = main
         .merge(subscribe_router)
         .merge(public_api::public_api_router(public_state))
@@ -774,6 +778,9 @@ fn build_router(
         .merge(bts_router)
         .merge(bots2_router)
         .merge(fill_router);
+    // ACC-1: call-events layers (after_call + account area), still
+    // inside the session guard layered just below.
+    let router = crate::call_events::mount_events(router, &events_pool, auth_store);
     // Layer once after all mounts so new routes require an actor by default.
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(

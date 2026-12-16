@@ -692,36 +692,29 @@ async fn pg_webhook_events_commit_with_the_key_and_noop_records_nothing() {
             })),
         ]);
 
-        sqlx::query(
-            "ALTER TABLE audit_events ADD CONSTRAINT refuse_rotation CHECK (action <> 'credential.changed')",
-        ).execute(&f.pool).await.unwrap();
-        assert!(f.store.rotate_webhook_secret_pg(&f.creator, &bot.id).await.is_err());
-        assert_eq!(webhook_events(&f.pool).await.len(), 1);
-        let still_current: String = sqlx::query_scalar(
-            r#"SELECT s.ciphertext FROM bots b JOIN secrets s ON s.id = b."webhookSecretId" WHERE b.id = $1"#,
-        ).bind(&bot.id).fetch_one(&f.pool).await.unwrap();
-        assert!(still_current == original, "failed rotation changed the original key");
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM secrets")
-            .fetch_one(&f.pool).await.unwrap();
-        assert_eq!(count, 1);
-
-        sqlx::query("ALTER TABLE audit_events DROP CONSTRAINT refuse_rotation")
-            .execute(&f.pool).await.unwrap();
+        // Rotation at the store level records nothing (ACC-1): the
+        // call-events middleware writes the one credential.changed
+        // row for bots.rotateWebhookSecret. The key still rotates and
+        // the old secret is replaced atomically.
         f.store.rotate_webhook_secret_pg(&f.creator, &bot.id).await.unwrap();
         assert_eq!(webhook_events(&f.pool).await, vec![
-            ("credential.changed".into(), json!({
-                "procedure":"bots.rotateWebhookSecret", "kind":"webhook", "botId":bot.id,
-            })),
             ("credential.created".into(), json!({
                 "procedure":"bots.ensureWebhookSecret", "kind":"webhook", "botId":bot.id,
             })),
         ]);
+        let rotated: String = sqlx::query_scalar(
+            r#"SELECT s.ciphertext FROM bots b JOIN secrets s ON s.id = b."webhookSecretId" WHERE b.id = $1"#,
+        ).bind(&bot.id).fetch_one(&f.pool).await.unwrap();
+        assert!(rotated != original, "rotation did not replace the key");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM secrets")
+            .fetch_one(&f.pool).await.unwrap();
+        assert_eq!(count, 1);
     }).await;
 }
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn pg_webhook_reveal_and_rotation_serialize_and_leave_both_events() {
+async fn pg_webhook_reveal_and_rotation_serialize_and_leave_reveal_events() {
     fixture(async |f| {
         let bot = f.bot(&f.creator, "Webhook", "shared").await;
         f.store
@@ -795,10 +788,12 @@ async fn pg_webhook_reveal_and_rotation_serialize_and_leave_both_events() {
             );
             assert!(old != rotated, "rotation did not replace the key");
         }
+        // Rotation events are the middleware's (ACC-1): none at the
+        // store level. Reveal and creation still record here.
         let events = webhook_events(&f.pool).await;
         for (kind, count) in [
             ("credential.created", 1),
-            ("credential.changed", 2),
+            ("credential.changed", 0),
             ("credential.revealed", 4),
         ] {
             assert_eq!(

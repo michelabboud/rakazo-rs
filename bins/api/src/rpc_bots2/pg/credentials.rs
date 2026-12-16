@@ -333,13 +333,13 @@ impl PgBots2Store {
             .execute(&mut *tx)
             .await?;
         }
-        let event = if replace {
-            WebhookEvent::Rotated
-        } else {
-            WebhookEvent::Created
-        };
-        self.record_webhook_event(&mut tx, actor, bot_id, event)
-            .await?;
+        // Creation records here (TS handler event); rotation does not:
+        // bots.rotateWebhookSecret is in the audited table and the
+        // call-events middleware writes its one row (ACC-1 trap).
+        if !replace {
+            self.record_webhook_event(&mut tx, actor, bot_id, WebhookEvent::Created)
+                .await?;
+        }
         tx.commit().await?;
         Ok(Some(secret))
     }

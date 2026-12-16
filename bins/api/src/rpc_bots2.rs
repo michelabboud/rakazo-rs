@@ -73,13 +73,13 @@ use crate::{
     auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
     auth_routes::AuthStore,
     rpc::RpcError,
+    store::WebhookReadError,
     store::{
         BROWSER_ROUTING_FORBIDDEN, IMPORT_REUSED_MESSAGE, ImportDigest, InMemoryStore,
         SHARE_ONLY_CREATOR, StoreError, TEMPLATE_CHANGED, WEBHOOK_CREATE_FORBIDDEN,
         duplicate_input, fnv_hex, restore_instruction_version, template_fingerprint,
         template_profile, trim_import_field, validate_import_group,
     },
-    store::WebhookReadError,
     store_pg::{PgStore, PgStoreError, db_err, iso_of},
 };
 
@@ -648,7 +648,8 @@ async fn bots_rotate_webhook_secret(
             .rotate_webhook_secret(&ctx.actor, &input.bot_id)
             .await
             .map_err(bots2_error)?;
-        WebhookEvent::Rotated.log(&ctx.actor, &input.bot_id);
+        // No event here: rotation is audited by the call-events
+        // middleware alone (ACC-1 trap).
         respond(RotateWebhookSecretOutput {
             secret,
             path: webhook_path(&input.bot_id),
@@ -726,9 +727,9 @@ async fn bots_reveal_webhook_secret(
                 .webhook_secret_of(&ctx.actor, &input.bot_id)
                 .map_err(|err| match err {
                     WebhookReadError::Access(err) => webhook_target_error(err.into()),
-                    WebhookReadError::Unreadable => {
-                        bots2_error(Bots2Err::Db("stored webhook key could not be opened".into()))
-                    }
+                    WebhookReadError::Unreadable => bots2_error(Bots2Err::Db(
+                        "stored webhook key could not be opened".into(),
+                    )),
                 })?
                 .ok_or_else(|| not_found_message("Webhook key not found"))?,
             Bots2Store::Postgres(store) => {
@@ -773,7 +774,6 @@ fn new_webhook_secret() -> Result<String, Bots2Err> {
 #[derive(Clone, Copy)]
 enum WebhookEvent {
     Created,
-    Rotated,
     Revealed,
 }
 
@@ -781,7 +781,6 @@ impl WebhookEvent {
     fn event_type(self) -> &'static str {
         match self {
             Self::Created => "credential.created",
-            Self::Rotated => "credential.changed",
             Self::Revealed => "credential.revealed",
         }
     }
@@ -789,7 +788,6 @@ impl WebhookEvent {
     fn metadata(self, bot_id: &str) -> Value {
         let procedure = match self {
             Self::Created => "bots.ensureWebhookSecret",
-            Self::Rotated => "bots.rotateWebhookSecret",
             Self::Revealed => "bots.revealWebhookSecret",
         };
         json!({ "procedure": procedure, "kind": "webhook", "botId": bot_id })
@@ -1650,9 +1648,8 @@ async fn bots_import_create(
         }
         let computer_mode = match &input.computer_mode {
             Some(raw) => Some(
-                serde_json::from_value::<ComputerMode>(Value::String(raw.clone())).map_err(
-                    |_| RpcError::bad_request("computerMode is invalid"),
-                )?,
+                serde_json::from_value::<ComputerMode>(Value::String(raw.clone()))
+                    .map_err(|_| RpcError::bad_request("computerMode is invalid"))?,
             ),
             None => None,
         };
@@ -2052,8 +2049,8 @@ pub use pg::SHARE_SELECT;
 mod scope_tests;
 #[cfg(test)]
 use pg::{
-    BOT2_ARCHIVE_SQL, BOT2_DUPLICATE_FIELDS_SQL, BOT2_RESTORE_SQL, BOT2_SELECT,
-    bot2_get_sql, bot2_list_archived_sql, share_status_text,
+    BOT2_ARCHIVE_SQL, BOT2_DUPLICATE_FIELDS_SQL, BOT2_RESTORE_SQL, BOT2_SELECT, bot2_get_sql,
+    bot2_list_archived_sql, share_status_text,
 };
 
 impl Bots2Store {
@@ -2293,8 +2290,15 @@ impl Bots2Store {
         input: &CreateBotInput,
     ) -> Result<Bot, Bots2Err> {
         self.import_bot_with_digest(
-            actor, key, ImportDigest { current: digest, legacy: None }, input,
-        ).await
+            actor,
+            key,
+            ImportDigest {
+                current: digest,
+                legacy: None,
+            },
+            input,
+        )
+        .await
     }
 
     async fn import_bot_with_digest(
@@ -2306,7 +2310,10 @@ impl Bots2Store {
     ) -> Result<Bot, Bots2Err> {
         match self {
             Bots2Store::Memory(s) => Ok(s.import_bot_with_digest(actor, key, digest, input)?),
-            Bots2Store::Postgres(pg) => pg.import_bot_with_digest_pg(actor, key, digest, input).await,
+            Bots2Store::Postgres(pg) => {
+                pg.import_bot_with_digest_pg(actor, key, digest, input)
+                    .await
+            }
         }
     }
 
@@ -3052,7 +3059,10 @@ mod tests {
     }
 
     async fn exercise_webhook_confirmation(pool: Option<PgPool>) {
-        use crate::{app, auth_rate_limit::AuthRateLimits, auth_routes::auth_router_with_limits, auth_store_pg::PgAuthStore};
+        use crate::{
+            app, auth_rate_limit::AuthRateLimits, auth_routes::auth_router_with_limits,
+            auth_store_pg::PgAuthStore,
+        };
 
         let in_memory = Arc::new(InMemoryStore::new());
         let auth = AuthStore::new_in_memory().with_secret(None);
@@ -3105,8 +3115,7 @@ mod tests {
                 (
                     router_with_guard_pg(
                         Arc::new(
-                            PgBots2Store::new(store)
-                                .with_encryption_key(Some("cd".repeat(32))),
+                            PgBots2Store::new(store).with_encryption_key(Some("cd".repeat(32))),
                         ),
                         guard,
                         auth.clone(),
@@ -3117,7 +3126,10 @@ mod tests {
             None => {
                 in_memory.seed_space(&space, "Test", &[&user.id], true);
                 let bot_id = make_bot(&in_memory, &user.id, &space, "Confirm");
-                (router_with_guard(in_memory.clone(), guard, auth.clone()), bot_id)
+                (
+                    router_with_guard(in_memory.clone(), guard, auth.clone()),
+                    bot_id,
+                )
             }
         };
         let router = router.nest("/api/auth", auth_router_with_limits(auth.clone(), limits));
@@ -3240,14 +3252,16 @@ mod tests {
                 .sign_up(&stranger_email, "stranger password", None, now.timestamp())
                 .await
                 .unwrap();
-            sqlx::query(r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
-                VALUES ($1, $2, $3, 'guest', now())"#)
-                .bind(format!("guest_{}", stranger.id))
-                .bind(org)
-                .bind(&stranger.id)
-                .execute(pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
+                VALUES ($1, $2, $3, 'guest', now())"#,
+            )
+            .bind(format!("guest_{}", stranger.id))
+            .bind(org)
+            .bind(&stranger.id)
+            .execute(pool)
+            .await
+            .unwrap();
             sqlx::query(
                 r#"INSERT INTO "space_members" ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
                    VALUES ($1, $2, $3, $4, 'member', now())
@@ -3294,7 +3308,10 @@ mod tests {
             let (status, legacy_shown) =
                 call(&router, path, Some(&token), Some(&space), body.clone()).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(legacy_shown["json"]["secret"].as_str(), Some("whsec_legacy"));
+            assert_eq!(
+                legacy_shown["json"]["secret"].as_str(),
+                Some("whsec_legacy")
+            );
         }
 
         if let Some(pool) = &pool {
@@ -3317,7 +3334,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
     async fn pg_webhook_reveal_requires_confirmation_and_records_audit() {
-        crate::pg_test_schema::with_schema(async |pool| exercise_webhook_confirmation(Some(pool)).await).await;
+        crate::pg_test_schema::with_schema(async |pool| {
+            exercise_webhook_confirmation(Some(pool)).await
+        })
+        .await;
     }
 
     #[tokio::test]
