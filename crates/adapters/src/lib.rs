@@ -7,6 +7,7 @@
 //! provider kind in later waves; no network is touched here.
 
 pub mod agent_runtime;
+pub mod ai_recipient;
 pub mod computer_providers;
 pub mod computers;
 pub mod connectors;

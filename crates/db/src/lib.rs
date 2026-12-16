@@ -17,6 +17,7 @@ pub mod approval_settings;
 pub mod account_preferences;
 pub mod account_timezone;
 pub mod api_keys;
+pub mod ai_consent;
 pub mod audit_events;
 pub mod audit_log;
 pub mod branch_db;

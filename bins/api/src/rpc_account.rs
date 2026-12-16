@@ -122,6 +122,7 @@ pub fn fixture_actor() -> Actor {
 }
 
 /// SHA-256 hex (TS `createHash("sha256")` for consent scopes/recipient keys).
+#[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -875,97 +876,22 @@ fn ai_use_str(use_: AiDataUse) -> &'static str {
     }
 }
 
-fn ai_privacy_url(provider: &str) -> Option<&'static str> {
-    Some(match provider {
-        "cursor" => "https://cursor.com/privacy",
-        "openrouter" => "https://openrouter.ai/privacy",
-        "openai" => "https://openai.com/policies/privacy-policy/",
-        "openai-codex" => "https://openai.com/policies/privacy-policy/",
-        "anthropic" => "https://www.anthropic.com/legal/privacy",
-        "google" => "https://policies.google.com/privacy",
-        "vercel-ai-gateway" => "https://vercel.com/legal/privacy-policy",
-        "elevenlabs" => "https://elevenlabs.io/privacy-policy",
-        "cartesia" => "https://cartesia.ai/legal/privacy",
-        "fish-audio" => "https://fish.audio/privacy/",
-        "xai" => "https://x.ai/legal/privacy-policy",
-        "supermemory" => "https://supermemory.ai/privacy",
-        "honcho" => "https://app.honcho.dev/privacy",
-        "hindsight" => "https://vectorize.io/privacy",
-        "mnemoverse" => "https://mnemoverse.com/docs/legal/privacy-policy",
-        _ => return None,
-    })
-}
-
-fn ai_recipient_name(provider: &str, use_: AiDataUse) -> String {
-    match use_ {
-        AiDataUse::Voice => match provider {
-            "elevenlabs" => "ElevenLabs",
-            "cartesia" => "Cartesia",
-            "openai" => "OpenAI",
-            other => other,
-        }
-        .to_owned(),
-        AiDataUse::Memory => match provider {
-            "supermemory" => "Supermemory",
-            "honcho" => "Honcho",
-            "hindsight" => "Hindsight",
-            "mnemoverse" => "Mnemoverse",
-            other => other,
-        }
-        .to_owned(),
-        AiDataUse::Model => match provider {
-            "cursor" => "Cursor",
-            "t3code" => "T3 Code",
-            "openai-compatible" => "Custom AI server",
-            "openai" => "OpenAI",
-            "anthropic" => "Anthropic",
-            other => other,
-        }
-        .to_owned(),
-    }
-}
-
-fn url_origin(endpoint: &str) -> Option<String> {
-    let (scheme, rest) = endpoint.split_once("://")?;
-    if scheme.is_empty() || rest.is_empty() {
-        return None;
-    }
-    let host = rest.split('/').next().unwrap_or("");
-    // Strip userinfo: never expose it in a disclosure (TS aiRecipient).
-    let host = host.rsplit('@').next().unwrap_or(host);
-    if host.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme}://{host}"))
-}
-
 /// TS `aiRecipient` (adapters): one approval per service, keyed by
-/// sha256(JSON [use, provider, endpoint]).
+/// sha256(JSON [use, provider, endpoint]). The identity itself lives
+/// in `rakazo_adapters::ai_recipient` (ACC-7); this wrapper only
+/// maps it onto the contract type.
 fn ai_recipient(provider: &str, use_: AiDataUse, endpoint: &str) -> Option<AiRecipient> {
-    if provider == "scripted" {
-        return None;
-    }
-    let key_material = serde_json::to_string(&vec![
-        ai_use_str(use_).to_owned(),
-        provider.to_owned(),
-        endpoint.to_owned(),
-    ])
-    .expect("string vec serializes");
-    let name = ai_recipient_name(provider, use_);
-    let name = match url_origin(endpoint) {
-        Some(origin) => format!("{name} ({origin})"),
-        None => name,
-    };
+    let recipient = rakazo_adapters::ai_recipient::ai_recipient(
+        provider,
+        ai_use_str(use_),
+        Some(endpoint),
+    )?;
     Some(AiRecipient {
-        key: sha256_hex(key_material.as_bytes()),
-        name,
+        key: recipient.key,
+        name: recipient.name,
         data_use: use_,
-        detail: if matches!(provider, "openrouter" | "vercel-ai-gateway") {
-            "Forwards to model providers".into()
-        } else {
-            String::new()
-        },
-        privacy_url: ai_privacy_url(provider).map(str::to_owned),
+        detail: recipient.detail,
+        privacy_url: recipient.privacy_url,
         allowed: false,
         optional: None,
         declined: None,
@@ -1010,13 +936,9 @@ fn recipient_seeds() -> Vec<RecipientSeed> {
 }
 
 /// TS `consentScope`: sha256(JSON [userId, spaceId, pageId?]).
+/// The hash lives in `rakazo_adapters::ai_recipient` (ACC-7).
 fn consent_scope(user_id: &str, space_id: &str, page_id: Option<&str>) -> String {
-    let mut parts = vec![user_id.to_owned(), space_id.to_owned()];
-    if let Some(page) = page_id {
-        parts.push(page.to_owned());
-    }
-    let material = serde_json::to_string(&parts).expect("string vec serializes");
-    sha256_hex(material.as_bytes())
+    rakazo_adapters::ai_recipient::consent_scope(user_id, space_id, page_id)
 }
 
 /// TS `FOCUS_OPTIONS` (account/onboarding.ts): id/letter/label/summary/apps.

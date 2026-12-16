@@ -48,6 +48,10 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "spacePolicy/get",
     "spacePolicy/save",
     "audit/events",
+    "aiConsent/status",
+    "aiConsent/allow",
+    "aiConsent/decline",
+    "aiConsent/revoke",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -182,6 +186,10 @@ pub(crate) async fn dispatch(
         "spacePolicy/get" => Some(crate::rpc_space_settings_pg::policy_get(pg, call).await),
         "spacePolicy/save" => Some(crate::rpc_space_settings_pg::policy_save(pg, call).await),
         "audit/events" => Some(crate::rpc_audit_pg::events(pg, call).await),
+        "aiConsent/status" => Some(crate::rpc_ai_consent_pg::status(pg, call).await),
+        "aiConsent/allow" => Some(crate::rpc_ai_consent_pg::allow(pg, call).await),
+        "aiConsent/decline" => Some(crate::rpc_ai_consent_pg::decline(pg, call).await),
+        "aiConsent/revoke" => Some(crate::rpc_ai_consent_pg::revoke(pg, call).await),
         _ => None,
     }
 }
