@@ -34,6 +34,12 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "apiKeys/list",
     "apiKeys/revoke",
     "apiKeys/settingsPage",
+    "approvalRules/effective",
+    "approvalRules/list",
+    "approvalRules/set",
+    "approvalRules/remove",
+    "autoReview/get",
+    "autoReview/set",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -49,6 +55,9 @@ pub(crate) struct AccountPg {
     /// `MAX_API_KEYS_PER_ACCOUNT`, read once here (ACC-4 K3); a bad
     /// value refuses startup in `max_api_keys_from_env`.
     pub api_key_limit: i64,
+    /// Whether a model can check actions (ACC-5 G3); the env-only
+    /// implementation until the models area replaces it.
+    pub reviewer: Arc<dyn crate::rpc_approvals_pg::ReviewerAvailability>,
 }
 
 impl AccountPg {
@@ -70,6 +79,7 @@ impl AccountPg {
             keys,
             web_origin,
             api_key_limit,
+            reviewer: crate::rpc_approvals_pg::env_reviewer(),
         }
     }
 }
@@ -134,6 +144,12 @@ pub(crate) async fn dispatch(
         "apiKeys/list" => Some(crate::rpc_api_keys_pg::list(pg, call).await),
         "apiKeys/revoke" => Some(crate::rpc_api_keys_pg::revoke(pg, call).await),
         "apiKeys/settingsPage" => Some(crate::rpc_api_keys_pg::settings_page(pg, call).await),
+        "approvalRules/effective" => Some(crate::rpc_approvals_pg::effective(pg, call).await),
+        "approvalRules/list" => Some(crate::rpc_approvals_pg::list(pg, call).await),
+        "approvalRules/set" => Some(crate::rpc_approvals_pg::set(pg, call).await),
+        "approvalRules/remove" => Some(crate::rpc_approvals_pg::remove(pg, call).await),
+        "autoReview/get" => Some(crate::rpc_approvals_pg::auto_review_get(pg, call).await),
+        "autoReview/set" => Some(crate::rpc_approvals_pg::auto_review_set(pg, call).await),
         _ => None,
     }
 }

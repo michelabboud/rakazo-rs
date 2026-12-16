@@ -1,5 +1,13 @@
 # Changelog
 
+## checkpoint/0.2.76 — Approval rules and auto-review mode on Postgres (ACC-5)
+
+- **Two copies:** approval rules and the auto-review mode now run on Postgres in both copies — the account's and the member's own space copy, chosen by scope or by the `confirmations` override — with the shared settings-scope repository (`settings_target`, `lock_space_settings`) ACC-6 will reuse.
+- **One rule per match:** a save drops every other row of the same target (other effect or other spelling; connection tools compare by connection and case-kept path, everything else Unicode-lowercased) under the member lock and the per-match advisory lock with the exact TS lock text, so racing saves leave one row. Values are stored repaired (NUL becomes U+FFFD), and always-allow for a tool that requires approval each time is refused before any lock.
+- **Expected targets:** a stale `expectedTarget` (or a scope disagreeing with it) conflicts with 409 `APPROVAL_RULES_CHANGED` and writes nothing; removing an unknown or another person's id stays `{ok:true}` unless an expected target was given. `save_standing` for every site refuses over a rule that asks or blocks every site.
+- **Mode:** `autoReview/get` and `set` follow the TS mapping (product defaults enabled/auto when no row exists, `mode` wins over flags, first save fills the rest from defaults); `checkerAvailable` answers from the server's own environment configuration until the models area lands. Every committed write publishes the preferences signal.
+- **Verified:** eleven new live acceptance tests (visibility across members, spaces and former membership; case and underscore matching; connection-tool identity; the tool gate for every refused tool plus resume forms; all three expected-target conflicts; 20 rounds of racing saves; a save waiting on the member lock landing in the new space copy; save_standing refusal and save; the full mode flow; validation and a legacy category row; signals and signed-out 401s; effective snapshot isolation), the full API live library suite (80), unit tests (490); Clippy clean, ratchet green.
+
 ## checkpoint/0.2.75 — Personal API keys on Postgres (ACC-4)
 
 - **Identity gate:** `apiKeys/create` now requires a recent identity confirmation of this session (403 `IDENTITY_CONFIRMATION_REQUIRED`, "Confirm it's you") for every account, however it was created; the confirmation is read on the pool before the transaction, and the name check still comes first.

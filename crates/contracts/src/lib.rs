@@ -4,6 +4,7 @@
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/contracts/src/index.ts";
 
+pub mod approval_rule_value;
 pub mod bots;
 pub mod bots_avatar;
 pub mod bots_builtin;

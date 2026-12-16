@@ -13,6 +13,7 @@
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
 pub mod adopt;
+pub mod approval_settings;
 pub mod api_keys;
 pub mod audit_events;
 pub mod branch_db;
@@ -42,6 +43,7 @@ pub mod schema_export;
 pub mod security_events;
 pub mod space_changes;
 pub mod space_keys;
+pub mod settings_scope;
 pub mod system_tx;
 pub mod tenant;
 pub(crate) mod text_limits;

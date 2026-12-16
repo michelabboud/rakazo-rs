@@ -45,8 +45,8 @@ use rakazo_contracts::{
     ids::Id,
     integrations::{
         ActionApprovalEffect, ActionApprovalMatchKind, ActionApprovalRule, ApprovalEffectiveOutput,
-        ApprovalMode, ApprovalRuleRemoveInput, ApprovalRuleSetInput, ApprovalRuleSetMatchKind,
-        AutoReviewSetInput, EffectiveApprovalTarget, ScopedBatchAction,
+        ApprovalRuleRemoveInput, ApprovalRuleSetInput, ApprovalRuleSetMatchKind,
+        AutoReviewSetInput, EffectiveApprovalTarget,
     },
     routines::{
         McpEventServerOutput, McpEventTypesInput, McpRoutineEventType, RoutineWatch,
@@ -57,12 +57,19 @@ use rakazo_contracts::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// ACC-5: the four pure approval helpers live in
+/// `rakazo_contracts::approval_rule_value`; re-exported here so the
+/// handlers below keep their paths.
+pub use rakazo_contracts::approval_rule_value::{
+    approval_mode_from_preference, approval_preference_from_mode, approval_rule_target_key,
+    parse_connection_tool_rule_value,
+};
+
 use crate::rpc::{ClientErrorKind, RpcError, client_error_status};
 
 const SEED_TIME: &str = "2026-12-11T00:00:00.000Z";
 const FIXTURE_SPACE: &str = "space_fixture";
 const APPROVAL_RULES_CHANGED: &str = "APPROVAL_RULES_CHANGED";
-const CONNECTION_TOOL_PREFIX: &str = "connection-tool:";
 const ANY_SITE_RULE_VALUE: &str = "*";
 /// TS `defaultAutoReviewPreference` (routes/account.ts).
 const DEFAULT_ENABLED: bool = true;
@@ -261,53 +268,6 @@ pub fn connector_kind_from_tool_name(tool_name: &str, connector_kinds: &[&str]) 
         .to_owned()
 }
 
-/// TS `parseConnectionToolRuleValue`: `connection-tool:` + JSON
-/// `ScopedBatchAction` (id <= 128, path 1..=512 without control chars,
-/// name 1..=160, optional nonnegative revision).
-pub fn parse_connection_tool_rule_value(value: &str) -> Option<ScopedBatchAction> {
-    let json = value.strip_prefix(CONNECTION_TOOL_PREFIX)?;
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Raw {
-        connection_id: String,
-        #[serde(default)]
-        connection_revision: Option<i64>,
-        path: String,
-        connection_name: String,
-    }
-    let raw: Raw = serde_json::from_str(json).ok()?;
-    if raw.connection_id.is_empty()
-        || raw.connection_id.chars().count() > 128
-        || raw.connection_id.contains('\0')
-        || raw.path.is_empty()
-        || raw.path.chars().count() > 512
-        || raw.path.chars().any(|c| c.is_control())
-        || raw.connection_name.is_empty()
-        || raw.connection_name.chars().count() > 160
-        || raw.connection_revision.is_some_and(|revision| revision < 0)
-    {
-        return None;
-    }
-    Some(ScopedBatchAction {
-        connection_id: Id::new(raw.connection_id).ok()?,
-        connection_revision: raw.connection_revision,
-        path: raw.path,
-        connection_name: raw.connection_name,
-    })
-}
-
-/// TS `approvalRuleTargetKey`: connection paths keep case and ignore
-/// the display name; other kinds lower-case the value.
-pub fn approval_rule_target_key(match_kind: ActionApprovalMatchKind, match_value: &str) -> String {
-    if match_kind == ActionApprovalMatchKind::ConnectionTool
-        && let Some(target) = parse_connection_tool_rule_value(match_value)
-    {
-        return serde_json::to_string(&[target.connection_id.as_str(), target.path.as_str()])
-            .expect("target key serializes");
-    }
-    match_value.to_lowercase()
-}
-
 fn category_matches(
     category: &str,
     tool_name: &str,
@@ -403,22 +363,6 @@ fn rule_specificity(rule: &ActionApprovalRule) -> u8 {
         ActionApprovalMatchKind::Connector => 2,
         ActionApprovalMatchKind::Category => 1,
     }
-}
-
-/// TS `approvalModeFromPreference`: skip wins, then enabled is auto.
-pub fn approval_mode_from_preference(enabled: bool, skip_approvals: bool) -> ApprovalMode {
-    if skip_approvals {
-        ApprovalMode::Never
-    } else if enabled {
-        ApprovalMode::Auto
-    } else {
-        ApprovalMode::Ask
-    }
-}
-
-/// TS `approvalPreferenceFromMode`.
-pub fn approval_preference_from_mode(mode: ApprovalMode) -> (bool, bool) {
-    (mode == ApprovalMode::Auto, mode == ApprovalMode::Never)
 }
 
 /// Inputs to `resolveActionApprovalDetail` (TS `input` object).
