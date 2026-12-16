@@ -68,7 +68,7 @@ async fn bot_row(pool: &PgPool, bot_id: &str) -> (Option<String>, DateTime<Utc>,
     .unwrap();
     (
         row.try_get("cid").unwrap(),
-        row.try_get("u").unwrap(),
+        row.try_get::<chrono::NaiveDateTime, _>("u").unwrap().and_utc(),
         row.try_get("sw").unwrap(),
     )
 }
@@ -317,6 +317,18 @@ async fn exercise(pool: PgPool, url: String) {
         .unwrap();
 
     // Active computer-using run refuses with TS's BAD_REQUEST wording.
+    sqlx::query(
+        r#"INSERT INTO "tasks"
+           ("id", "spaceId", "threadId", "botId", "userId", "status", "prompt", "updatedAt")
+           VALUES ('task-sc', $1, $2, $3, $4, 'queued', 'fixture task', now())"#,
+    )
+    .bind(&space_id)
+    .bind(&thread_id)
+    .bind(&bot_id)
+    .bind(&user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let run_id = format!("run-sc-{run}-active");
     sqlx::query(
         r#"INSERT INTO "runs"

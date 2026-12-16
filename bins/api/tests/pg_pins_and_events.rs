@@ -6,10 +6,9 @@
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
 
-async fn serve(url: &str) -> String {
-    let state = rakazo_api::app::AppState::new(Some(url.to_owned()));
+async fn serve(url: &str, pool: &sqlx::PgPool) -> String {
+    let state = rakazo_api::app::AppState { database_url: Some(url.to_owned()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -53,6 +52,9 @@ async fn read_until_contains(
     received
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_pins_and_event_replay_across_restart() {
@@ -67,15 +69,8 @@ async fn pg_pins_and_event_replay_across_restart() {
         std::env::set_var("NODE_ENV", "test");
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
-    let base = serve(&url).await;
+    pg_test_schema::with_schema(async move |pool| {
+    let base = serve(&url, &pool).await;
     let client = reqwest::Client::new();
     let run = format!(
         "{}-{}",
@@ -176,7 +171,7 @@ async fn pg_pins_and_event_replay_across_restart() {
     assert_eq!(missing.status(), 404, "unknown message pin is 404");
 
     // Restart: pins + replay survive on the same database.
-    let base2 = serve(&url).await;
+    let base2 = serve(&url, &pool).await;
     let pins = client
         .post(format!("{base2}/rpc/threads/pins"))
         .header("cookie", &cookie)
@@ -255,4 +250,5 @@ async fn pg_pins_and_event_replay_across_restart() {
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;
+    }).await;
 }

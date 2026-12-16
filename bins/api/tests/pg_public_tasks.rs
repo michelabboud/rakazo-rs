@@ -79,6 +79,7 @@ impl Fixture {
         .execute(&self.pool)
         .await?;
         self.add_sender().await?;
+        self.add_member(&self.other).await?;
         sqlx::query(
             r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", role, "createdAt")
                VALUES ($1,$2,$3,$1,'owner',now())"#,
@@ -109,7 +110,21 @@ impl Fixture {
         Ok(())
     }
 
+    async fn add_member(&self, user: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"INSERT INTO member (id, "organizationId", "userId", role, "createdAt")
+               VALUES ($1, $2, $3, 'owner', now()) ON CONFLICT DO NOTHING"#,
+        )
+        .bind(format!("member-{user}"))
+        .bind(&self.tag)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn add_sender(&self) -> Result<(), sqlx::Error> {
+        self.add_member(&self.user).await?;
         sqlx::query(
             r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", "createdAt")
                VALUES ($1,$2,$3,$1,now())"#,
@@ -268,10 +283,11 @@ async fn call(app: &Router, method: &str, path: &str, key: &str, body: Option<Va
 }
 
 async fn read_task(response: Response, status: StatusCode) -> PublicTask {
-    assert_eq!(response.status(), status);
+    let got = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
+    assert_eq!(got, status, "body: {}", String::from_utf8_lossy(&bytes));
     serde_json::from_slice(&bytes).expect("public task shape")
 }
 
@@ -297,9 +313,12 @@ async fn set_run(pool: &PgPool, run: &str, status: &str, events: Value) -> DateT
     .unwrap()
 }
 
-async fn read_and_continue(f: &Fixture, url: &str, ring: &Arc<ContentKeyRing>) {
+async fn read_and_continue(f: &Fixture, _url: &str, ring: &Arc<ContentKeyRing>) {
     let a = router(&f.pool, ring);
-    let b_pool = PgPool::connect(url).await.expect("connect second router");
+    let b_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with((*f.pool.connect_options()).clone())
+        .await
+        .expect("connect second router");
     let b = router(&b_pool, ring);
     let created = read_task(
         call(
@@ -828,6 +847,17 @@ async fn app_send_and_manual_fire(f: &Fixture, ring: &Arc<ContentKeyRing>) {
     );
 
     let repo = rakazo_db::RoutineRepository::new(f.pool.clone()).with_keyring(Arc::clone(ring));
+    sqlx::query(
+        r#"INSERT INTO routines (id, "spaceId", "botId", "userId", name, prompt, crons, active, "updatedAt")
+           VALUES ($1, $2, $3, $4, 'Routine', 'synthetic routine', ARRAY['@once'], true, now())"#,
+    )
+    .bind(format!("routine_{}", f.tag))
+    .bind(&f.space)
+    .bind(&f.bot)
+    .bind(&f.user)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let routine_task = format!("manual_task_{}", f.tag);
     let run = format!("manual_run_{}", f.tag);
     let now = Utc::now();
@@ -865,6 +895,9 @@ async fn app_send_and_manual_fire(f: &Fixture, ring: &Arc<ContentKeyRing>) {
     assert_eq!(manual.status, TaskStatus::Working);
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_public_tasks_durable_scoped_and_atomic() {
@@ -872,12 +905,7 @@ async fn pg_public_tasks_durable_scoped_and_atomic() {
         .ok()
         .filter(|url| !url.trim().is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
-    let pool = PgPool::connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate_all(&pool)
-        .await
-        .expect("apply base schema");
+    pg_test_schema::with_schema(async move |pool| {
     rakazo_db::public_tasks::ensure_run_schema(&pool)
         .await
         .expect("install run schema");
@@ -929,4 +957,6 @@ async fn pg_public_tasks_durable_scoped_and_atomic() {
     trigger_cleanup.expect("remove owned enqueue rejection");
     fixture_cleanup.expect("clean up owned task fixtures");
     result.expect("public task scenario");
+    })
+    .await;
 }

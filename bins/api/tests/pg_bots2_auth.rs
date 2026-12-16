@@ -21,7 +21,7 @@ use rakazo_api::app::{AppState, live_router, selected_pg_stores};
 use rakazo_api::auth_store_pg::PgAuthStore;
 use rakazo_api::rpc_bots2::{Bots2Store, PgBots2Store};
 use rakazo_api::store_pg::PgStore;
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row};
 use std::sync::Arc;
 
 fn nonce() -> String {
@@ -54,6 +54,9 @@ async fn rpc(
     (status, value)
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_bots2_and_auth_persistence_over_postgres() {
@@ -75,16 +78,9 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
     // SAFETY: same single-test-binary access as above.
     unsafe { std::env::set_var("RAKAZO_ADMIN_EMAILS", &admin_email) };
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState::new(Some(url.clone()));
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"
@@ -169,7 +165,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         body["json"][0]["archivedAt"].is_string(),
         "archivedAt stamped: {body}"
     );
-    let archived_at: Option<chrono::DateTime<chrono::Utc>> =
+    let archived_at: Option<chrono::NaiveDateTime> =
         sqlx::query(r#"SELECT "archivedAt" AS a FROM "bots" WHERE "id" = $1"#)
             .bind(&bot_id)
             .fetch_one(&pool)
@@ -493,7 +489,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
         .await
         .expect("issue OTP on PG");
     let identifier = rakazo_auth::sign_in_otp_identifier(&otp_email);
-    let otp_row: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query(
+    let otp_row: Option<(String, chrono::NaiveDateTime)> = sqlx::query(
         r#"SELECT "value" AS v, "expiresAt" AS e FROM "verification" WHERE "identifier" = $1"#,
     )
     .bind(&identifier)
@@ -710,6 +706,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
     )
     .await;
     pool.close().await;
+    }).await;
 }
 
 #[allow(clippy::too_many_arguments)]

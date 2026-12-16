@@ -5,10 +5,9 @@
 //! written by an unlocked TS-format writer is recovered too.
 
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
 
-async fn serve(url: &str) -> String {
-    let state = rakazo_api::app::AppState::new(Some(url.to_owned()));
+async fn serve(url: &str, pool: &sqlx::PgPool) -> String {
+    let state = rakazo_api::app::AppState { database_url: Some(url.to_owned()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -39,6 +38,9 @@ async fn send(
     (status, body)
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_send_nonce_replay_returns_winner_receipt() {
@@ -53,16 +55,9 @@ async fn pg_send_nonce_replay_returns_winner_receipt() {
         std::env::set_var("NODE_ENV", "test");
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(6)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
+    pg_test_schema::with_schema(async move |pool| {
     // rakazo_runs / rakazo_jobs are ensured lazily by the send tx.
-    let base = serve(&url).await;
+    let base = serve(&url, &pool).await;
     let client = reqwest::Client::new();
     let run = format!(
         "{}-{}",
@@ -253,4 +248,5 @@ async fn pg_send_nonce_replay_returns_winner_receipt() {
     .unwrap();
     assert_eq!(messages, 1, "no second turn for the recovered nonce");
 
+    }).await;
 }

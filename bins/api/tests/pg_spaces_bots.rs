@@ -15,7 +15,7 @@
 //! selection cannot race a sibling test.
 
 use rakazo_api::app::{AppState, live_router, selected_pg_stores};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row};
 
 fn nonce() -> String {
     let nanos = std::time::SystemTime::now()
@@ -54,6 +54,9 @@ async fn count_where(pool: &PgPool, sql: &'static str, bind: &str) -> i64 {
         .expect("count value")
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_spaces_bots_http_flow_over_postgres() {
@@ -70,16 +73,9 @@ async fn pg_spaces_bots_http_flow_over_postgres() {
         std::env::set_var("NODE_ENV", "test");
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState::new(Some(url.clone()));
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"
@@ -633,6 +629,7 @@ async fn pg_spaces_bots_http_flow_over_postgres() {
         std::env::remove_var("NODE_ENV");
     }
     pool.close().await;
+    }).await;
 }
 
 async fn cleanup(pool: &PgPool, default_space: &str, lab_id: &str, org_id: &str, user_id: &str) {

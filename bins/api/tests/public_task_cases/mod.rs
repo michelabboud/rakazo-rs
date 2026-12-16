@@ -245,8 +245,10 @@ pub(super) async fn unavailable_bot_or_thread(f: &Fixture, ring: &Arc<ContentKey
         .execute(&f.pool)
         .await
         .unwrap();
-    sqlx::query(r#"UPDATE threads SET "botId" = NULL WHERE id = $1"#)
+    sqlx::query(r#"UPDATE threads SET "memberBotId" = $2, "memberUserId" = $3, "botId" = NULL WHERE id = $1"#)
         .bind(&f.thread)
+        .bind(&f.bot)
+        .bind(&f.other)
         .execute(&f.pool)
         .await
         .unwrap();
@@ -277,7 +279,11 @@ pub(super) async fn chat_stream_survives_healthy_wait_and_bounds_outage(
 ) {
     const WAIT: Duration = Duration::from_millis(700);
     const PAST_WAIT: Duration = Duration::from_millis(900);
-    let stream_pool = PgPool::connect(url).await.unwrap();
+    let _ = url;
+    let stream_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with((*f.pool.connect_options()).clone())
+        .await
+        .unwrap();
     let app = router_with_wait(&stream_pool, ring, WAIT);
     let open = || {
         call(

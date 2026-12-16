@@ -66,6 +66,13 @@ async fn with_fixture(run: impl AsyncFnOnce(Fixture)) {
     with_schema(async |pool| {
         let space = unique_id("conversation_space");
         for id in [&space, &format!("{space}_other")] {
+            sqlx::query(r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#)
+                .bind(id.as_str())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for id in [&space, &format!("{space}_other")] {
             sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $1, $1)"#)
                 .bind(id)
                 .execute(&pool)
@@ -87,6 +94,15 @@ async fn with_fixture(run: impl AsyncFnOnce(Fixture)) {
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(
+                r#"INSERT INTO member (id, "organizationId", "userId", role, "createdAt") VALUES ($1, $2, $3, 'member', now())"#,
+            )
+            .bind(format!("member-{}", viewer.user_id.as_str()))
+            .bind(viewer.space_id.as_str())
+            .bind(viewer.user_id.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
             sqlx::query(
                 r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", "createdAt")
                    VALUES ($1, $2, $2, $1, now())"#,
@@ -522,7 +538,18 @@ async fn pg_subscribe_rechecks_the_chats_audience() {
         let outside = f.bot("shared").await;
         let delivery = f.send(&f.alice, &outside.id, "outsidefixture").await;
         sqlx::query(
-            r#"UPDATE threads SET "externalConversationId" = 'outside-chat' WHERE id = $1"#,
+            r#"INSERT INTO external_conversations
+               (id, provider, "workspaceId", "externalKey", "conversationId", "spaceId", "botId", "userId", "updatedAt")
+               VALUES ('outside-chat', 'test', 'ws', 'outside-chat', 'outside-chat', $1, $2, $3, now())"#,
+        )
+        .bind(f.alice.space_id.as_str())
+        .bind(&outside.id)
+        .bind(f.alice.user_id.as_str())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"UPDATE threads SET "externalConversationId" = 'outside-chat', "botId" = NULL WHERE id = $1"#,
         )
         .bind(&delivery.thread_id)
         .execute(&f.pool)

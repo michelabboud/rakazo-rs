@@ -2879,6 +2879,11 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(r#"INSERT INTO "user" (id, name, email, "updatedAt")
+                           VALUES ('user_1', 'Fixture', 'user_1@example.test', now())"#)
+                .execute(&pool)
+                .await
+                .unwrap();
             sqlx::query(r#"INSERT INTO api_keys (id, "referenceId", key, "updatedAt")
                            VALUES ('fixture', 'user_1', $1, now())"#)
                 .bind(hash_api_key(&key))

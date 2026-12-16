@@ -27,6 +27,13 @@ pub(super) fn actor(user: &str, space: &str) -> Actor {
 pub(super) async fn fixture(run: impl AsyncFnOnce(Fixture)) {
     with_schema(async |pool| {
         for space in ["workspace", "other-workspace"] {
+            sqlx::query(r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#)
+                .bind(space)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for space in ["workspace", "other-workspace"] {
             sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $1, $1)"#)
                 .bind(space)
                 .execute(&pool)
@@ -46,6 +53,14 @@ pub(super) async fn fixture(run: impl AsyncFnOnce(Fixture)) {
                 VALUES ($1, $1, $2, now())"#)
                 .bind(actor.user_id.as_str())
                 .bind(&actor.email)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(r#"INSERT INTO member (id, "organizationId", "userId", role, "createdAt") VALUES ($1, $2, $3, $4, now())"#)
+                .bind(format!("member-{}", actor.user_id.as_str()))
+                .bind(actor.space_id.as_str())
+                .bind(actor.user_id.as_str())
+                .bind(role.split(',').next().unwrap().trim())
                 .execute(&pool)
                 .await
                 .unwrap();

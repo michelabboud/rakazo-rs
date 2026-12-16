@@ -88,6 +88,16 @@ async fn pg_home_backfill_converges_and_preserves_existing_spaces() {
         add_space(&pool, "revoked-ts-account", "ts-revoked", "user-revoked-ts-a", false).await;
 
         let legacy_home = home_space_id("legacy-account");
+
+        let backfill = || backfill_homes_with_env(&pool, encrypted_env);
+        let (first, second) = tokio::join!(backfill(), backfill());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.created + second.created, 1);
+        assert_eq!(first.skipped + second.skipped, 0);
+
+        // The real schema's foreign keys require the home space to exist
+        // before its bot/thread/key rows, so they are seeded after the
+        // backfill that creates the space.
         sqlx::query(r#"INSERT INTO "bots" ("id", "spaceId", "userId", "name", "color", "updatedAt")
             VALUES ('legacy-bot', $1, 'legacy-account', 'Fixture bot', '#2563eb', now())"#)
             .bind(&legacy_home)
@@ -105,7 +115,7 @@ async fn pg_home_backfill_converges_and_preserves_existing_spaces() {
         let ring = ContentKeyRing::new(home_master_keys(encrypted_env).unwrap().unwrap());
         let (_, master, wrapped) = ring.mint_space_key(&key_id, &legacy_home, version);
         sqlx::query(r#"INSERT INTO "space_keys" ("id", "spaceId", "version", "masterKeyId", "wrappedKey")
-            VALUES ($1, $2, $3, $4, $5)"#)
+            VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING"#)
             .bind(&key_id)
             .bind(&legacy_home)
             .bind(version as i32)
@@ -114,12 +124,6 @@ async fn pg_home_backfill_converges_and_preserves_existing_spaces() {
             .execute(&pool)
             .await
             .unwrap();
-
-        let backfill = || backfill_homes_with_env(&pool, encrypted_env);
-        let (first, second) = tokio::join!(backfill(), backfill());
-        let (first, second) = (first.unwrap(), second.unwrap());
-        assert_eq!(first.created + second.created, 1);
-        assert_eq!(first.skipped + second.skipped, 0);
         let attached: (String, String, String) = sqlx::query_as(r#"SELECT b."id", t."id", k."id"
             FROM "spaces" s JOIN "bots" b ON b."spaceId" = s."id"
             JOIN "threads" t ON t."spaceId" = s."id" AND t."botId" = b."id"
@@ -425,6 +429,7 @@ async fn pg_development_seed_is_atomic_and_repeatable() {
 async fn pg_typescript_session_pins_the_organization_and_skips_paused_siblings() {
     with_schema(async |pool| {
         sqlx::raw_sql(r#"
+            DROP TRIGGER IF EXISTS bots_computer_change_signal ON bots;
             ALTER TABLE "user"
                 ALTER "createdAt" TYPE timestamp(3) USING "createdAt" AT TIME ZONE 'UTC',
                 ALTER "updatedAt" TYPE timestamp(3) USING "updatedAt" AT TIME ZONE 'UTC',

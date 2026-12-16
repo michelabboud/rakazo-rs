@@ -255,6 +255,24 @@ pub(super) async fn add_credentials(store: &AuthStore, user: &UserRecord, now: i
 }
 
 async fn add_related_records(pool: &sqlx::PgPool, user_id: &str) {
+    // Parent rows the real foreign keys require for the fixture ids below.
+    sqlx::raw_sql(
+        "INSERT INTO organization (id, slug, name, \"createdAt\") \
+             VALUES ('org', 'org', 'Org', now()) ON CONFLICT DO NOTHING; \
+         INSERT INTO spaces (id, \"organizationId\", name) \
+             VALUES ('space', 'org', 'Space') ON CONFLICT DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for sql in [
+        r#"INSERT INTO bots (id, "spaceId", "userId", name, color, "updatedAt")
+           VALUES ('bot', 'space', $1, 'Bot', 'blue', now()) ON CONFLICT DO NOTHING"#,
+        r#"INSERT INTO pages (id, "spaceId", "userId", title)
+           VALUES ('page', 'space', $1, 'Page') ON CONFLICT DO NOTHING"#,
+    ] {
+        sqlx::query(sql).bind(user_id).execute(pool).await.unwrap();
+    }
     for sql in [
         r#"INSERT INTO "user_devices" ("id", "userId", "name", "platform", "tokenHash")
            VALUES ($1, $1, 'Example', 'test', $1)"#,

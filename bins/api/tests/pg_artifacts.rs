@@ -7,10 +7,10 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
-use sqlx::{Row, postgres::PgPoolOptions};
+use sqlx::Row;
 
-async fn spawn_api(url: &str) -> String {
-    let state = rakazo_api::app::AppState::new(Some(url.to_owned()));
+async fn spawn_api(url: &str, pool: &sqlx::PgPool) -> String {
+    let state = rakazo_api::app::AppState { database_url: Some(url.to_owned()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -31,6 +31,9 @@ async fn post_json(client: &reqwest::Client, url: &str, cookie: Option<&str>, bo
     let json = resp.json::<Value>().await.unwrap_or(Value::Null);
     (status, json)
 }
+
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
@@ -61,16 +64,9 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
+    pg_test_schema::with_schema(async move |pool| {
 
-    let base_a = spawn_api(&url).await;
+    let base_a = spawn_api(&url, &pool).await;
     let client = reqwest::Client::new();
 
     // 1. Sign up user A + create a bot.
@@ -228,7 +224,7 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
     assert_eq!(items[0]["versionCount"], 2);
 
     // 5. Fresh router B (restart/replica): threads.send attachment-only + artifacts.get/getById.
-    let base_b = spawn_api(&url).await;
+    let base_b = spawn_api(&url, &pool).await;
     let (st, send_res) = post_json(
         &client,
         &format!("{base_b}/rpc/threads/send"),
@@ -347,4 +343,5 @@ async fn pg_artifacts_sealed_storage_replay_versions_send_and_remove() {
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;
+    }).await;
 }

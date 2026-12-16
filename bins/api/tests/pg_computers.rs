@@ -68,7 +68,6 @@ impl ComputerSupervisor for BootSupervisor {
 }
 use rakazo_contracts::ids::{Actor, Id};
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
 
 fn actor(user: &str, space: &str) -> Actor {
     Actor {
@@ -82,6 +81,13 @@ fn actor(user: &str, space: &str) -> Actor {
 async fn seed_bot(pool: &sqlx::PgPool, tag: &str, bot: &str, user: &str, space: &str) {
     let _ = tag;
     sqlx::query(
+        r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ($1, $1, 'PGC', now()) ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(format!("org-{space}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
         r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $2, 'PGC') ON CONFLICT (id) DO NOTHING"#,
     )
     .bind(space)
@@ -94,6 +100,16 @@ async fn seed_bot(pool: &sqlx::PgPool, tag: &str, bot: &str, user: &str, space: 
     )
     .bind(user)
     .bind(format!("{user}@example.test"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO member ("id", "organizationId", "userId", role, "createdAt")
+           VALUES ($1, $2, $3, 'owner', now()) ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(format!("orgmember-{user}"))
+    .bind(format!("org-{space}"))
+    .bind(user)
     .execute(pool)
     .await
     .unwrap();
@@ -120,10 +136,13 @@ async fn seed_bot(pool: &sqlx::PgPool, tag: &str, bot: &str, user: &str, space: 
     .unwrap();
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_computer_lifecycle_runs_and_control() {
-    let url = std::env::var("TEST_DATABASE_URL")
+    let _url = std::env::var("TEST_DATABASE_URL")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -132,14 +151,7 @@ async fn pg_computer_lifecycle_runs_and_control() {
     unsafe {
         std::env::set_var("SANDBOX_MAX_COMPUTERS_PER_USER", "1");
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
+    pg_test_schema::with_schema(async move |pool| {
 
     let run = format!(
         "{}-{}",
@@ -285,4 +297,5 @@ async fn pg_computer_lifecycle_runs_and_control() {
     unsafe {
         std::env::remove_var("SANDBOX_MAX_COMPUTERS_PER_USER");
     }
+    }).await;
 }

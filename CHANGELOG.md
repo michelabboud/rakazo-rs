@@ -1,5 +1,11 @@
 # Changelog
 
+## checkpoint/0.2.67 — Template test databases and a legacy digest fix
+
+- **Template databases:** every PostgreSQL API test now runs against its own database copied from a shared template built once from the real base schema, instead of a throwaway schema in a shared database. Seed rows insert the parent rows the real foreign keys and check constraints require, and test queries read the real `timestamp(3)` columns as timezone-less values.
+- **Legacy import digest fixed:** replaying an import written by the earlier implementation compared against a digest serialized with sorted keys; a later formatting change silently altered the computed digest, so legitimate replays were refused as conflicts. The legacy digest now sorts keys explicitly again.
+- **Verified:** the full API live suite passes on the real base (77 library tests plus every `pg_*` integration target), Clippy clean, ratchet check green.
+
 ## checkpoint/0.2.66 — Base schema acceptance tests
 
 - **Seven acceptance tests:** the embedded base applies to an empty database with exactly the counted objects (183 tables, 211 policies, 32 triggers, 32 functions, 301 foreign keys) and the leases sequence; a second database applies cleanly while the runtime role exists; unqualified names resolve on the same connection afterwards; the schema comparison against a TypeScript-migrated database is empty apart from migration-history tables; the comparison finds a dropped index, a changed default, a missing policy and a changed function body; deleting a bot cascades its threads and a message without a thread is refused; and the baked-in migration list matches the TypeScript folder checksum for checksum.

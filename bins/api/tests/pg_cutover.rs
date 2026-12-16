@@ -12,7 +12,7 @@
 
 use futures_util::StreamExt;
 use rakazo_api::app::{AppState, live_router, selected_pg_stores};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row};
 
 /// Serializes the tests in this binary: they share the process-wide
 /// `RAKAZO_STORE` env selection, so they must not run concurrently.
@@ -41,6 +41,9 @@ async fn registered_home(pool: &PgPool, user_id: &str) -> String {
     space_id
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_cutover_http_flow_over_postgres() {
@@ -59,16 +62,9 @@ async fn pg_cutover_http_flow_over_postgres() {
         std::env::set_var("NODE_ENV", "test");
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState::new(Some(url.clone()));
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"
@@ -242,6 +238,7 @@ async fn pg_cutover_http_flow_over_postgres() {
         std::env::remove_var("NODE_ENV");
     }
     pool.close().await;
+    }).await;
 }
 
 /// Review C2 regression (gated): a bot-targeted `threads.send` over
@@ -264,16 +261,9 @@ async fn pg_threads_send_creates_durable_run_and_job() {
         std::env::set_var("NODE_ENV", "test");
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState::new(Some(url.clone()));
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -392,6 +382,7 @@ async fn pg_threads_send_creates_durable_run_and_job() {
         std::env::remove_var("NODE_ENV");
     }
     pool.close().await;
+    }).await;
 }
 
 /// Review H6 regression (gated): a task created in one API process
@@ -413,16 +404,9 @@ async fn pg_task_lookup_from_fresh_state() {
         std::env::set_var("NODE_ENV", "test");
     }
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState::new(Some(url.clone()));
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -557,6 +541,7 @@ async fn pg_task_lookup_from_fresh_state() {
         std::env::remove_var("NODE_ENV");
     }
     pool.close().await;
+    }).await;
 }
 
 async fn cleanup(pool: &PgPool, space_id: &str, user_id: &str) {
@@ -617,15 +602,8 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
             "ab".repeat(32),
         );
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
-    let state = AppState::new(Some(url.clone()));
+    pg_test_schema::with_schema(async move |pool| {
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -720,4 +698,5 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;
+    }).await;
 }

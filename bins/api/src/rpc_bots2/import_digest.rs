@@ -83,6 +83,39 @@ pub(super) fn legacy(files: &[AgentImportFile], extra: &str) -> String {
     fnv_hex(&text)
 }
 
+/// Legacy single-import digest. The earlier implementation serialized
+/// the extra object through a BTreeMap, so its keys were sorted; this
+/// workspace now uses serde_json's preserve_order, so sort explicitly
+/// (object keys only, array order preserved) to keep matching rows
+/// written before that flip.
+pub(super) fn legacy_single(input: &AgentImportCreateInput) -> String {
+    let extra = json!({
+        "name": input.name.trim(),
+        "description": input.description,
+        "selection": input.selection,
+    });
+    legacy(&input.files, &sorted_keys_json(&extra))
+}
+
+fn sorted_keys_json(value: &Value) -> String {
+    match value {
+        Value::Array(values) => {
+            let entries: Vec<String> = values.iter().map(sorted_keys_json).collect();
+            format!("[{}]", entries.join(","))
+        }
+        Value::Object(object) => {
+            let mut keys: Vec<&String> = object.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            let members: Vec<String> = keys
+                .into_iter()
+                .map(|key| format!("{}:{}", Value::String(key.clone()), sorted_keys_json(&object[key])))
+                .collect();
+            format!("{{{}}}", members.join(","))
+        }
+        primitive => primitive.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

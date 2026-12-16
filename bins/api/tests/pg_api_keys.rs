@@ -4,11 +4,18 @@
 //! at rest — survives a router restart, and stops working on revoke.
 
 use serde_json::{Value, json};
-use sqlx::Row;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
 
-async fn serve(url: &str) -> String {
-    let state = rakazo_api::app::AppState::new(Some(url.to_owned()));
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
+const SECRET: &str = "pg-api-keys-test-secret-32chars!!";
+
+async fn serve(url: &str, pool: &PgPool) -> String {
+    let state = rakazo_api::app::AppState {
+        database_url: Some(url.to_owned()),
+        pool: Some(pool.clone()),
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -31,16 +38,19 @@ async fn pg_account_issued_key_authenticates_public_api() {
     unsafe {
         std::env::set_var("RAKAZO_STORE", "postgres");
         std::env::set_var("NODE_ENV", "test");
+        std::env::set_var("BETTER_AUTH_SECRET", SECRET);
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
-    let base = serve(&url).await;
+    pg_test_schema::with_schema(async |pool| exercise(pool, url).await).await;
+    // SAFETY: this test owns its process environment.
+    unsafe {
+        std::env::remove_var("RAKAZO_STORE");
+        std::env::remove_var("NODE_ENV");
+        std::env::remove_var("BETTER_AUTH_SECRET");
+    }
+}
+
+async fn exercise(pool: PgPool, url: String) {
+    let base = serve(&url, &pool).await;
     let client = reqwest::Client::new();
     let run = format!(
         "{}-{}",
@@ -123,7 +133,7 @@ async fn pg_account_issued_key_authenticates_public_api() {
     assert!(entry.get("key").is_none(), "list never carries the secret");
 
     // Restart: still authenticates from the table.
-    let base2 = serve(&url).await;
+    let base2 = serve(&url, &pool).await;
     let after_restart = client
         .get(format!("{base2}/api/v1/models"))
         .header("authorization", format!("Bearer {plaintext}"))
@@ -149,13 +159,4 @@ async fn pg_account_issued_key_authenticates_public_api() {
         .unwrap();
     assert_eq!(closed.status(), 401, "revoked key refused");
 
-    let _ = sqlx::query("DELETE FROM api_keys WHERE \"referenceId\" = $1")
-        .bind(&user_id)
-        .execute(&pool)
-        .await;
-    unsafe {
-        std::env::remove_var("RAKAZO_STORE");
-        std::env::remove_var("NODE_ENV");
-    }
-    pool.close().await;
 }

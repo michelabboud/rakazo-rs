@@ -24,7 +24,7 @@ use rakazo_api::auth_routes::AuthStore;
 use rakazo_api::auth_store_pg::{
     PgAuthStore, deterministic_verification_id, reserve_verification_id,
 };
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row};
 use std::sync::Arc;
 
 fn nonce() -> String {
@@ -151,22 +151,18 @@ async fn verification_row(pool: &PgPool, identifier: &str) -> Option<(String, St
     .map(|r| (r.try_get("id").unwrap(), r.try_get("value").unwrap()))
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_ts_written_session_and_verification_rows_resolve_in_rust() {
-    let url = std::env::var("TEST_DATABASE_URL")
+    let _url = std::env::var("TEST_DATABASE_URL")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
     let run = nonce();
     let clean: String = run.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -651,4 +647,5 @@ async fn pg_ts_written_session_and_verification_rows_resolve_in_rust() {
             .await;
     }
     pool.close().await;
+    }).await;
 }

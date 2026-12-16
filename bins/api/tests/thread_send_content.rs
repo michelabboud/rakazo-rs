@@ -97,6 +97,9 @@ async fn messages(app: &Router, bot_id: &str) -> Vec<Value> {
         .clone()
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 async fn send_content_attachments_quotes_and_rejections() {
     let (app, store) = guarded_app();
@@ -260,7 +263,7 @@ async fn send_content_attachments_quotes_and_rejections() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_send_content_artifacts_and_quotes() {
-    use sqlx::{Row, postgres::PgPoolOptions};
+    use sqlx::Row;
     let url = std::env::var("TEST_DATABASE_URL")
         .ok()
         .map(|v| v.trim().to_string())
@@ -273,15 +276,8 @@ async fn pg_send_content_artifacts_and_quotes() {
         std::env::set_var("NODE_ENV", "test");
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema");
-    let state = rakazo_api::app::AppState::new(Some(url.clone()));
+    pg_test_schema::with_schema(async move |pool| {
+    let state = rakazo_api::app::AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -444,4 +440,5 @@ async fn pg_send_content_artifacts_and_quotes() {
         std::env::remove_var("ENCRYPTION_KEY");
     }
     pool.close().await;
+    }).await;
 }

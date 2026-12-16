@@ -649,45 +649,5 @@ async fn postgres_password_reset_clears_local_refusal_and_remote_refusal_expires
 }
 
 pub(super) async fn with_test_schema(exercise: impl AsyncFnOnce(PgPool, PgPool)) {
-    use futures_util::FutureExt;
-    use sqlx::postgres::PgPoolOptions;
-    use std::panic::{AssertUnwindSafe, resume_unwind};
-
-    let url = std::env::var("TEST_DATABASE_URL").expect("requires TEST_DATABASE_URL");
-    assert!(!url.trim().is_empty(), "requires TEST_DATABASE_URL");
-    let admin = PgPoolOptions::new().max_connections(1).connect(url.trim()).await.unwrap();
-    let schema = format!("auth_limits_{}", hex_schema_suffix());
-    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE SCHEMA "{schema}""#)))
-        .execute(&admin).await.unwrap();
-
-    let store_pool = || PgPoolOptions::new().max_connections(4).after_connect({
-        let schema = schema.clone();
-        move |conn, _| {
-            let schema = schema.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path', $1, false)")
-                    .bind(schema).execute(conn).await?;
-                Ok(())
-            })
-        }
-    }).connect_lazy(url.trim()).unwrap();
-    let first = store_pool();
-    let second = store_pool();
-    let result = AssertUnwindSafe(async {
-        rakazo_db::migrate::migrate_all(&first).await.unwrap();
-        exercise(first.clone(), second.clone()).await;
-    }).catch_unwind().await;
-    first.close().await;
-    second.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!(r#"DROP SCHEMA "{schema}" CASCADE"#)))
-        .execute(&admin).await.unwrap();
-    admin.close().await;
-    if let Err(panic) = result {
-        resume_unwind(panic);
-    }
-}
-
-fn hex_schema_suffix() -> String {
-    let randomness = rakazo_auth::generate_session_token().unwrap();
-    rakazo_auth::hash_session_token(&randomness)[..24].to_owned()
+    crate::pg_test_schema::with_two_pools(exercise).await;
 }

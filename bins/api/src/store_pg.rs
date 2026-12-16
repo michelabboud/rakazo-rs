@@ -4313,6 +4313,12 @@ mod pg_tests {
         let space = format!("space-{nonce}");
         let user = format!("user-{nonce}");
         let act = actor(&space, &user);
+        sqlx::query(r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#)
+            .bind(&space).execute(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "user" (id, name, email, "updatedAt") VALUES ($1, $1, $2, now())"#)
+            .bind(&user).bind(format!("{user}@example.com")).execute(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO member (id, "organizationId", "userId", role, "createdAt") VALUES ($1, $2, $3, 'member', now())"#)
+            .bind(format!("member-{user}")).bind(&space).bind(&user).execute(&pool).await.unwrap();
         sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $1, $1)"#)
             .bind(&space).execute(&pool).await.unwrap();
         sqlx::query(

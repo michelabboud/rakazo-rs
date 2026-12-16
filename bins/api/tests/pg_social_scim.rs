@@ -17,7 +17,7 @@ use axum::{Form, Json, Router, routing::get};
 use rakazo_api::auth_routes::{AuthStore, ProviderEndpoints, auth_router};
 use rakazo_auth::{BuiltinSocialProvider, GoogleProviderConfig, SocialAuthConfig};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::Row;
 
 const TEST_RSA_PRIVATE_PEM: &str = include_str!("pg_social_scim_test_key.pem");
 const TEST_JWKS_N: &str = "mXwv2yrSyvrSsA96_y_BnrjzlKwKRcQ6eEGpdpRPqWT_T-kJYgUCdpOLbIEHxUkahee_kQHo9jye1YHe3nYXyr6kg7UC_nrF_xKHuorRjndrkv9GACBb_ARU02_DIkbFq3bfvIkn6oRa1jjKe_2ZGsBuU1Kk_cDAeOQZqDHsP-KnbBL5CIMhjXStpVkT6lnhWoi5ODa4gQisDySFHY6URmu29oZV4o2YAsDauLvgjwVCYqUws6BzjfxrU4n1_DGRib3b04UagUxNVxA4MFDN2v_iVvb2FIUtGcyBfIyHJVreAhDmg9EaRYO_gztX6IwloSUbzXt86yLH3YqRcMU9mQ";
@@ -78,22 +78,18 @@ async fn start_fake_provider(claims: Arc<Mutex<Value>>) -> String {
     format!("http://{addr}")
 }
 
+#[path = "../src/pg_test_schema.rs"]
+mod pg_test_schema;
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
 async fn pg_social_and_scim_persist_over_postgres() {
-    let url = std::env::var("TEST_DATABASE_URL")
+    let _url = std::env::var("TEST_DATABASE_URL")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
-    let pool: PgPool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&url)
-        .await
-        .expect("connect TEST_DATABASE_URL");
-    rakazo_db::migrate::migrate_all(&pool)
-        .await
-        .expect("apply exported base schema via rakazo-db migrate path");
+    pg_test_schema::with_schema(async move |pool| {
 
     let run = nonce();
     let email = format!("pg-social-{run}@gmail.com");
@@ -262,7 +258,7 @@ async fn pg_social_and_scim_persist_over_postgres() {
         .await
         .unwrap();
     assert_eq!(off.status().as_u16(), 200);
-    let deactivated: Option<chrono::DateTime<chrono::Utc>> =
+    let deactivated: Option<chrono::NaiveDateTime> =
         sqlx::query_scalar(r#"SELECT "deactivatedAt" FROM "user" WHERE "email" = $1"#)
             .bind(&scim_email)
             .fetch_one(&pool)
@@ -271,4 +267,5 @@ async fn pg_social_and_scim_persist_over_postgres() {
     assert!(deactivated.is_some(), "deactivatedAt persisted in PG");
 
     server.abort();
+    }).await;
 }

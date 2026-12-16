@@ -1621,15 +1621,7 @@ async fn bots_import_create(
             return Err(RpcError::bad_request("This bot has no name."));
         }
         let current = import_digest::single(&input)?;
-        let legacy = import_digest::legacy(
-            &input.files,
-            &json!({
-                "name": input.name.trim(),
-                "description": input.description,
-                "selection": input.selection,
-            })
-            .to_string(),
-        );
+        let legacy = import_digest::legacy_single(&input);
         let digest = ImportDigest {
             current: &current,
             legacy: Some(&legacy),
@@ -3258,7 +3250,8 @@ mod tests {
                 .unwrap();
             sqlx::query(
                 r#"INSERT INTO "space_members" ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
-                   VALUES ($1, $2, $3, $4, 'member', now())"#,
+                   VALUES ($1, $2, $3, $4, 'member', now())
+                   ON CONFLICT ("spaceId", "userId") DO NOTHING"#,
             )
             .bind(format!("member_{}", stranger.id))
             .bind(&space)
