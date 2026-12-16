@@ -36,6 +36,7 @@
 // Consume the library facade (lib.rs) instead of redeclaring the
 // modules: the binary and lib previously compiled every module twice,
 // double-counting tests and splitting warning surfaces (review L1).
+use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
 use rakazo_worker::config;
 use rakazo_worker::dispatch;
@@ -201,6 +202,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         .pool()
         .map(|pool| tokio::spawn(run_reconciliation_loop(pool, stopping.clone())));
 
+    // ACC-2: audit retention + forwarding on the same pool; a bad
+    // AUDIT_* setting refuses the start here.
+    let audit_log_task = match job_queue.pool() {
+        Some(pool) => Some(audit_log::spawn(pool, stopping.clone())?),
+        None => None,
+    };
+
     // The PG scan commits each occurrence with its run wake. In-memory
     // routines use the local scan and wakeup handler.
     {
@@ -263,6 +271,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("abandoned run sweep task panicked");
+        }
+    }
+    if let Some(audit_log_task) = audit_log_task {
+        audit_log_task.abort();
+        if let Err(error) = audit_log_task.await
+            && !error.is_cancelled()
+        {
+            error!("audit log reconciler task panicked");
         }
     }
     worker_health.stop().await;

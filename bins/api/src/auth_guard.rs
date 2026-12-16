@@ -276,6 +276,15 @@ impl ActorResolver {
         Self::from_fn(|_| async { Ok(None) })
     }
 
+    /// Resolve one presented shape (the export route's own session
+    /// read; the guard middleware calls the same fn directly).
+    pub(crate) async fn resolve(
+        &self,
+        shape: RequestAuthShape,
+    ) -> Result<Option<ActorContext>, AuthGuardError> {
+        (self.0)(shape).await
+    }
+
     /// In-memory resolver for tests and scripted runs, keyed by the raw
     /// presented credential (bearer token or session cookie value). A
     /// `x-rakazo-space-id` naming a different space than the mapped actor's
@@ -475,6 +484,11 @@ pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
         "Pre-sign-in browser monitoring setup",
     ),
     (
+        &["GET", "HEAD"],
+        &["/api/audit-events/export"],
+        "Export checks its own session and answers in plain text",
+    ),
+    (
         &["POST"],
         &[crate::monitoring::MONITORING_TUNNEL_PATH],
         "Telemetry tunnel validates the destination against its configured collector",
@@ -516,6 +530,10 @@ impl ProductSessionGuard {
 
     pub(crate) fn resolver(&self) -> ActorResolver {
         self.signed_in.resolver.clone()
+    }
+
+    pub(crate) fn trusted_origins(&self) -> TrustedOrigins {
+        self.trusted_origins.clone()
     }
 }
 

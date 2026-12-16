@@ -748,6 +748,7 @@ fn build_router(
         .merge(crate::rpc_account::router_with_store(std::sync::Arc::new(
             account_store,
         )))
+        .merge(crate::audit_export::mounted(&events_pool, &guard))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(

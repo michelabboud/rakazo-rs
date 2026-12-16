@@ -18,6 +18,7 @@ pub mod account_preferences;
 pub mod account_timezone;
 pub mod api_keys;
 pub mod audit_events;
+pub mod audit_log;
 pub mod branch_db;
 pub mod change_signals;
 pub mod content_migration;

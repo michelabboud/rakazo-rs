@@ -47,6 +47,7 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "spaceSettings/setOverride",
     "spacePolicy/get",
     "spacePolicy/save",
+    "audit/events",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -180,6 +181,7 @@ pub(crate) async fn dispatch(
         }
         "spacePolicy/get" => Some(crate::rpc_space_settings_pg::policy_get(pg, call).await),
         "spacePolicy/save" => Some(crate::rpc_space_settings_pg::policy_save(pg, call).await),
+        "audit/events" => Some(crate::rpc_audit_pg::events(pg, call).await),
         _ => None,
     }
 }
