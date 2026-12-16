@@ -728,7 +728,9 @@ fn build_router(
             .with_thread_search(std::sync::Arc::new(move |actor, query| {
                 memory.search_thread_messages(actor, query)
             })),
-        rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg),
+        rpc_bts::BtsStore::Postgres(pg) => {
+            misc_store.with_pg_thread_search(pg.clone()).with_pg_pool(pg.pool().clone())
+        }
     };
     let main = Router::new()
         .route("/health", get(health::health))

@@ -1,5 +1,10 @@
 # Changelog
 
+## checkpoint/0.2.73 — Scratchpad and trusted link sites on Postgres (T6)
+
+- **Example area:** `scratchpad.*` (list, create, update, remove) and `trustedLinkSites.*` (list, trust, remove) now run over Postgres when a pool is wired, with the TypeScript semantics: shared items for shared bots, member-scoped items for private bots, status filters with done hidden by default, the locked-bot edit assert for shared rows (creator or Space owner), the chat-moved conflict on a stale conversation mode, and trust naming only the web site of a URL.
+- **Verified:** two new live tests pass (seeded-family visibility, locked-bot forbidden edit, chat-moved conflict, trusted-site dedup and removal, plus the same paths as the runtime login); API library tests 488, Clippy clean, ratchet green (baseline tightened after the example-area TODO comment went away with its implementation).
+
 ## checkpoint/0.2.72 — Computer procedures run as the runtime login (T2)
 
 - **Stop guard:** stopping a bot computer now claims the stop like the TypeScript handler (state/provider/kind still name the snapshot, no maintenance, no other bot's unexpired execution lease), refuses while another bot has an active run on the same computer with the claim reverted, expires the stopping bot's execution leases, and settles a gone sandbox with the gone end reason. Quarantined computers only stop the sandbox, never becoming auto-startable again.

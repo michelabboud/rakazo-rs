@@ -23,8 +23,9 @@
 //! or the plain [`router`] whose handlers fall back to the fixture
 //! actor (legacy mount, as in sibling modules).
 //!
-//! Store: module-scoped seeded in-memory [`Misc2Store`]
-//! (TODO(wave-8+): Postgres twins behind the same seams). Offline
+//! Store: module-scoped seeded in-memory [`Misc2Store`]; the
+//! example area (`scratchpad.*`, `trustedLinkSites.*`) has Postgres
+//! twins behind a wired pool (T6), the rest stays seeded. Offline
 //! seams: device-flow begin/poll mint and poll local sessions (no
 //! upstream OAuth device grant; `seed_device_flow_authorized`
 //! connects one); plugin install checks digest format only (no repo
@@ -440,6 +441,10 @@ pub struct Misc2Store {
     space_policy_store: Arc<crate::store::InMemoryStore>,
     thread_search: Option<ThreadSearchProvider>,
     pg_thread_search: Option<Arc<crate::store_pg::PgStore>>,
+    /// Postgres pool for the `scratchpad.*` and `trustedLinkSites.*`
+    /// PG paths (T6); absent in memory mode, where the seeded store
+    /// answers.
+    pg_pool: Option<sqlx::PgPool>,
 }
 
 fn seed_presets() -> Vec<McpSourcePreset> {
@@ -711,6 +716,7 @@ impl Misc2Store {
             space_policy_store: Arc::new(crate::store::InMemoryStore::new()),
             thread_search: None,
             pg_thread_search: None,
+            pg_pool: None,
             inner: Mutex::new(inner),
         }
     }
@@ -731,6 +737,13 @@ impl Misc2Store {
 
     pub fn with_pg_thread_search(mut self, store: Arc<crate::store_pg::PgStore>) -> Self {
         self.pg_thread_search = Some(store);
+        self
+    }
+
+    /// Wire the Postgres pool for scratchpad and trusted-link-site
+    /// procedures (T6 landing).
+    pub fn with_pg_pool(mut self, pool: sqlx::PgPool) -> Self {
+        self.pg_pool = Some(pool);
         self
     }
 
@@ -2041,6 +2054,392 @@ impl Misc2Store {
         }
         Ok(json!({ "ok": true }))
     }
+
+    // ---- Postgres paths (T6): scratchpad.* and trustedLinkSites.* ----
+
+    async fn pg_begin(
+        &self,
+        reason: &'static str,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, RpcError> {
+        let pool = self.pg_pool.as_ref().expect("pg_pool wired");
+        rakazo_db::system_tx::begin(
+            pool,
+            reason,
+            rakazo_db::system_tx::Isolation::ReadCommitted,
+        )
+        .await
+        .map_err(pg_storage_error)
+    }
+
+    /// Dispatch one scratchpad or trusted-link-site procedure over
+    /// Postgres. Called from the envelope only when a pool is wired.
+    pub async fn dispatch_pg(
+        &self,
+        actor: &Actor,
+        domain: &str,
+        procedure: &str,
+        input: &Value,
+    ) -> Result<Value, RpcError> {
+        match (domain, procedure) {
+            ("scratchpad", "list") => self.pg_scratchpad_list(actor, input).await,
+            ("scratchpad", "create") => self.pg_scratchpad_create(actor, input).await,
+            ("scratchpad", "update") => self.pg_scratchpad_update(actor, input).await,
+            ("scratchpad", "remove") => self.pg_scratchpad_remove(actor, input).await,
+            ("trustedLinkSites", "list") => self.pg_trusted_list(actor).await,
+            ("trustedLinkSites", "trust") => self.pg_trusted_trust(actor, input).await,
+            ("trustedLinkSites", "remove") => self.pg_trusted_remove(actor, input).await,
+            _ => Err(RpcError::not_found(&format!("{domain}/{procedure}"))),
+        }
+    }
+
+    async fn pg_scratchpad_list(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: ScratchpadListInput = parse(input, "scratchpad.list")?;
+        let mut tx = self.pg_begin("list scratchpad items").await?;
+        let Some(bot) = pg_visible_bot(&mut tx, actor, &parsed.bot_id).await? else {
+            return Err(isolation_not_found());
+        };
+        let member: Option<String> = bot.private.then(|| actor.user_id.as_str().to_owned());
+        let status: Option<String> = parsed.status.map(|s| scratch_status_text(s).to_owned());
+        let include_done = status.is_some() || parsed.include_done.unwrap_or(false);
+        let rows: Vec<(String, String, String, String, String, chrono::NaiveDateTime, chrono::NaiveDateTime)> =
+            sqlx::query_as(
+                r#"SELECT id, "botId", title, status, notes, "createdAt", "updatedAt"
+                   FROM "scratchpad_items"
+                   WHERE "spaceId" = $1 AND "botId" = $2
+                     AND "memberUserId" IS NOT DISTINCT FROM $3
+                     AND ($4::text IS NULL OR status = $4)
+                     AND ($5 OR status IN ('open', 'parked'))
+                   ORDER BY "updatedAt" DESC, "createdAt" DESC"#,
+            )
+            .bind(actor.space_id.as_str())
+            .bind(&parsed.bot_id)
+            .bind(member.as_deref())
+            .bind(status.as_deref())
+            .bind(include_done)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(pg_storage_error)?;
+        tx.rollback().await.ok();
+        Ok(json!(rows.into_iter().map(pg_map_scratchpad).collect::<Vec<_>>()))
+    }
+
+    async fn pg_scratchpad_create(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: CreateScratchpadItemInput = parse(input, "scratchpad.create")?;
+        let title = parsed.title.trim();
+        require(
+            !title.is_empty() && char_len(title) <= 200,
+            "scratchpad.create input is invalid: title",
+        )?;
+        require(
+            char_len(&parsed.notes) <= 4000,
+            "scratchpad.create input is invalid: notes",
+        )?;
+        let mut tx = self.pg_begin("create a scratchpad item").await?;
+        let Some(before) = pg_visible_bot(&mut tx, actor, &parsed.bot_id).await? else {
+            return Err(isolation_not_found());
+        };
+        // TS lockBotForSettings: hold the bot row, then refuse a draft
+        // made under a conversation mode the bot no longer has.
+        let locked = pg_lock_bot(&mut tx, actor, &parsed.bot_id).await?;
+        let drafted = parsed
+            .conversation_mode
+            .map(|m| match m {
+                ConversationMode::Private => "private".to_owned(),
+                ConversationMode::Shared => "shared".to_owned(),
+            })
+            .unwrap_or_else(|| before.mode.clone());
+        if drafted != locked.mode {
+            return Err(conflict("This chat moved. Reload and try again."));
+        }
+        let member: Option<String> = locked.private.then(|| actor.user_id.as_str().to_owned());
+        let row: (String, String, String, String, String, chrono::NaiveDateTime, chrono::NaiveDateTime) =
+            sqlx::query_as(
+                r#"INSERT INTO "scratchpad_items"
+                     (id, "spaceId", "botId", "userId", "memberUserId", title, status, notes, "updatedAt")
+                   VALUES (gen_random_uuid()::text, $1, $2, $3, $4, $5, $6, $7, now())
+                   RETURNING id, "botId", title, status, notes, "createdAt", "updatedAt""#,
+            )
+            .bind(actor.space_id.as_str())
+            .bind(&parsed.bot_id)
+            .bind(actor.user_id.as_str())
+            .bind(member.as_deref())
+            .bind(title)
+            .bind(scratch_status_text(parsed.status))
+            .bind(parsed.notes.trim())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg_storage_error)?;
+        tx.commit().await.map_err(pg_storage_error)?;
+        Ok(pg_map_scratchpad(row))
+    }
+
+    async fn pg_scratchpad_update(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: ScratchpadUpdateInput = parse(input, "scratchpad.update")?;
+        if let Some(title) = &parsed.title {
+            let t = title.trim();
+            require(
+                !t.is_empty() && char_len(t) <= 200,
+                "scratchpad.update input is invalid: title",
+            )?;
+        }
+        if let Some(notes) = &parsed.notes {
+            require(
+                char_len(notes) <= 4000,
+                "scratchpad.update input is invalid: notes",
+            )?;
+        }
+        let mut tx = self.pg_begin("update a scratchpad item").await?;
+        let row = pg_editable_scratchpad(&mut tx, actor, &parsed.item_id).await?;
+        let updated: (String, String, String, String, String, chrono::NaiveDateTime, chrono::NaiveDateTime) =
+            sqlx::query_as(
+                r#"UPDATE "scratchpad_items"
+                   SET title = COALESCE($2, title), status = COALESCE($3, status),
+                       notes = COALESCE($4, notes), "updatedAt" = now()
+                   WHERE id = $1
+                   RETURNING id, "botId", title, status, notes, "createdAt", "updatedAt""#,
+            )
+            .bind(&row.id)
+            .bind(parsed.title.as_deref().map(str::trim))
+            .bind(parsed.status.map(scratch_status_text))
+            .bind(parsed.notes.as_deref().map(str::trim))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(pg_storage_error)?;
+        tx.commit().await.map_err(pg_storage_error)?;
+        Ok(pg_map_scratchpad(updated))
+    }
+
+    async fn pg_scratchpad_remove(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let parsed: ScratchpadRemoveInput = parse(input, "scratchpad.remove")?;
+        let mut tx = self.pg_begin("remove a scratchpad item").await?;
+        let row = pg_editable_scratchpad(&mut tx, actor, &parsed.item_id).await?;
+        sqlx::query(r#"DELETE FROM "scratchpad_items" WHERE id = $1"#)
+            .bind(&row.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_storage_error)?;
+        tx.commit().await.map_err(pg_storage_error)?;
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn pg_trusted_list(&self, actor: &Actor) -> Result<Value, RpcError> {
+        let mut tx = self.pg_begin("list trusted link sites").await?;
+        let rows: Vec<String> = sqlx::query_scalar(
+            r#"SELECT site FROM "trusted_link_sites" WHERE "userId" = $1 ORDER BY site ASC"#,
+        )
+        .bind(actor.user_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(pg_storage_error)?;
+        tx.rollback().await.ok();
+        Ok(json!(rows))
+    }
+
+    async fn pg_trusted_trust(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let url = input
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && char_len(s) <= 8192)
+            .ok_or_else(|| RpcError::bad_request("trustedLinkSites.trust input is invalid: url"))?;
+        let Some(site) = url_site(url) else {
+            return Err(RpcError::bad_request("Not a web link."));
+        };
+        let mut tx = self.pg_begin("trust a link site").await?;
+        sqlx::query(
+            r#"INSERT INTO "trusted_link_sites" (id, "userId", site)
+               VALUES (gen_random_uuid()::text, $1, $2)
+               ON CONFLICT ("userId", site) DO NOTHING"#,
+        )
+        .bind(actor.user_id.as_str())
+        .bind(&site)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_storage_error)?;
+        tx.commit().await.map_err(pg_storage_error)?;
+        Ok(json!({ "site": site }))
+    }
+
+    async fn pg_trusted_remove(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
+        let site = input.get("site").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::bad_request("trustedLinkSites.remove input is invalid: missing site")
+        })?;
+        require(
+            char_len(site) <= 253 && !site.contains('\0'),
+            "trustedLinkSites.remove input is invalid: site",
+        )?;
+        let mut tx = self.pg_begin("remove a trusted link site").await?;
+        sqlx::query(r#"DELETE FROM "trusted_link_sites" WHERE "userId" = $1 AND site = $2"#)
+            .bind(actor.user_id.as_str())
+            .bind(site)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_storage_error)?;
+        tx.commit().await.map_err(pg_storage_error)?;
+        Ok(json!({ "ok": true }))
+    }
+}
+
+fn pg_storage_error(error: sqlx::Error) -> RpcError {
+    let _ = error;
+    RpcError {
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Internal Server Error".into(),
+        status: 500,
+    }
+}
+
+fn scratch_status_text(status: ScratchpadItemStatus) -> &'static str {
+    match status {
+        ScratchpadItemStatus::Open => "open",
+        ScratchpadItemStatus::Parked => "parked",
+        ScratchpadItemStatus::Done => "done",
+    }
+}
+
+fn pg_map_scratchpad(
+    row: (String, String, String, String, String, chrono::NaiveDateTime, chrono::NaiveDateTime),
+) -> Value {
+    let (id, bot_id, title, status, notes, created_at, updated_at) = row;
+    let status = match status.as_str() {
+        "parked" => "parked",
+        "done" => "done",
+        _ => "open",
+    };
+    let stamp = |t: chrono::NaiveDateTime| {
+        chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(t, chrono::Utc)
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string()
+    };
+    json!({
+        "id": id,
+        "botId": bot_id,
+        "title": title,
+        "status": status,
+        "notes": notes,
+        "createdAt": stamp(created_at),
+        "updatedAt": stamp(updated_at),
+    })
+}
+
+struct PgBotRow {
+    user_id: String,
+    mode: String,
+    private: bool,
+}
+
+/// A bot the actor may see in their space (TS `getBot` read side).
+async fn pg_visible_bot(
+    tx: &mut sqlx::PgConnection,
+    actor: &Actor,
+    bot_id: &str,
+) -> Result<Option<PgBotRow>, RpcError> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        r#"SELECT "userId", "conversationMode" FROM "bots"
+           WHERE id = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL"#,
+    )
+    .bind(bot_id)
+    .bind(actor.space_id.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(pg_storage_error)?;
+    Ok(row.map(|(user_id, mode)| {
+        let mode = mode.unwrap_or_default();
+        let private = mode == "private";
+        PgBotRow { user_id, mode: if private { "private".into() } else { "shared".into() }, private }
+    }))
+}
+
+/// TS `lockBotForSettings`: the bot row held FOR UPDATE.
+async fn pg_lock_bot(
+    tx: &mut sqlx::PgConnection,
+    actor: &Actor,
+    bot_id: &str,
+) -> Result<PgBotRow, RpcError> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        r#"SELECT "userId", "conversationMode" FROM "bots"
+           WHERE id = $1 AND "spaceId" = $2 FOR UPDATE"#,
+    )
+    .bind(bot_id)
+    .bind(actor.space_id.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(pg_storage_error)?;
+    let Some((user_id, mode)) = row else {
+        return Err(isolation_not_found());
+    };
+    let private = mode.as_deref() == Some("private");
+    Ok(PgBotRow {
+        user_id,
+        mode: if private { "private".into() } else { "shared".into() },
+        private,
+    })
+}
+
+/// TS `assertCanChangeLockedBot` for a shared scratchpad item: a
+/// private bot's shared rows change only by its creator or a Space
+/// owner.
+async fn pg_assert_can_change_shared(
+    tx: &mut sqlx::PgConnection,
+    actor: &Actor,
+    bot_id: &str,
+) -> Result<(), RpcError> {
+    let bot = pg_lock_bot(tx, actor, bot_id).await?;
+    if bot.private && bot.user_id != actor.user_id.as_str() {
+        let owner: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM "space_members"
+                             WHERE "spaceId" = $1 AND "userId" = $2 AND role = 'owner')"#,
+        )
+        .bind(actor.space_id.as_str())
+        .bind(actor.user_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(pg_storage_error)?;
+        if !owner {
+            return Err(RpcError {
+                code: "FORBIDDEN",
+                message: "Only this bot's creator or a Space owner can change this bot's settings."
+                    .into(),
+                status: 403,
+            });
+        }
+    }
+    Ok(())
+}
+
+struct PgScratchRow {
+    id: String,
+    #[allow(dead_code)]
+    bot_id: String,
+    #[allow(dead_code)]
+    member_user_id: Option<String>,
+}
+
+/// TS `editableScratchpadItem`: the actor's space, shared or own
+/// member rows, with the locked-bot assert on shared rows.
+async fn pg_editable_scratchpad(
+    tx: &mut sqlx::PgConnection,
+    actor: &Actor,
+    item_id: &str,
+) -> Result<PgScratchRow, RpcError> {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        r#"SELECT id, "botId", "memberUserId" FROM "scratchpad_items"
+           WHERE id = $1 AND "spaceId" = $2
+             AND ("memberUserId" IS NULL OR "memberUserId" = $3)
+           FOR UPDATE"#,
+    )
+    .bind(item_id)
+    .bind(actor.space_id.as_str())
+    .bind(actor.user_id.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(pg_storage_error)?;
+    let Some((id, bot_id, member_user_id)) = row else {
+        return Err(isolation_not_found());
+    };
+    if member_user_id.is_none() {
+        pg_assert_can_change_shared(tx, actor, &bot_id).await?;
+    }
+    Ok(PgScratchRow { id, bot_id, member_user_id })
 }
 
 /// Router with a freshly seeded store (unguarded legacy mount).
@@ -2220,6 +2619,12 @@ async fn handle_envelope(
     };
     let result = match (domain, procedure, store.pg_thread_search.as_deref()) {
         ("search", "query", Some(pg)) => pg_search_query(pg, actor, &input).await,
+        _ if store.pg_pool.is_some()
+            && matches!(domain, "scratchpad" | "trustedLinkSites") =>
+        {
+            // Postgres twins for the example area (T6).
+            store.dispatch_pg(actor, domain, procedure, &input).await
+        }
         _ => store.dispatch(actor, domain, procedure, &input),
     };
     match result {

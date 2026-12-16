@@ -12,7 +12,6 @@
   "bins/api/src/rpc_meetings2.rs": 2,
   "bins/api/src/rpc_memory2.rs": 2,
   "bins/api/src/rpc_messaging2.rs": 2,
-  "bins/api/src/rpc_misc2.rs": 1,
   "bins/api/src/rpc_models2.rs": 3,
   "bins/api/src/rpc_orgs.rs": 2,
   "bins/api/src/rpc_pages2.rs": 2,
