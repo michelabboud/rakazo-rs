@@ -231,7 +231,7 @@ async fn status_before_signup() {
         assert_eq!(status["canChangeByokPlan"], true);
         assert_eq!(status["canRenewByokTrial"], true);
         assert_eq!(status["canEndTrial"], true);
-        assert_eq!(status["creditPurchasesEnabled"], false);
+        assert_eq!(status["creditPurchasesEnabled"], true);
         assert_eq!(status["trialAvailable"], true);
         assert_eq!(status["trialDays"], 7);
         assert_eq!(status["state"], "none");

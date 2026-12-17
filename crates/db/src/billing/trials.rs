@@ -270,13 +270,16 @@ pub async fn organization_owner_had_trial(
     Ok(false)
 }
 
-async fn owner_ids(pool: &PgPool, organization_id: &str) -> Result<Vec<String>, AccountError> {
+async fn owner_ids_tx(
+    conn: &mut PgConnection,
+    organization_id: &str,
+) -> Result<Vec<String>, AccountError> {
     let rows = sqlx::query(
         r#"SELECT "userId", role FROM "member"
             WHERE "organizationId" = $1 AND role LIKE '%owner%'"#,
     )
     .bind(organization_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     let mut ids = Vec::new();
     for row in rows {
@@ -298,7 +301,16 @@ pub async fn reserve_byok_trial_checkout(
     pool: &PgPool,
     organization_id: &str,
 ) -> Result<Option<ByokTrialCheckoutHold>, AccountError> {
-    let owners = owner_ids(pool, organization_id).await?;
+    let mut conn = pool.acquire().await?;
+    reserve_byok_trial_checkout_tx(&mut conn, organization_id).await
+}
+
+/// T3 inside the checkout lease's transaction (K2).
+pub async fn reserve_byok_trial_checkout_tx(
+    conn: &mut PgConnection,
+    organization_id: &str,
+) -> Result<Option<ByokTrialCheckoutHold>, AccountError> {
+    let owners = owner_ids_tx(conn, organization_id).await?;
     if owners.is_empty() {
         return Ok(None);
     }
@@ -318,7 +330,7 @@ pub async fn reserve_byok_trial_checkout(
     .bind(&owners)
     .bind(organization_id)
     .bind(naive(expires_at))
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     if updated.rows_affected() as usize == owners.len() {
         Ok(Some(ByokTrialCheckoutHold { expires_at }))
@@ -380,6 +392,15 @@ pub async fn release_byok_trial_checkouts(
     pool: &PgPool,
     organization_id: &str,
 ) -> Result<(), AccountError> {
+    let mut conn = pool.acquire().await?;
+    release_byok_trial_checkouts_tx(&mut conn, organization_id).await
+}
+
+/// T4 inside the checkout lease's transaction (K2/X2).
+pub async fn release_byok_trial_checkouts_tx(
+    conn: &mut PgConnection,
+    organization_id: &str,
+) -> Result<(), AccountError> {
     sqlx::query(
         r#"UPDATE "user"
               SET "byokTrialCheckoutOrganizationId" = NULL,
@@ -388,7 +409,7 @@ pub async fn release_byok_trial_checkouts(
             WHERE "byokTrialCheckoutOrganizationId" = $1"#,
     )
     .bind(organization_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }

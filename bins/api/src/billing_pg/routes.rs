@@ -59,7 +59,11 @@ pub fn router(state: BillingPg) -> Router {
         .merge(super::grants::router(state.clone()))
         .merge(super::status::router(state.clone()))
         .merge(super::computer_usage::router(state.clone()))
-        .merge(super::computer_sizes::router(state))
+        .merge(super::computer_sizes::router(state.clone()))
+        .merge(super::checkout::router(state.clone()))
+        .merge(super::funding::router(state.clone()))
+        .merge(super::monthly_credits::router(state.clone()))
+        .merge(super::plan_changes::router(state))
 }
 
 /// Merge the guarded router (claim) when billing is

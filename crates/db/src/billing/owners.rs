@@ -52,6 +52,24 @@ pub async fn owned_organization_id(
         .ok_or(AccountError::NotFound)
 }
 
+/// M1: whether the organization's default space is
+/// being deleted (deletion cancels billing once, so
+/// nothing may start a charge after it claims it).
+pub async fn organization_being_deleted(
+    pool: &PgPool,
+    organization_id: &str,
+) -> Result<bool, AccountError> {
+    let deleting: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM spaces
+                          WHERE "organizationId" = $1 AND "isDefault"
+                            AND "deletingAt" IS NOT NULL)"#,
+    )
+    .bind(organization_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(deleting)
+}
+
 /// O3: the organization that pays for this person's work
 /// in a space — the space's own, or for a guest their own
 /// oldest organization (counting as its owner). Nothing

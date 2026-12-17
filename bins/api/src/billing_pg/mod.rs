@@ -7,12 +7,17 @@
 //! `apps/api/src/app.ts`. BIL-10/BIL-11 add the
 //! procedures on this service.
 
+pub mod cancel;
+pub mod checkout;
 pub mod computer_sizes;
 pub mod computer_usage;
 pub mod credit_codes;
 pub mod events;
+pub mod funding;
 pub mod grants;
+pub mod monthly_credits;
 pub mod partner_sales;
+pub mod plan_changes;
 pub mod provider;
 pub mod referrals;
 pub mod routes;
@@ -71,6 +76,7 @@ pub struct BillingPg {
     admin_emails: Vec<String>,
     sandbox: Option<Arc<dyn SandboxPricing>>,
     media: Option<HostedMediaPrices>,
+    managed_models: Option<bool>,
     seat_price_cache: Arc<std::sync::Mutex<Option<(serde_json::Value, std::time::Instant)>>>,
 }
 
@@ -104,6 +110,7 @@ impl BillingPg {
             admin_emails: Vec::new(),
             sandbox: None,
             media: None,
+            managed_models: None,
             seat_price_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -133,6 +140,19 @@ impl BillingPg {
 
     pub fn media(&self) -> Option<HostedMediaPrices> {
         self.media
+    }
+
+    /// Whether hosted models are configured (TS
+    /// `managedModelsAvailable`, `?? true`): unset
+    /// until the models area wires
+    /// `resolve_deployment_model`.
+    pub fn with_managed_models(mut self, available: bool) -> Self {
+        self.managed_models = Some(available);
+        self
+    }
+
+    pub fn managed_models_available(&self) -> bool {
+        self.managed_models.unwrap_or(true)
     }
 
     /// Install the parsed `CREDIT_CODES` list (K1).

@@ -123,6 +123,46 @@ pub async fn credit_account(
     fetch_account(&mut conn, organization_id).await
 }
 
+/// F2/P1: set the funding mode and the pending-credit-
+/// checkout flag in one write (the mode write BIL-11
+/// owns). `mode` is `byok`, `credits`, or cleared.
+pub async fn set_model_credit_mode(
+    pool: &PgPool,
+    organization_id: &str,
+    mode: Option<&str>,
+    pending_credit_checkout: bool,
+) -> Result<(), LedgerError> {
+    sqlx::query(
+        r#"UPDATE model_credit_accounts
+              SET mode = $2, "pendingCreditCheckout" = $3, "updatedAt" = CURRENT_TIMESTAMP
+            WHERE "organizationId" = $1"#,
+    )
+    .bind(organization_id)
+    .bind(mode)
+    .bind(pending_credit_checkout)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// P1: flag a credit checkout in flight (or clear it).
+pub async fn set_pending_credit_checkout(
+    pool: &PgPool,
+    organization_id: &str,
+    pending: bool,
+) -> Result<(), LedgerError> {
+    sqlx::query(
+        r#"UPDATE model_credit_accounts
+              SET "pendingCreditCheckout" = $2, "updatedAt" = CURRENT_TIMESTAMP
+            WHERE "organizationId" = $1"#,
+    )
+    .bind(organization_id)
+    .bind(pending)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// L2: the balance without credits that have lapsed but
 /// were not expired in the table yet. Reads never lock the
 /// wallet; one repeatable-read snapshot feeds every sum.

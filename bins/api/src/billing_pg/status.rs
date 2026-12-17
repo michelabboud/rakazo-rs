@@ -147,7 +147,7 @@ impl BillingPg {
             || credits.mode.as_deref() == Some("credits");
         Ok(json!({
             "creditsAvailable": credits_available,
-            "creditPurchasesEnabled": false,
+            "creditPurchasesEnabled": self.managed_models_available(),
         }))
     }
 
@@ -192,7 +192,7 @@ impl BillingPg {
 
     /// S8: trial length — invited organizations get
     /// the longer trial (F9).
-    async fn trial_days(&self, organization_id: &str) -> Result<i64, ServiceError> {
+    pub(crate) async fn trial_days(&self, organization_id: &str) -> Result<i64, ServiceError> {
         if self.referrals().invited(organization_id).await? {
             Ok(INVITED_TRIAL_WEEKS * 7)
         } else {
@@ -355,7 +355,7 @@ impl BillingPg {
             "funding": funding,
             "balanceUsd": credits.balance_micros as f64 / 1_000_000.0,
             "monthlyAmountCents": credit_amount,
-            "creditPurchasesEnabled": false,
+            "creditPurchasesEnabled": self.managed_models_available(),
             "byokPriceCents": byok_price_cents,
             "byokInterval": if free.is_some() {
                 "month"

@@ -225,12 +225,19 @@ fn cents(value: Option<i64>) -> Result<Option<i32>, AccountError> {
 /// `paidAt` is set once when the snapshot carries one.
 /// Returns true when Y2 wrote or an account exists for
 /// the customer.
+///
+/// The column is timestamp(3): compare at millisecond
+/// granularity, as TS's Date does. Rounding up to the
+/// next millisecond would drop a same-request sync that
+/// started after the previous write landed.
 pub async fn write_snapshot(
     pool: &PgPool,
     customer_id: &str,
     started_at: DateTime<Utc>,
     snapshot: Option<&BillingSubscriptionSnapshot>,
 ) -> Result<bool, AccountError> {
+    let started_ms =
+        DateTime::from_timestamp_millis(started_at.timestamp_millis()).unwrap_or(started_at);
     let written = sqlx::query(
         r#"UPDATE billing_accounts
               SET "creditAmountCents" = $2, "byokPriceCents" = $3,
@@ -243,7 +250,7 @@ pub async fn write_snapshot(
                   "cancellationComment" = $17, "syncedAt" = $18,
                   "updatedAt" = clock_timestamp()
             WHERE "customerId" = $1
-              AND ("syncedAt" IS NULL OR "syncedAt" < $18)"#,
+              AND ("syncedAt" IS NULL OR "syncedAt" <= $18)"#,
     )
     .bind(customer_id)
     .bind(cents(snapshot.and_then(|s| s.credit_amount_cents))?)
@@ -262,7 +269,7 @@ pub async fn write_snapshot(
     .bind(snapshot.and_then(|s| s.ended_at).map(naive))
     .bind(snapshot.and_then(|s| s.cancellation_reason).map(reason_text))
     .bind(snapshot.and_then(|s| s.cancellation_comment.as_deref()))
-    .bind(naive(started_at))
+    .bind(naive(started_ms))
     .execute(pool)
     .await?;
     if snapshot.is_some() {
@@ -272,7 +279,7 @@ pub async fn write_snapshot(
               WHERE "customerId" = $1 AND "subscribedAt" IS NULL"#,
         )
         .bind(customer_id)
-        .bind(naive(started_at))
+        .bind(naive(started_ms))
         .execute(pool)
         .await?;
         mark_owners_trial_used_for_customer(pool, customer_id).await?;

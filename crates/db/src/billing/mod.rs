@@ -39,7 +39,8 @@ use crate::system_tx::{self, Isolation};
 
 pub use credit_account::{
     CreditAccount, FreeByokTier, MonthlyCreditUsage, close_credit_account, credit_account,
-    expire_credits, monthly_credit_usage, unexpired_credit_account,
+    expire_credits, monthly_credit_usage, set_model_credit_mode, set_pending_credit_checkout,
+    unexpired_credit_account,
 };
 pub use credit_grant::{
     ModelCreditGrant, OnboardingRewardGrant, claim_first_grant_spend, grant_model_credit,
@@ -106,15 +107,16 @@ pub use checkout_lease::{
     CheckoutLeaseOptions, UnderLease, bound_lock_waits, is_lock_timeout, with_checkout_lease,
 };
 pub use owners::{
-    GUEST_ROLE, is_guest_role, is_owner_role, organization_for_member, organization_owner_id,
-    owned_billing_accounts, owned_organization_id, seat_count,
+    GUEST_ROLE, is_guest_role, is_owner_role, organization_being_deleted, organization_for_member,
+    organization_owner_id, owned_billing_accounts, owned_organization_id, seat_count,
 };
 pub use trials::{
     ByokTrialCheckoutHold, FREE_MONTH_DAYS, TrialPlan, extend_byok_free_period,
     extend_byok_trial_checkout,
     keep_organization_trial_use, mark_owners_byok_trial_used, mark_owners_trial_used,
     organization_owner_had_trial, owner_had_trial, release_byok_trial_checkout,
-    release_byok_trial_checkouts, reserve_byok_trial_checkout,
+    release_byok_trial_checkouts, release_byok_trial_checkouts_tx,
+    reserve_byok_trial_checkout, reserve_byok_trial_checkout_tx,
 };
 pub use usage_record::{UsageAttribution, UsageObservation, record_usage};
 
