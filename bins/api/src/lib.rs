@@ -3,6 +3,7 @@
 //! tests drive the same router the binary serves.
 
 pub mod app;
+pub mod admin;
 pub mod artifact_storage;
 pub mod artifacts_pg;
 pub mod auth_guard;
