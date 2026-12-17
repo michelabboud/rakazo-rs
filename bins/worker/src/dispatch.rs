@@ -751,7 +751,7 @@ async fn handle_run_continue(
                                             fence,
                                             final_text,
                                         )
-                                        .await.map_err(|_| "bot completion storage failed".to_owned())?,
+                                        .await.map_err(|e| format!("bot completion storage failed: {e}"))?,
                                         None => store
                                             .transition_fenced(&run_id, RunStatus::Completed, fence)
                                             .await

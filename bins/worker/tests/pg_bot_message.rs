@@ -22,6 +22,11 @@ async fn seed_thread(pool: &PgPool, run_tag: &str) -> (String, String, String, S
     let user = format!("user_bm_{run_tag}");
     let bot = format!("bot_bm_{run_tag}");
     let thread = format!("thread_bm_{run_tag}");
+    sqlx::query(r#"INSERT INTO "organization" (id, slug, name, "createdAt") VALUES ($1, $1, 'BM', now()) ON CONFLICT (id) DO NOTHING"#)
+        .bind(format!("org_bm_{run_tag}"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $2, 'BM') ON CONFLICT (id) DO NOTHING"#)
         .bind(&space)
         .bind(format!("org_bm_{run_tag}"))
@@ -34,7 +39,14 @@ async fn seed_thread(pool: &PgPool, run_tag: &str) -> (String, String, String, S
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query(r#"INSERT INTO space_members ("id", "spaceId", "organizationId", "userId", "role", "createdAt") VALUES ($1, $2, $3, $4, 'owner', now()) ON CONFLICT ("id") DO NOTHING"#)
+    sqlx::query(r#"INSERT INTO "member" (id, "organizationId", "userId", role, "createdAt") VALUES ($1, $2, $3, 'owner', now()) ON CONFLICT (id) DO NOTHING"#)
+        .bind(format!("member_bm_{run_tag}"))
+        .bind(format!("org_bm_{run_tag}"))
+        .bind(&user)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"INSERT INTO space_members ("id", "spaceId", "organizationId", "userId", "createdAt") VALUES ($1, $2, $3, $4, now()) ON CONFLICT ("id") DO NOTHING"#)
         .bind(format!("member_bm_{run_tag}"))
         .bind(&space)
         .bind(format!("org_bm_{run_tag}"))

@@ -7,6 +7,7 @@
 pub mod context;
 pub mod execute;
 pub mod occurrence;
+pub mod post;
 pub mod probe;
 pub mod registry;
 pub mod reply;
