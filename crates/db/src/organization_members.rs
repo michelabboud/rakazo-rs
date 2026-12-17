@@ -289,6 +289,91 @@ pub async fn set_role(
     Ok(())
 }
 
+/// The first step of an organization removal (ORG-6 O1,
+/// O2): under the members lock, the caller must manage
+/// and must not name themselves; the target becomes a
+/// guest at once, the invitations they sent are
+/// cancelled, and so are the open ones to their address.
+/// A second call finds them a guest already (O5).
+pub async fn revoke(
+    pool: &PgPool,
+    organization_id: &str,
+    user_id: &str,
+    member_user_id: &str,
+) -> OrgResult<()> {
+    let mut tx = system_tx::begin(
+        pool,
+        "revoke an organization member",
+        Isolation::ReadCommitted,
+    )
+    .await?;
+    lock(&mut tx, organization_id).await?;
+    require_manager(&mut tx, organization_id, user_id).await?;
+    if member_user_id == user_id {
+        return Err(OrgError::AdminRequired);
+    }
+    let target_role: Option<String> = sqlx::query_scalar(
+        r#"SELECT role FROM member
+            WHERE "organizationId" = $1 AND "userId" = $2"#,
+    )
+    .bind(organization_id)
+    .bind(member_user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(target_role) = target_role else {
+        return Err(OrgError::MemberNotFound);
+    };
+    if crate::lifecycle_mail::is_owner_role(&target_role) {
+        return Err(OrgError::OwnerUnchangeable);
+    }
+    if target_role != "guest" {
+        sqlx::query(
+            r#"UPDATE member SET role = 'guest'
+                WHERE "organizationId" = $1 AND "userId" = $2"#,
+        )
+        .bind(organization_id)
+        .bind(member_user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    cancel_invitations_by(&mut tx, organization_id, member_user_id).await?;
+    let removed_email: Option<String> =
+        sqlx::query_scalar(r#"SELECT email FROM "user" WHERE id = $1"#)
+            .bind(member_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(email) = removed_email {
+        let normalized = crate::organization_invitations::normalize_email(&email);
+        sqlx::query(
+            r#"UPDATE invitation SET status = 'canceled'
+                WHERE "organizationId" = $1 AND email = $2 AND status = 'pending'"#,
+        )
+        .bind(organization_id)
+        .bind(&normalized)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The last step of an organization removal (O4): a
+/// guest who belongs to no space of the organization
+/// any more leaves the member list.
+pub async fn forget_revoked(pool: &PgPool, organization_id: &str, member_user_id: &str) -> OrgResult<()> {
+    sqlx::query(
+        r#"DELETE FROM member
+            WHERE "organizationId" = $1 AND "userId" = $2 AND role = 'guest'
+              AND NOT EXISTS (SELECT 1 FROM space_members sm
+                               WHERE sm."organizationId" = $1 AND sm."userId" = $2)"#,
+    )
+    .bind(organization_id)
+    .bind(member_user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// `normalizeAllowedDomain` (B22): lowercase, one leading
 /// `@` dropped, at most 200 characters, at least two
 /// labels of 1–63 `a-z0-9-` not starting or ending with

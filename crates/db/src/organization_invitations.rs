@@ -114,7 +114,7 @@ pub struct AcceptedInvitation {
 }
 
 /// TS `normalizeEmail`: trimmed and lowercase.
-fn normalize_email(email: &str) -> String {
+pub(crate) fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
 

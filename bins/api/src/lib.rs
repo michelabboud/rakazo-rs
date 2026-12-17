@@ -15,6 +15,7 @@ pub mod auth_store_pg;
 pub(crate) mod call_events;
 pub mod client_ip;
 mod conversation_scope;
+mod departure_effects;
 pub mod env;
 pub mod health;
 pub mod meeting_answers;

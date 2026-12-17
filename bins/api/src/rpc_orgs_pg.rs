@@ -6,6 +6,7 @@
 //! The memory router keeps serving memory mode; `app.rs`
 //! chooses by store kind.
 
+mod departures;
 mod invitations;
 mod organizations;
 mod space_invites;
@@ -46,6 +47,10 @@ pub struct OrgsPgState {
     pub mail: AuthMailQueue,
     pub auth_secret: String,
     pub sends_email: bool,
+    /// The shared computer supervisor, for departure
+    /// after-effects (ORG-6 E1). Defaults to the empty
+    /// fake; the app installs the real supervisor.
+    pub supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor>,
 }
 
 impl OrgsPgState {
@@ -63,7 +68,18 @@ impl OrgsPgState {
             mail,
             auth_secret,
             sends_email,
+            supervisor: std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
         }
+    }
+
+    /// Install the shared supervisor (the app's one
+    /// instance, as the groups mount holds).
+    pub fn with_supervisor(
+        mut self,
+        supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor>,
+    ) -> Self {
+        self.supervisor = supervisor;
+        self
     }
 }
 
@@ -91,7 +107,7 @@ fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
             "/rpc/organizations/members/setRole",
             post(organizations::members_set_role_h),
         )
-        .route("/rpc/organizations/members/remove", post(not_connected_h))
+        .route("/rpc/organizations/members/remove", post(departures::org_remove_h))
         .route(
             "/rpc/organizations/members/addAllowedDomain",
             post(organizations::add_domain_h),
@@ -130,8 +146,8 @@ fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
         .route("/rpc/spaces/remove", post(not_connected_h))
         .route("/rpc/spaces/members/list", post(spaces::members_list_h))
         .route("/rpc/spaces/members/add", post(spaces::members_add_h))
-        .route("/rpc/spaces/members/remove", post(not_connected_h))
-        .route("/rpc/spaces/members/leave", post(not_connected_h))
+        .route("/rpc/spaces/members/remove", post(departures::space_remove_h))
+        .route("/rpc/spaces/members/leave", post(departures::space_leave_h))
         .route("/rpc/spaces/invites/create", post(space_invites::create_h))
         .route("/rpc/spaces/invites/preview", post(space_invites::preview_h))
         .route("/rpc/spaces/invites/accept", post(space_invites::accept_h))

@@ -69,6 +69,7 @@ pub mod home_rows;
 pub mod invitation_limits;
 pub mod organization_invitations;
 pub mod own_space;
+pub mod departures;
 pub mod space_members;
 pub mod space_navigation;
 pub mod run_teardown;
