@@ -565,7 +565,7 @@ fn email_matches_domains(email: &str, allowed: &[String]) -> bool {
     !local.is_empty() && !domain.contains('@') && allowed.iter().any(|d| d == domain)
 }
 
-fn valid_email(raw: &str) -> Option<String> {
+pub(crate) fn valid_email(raw: &str) -> Option<String> {
     let email = normalize_email(raw);
     let (local, domain) = email.split_once('@')?;
     if local.is_empty()

@@ -63,7 +63,13 @@ fn mount(pool: &PgPool, actors: Vec<(&str, Actor)>) -> axum::Router {
     }
     let guard = SignedInGuard::new(ActorResolver::static_map(tokens));
     router_with_guard(
-        OrgsPgState::new(pool.clone(), "https://example.test".to_string()),
+        OrgsPgState::new(
+            pool.clone(),
+            "https://example.test".to_string(),
+            rakazo_api::auth_routes::AuthMailQueue::from_process(),
+            "test-secret".to_string(),
+            false,
+        ),
         guard,
     )
 }

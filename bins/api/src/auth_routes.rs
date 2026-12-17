@@ -2834,7 +2834,7 @@ pub fn default_dev_mailer() -> SharedMailer {
     Arc::new(ConsoleEmailProvider::new())
 }
 
-fn escape_html(value: &str) -> String {
+pub(crate) fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

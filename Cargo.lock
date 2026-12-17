@@ -2379,6 +2379,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
+ "hmac 0.12.1",
  "jiff",
  "rakazo-adapters",
  "rakazo-auth",

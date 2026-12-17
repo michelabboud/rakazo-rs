@@ -6,6 +6,7 @@
 //! The memory router keeps serving memory mode; `app.rs`
 //! chooses by store kind.
 
+mod invitations;
 mod organizations;
 
 use std::future::Future;
@@ -16,31 +17,48 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use axum::{Router, middleware};
+use rakazo_db::organization_invitations::InviteError;
 use rakazo_db::organization_members::OrgError;
 use rakazo_db::organizations::Organizations;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::auth_guard::{ActorContext, SignedInGuard, signed_in_guard};
+use crate::auth_routes::AuthMailQueue;
 use crate::rpc::RpcError;
 use crate::rpc_orgs::{bad_request, envelope_input, require_actor};
 
 /// One PG organizations mount: the database struct, the
-/// pool (audit/signal writes), and the web origin the
-/// invitation links are built from.
+/// pool (audit/signal writes), the web origin the
+/// invitation links are built from, and what the
+/// invitation procedures need beyond the tables: the
+/// mail queue, the auth secret behind the recipient key,
+/// and whether this server can send email at all.
 #[derive(Clone)]
 pub struct OrgsPgState {
     pub organizations: Organizations,
     pub pool: PgPool,
     pub web_origin: String,
+    pub mail: AuthMailQueue,
+    pub auth_secret: String,
+    pub sends_email: bool,
 }
 
 impl OrgsPgState {
-    pub fn new(pool: PgPool, web_origin: String) -> Self {
+    pub fn new(
+        pool: PgPool,
+        web_origin: String,
+        mail: AuthMailQueue,
+        auth_secret: String,
+        sends_email: bool,
+    ) -> Self {
         Self {
             organizations: Organizations::new(pool.clone()),
             pool,
             web_origin,
+            mail,
+            auth_secret,
+            sends_email,
         }
     }
 }
@@ -80,19 +98,19 @@ fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
         )
         .route(
             "/rpc/organizations/invitations/create",
-            post(not_connected_h),
+            post(invitations::create_h),
         )
         .route(
             "/rpc/organizations/invitations/cancel",
-            post(not_connected_h),
+            post(invitations::cancel_h),
         )
         .route(
             "/rpc/organizations/invitations/preview",
-            post(not_connected_h),
+            post(invitations::preview_h),
         )
         .route(
             "/rpc/organizations/invitations/accept",
-            post(not_connected_h),
+            post(invitations::accept_h),
         )
         .route("/rpc/organizations/vault/settings", post(not_connected_h))
         .route("/rpc/organizations/vault/list", post(not_connected_h))
@@ -206,6 +224,67 @@ pub(crate) fn org_error(error: OrgError) -> RpcError {
         OrgError::Limit => bad_request("You can have up to 10 organizations."),
         OrgError::Database(error) => {
             tracing::error!(error = %error, "organization procedure failed");
+            RpcError {
+                code: "INTERNAL",
+                message: "Internal server error".to_string(),
+                status: 500,
+            }
+        }
+    }
+}
+
+/// The TS answers for the invitation errors (I3-I21,
+/// M's `ClientError` classes).
+pub(crate) fn invite_error(error: InviteError) -> RpcError {
+    match error {
+        InviteError::OrgNotFound => org_error(OrgError::NotFound),
+        InviteError::AdminRequired => org_error(OrgError::AdminRequired),
+        InviteError::AlreadyMember => RpcError {
+            code: "ALREADY_MEMBER",
+            message: "They are already a member".to_string(),
+            status: 409,
+        },
+        InviteError::DomainNotAllowedManager => RpcError {
+            code: "EMAIL_DOMAIN_NOT_ALLOWED",
+            message: "Only email addresses on this organization's allowed domains can be invited"
+                .to_string(),
+            status: 403,
+        },
+        InviteError::DomainNotAllowedInvitee => RpcError {
+            code: "EMAIL_DOMAIN_NOT_ALLOWED",
+            message: "Your email domain is not allowed to join this organization".to_string(),
+            status: 403,
+        },
+        InviteError::Rate => RpcError {
+            code: "TOO_MANY_REQUESTS",
+            message: "Too many invitations today; try again tomorrow".to_string(),
+            status: 429,
+        },
+        InviteError::PendingLimit => {
+            bad_request("Too many pending invitations; cancel some or wait for them to expire")
+        }
+        InviteError::InvitationNotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "This invitation is invalid or has expired".to_string(),
+            status: 404,
+        },
+        InviteError::EmailMismatch => RpcError {
+            code: "INVITATION_EMAIL_MISMATCH",
+            message: "Sign in with the email address this invitation was sent to".to_string(),
+            status: 403,
+        },
+        InviteError::EmailNotVerified => RpcError {
+            code: "EMAIL_NOT_VERIFIED",
+            message: "Verify your email address to accept this invitation".to_string(),
+            status: 403,
+        },
+        InviteError::AccountBeingDeleted => RpcError {
+            code: "CONFLICT",
+            message: "Your account is being deleted".to_string(),
+            status: 409,
+        },
+        InviteError::Database(error) => {
+            tracing::error!(error = %error, "invitation procedure failed");
             RpcError {
                 code: "INTERNAL",
                 message: "Internal server error".to_string(),

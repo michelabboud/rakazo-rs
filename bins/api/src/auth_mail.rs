@@ -48,7 +48,7 @@ struct Job {
     label: Option<&'static str>,
 }
 
-pub(super) struct MailPermit(mpsc::OwnedPermit<Job>);
+pub(crate) struct MailPermit(mpsc::OwnedPermit<Job>);
 
 impl AuthMailQueue {
     pub fn from_process() -> Self {
@@ -102,7 +102,7 @@ impl AuthMailQueue {
             .unwrap_or_else(|_| Self::new(default_mailer()))
     }
 
-    pub(super) fn reserve(&self) -> Result<MailPermit, AuthError> {
+    pub(crate) fn reserve(&self) -> Result<MailPermit, AuthError> {
         self.reserve_for(MailKind::General)
     }
 
@@ -206,7 +206,7 @@ impl AuthMailQueue {
 }
 
 impl MailPermit {
-    pub(super) fn submit(self, message: Option<TransactionalEmail>) {
+    pub(crate) fn submit(self, message: Option<TransactionalEmail>) {
         self.0.send(Job {
             message,
             delivered: None,
@@ -214,7 +214,7 @@ impl MailPermit {
         });
     }
 
-    pub(super) async fn deliver(self, message: TransactionalEmail) -> Result<(), AuthError> {
+    pub(crate) async fn deliver(self, message: TransactionalEmail) -> Result<(), AuthError> {
         let (delivered, receipt) = oneshot::channel();
         self.0.send(Job {
             message: Some(message),
