@@ -248,6 +248,20 @@ fn enum_to_text<T: serde::Serialize>(value: &T) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
+/// TS `rosterAvatarFile`: a picture color becomes its avatar
+/// file URL; anything else stays as-is (shared by navigation
+/// and ACC-26 bootstrap archived lists).
+pub(crate) fn roster_avatar_file(space_id: &str, bot_id: &str, color: &str) -> String {
+    if !color.starts_with("data:image/")
+        || !rakazo_contracts::bots_avatar::is_bot_avatar_value(color)
+    {
+        return color.to_owned();
+    }
+    let version = sha256_hex32(color);
+    rakazo_contracts::bots_avatar::bot_avatar_file_url(space_id, bot_id, &version)
+        .unwrap_or_else(|| color.to_owned())
+}
+
 /// First 32 hex chars of the SHA-256 digest (TS `computerHomeKey` slice).
 fn sha256_hex32(text: &str) -> String {
     use sha2::Digest;
@@ -3767,14 +3781,7 @@ impl PgStore {
         paused_spaces: &std::collections::HashSet<String>,
     ) {
         fn roster(space_id: &str, bot_id: &str, color: &str) -> String {
-            if !color.starts_with("data:image/")
-                || !rakazo_contracts::bots_avatar::is_bot_avatar_value(color)
-            {
-                return color.to_owned();
-            }
-            let version = sha256_hex32(color);
-            rakazo_contracts::bots_avatar::bot_avatar_file_url(space_id, bot_id, &version)
-                .unwrap_or_else(|| color.to_owned())
+            crate::store_pg::roster_avatar_file(space_id, bot_id, color)
         }
         fn group_members(space_id: &str, group: &mut Group) {
             for member in &mut group.members {

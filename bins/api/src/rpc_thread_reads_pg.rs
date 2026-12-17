@@ -317,22 +317,55 @@ async fn get_h(
     run_pg(&actor, &body, |actor, input| async move {
         let parsed: ThreadTarget = parse(&input, "threads.get")?;
         let (bot_id, group_id) = target_ids(&parsed)?;
+        snapshot_value(&state, &actor, bot_id, group_id).await
+    })
+    .await
+}
+
+/// A snapshot load failure, classified for ACC-26 B8: a
+/// serialization failure (SQLSTATE 40001) at the transaction
+/// boundary is worth one retry with the next bot; everything
+/// else is the plain RPC error.
+pub(crate) enum SnapshotLoadError {
+    Isolation,
+    Rpc(RpcError),
+}
+
+fn load_error(error: SnapshotError) -> SnapshotLoadError {
+    if let SnapshotError::Database(sqlx::Error::Database(db)) = &error
+        && db.code().as_deref() == Some("40001")
+    {
+        return SnapshotLoadError::Isolation;
+    }
+    SnapshotLoadError::Rpc(snapshot_error(error))
+}
+
+/// The snapshot value for a bot or group target (ORG-31 core),
+/// classified (ACC-26): resolve the chat, then read the
+/// snapshot in one repeatable-read transaction.
+pub(crate) async fn snapshot_value_classified(
+    state: &ThreadReadsPgState,
+    actor: &rakazo_contracts::ids::Actor,
+    bot_id: Option<String>,
+    group_id: Option<String>,
+) -> Result<Value, SnapshotLoadError> {
         let space_id = actor.space_id.as_str().to_owned();
         let user_id = actor.user_id.as_str().to_owned();
         let chat = resolve(
             &state.pool,
-            &actor,
+            actor,
             bot_id.as_deref(),
             group_id.as_deref(),
             true,
         )
-        .await?;
+        .await
+        .map_err(SnapshotLoadError::Rpc)?;
         let mut conn = state
             .pool
             .acquire()
             .await
             .map_err(SnapshotError::Database)
-            .map_err(snapshot_error)?;
+            .map_err(load_error)?;
         let kind_row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
             r#"SELECT "groupId", "memberBotId" FROM threads WHERE id = $1"#,
         )
@@ -340,20 +373,21 @@ async fn get_h(
         .fetch_optional(&mut *conn)
         .await
         .map_err(SnapshotError::Database)
-        .map_err(snapshot_error)?;
-        let (thread_group, _member_bot) = kind_row.ok_or_else(not_found)?;
+        .map_err(load_error)?;
+        let (thread_group, _member_bot) =
+            kind_row.ok_or_else(not_found).map_err(SnapshotLoadError::Rpc)?;
 
         let mut tx = thread_snapshot::begin_snapshot(&state.pool)
             .await
-            .map_err(snapshot_error)?;
+            .map_err(load_error)?;
         thread_snapshot::lock_thread_share(&mut tx, &chat.thread_id)
             .await
-            .map_err(snapshot_error)?;
+            .map_err(load_error)?;
 
         let snapshot = if let Some(group_id) = thread_group {
             group_snapshot(
-                &state,
-                &actor,
+                state,
+                actor,
                 &mut tx,
                 &space_id,
                 &user_id,
@@ -361,19 +395,40 @@ async fn get_h(
                 &group_id,
                 group_id.clone(),
             )
-            .await?
+            .await
+            .map_err(SnapshotLoadError::Rpc)?
         } else {
-            bot_snapshot(&state, &actor, &mut tx, &space_id, &user_id, &chat, bot_id.clone())
-                .await?
+            bot_snapshot(state, actor, &mut tx, &space_id, &user_id, &chat, bot_id.clone())
+                .await
+                .map_err(SnapshotLoadError::Rpc)?
         };
         tx.commit()
             .await
             .map_err(SnapshotError::Database)
-            .map_err(snapshot_error)?;
+            .map_err(load_error)?;
         let _ = conn;
         Ok(serde_json::to_value(snapshot).unwrap_or(Value::Null))
-    })
-    .await
+}
+
+/// The plain-`RpcError` snapshot value for a bot or group
+/// target (ORG-31 `threads/get`); an isolation failure reads
+/// as the same internal error `snapshot_error` always gave it.
+pub(crate) async fn snapshot_value(
+    state: &ThreadReadsPgState,
+    actor: &rakazo_contracts::ids::Actor,
+    bot_id: Option<String>,
+    group_id: Option<String>,
+) -> Result<Value, RpcError> {
+    snapshot_value_classified(state, actor, bot_id, group_id)
+        .await
+        .map_err(|error| match error {
+            SnapshotLoadError::Rpc(rpc) => rpc,
+            SnapshotLoadError::Isolation => RpcError {
+                code: "INTERNAL",
+                message: "Internal server error".to_string(),
+                status: 500,
+            },
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

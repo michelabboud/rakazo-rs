@@ -312,6 +312,27 @@ fn to_contract_group(row: GroupRow) -> Result<Group, RpcError> {
     })
 }
 
+/// Archived groups for ACC-26 bootstrap (pool-only entry to
+/// the same `list_rows` read).
+pub(crate) async fn list_archived(
+    pool: &PgPool,
+    space_id: &str,
+    user_id: &str,
+) -> Result<Vec<Group>, RpcError> {
+    let mut conn = pool.acquire().await.map_err(|error| {
+        group_error(GroupError::Database(error))
+    })?;
+    let rows = groups::group_rows(
+        &mut conn,
+        std::slice::from_ref(&space_id.to_owned()),
+        user_id,
+        GroupFilter::Archived,
+    )
+    .await
+    .map_err(group_error)?;
+    rows.into_iter().map(to_contract_group).collect()
+}
+
 async fn list_rows(
     state: &GroupsPgState,
     space_id: &str,

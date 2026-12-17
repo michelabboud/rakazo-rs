@@ -1601,7 +1601,7 @@ fn routine_from_record(rec: &RoutineRecord, procedure: &str) -> Result<Routine, 
 }
 
 /// A list keeps its readable routines; opening an unreadable one still fails.
-fn readable_routines(rows: &[RoutineRecord], procedure: &str) -> Vec<Routine> {
+pub(crate) fn readable_routines(rows: &[RoutineRecord], procedure: &str) -> Vec<Routine> {
     rows.iter()
         .filter_map(|row| {
             routine_from_record(row, procedure)

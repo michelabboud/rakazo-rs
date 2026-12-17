@@ -117,7 +117,7 @@ impl From<sqlx::Error> for Bots2Err {
     }
 }
 
-fn bots2_error(err: Bots2Err) -> RpcError {
+pub(crate) fn bots2_error(err: Bots2Err) -> RpcError {
     match err {
         Bots2Err::Store(e) => store_error(e),
         Bots2Err::Db(detail) => {
