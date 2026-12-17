@@ -41,6 +41,10 @@ pub enum Command {
         bot_id: String,
         rotate: bool,
     },
+    AccountDelete {
+        email: String,
+        confirm: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +100,11 @@ static COMMANDS: &[CommandDef] = &[
         path: &["bot", "webhook-key"],
         usage: "<bot-id> [--rotate]",
         flags: &["rotate"],
+    },
+    CommandDef {
+        path: &["account", "delete"],
+        usage: "<email> [--confirm]",
+        flags: &["confirm"],
     },
 ];
 
@@ -174,7 +183,12 @@ pub fn parse(argv: &[String]) -> Option<Invocation> {
     }
     let json = flags.contains(&"--json");
     let args = &words[def.path.len()..];
-    let command = parse_command(def.path, args, flags.contains(&"--rotate"))?;
+    let command = parse_command(
+        def.path,
+        args,
+        flags.contains(&"--rotate"),
+        flags.contains(&"--confirm"),
+    )?;
     Some(Invocation { command, json })
 }
 
@@ -182,6 +196,7 @@ fn parse_command(
     path: &[&str],
     args: &[&str],
     rotate: bool,
+    confirm: bool,
 ) -> Option<Command> {
     match path {
         ["bot", "email-policy", action] => {
@@ -236,6 +251,14 @@ fn parse_command(
                 bot_id: (*bot_id).to_owned(),
                 rotate,
             })
+        }
+        ["account", "delete"] => {
+            let [address] = args else { return None };
+            let email = match super::account::target(address) {
+                Some(super::account::AccountTarget::Email(email)) => email,
+                _ => return None,
+            };
+            Some(Command::AccountDelete { email, confirm })
         }
         _ => None,
     }

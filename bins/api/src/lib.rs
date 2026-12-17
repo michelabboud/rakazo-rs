@@ -20,6 +20,8 @@ mod conversation_scope;
 mod departure_effects;
 mod bot_teardown;
 mod space_deletion;
+pub mod account_deletion;
+pub(crate) mod account_deletion_work;
 pub mod env;
 pub mod health;
 pub mod meeting_answers;

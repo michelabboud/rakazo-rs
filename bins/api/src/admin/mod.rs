@@ -11,6 +11,7 @@ pub mod account;
 pub mod args;
 mod bot_email_policy;
 mod bot_webhook_key;
+pub mod account_delete;
 
 use std::error::Error;
 use std::io::Write;
@@ -216,6 +217,9 @@ async fn execute(invocation: Invocation) -> Executed {
         }
         Command::BotWebhookKey { bot_id, rotate } => {
             bot_webhook_key::run(&ctx, bot_id, *rotate).await
+        }
+        Command::AccountDelete { email, confirm } => {
+            account_delete::run(&ctx, email, *confirm).await
         }
     };
     pool.close().await;

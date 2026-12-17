@@ -181,6 +181,24 @@ impl LocalArtifactStorage {
             tracing::warn!(error = %err, ?path, "artifact file cleanup failed");
         }
     }
+
+    /// Fallible removal (ACC-25 C11): a stored file that
+    /// is already gone counts as removed; any other
+    /// failure is the caller's to surface.
+    pub async fn try_remove_bytes(
+        &self,
+        space_id: &str,
+        storage_key: &str,
+    ) -> Result<(), String> {
+        let path = self
+            .object_path(space_id, storage_key)
+            .map_err(|error| error.message.clone())?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]

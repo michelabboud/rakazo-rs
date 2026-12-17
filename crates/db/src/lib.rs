@@ -86,6 +86,7 @@ pub mod steering;
 pub mod other_space;
 pub mod external_effects;
 pub mod space_deletion;
+pub mod account_deletion;
 pub mod run_teardown;
 pub mod thread_stop;
 pub mod space_invites;
