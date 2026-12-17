@@ -8,8 +8,8 @@
 //! addressed to the configured project are forwarded, so the tunnel
 //! is not an open relay to arbitrary collectors.
 //!
-//! The native mobile/desktop envelope route (`sanitizeNativeEnvelope`)
-//! is out of this wave's scope and intentionally not mounted here.
+//! The native mobile/desktop envelope route lives in
+//! `native_monitoring` (ACC-20) and is merged by `router` below.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -94,7 +94,10 @@ impl EnvelopeForwarder for ReqwestEnvelopeForwarder {
         envelope: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<ForwardResponse, String>> + Send + 'a>> {
         Box::pin(async move {
-            let response = reqwest::Client::new()
+            let response = reqwest::Client::builder()
+                .timeout(COLLECTOR_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
                 .post(url)
                 .header("content-type", "application/x-sentry-envelope")
                 .body(envelope.to_vec())
@@ -112,6 +115,10 @@ impl EnvelopeForwarder for ReqwestEnvelopeForwarder {
         })
     }
 }
+
+/// The collector send limit (M3), also the reqwest backstop:
+/// a wait over 10 s answers 502.
+pub const COLLECTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Drops envelopes without any network call (reported as upstream 502
 /// by the tunnel handler, matching TS's catch-all forward failure).
@@ -132,7 +139,13 @@ impl EnvelopeForwarder for DropEnvelopeForwarder {
 /// production session resolver is owned by the auth wiring; the
 /// default returns None (anonymous), and a resolver failure degrades
 /// to anonymous exactly like TS's `.catch(() => undefined)`.
-pub type SessionUserId = Arc<dyn Fn(&HeaderMap) -> Option<String> + Send + Sync>;
+pub type SessionUserId = Arc<
+    dyn Fn(
+            &HeaderMap,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct MonitorState {
@@ -148,6 +161,41 @@ impl MonitorState {
         Self::from_get(&|key| std::env::var(key).ok())
     }
 
+    /// Production state with the signed-in user's pseudonym wired
+    /// to the session lookup (M2): the cookie or bearer credential
+    /// resolves against the auth store; any failure reads as
+    /// signed out. A resolution also reports to the readiness
+    /// state (H3): success, or failure when the store errors.
+    pub fn from_env_with_auth(auth: crate::auth_routes::AuthStore) -> Self {
+        let now_unix = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        };
+        Self::from_env().with_session_user_id(move |headers: &HeaderMap| {
+            let auth = auth.clone();
+            let shape = crate::auth_guard::RequestAuthShape::from_headers(headers);
+            let raw = shape
+                .presented_credential()
+                .and_then(|credential| credential.raw_token(auth.secret().as_deref()));
+            Box::pin(async move {
+                let raw = raw?;
+                match auth.resolve_session_token(&raw, now_unix()).await {
+                    Ok(Some((user, _))) => {
+                        crate::health::readiness().note_success();
+                        Some(user.id)
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        crate::health::readiness().note_failure();
+                        None
+                    }
+                }
+            })
+        })
+    }
+
     pub fn from_get(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let config = browser_monitoring_from_env(get);
         let target = config.as_ref().and_then(|c| parse_dsn(&c.dsn));
@@ -155,7 +203,7 @@ impl MonitorState {
             config,
             target,
             forwarder: Arc::new(ReqwestEnvelopeForwarder),
-            session_user_id: Arc::new(|_| None),
+            session_user_id: Arc::new(|_| Box::pin(async { None })),
         }
     }
 
@@ -166,7 +214,7 @@ impl MonitorState {
             config,
             target,
             forwarder: Arc::new(DropEnvelopeForwarder),
-            session_user_id: Arc::new(|_| None),
+            session_user_id: Arc::new(|_| Box::pin(async { None })),
         }
     }
 
@@ -177,7 +225,13 @@ impl MonitorState {
 
     pub fn with_session_user_id(
         mut self,
-        session_user_id: impl Fn(&HeaderMap) -> Option<String> + Send + Sync + 'static,
+        session_user_id: impl Fn(
+            &HeaderMap,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<String>> + Send>,
+        > + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.session_user_id = Arc::new(session_user_id);
         self
@@ -189,6 +243,7 @@ pub fn router(state: MonitorState) -> Router {
     Router::new()
         .route("/api/monitoring/config", get(get_config))
         .route(MONITORING_TUNNEL_PATH, post(post_tunnel))
+        .merge(crate::native_monitoring::router(state.clone()))
         .layer(Extension(Arc::new(state)))
 }
 
@@ -201,9 +256,9 @@ async fn get_config(
     let body = match (&state.config, &state.target) {
         (Some(config), Some(_)) => {
             let user_id = match &config.pseudonym_secret {
-                Some(secret) => {
-                    (state.session_user_id)(&headers).map(|raw| monitoring_user_id(secret, &raw))
-                }
+                Some(secret) => (state.session_user_id)(&headers)
+                    .await
+                    .map(|raw| monitoring_user_id(secret, &raw)),
                 None => None,
             };
             json!({
@@ -253,28 +308,53 @@ async fn post_tunnel(Extension(state): Extension<Arc<MonitorState>>, body: Bytes
         )
             .into_response();
     }
+    forward_envelope(&state, target, &body).await
+}
+
+/// Forward one envelope upstream (M3): a wait over 10 s or a
+/// failed send is 502; a non-2xx answer passes through. Both
+/// failures log a warning.
+pub(crate) async fn forward_envelope(
+    state: &MonitorState,
+    target: &DsnTarget,
+    envelope: &[u8],
+) -> Response {
     let url = format!("{}?sentry_key={}", target.envelope_url, target.public_key);
-    match state.forwarder.forward(&url, &body).await {
-        Ok(upstream) => {
-            let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut headers = HeaderMap::new();
-            for (name, value) in &upstream.headers {
-                if FORWARDED_RESPONSE_HEADERS.contains(&name.as_str())
-                    && let (Ok(name), Ok(value)) = (
-                        name.parse::<axum::http::HeaderName>(),
-                        value.parse::<axum::http::HeaderValue>(),
-                    )
-                {
-                    headers.insert(name, value);
-                }
-            }
-            let mut response = Response::new(axum::body::Body::empty());
-            *response.status_mut() = status;
-            response.headers_mut().extend(headers);
-            response
+    let forwarded =
+        tokio::time::timeout(COLLECTOR_TIMEOUT, state.forwarder.forward(&url, envelope)).await;
+    let upstream = match forwarded {
+        Ok(Ok(upstream)) => upstream,
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "client error report forwarding failed");
+            return StatusCode::BAD_GATEWAY.into_response();
         }
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err(_) => {
+            tracing::warn!("client error report forwarding failed");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    if !(200..300).contains(&upstream.status) {
+        tracing::warn!(
+            http_status = upstream.status,
+            "client error report forwarding rejected"
+        );
     }
+    let status = StatusCode::from_u16(upstream.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut headers = HeaderMap::new();
+    for (name, value) in &upstream.headers {
+        if FORWARDED_RESPONSE_HEADERS.contains(&name.as_str())
+            && let (Ok(name), Ok(value)) = (
+                name.parse::<axum::http::HeaderName>(),
+                value.parse::<axum::http::HeaderValue>(),
+            )
+        {
+            headers.insert(name, value);
+        }
+    }
+    let mut response = Response::new(axum::body::Body::empty());
+    *response.status_mut() = status;
+    response.headers_mut().extend(headers);
+    response
 }
 
 #[cfg(test)]
@@ -446,15 +526,21 @@ mod tests {
         let secret = "test-pseudonym-secret";
         let mut cfg = test_config().unwrap();
         cfg.pseudonym_secret = Some(secret.to_string());
-        let session = |headers: &HeaderMap| {
-            headers
-                .get("cookie")
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| *v == "session=1")
-                .map(|_| "user-raw-1".to_string())
-        };
-        let app =
-            router(MonitorState::with_config(Some(cfg.clone())).with_session_user_id(session));
+        let app = router(
+            MonitorState::with_config(Some(cfg.clone())).with_session_user_id(
+                |headers: &HeaderMap| {
+                    let cookie = headers
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    Box::pin(async move {
+                        cookie
+                            .filter(|v| v == "session=1")
+                            .map(|_| "user-raw-1".to_string())
+                    })
+                },
+            ),
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -475,7 +561,7 @@ mod tests {
         // Without a secret the session id is never exposed.
         let app = router(
             MonitorState::with_config(test_config())
-                .with_session_user_id(|_| Some("user-raw-1".to_string())),
+                .with_session_user_id(|_| Box::pin(async { Some("user-raw-1".to_string()) })),
         );
         let (_, _, body) = get(app, "/api/monitoring/config").await;
         assert_eq!(body["userId"], Value::Null);

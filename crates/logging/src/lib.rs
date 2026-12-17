@@ -13,6 +13,7 @@ pub const TS_SOURCE: &str = "packages/logging/src/redaction.ts";
 mod layer;
 mod redaction;
 pub mod sinks;
+pub mod monitoring_event;
 
 pub use layer::{RedactionLayer, init_redaction, redaction_layer};
 pub use redaction::{

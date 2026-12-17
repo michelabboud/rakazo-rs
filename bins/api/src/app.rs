@@ -20,7 +20,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
 };
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
@@ -488,10 +488,7 @@ pub fn session_actor_resolver(
 pub fn session_actor_resolver_with_pg(
     auth: crate::auth_routes::AuthStore,
     store: std::sync::Arc<crate::store::InMemoryStore>,
-    pg: Option<(
-        std::sync::Arc<crate::store_pg::PgStore>,
-        std::sync::Arc<crate::auth_store_pg::PgAuthStore>,
-    )>,
+    pg: Option<(std::sync::Arc<crate::store_pg::PgStore>, std::sync::Arc<crate::auth_store_pg::PgAuthStore>)>,
 ) -> crate::auth_guard::ActorResolver {
     let pg_auth = auth.pg_backend().or_else(|| pg.map(|(_, auth)| auth));
     crate::auth_guard::ActorResolver::from_fn(move |shape| {
@@ -512,6 +509,7 @@ pub fn session_actor_resolver_with_pg(
             let resolved = match auth.resolve_session_token(&raw, now_unix).await {
                 Ok(resolved) => resolved,
                 Err(_) => {
+                    crate::health::readiness().note_failure();
                     let unavailable = match &pg_auth {
                         Some(store) => session_storage_unavailable(store.pool()).await,
                         None => false,
@@ -522,6 +520,7 @@ pub fn session_actor_resolver_with_pg(
             let Some((user, session)) = resolved else {
                 return Ok(None);
             };
+            crate::health::readiness().note_success();
             let requested_space = shape
                 .space_id_header
                 .as_deref()
@@ -743,21 +742,17 @@ fn build_router(
     let misc_store = match bts_store {
         rpc_bts::BtsStore::Memory(memory) => misc_store
             .with_memory_space_policy(memory.clone())
-            .with_thread_search(std::sync::Arc::new(move |actor, query| {
-                memory.search_thread_messages(actor, query)
-            })),
+            .with_thread_search(std::sync::Arc::new(move |actor, query| memory.search_thread_messages(actor, query))),
         rpc_bts::BtsStore::Postgres(pg) => misc_store
             .with_pg_thread_search(pg.clone())
             .with_pg_pool(pg.pool().clone()),
     };
-    // ACC-1: capture the events pool before `state` moves into the
-    // main router; it mounts the call-events layers below.
+    // ACC-1: capture the events pool before `state` moves into the main router; it mounts the call-events layers below.
     let events_pool = state.pool.clone();
     let live_devices = crate::device_connect::live_devices(state.paired_computers.clone());
     let (device_hub, paired_computers) = (state.device_hub.clone(), state.paired_computers.clone());
     let main = Router::new()
-        .route("/health", get(health::health))
-        .route("/ready", get(health::ready))
+        .merge(health::router())
         .route("/rpc/{domain}/{procedure}", post(rpc::handle_rpc))
         .with_state(state);
     let auth_router = crate::call_events::layer_auth(auth_router, &events_pool);
@@ -797,8 +792,13 @@ fn build_router(
         .merge(artifacts_router)
         .merge(crate::rpc_billing2::router_with_store(billing_store))
         .merge(crate::monitoring::router(
-            crate::monitoring::MonitorState::from_env(),
+            crate::monitoring::MonitorState::from_env_with_auth(auth_store.clone()),
         ))
+        .merge(crate::csp_report::router())
+        .merge(crate::app_association::router(
+            crate::app_association::AppAssociation::from_env(),
+        ))
+        .merge(crate::dev_emails::mounted_from_env())
         .merge(bts_router)
         .merge(bots2_router)
         .merge(fill_router);

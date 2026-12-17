@@ -1646,11 +1646,12 @@ mod tests {
             "body": serde_json::json!({"user": "u1", "token": "fixture one"}).to_string()
         })
         .to_string();
-        // serde_json without `preserve_order` sorts map keys, so the
-        // embedded object serializes with `token` before `user`.
+        // The workspace enables serde_json `preserve_order`, so the
+        // embedded object keeps its written key order (`user`
+        // before `token`), and the redactor preserves it too.
         assert_eq!(
             redact_sensitive_text(&embedded),
-            "{\"body\":\"{\\\"token\\\":\\\"[Redacted]\\\",\\\"user\\\":\\\"u1\\\"}\"}"
+            "{\"body\":\"{\\\"user\\\":\\\"u1\\\",\\\"token\\\":\\\"[Redacted]\\\"}\"}"
         );
     }
 

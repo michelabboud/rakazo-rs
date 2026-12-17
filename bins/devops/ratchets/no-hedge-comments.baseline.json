@@ -1,7 +1,6 @@
 {
   "bins/api/src/auth_routes.rs": 2,
   "bins/api/src/env.rs": 1,
-  "bins/api/src/health.rs": 1,
   "bins/api/src/rpc.rs": 2,
   "bins/api/src/rpc_account.rs": 1,
   "bins/api/src/rpc_artifacts2.rs": 2,

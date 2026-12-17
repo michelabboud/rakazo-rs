@@ -445,11 +445,12 @@ pub async fn signed_in_guard(
 
 /// Mounted non-RPC route exemptions as (methods, patterns, reason).
 pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
-    (
-        &["GET", "HEAD"],
-        &["/health", "/ready"],
-        "Service probes run before sign-in",
-    ),
+    (&["GET", "HEAD"], &["/health", "/ready"], "Service probes run before sign-in"),
+    (&["GET", "HEAD"], &["/internal/health"], "Answers only its own network"),
+    (&["POST"], &["/api/monitoring/native/{surface}/api/0/envelope/"], "Native crash reports are sanitized and forwarded, never attributed to the current session"),
+    (&["POST"], &["/api/csp-report"], "Violation reports need no sign-in; bounded and reduced to an allow list"),
+    (&["GET", "HEAD"], &["/.well-known/apple-app-site-association", "/.well-known/assetlinks.json"], "Public app association files"),
+    (&["GET", "HEAD"], &["/api/dev/emails"], "Mounted only with the local mail emulator in development"),
     (
         &["GET", "HEAD", "POST"],
         &["/api/auth/callback/{id}"],
