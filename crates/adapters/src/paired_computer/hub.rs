@@ -69,7 +69,7 @@ impl std::fmt::Display for FramesError {
 
 impl std::error::Error for FramesError {}
 
-fn uuid_v4() -> String {
+pub(crate) fn uuid_v4() -> String {
     use std::sync::atomic::AtomicU64;
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut bytes = [0u8; 16];

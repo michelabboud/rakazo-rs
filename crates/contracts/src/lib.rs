@@ -15,6 +15,7 @@ pub mod bots_memory;
 pub mod bots_rpc;
 pub mod bots_secrets;
 pub mod bots_template;
+pub mod browser_egress;
 pub mod runs;
 pub mod survey_text;
 pub mod threads;

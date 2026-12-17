@@ -62,6 +62,8 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "onboarding/signupSurvey",
     "analytics/screen",
     "analytics/modelSignInStep",
+    "bots/browserEgress",
+    "bots/clearBrowserEgress",
     "botSections/list",
     "botSections/create",
     "botSections/update",
@@ -109,6 +111,8 @@ pub(crate) struct AccountPg {
     /// The live device sockets (ACC-13); the computers area
     /// supplies the real hub.
     pub live_devices: Arc<dyn crate::paired_devices::LiveDevices>,
+    /// W2 (ACC-15): user devices enabled over a secure web origin.
+    pub browser_egress_enabled: bool,
 }
 
 impl AccountPg {
@@ -140,6 +144,7 @@ impl AccountPg {
             pending_signins: Arc::new(crate::rpc_onboarding_progress_pg::NoPendingSignIns),
             picture_source: crate::rpc_bot_sections_pg::no_picture_source(),
             live_devices: Arc::new(crate::paired_devices::NoLiveDevices),
+            browser_egress_enabled: crate::browser_egress_routes::egress_enabled(),
             catalog_timeout: std::time::Duration::from_secs(15),
             model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }
@@ -261,6 +266,12 @@ pub(crate) async fn dispatch(
         "analytics/modelSignInStep" => {
             Some(crate::rpc_onboarding_progress_pg::model_sign_in_step(pg, call).await)
         }
+        "bots/browserEgress" => {
+            Some(crate::browser_egress_routes::browser_egress_procedure(pg, call).await)
+        }
+        "bots/clearBrowserEgress" => Some(
+            crate::browser_egress_routes::clear_browser_egress_procedure(pg, call).await,
+        ),
         "botSections/list" => Some(crate::rpc_bot_sections_pg::list(pg, call).await),
         "botSections/create" => Some(crate::rpc_bot_sections_pg::create(pg, call).await),
         "botSections/update" => Some(crate::rpc_bot_sections_pg::update(pg, call).await),

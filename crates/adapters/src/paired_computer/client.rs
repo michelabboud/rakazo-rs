@@ -179,6 +179,7 @@ pub struct PairedComputers {
     forwarder: DesktopForwarder,
     secret: String,
     http: reqwest::Client,
+    relay: std::sync::OnceLock<Arc<super::egress_relay::EgressRelay>>,
 }
 
 impl PairedComputers {
@@ -197,7 +198,19 @@ impl PairedComputers {
             forwarder: DesktopForwarder::new(secret.clone(), http.clone()),
             secret,
             http,
+            relay: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The egress relay of this process, once built (ACC-15):
+    /// the relay forwards through this client, so the client
+    /// carries it back for the routes to find.
+    pub fn set_relay(&self, relay: Arc<super::egress_relay::EgressRelay>) {
+        let _ = self.relay.set(relay);
+    }
+
+    pub fn relay(&self) -> Option<Arc<super::egress_relay::EgressRelay>> {
+        self.relay.get().cloned()
     }
 
     /// The route a person’s request goes to, if any computer is
@@ -296,6 +309,47 @@ impl PairedComputers {
             finished: false,
             sleeper: deadline_at.map(|at| Box::pin(tokio::time::sleep_until(at))),
         })
+    }
+
+    /// C5: whether the desktop app answers that it holds the
+    /// approval for these hosts (three seconds, failures are
+    /// simply "not approved").
+    pub async fn desktop_has_browser_approval(
+        &self,
+        user_id: &str,
+        bot_id: &str,
+        device_id: &str,
+        hosts: &[String],
+        consent: &rakazo_contracts::computers::BrowserEgressConsentProof,
+    ) -> bool {
+        use super::protocol::{BaseFields, ConsentProof};
+        let request = HostComputerRequest::BrowserEgressStatus {
+            base: BaseFields {
+                bot_id: bot_id.to_string(),
+                run_id: None,
+            },
+            approved_hosts: hosts.to_vec(),
+            consent: ConsentProof {
+                expected_revision: consent.expected_revision.clone(),
+                nonce: consent.nonce.clone(),
+            },
+        };
+        let ask = async {
+            let mut stream = self.request(user_id, &request, Some(device_id)).await?;
+            match futures_util::StreamExt::next(&mut stream).await {
+                Some(Ok(value)) => Ok(value),
+                _ => Err(ClientError::Message("unconfirmed".to_string())),
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(3), ask).await {
+            Ok(Ok(value)) => match rakazo_contracts::browser_egress::parse_hosts(&value) {
+                Some(approved) => {
+                    rakazo_contracts::browser_egress::desktop_covers(&approved, hosts)
+                }
+                None => false,
+            },
+            _ => false,
+        }
     }
 
     /// Closes the local socket at once and forwards a

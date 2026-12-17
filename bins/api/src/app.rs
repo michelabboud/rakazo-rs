@@ -42,7 +42,6 @@ const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct AppState {
     pub database_url: Option<String>,
     pub pool: Option<PgPool>,
-    /// The paired-computer socket hub and client of this process (ACC-14).
     pub device_hub: Option<Arc<rakazo_adapters::paired_computer::DeviceHub>>,
     pub paired_computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
 }
@@ -755,7 +754,7 @@ fn build_router(
     // main router; it mounts the call-events layers below.
     let events_pool = state.pool.clone();
     let live_devices = crate::device_connect::live_devices(state.paired_computers.clone());
-    let device_hub = state.device_hub.clone();
+    let (device_hub, paired_computers) = (state.device_hub.clone(), state.paired_computers.clone());
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -772,6 +771,7 @@ fn build_router(
         .merge(crate::audit_export::mounted(&events_pool, &guard))
         .merge(crate::paired_devices::mounted(&events_pool, &guard, live_devices.clone()))
         .merge(crate::device_connect::mounted_env(&events_pool, &device_hub))
+        .merge(crate::browser_egress_routes::mounted(&events_pool, &guard, &paired_computers))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(

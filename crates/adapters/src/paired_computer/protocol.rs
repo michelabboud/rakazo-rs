@@ -193,73 +193,10 @@ fn valid_int(value: i64, min: i64, max: i64) -> Result<i64, String> {
     }
 }
 
-/// A public DNS hostname (`BrowserEgressHost`): trimmed and
-/// lowercased, DNS labels only, never an IP literal, an internal
-/// name, or a cloud-metadata name.
+/// A public DNS hostname (`BrowserEgressHost`); the canonical
+/// rules live in rakazo-contracts (ACC-15 W3).
 pub fn egress_host(raw: &str) -> Result<String, String> {
-    let name = raw.trim().to_lowercase();
-    if name.is_empty() || name.len() > 253 {
-        return Err("hostname length".to_string());
-    }
-    let labels: Vec<&str> = name.split('.').collect();
-    if labels.len() < 2 {
-        return Err("hostname needs a dot".to_string());
-    }
-    for label in &labels {
-        let mut chars = label.chars();
-        let valid = match (chars.next(), chars.next_back()) {
-            (Some(first), Some(last)) => {
-                label.len() <= 63
-                    && first.is_ascii_alphanumeric()
-                    && last.is_ascii_alphanumeric()
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err("bad dns label".to_string());
-        }
-    }
-    // The URL round-trip in TS rejects names whose last label reads
-    // as a number (they would parse as IPv4), leftovers included.
-    let last = labels[labels.len() - 1];
-    if !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("numeric hostname".to_string());
-    }
-    if parse_ipv4(&name).is_some() {
-        return Err("ip literal".to_string());
-    }
-    if name == "localhost"
-        || name.ends_with(".localhost")
-        || name.ends_with(".local")
-        || name.ends_with(".internal")
-        || name == "metadata.goog"
-    {
-        return Err("internal hostname".to_string());
-    }
-    Ok(name)
-}
-
-fn parse_ipv4(value: &str) -> Option<u32> {
-    let mut result: u32 = 0;
-    let mut parts = value.split('.');
-    for _ in 0..4 {
-        let octet = parts.next()?;
-        if octet.is_empty() || octet.len() > 3 || (octet.len() > 1 && octet.starts_with('0')) {
-            return None;
-        }
-        let number: u32 = octet.parse().ok()?;
-        if number > 255 {
-            return None;
-        }
-        result = result * 256 + number;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(result)
+    rakazo_contracts::browser_egress::parse_host(raw).map_err(|message| message.to_string())
 }
 
 fn de_egress_host<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -286,18 +223,7 @@ where
 }
 
 fn valid_uuid(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    let hex = |byte: u8| byte.is_ascii_hexdigit();
-    // zod uuid: version nibble 1-8, variant 8/9/a/b.
-    bytes.iter().enumerate().all(|(index, &byte)| match index {
-        8 | 13 | 18 | 23 => byte == b'-',
-        14 => (b'1'..=b'8').contains(&byte),
-        19 => matches!(byte, b'8' | b'9' | b'a' | b'b' | b'A' | b'B'),
-        _ => hex(byte),
-    })
+    rakazo_contracts::browser_egress::valid_uuid(value)
 }
 
 fn de_uuid<'de, D>(deserializer: D) -> Result<String, D::Error>

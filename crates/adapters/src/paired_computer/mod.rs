@@ -10,11 +10,21 @@
 //! rakazo-db).
 
 pub mod client;
+pub mod egress_relay;
+pub mod egress_ticket;
 pub mod forward;
 pub mod hub;
 pub mod protocol;
 
 pub use client::{ClientError, ConnectedDevice, PairedComputers, ValueStream};
+pub use egress_relay::{
+    BrowseBegin, ByteHalves, ByteSocketReader, ByteSocketWriter, EgressAuthorizer, EgressClock,
+    EgressRelay, INTERNAL_PATH, SystemClock, TunnelStart, tungstenite_halves,
+};
+pub use egress_ticket::{
+    BrowserEgressGrant, BrowserEgressRoute, BrowserEgressTicket, DesktopEgressTicket,
+    MAX_EGRESS_MESSAGE_BYTES, Tickets,
+};
 pub use forward::{
     BAD_ORIGIN_MESSAGE, DISCONNECT_PATH, DesktopForwarder, DisconnectBody, FORWARD_FAILED_MESSAGE,
     FORWARD_PATH, ForwardBody, ForwardStream, InterfaceAddr, database_host, forward_secret,

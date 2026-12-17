@@ -452,8 +452,8 @@ pub async fn build_for_process(
     );
     let encryption_key = std::env::var("ENCRYPTION_KEY").unwrap_or_default();
     let store: Arc<dyn rakazo_adapters::paired_computer::hub::DeviceStore> =
-        Arc::new(PgDeviceStore::new(pool));
-    let hub = DeviceHub::new(store.clone(), address, PING_INTERVAL);
+        Arc::new(PgDeviceStore::new(pool.clone()));
+    let hub = DeviceHub::new(store.clone(), address.clone(), PING_INTERVAL);
     let http = forward_http_client()?;
     let computers = Arc::new(PairedComputers::new(
         store,
@@ -461,6 +461,18 @@ pub async fn build_for_process(
         &encryption_key,
         http,
     ));
+    // ACC-15: the tunnel relay of this process, carried by the
+    // client so the routes find it.
+    let authorizer: Arc<dyn rakazo_adapters::paired_computer::EgressAuthorizer> =
+        Arc::new(crate::browser_egress_routes::DbEgressAuthorizer::new(pool));
+    let relay = rakazo_adapters::paired_computer::EgressRelay::new(
+        &secret_for(&encryption_key),
+        address,
+        computers.clone(),
+        authorizer,
+        Arc::new(rakazo_adapters::paired_computer::SystemClock),
+    );
+    computers.set_relay(relay);
     Ok(Some((hub, computers)))
 }
 

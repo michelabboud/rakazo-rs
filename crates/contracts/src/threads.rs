@@ -571,9 +571,13 @@ pub fn visible_text_from_markdown(markdown: &str, short_links: bool) -> String {
         let mut t = line.as_str();
         loop {
             let tt = t.trim_start();
-            if let Some(rest) = tt.strip_prefix("###### ").or_else(|| tt.strip_prefix("##### "))
-                .or_else(|| tt.strip_prefix("#### ")).or_else(|| tt.strip_prefix("### "))
-                .or_else(|| tt.strip_prefix("## ")).or_else(|| tt.strip_prefix("# "))
+            if let Some(rest) = tt
+                .strip_prefix("###### ")
+                .or_else(|| tt.strip_prefix("##### "))
+                .or_else(|| tt.strip_prefix("#### "))
+                .or_else(|| tt.strip_prefix("### "))
+                .or_else(|| tt.strip_prefix("## "))
+                .or_else(|| tt.strip_prefix("# "))
                 .or_else(|| tt.strip_prefix("> "))
             {
                 t = rest;
@@ -710,29 +714,27 @@ fn replace_autolinks(line: &str, short_links: bool) -> String {
                 out.push_str(rest);
                 break;
             }
-            Some(at) => {
-                match rest[at + 1..].find('>') {
-                    Some(end) => {
-                        let inner = &rest[at + 1..at + 1 + end];
-                        if inner.starts_with("http://") || inner.starts_with("https://") {
-                            out.push_str(&rest[..at]);
-                            if short_links {
-                                out.push_str(&short_link_label(inner));
-                            } else {
-                                out.push_str(inner);
-                            }
-                            rest = &rest[at + 1 + end + 1..];
+            Some(at) => match rest[at + 1..].find('>') {
+                Some(end) => {
+                    let inner = &rest[at + 1..at + 1 + end];
+                    if inner.starts_with("http://") || inner.starts_with("https://") {
+                        out.push_str(&rest[..at]);
+                        if short_links {
+                            out.push_str(&short_link_label(inner));
                         } else {
-                            out.push_str(&rest[..at + 1]);
-                            rest = &rest[at + 1..];
+                            out.push_str(inner);
                         }
-                    }
-                    None => {
-                        out.push_str(rest);
-                        break;
+                        rest = &rest[at + 1 + end + 1..];
+                    } else {
+                        out.push_str(&rest[..at + 1]);
+                        rest = &rest[at + 1..];
                     }
                 }
-            }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            },
         }
     }
     out
@@ -755,22 +757,20 @@ fn strip_html_tags(line: &str) -> String {
                 out.push_str(rest);
                 break;
             }
-            Some(at) => {
-                match rest[at..].find('>') {
-                    Some(end) => {
-                        let tag = &rest[at + 1..at + end];
-                        out.push_str(&rest[..at]);
-                        if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("br/") {
-                            out.push('\n');
-                        }
-                        rest = &rest[at + end + 1..];
+            Some(at) => match rest[at..].find('>') {
+                Some(end) => {
+                    let tag = &rest[at + 1..at + end];
+                    out.push_str(&rest[..at]);
+                    if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("br/") {
+                        out.push('\n');
                     }
-                    None => {
-                        out.push_str(rest);
-                        break;
-                    }
+                    rest = &rest[at + end + 1..];
                 }
-            }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            },
         }
     }
     out
@@ -911,9 +911,7 @@ pub fn derive_message_quote(
             let char_index = canonical.text[..byte_start].chars().count();
             let (Some(start), Some(end)) = (
                 canonical.starts.get(char_index),
-                canonical
-                    .ends
-                    .get(char_index + hint.chars().count() - 1),
+                canonical.ends.get(char_index + hint.chars().count() - 1),
             ) else {
                 continue;
             };
@@ -924,11 +922,7 @@ pub fn derive_message_quote(
     None
 }
 
-fn verified_quote(
-    blocks: &[MessageBlock],
-    role: MessageRole,
-    hint: &str,
-) -> Option<String> {
+fn verified_quote(blocks: &[MessageBlock], role: MessageRole, hint: &str) -> Option<String> {
     let format = if role == MessageRole::User {
         QuoteTextFormat::PlainText
     } else {
@@ -988,9 +982,7 @@ fn is_question_ask(block: &MessageBlock) -> bool {
     }
     let secret = value.get("input").and_then(|v| v.as_str()) == Some("secret")
         && value.get("approvalEffectId").is_none();
-    !secret
-        && value.get("approvalEffectId").is_none()
-        && value.get("instructionUpdate").is_none()
+    !secret && value.get("approvalEffectId").is_none() && value.get("instructionUpdate").is_none()
 }
 
 fn reply_block_text(block: &MessageBlock) -> String {
@@ -1002,9 +994,20 @@ fn reply_block_text(block: &MessageBlock) -> String {
             .unwrap_or_default()
             .to_string()
     };
-    match value.get("kind").and_then(|v| v.as_str()).unwrap_or_default() {
-        "text" | "ask" | "channel_message" | "computer" | "meta" | "progress" | "handoff"
-        | "bot_message_sent" | "bot_message_received" => get("text"),
+    match value
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+    {
+        "text"
+        | "ask"
+        | "channel_message"
+        | "computer"
+        | "meta"
+        | "progress"
+        | "handoff"
+        | "bot_message_sent"
+        | "bot_message_received" => get("text"),
         "choice" => get("question"),
         "card" => value
             .get("lines")
@@ -1115,9 +1118,7 @@ fn message_reply_excerpt(blocks: &[MessageBlock], role: MessageRole) -> String {
     String::new()
 }
 
-fn reply_attachment(
-    blocks: &[MessageBlock],
-) -> Option<ReplyPreviewAttachment> {
+fn reply_attachment(blocks: &[MessageBlock]) -> Option<ReplyPreviewAttachment> {
     let pick = blocks
         .iter()
         .find(|b| block_kind(b) == "image")
@@ -1180,9 +1181,8 @@ pub fn message_reply_preview(
             _ => String::new(),
         }
     };
-    let page = (!blocks.is_empty()
-        && blocks.iter().all(|b| block_kind(b) == "page"))
-    .then_some(true);
+    let page =
+        (!blocks.is_empty() && blocks.iter().all(|b| block_kind(b) == "page")).then_some(true);
     ReplyPreview {
         role,
         page,
@@ -1290,10 +1290,7 @@ pub fn build_user_message_blocks(
 }
 
 /// TS `promptTextForAttachments` (bounded: no voice transcripts).
-pub fn prompt_text_for_attachments(
-    text: Option<&str>,
-    artifacts: &[SendArtifactRef],
-) -> String {
+pub fn prompt_text_for_attachments(text: Option<&str>, artifacts: &[SendArtifactRef]) -> String {
     let caption = text.unwrap_or("").trim();
     let notes: Vec<String> = artifacts
         .iter()
@@ -1415,7 +1412,9 @@ mod send_content_tests {
             None
         );
 
-        let md = vec![text_block("See [the docs](https://example.com/docs) for **details** now")];
+        let md = vec![text_block(
+            "See [the docs](https://example.com/docs) for **details** now",
+        )];
         assert_eq!(
             derive_message_quote(&md, "the docs", QuoteTextFormat::Markdown).as_deref(),
             Some("the docs")
@@ -1484,7 +1483,10 @@ mod send_content_tests {
             &blocks,
             MessageRole::User,
             None,
-            Some(MessageAuthor { id: "u1".to_string(), name: "Ann".to_string() }),
+            Some(MessageAuthor {
+                id: "u1".to_string(),
+                name: "Ann".to_string(),
+            }),
         );
         assert_eq!(preview.text, "Weekly agenda");
         assert_eq!(preview.attachment.unwrap().artifact_id, "a1");
@@ -1496,7 +1498,11 @@ mod send_content_tests {
             size: 99,
         };
         let block = attachment_block(&artifact);
-        let handled = apply_image_handling(std::slice::from_ref(&block), std::slice::from_ref(&artifact), Some(ImageHandling::File));
+        let handled = apply_image_handling(
+            std::slice::from_ref(&block),
+            std::slice::from_ref(&artifact),
+            Some(ImageHandling::File),
+        );
         match &handled[0] {
             MessageBlock::File { size, .. } => assert_eq!(*size, 99),
             other => panic!("expected file block, got {other:?}"),
@@ -1504,12 +1510,15 @@ mod send_content_tests {
         let built = build_user_message_blocks(Some("  caption  "), handled);
         assert_eq!(built.len(), 2);
         assert_eq!(
-            prompt_text_for_attachments(Some("cap"), &[SendArtifactRef {
-                id: "a3".into(),
-                name: "n.pdf".into(),
-                mime_type: "application/pdf".into(),
-                size: 7,
-            }]),
+            prompt_text_for_attachments(
+                Some("cap"),
+                &[SendArtifactRef {
+                    id: "a3".into(),
+                    name: "n.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    size: 7,
+                }]
+            ),
             "cap\n\nUser attached file \"n.pdf\" (application/pdf, 7 bytes)."
         );
     }

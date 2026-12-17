@@ -521,6 +521,20 @@ pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
         ],
         "Internal forwarding authenticates the derived forward secret, never a session",
     ),
+    (
+        &["GET", "POST", "DELETE"],
+        &["/api/devices/browser-egress/bots/{botId}"],
+        "Browser consent authenticates the device bearer and the session cookie itself",
+    ),
+    (
+        &["GET"],
+        &[
+            "/api/devices/browser-egress",
+            "/api/devices/browser-egress/join",
+            "/internal/user-devices/browser-egress",
+        ],
+        "The egress tunnels authenticate their tickets, never a session",
+    ),
 ];
 
 /// The mounted auth subsystem owns credential and session checks within this namespace.
@@ -583,7 +597,11 @@ pub(crate) async fn require_product_session(
         .get(axum::http::header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-    if is_upgrade && path != Some("/api/devices/connect") {
+    let tunneled = matches!(
+        path,
+        Some("/api/devices/connect" | "/api/devices/browser-egress" | "/api/devices/browser-egress/join" | "/internal/user-devices/browser-egress")
+    );
+    if is_upgrade && !tunneled {
         let mut response = axum::body::Body::empty().into_response();
         *response.status_mut() = StatusCode::NOT_FOUND;
         response.headers_mut().insert(
