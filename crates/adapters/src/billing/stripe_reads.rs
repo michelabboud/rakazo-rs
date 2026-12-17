@@ -19,8 +19,9 @@ use rakazo_contracts::billing::{BillingCancellationReason, ByokInterval, ByokTie
 
 use super::stripe_client::{HttpMethod, StripeClient, Sleeper, encode_stripe_form, encode_uri_component};
 use super::{
-    BillingCreditPurchase, BillingDescriptor, BillingError, BillingFuture,
-    BillingInterval, BillingPlanPayment, BillingPrice, BillingProvider,
+    BillingByokCheckoutRequest, BillingByokPlanChange, BillingCheckoutRequest,
+    BillingCreditCheckoutRequest, BillingCreditPurchase, BillingDescriptor, BillingError,
+    BillingFuture, BillingInterval, BillingPlanPayment, BillingPrice, BillingProvider,
     BillingSubscriptionSnapshot, BillingSubscriptionStatus, HttpTransport, WebhookOutcome,
     credit_amount_cents, parse_stripe_webhook,
 };
@@ -121,10 +122,12 @@ pub fn billing_config_from_env(
 /// The Stripe billing provider: reads and signed-event
 /// parsing (BIL-6). `Debug` prints neither secret.
 pub struct StripeBillingProvider {
-    client: StripeClient,
+    pub(super) client: StripeClient,
     webhook_secret: String,
-    price_id: Option<String>,
+    pub(super) price_id: Option<String>,
     now: NowFn,
+    /// W14: lookup keys already resolved this process.
+    pub(super) recurring_prices: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl fmt::Debug for StripeBillingProvider {
@@ -150,6 +153,7 @@ impl StripeBillingProvider {
             webhook_secret: config.webhook_secret,
             price_id: config.price_id,
             now,
+            recurring_prices: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -229,7 +233,7 @@ impl StripeBillingProvider {
 
     /// Deleting a customer cancels its subscriptions, so a
     /// deleted one has none left (R2 tolerant variant).
-    async fn list_live_subscriptions(
+    pub(super) async fn list_live_subscriptions(
         &self,
         customer_id: &str,
     ) -> Result<Vec<SubscriptionWire>, BillingError> {
@@ -239,7 +243,7 @@ impl StripeBillingProvider {
         }
     }
 
-    async fn list_subscriptions(
+    pub(super) async fn list_subscriptions(
         &self,
         customer_id: &str,
     ) -> Result<Vec<SubscriptionWire>, BillingError> {
@@ -323,7 +327,7 @@ impl StripeBillingProvider {
     }
 }
 
-fn parse_wire<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, BillingError> {
+pub(super) fn parse_wire<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, BillingError> {
     T::deserialize(value).map_err(|_| BillingError::invalid_response())
 }
 
@@ -353,7 +357,7 @@ pub fn map_stripe_subscription_status(status: &str) -> BillingSubscriptionStatus
 
 /// Which subscription counts (R4): newest (`created`) that
 /// grants access, else newest that holds, else newest.
-fn pick_subscription(
+pub(super) fn pick_subscription(
     subscriptions: &[SubscriptionWire],
 ) -> Option<(SubscriptionWire, BillingSubscriptionStatus)> {
     let mut sorted: Vec<&SubscriptionWire> = subscriptions.iter().collect();
@@ -372,7 +376,7 @@ fn pick_subscription(
 pub(super) const BYOK_PLAN_METADATA: &str = "rakazo_plan";
 const BYOK_PRICE_KEY_PREFIX: &str = "rakazo_byok_";
 
-fn is_byok_plan(subscription: &SubscriptionWire) -> bool {
+pub(super) fn is_byok_plan(subscription: &SubscriptionWire) -> bool {
     subscription
         .metadata
         .as_ref()
@@ -412,7 +416,7 @@ fn cancellation_reason(
     })
 }
 
-fn subscription_credit_amount(subscription: &SubscriptionWire) -> Option<i64> {
+pub(super) fn subscription_credit_amount(subscription: &SubscriptionWire) -> Option<i64> {
     let value = subscription
         .metadata
         .as_ref()
@@ -420,7 +424,7 @@ fn subscription_credit_amount(subscription: &SubscriptionWire) -> Option<i64> {
     credit_amount_cents(Some(value))
 }
 
-fn to_snapshot(
+pub(super) fn to_snapshot(
     subscription: &SubscriptionWire,
     status: BillingSubscriptionStatus,
 ) -> Result<BillingSubscriptionSnapshot, BillingError> {
@@ -526,45 +530,45 @@ struct PageWire {
 }
 
 #[derive(Clone, Deserialize)]
-struct SubscriptionWire {
-    id: String,
-    status: String,
+pub(super) struct SubscriptionWire {
+    pub(super) id: String,
+    pub(super) status: String,
     #[serde(default)]
-    metadata: Option<HashMap<String, String>>,
-    created: i64,
+    pub(super) metadata: Option<HashMap<String, String>>,
+    pub(super) created: i64,
     #[serde(default)]
-    trial_end: Option<i64>,
+    pub(super) trial_end: Option<i64>,
     #[serde(default)]
-    current_period_start: Option<i64>,
+    pub(super) current_period_start: Option<i64>,
     #[serde(default)]
-    current_period_end: Option<i64>,
+    pub(super) current_period_end: Option<i64>,
     #[serde(default)]
-    cancel_at_period_end: Option<bool>,
+    pub(super) cancel_at_period_end: Option<bool>,
     #[serde(default)]
-    cancel_at: Option<i64>,
+    pub(super) cancel_at: Option<i64>,
     #[serde(default)]
-    ended_at: Option<i64>,
+    pub(super) ended_at: Option<i64>,
     #[serde(default)]
-    cancellation_details: Option<CancellationDetailsWire>,
+    pub(super) cancellation_details: Option<CancellationDetailsWire>,
     #[serde(default)]
-    default_payment_method: Option<PaymentMethodWire>,
+    pub(super) default_payment_method: Option<PaymentMethodWire>,
     #[serde(default)]
-    latest_invoice: Option<LatestInvoiceWire>,
-    items: ItemsWire,
+    pub(super) latest_invoice: Option<LatestInvoiceWire>,
+    pub(super) items: ItemsWire,
 }
 
 #[derive(Clone, Deserialize)]
-struct CancellationDetailsWire {
+pub(super) struct CancellationDetailsWire {
     #[serde(default)]
-    feedback: Option<String>,
+    pub(super) feedback: Option<String>,
     #[serde(default)]
-    comment: Option<String>,
+    pub(super) comment: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
 #[allow(dead_code)] // the id arm only discriminates the union
-enum PaymentMethodWire {
+pub(super) enum PaymentMethodWire {
     Id(String),
     Expanded {
         #[serde(default)]
@@ -573,21 +577,21 @@ enum PaymentMethodWire {
 }
 
 #[derive(Clone, Deserialize)]
-struct CardWire {
+pub(super) struct CardWire {
     #[serde(default)]
-    fingerprint: Option<String>,
+    pub(super) fingerprint: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
 #[allow(dead_code)] // the id arm only discriminates the union
-enum LatestInvoiceWire {
+pub(super) enum LatestInvoiceWire {
     Id(String),
     Expanded(InvoiceSummaryWire),
 }
 
 #[derive(Clone, Deserialize)]
-struct InvoiceSummaryWire {
+pub(super) struct InvoiceSummaryWire {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -597,48 +601,48 @@ struct InvoiceSummaryWire {
 }
 
 #[derive(Clone, Deserialize)]
-struct StatusTransitionsWire {
+pub(super) struct StatusTransitionsWire {
     #[serde(default)]
-    paid_at: Option<i64>,
+    pub(super) paid_at: Option<i64>,
 }
 
 #[derive(Clone, Deserialize)]
-struct ItemsWire {
-    data: Vec<ItemWire>,
+pub(super) struct ItemsWire {
+    pub(super) data: Vec<ItemWire>,
 }
 
 #[derive(Clone, Deserialize)]
-struct ItemWire {
-    id: String,
+pub(super) struct ItemWire {
+    pub(super) id: String,
     #[serde(default)]
-    quantity: Option<i64>,
+    pub(super) quantity: Option<i64>,
     #[serde(default)]
-    current_period_start: Option<i64>,
+    pub(super) current_period_start: Option<i64>,
     #[serde(default)]
-    current_period_end: Option<i64>,
-    price: PriceRefWire,
+    pub(super) current_period_end: Option<i64>,
+    pub(super) price: PriceRefWire,
 }
 
 #[derive(Clone, Deserialize)]
-struct PriceRefWire {
-    id: String,
+pub(super) struct PriceRefWire {
+    pub(super) id: String,
     #[serde(default)]
     #[allow(dead_code)]
-    product: Option<String>,
+    pub(super) product: Option<String>,
     #[serde(default)]
-    lookup_key: Option<String>,
+    pub(super) lookup_key: Option<String>,
     #[serde(default)]
-    unit_amount: Option<i64>,
+    pub(super) unit_amount: Option<i64>,
     #[serde(default)]
-    recurring: Option<ItemRecurringWire>,
+    pub(super) recurring: Option<ItemRecurringWire>,
 }
 
 #[derive(Clone, Deserialize)]
-struct ItemRecurringWire {
-    interval: String,
+pub(super) struct ItemRecurringWire {
+    pub(super) interval: String,
     #[serde(default)]
     #[allow(dead_code)]
-    interval_count: Option<i64>,
+    pub(super) interval_count: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -743,5 +747,98 @@ impl BillingProvider for StripeBillingProvider {
         payment_id: String,
     ) -> BillingFuture<'a, Option<String>> {
         Box::pin(self.customer_for_payment(payment_id))
+    }
+
+    fn create_customer<'a>(
+        &'a self,
+        email: String,
+        organization_id: String,
+    ) -> BillingFuture<'a, String> {
+        Box::pin(self.create_customer(email, organization_id))
+    }
+
+    fn create_checkout<'a>(
+        &'a self,
+        input: BillingCheckoutRequest,
+    ) -> BillingFuture<'a, (String, String)> {
+        Box::pin(self.create_checkout(input))
+    }
+
+    fn create_credit_checkout<'a>(
+        &'a self,
+        input: BillingCreditCheckoutRequest,
+    ) -> BillingFuture<'a, (String, String)> {
+        Box::pin(self.create_credit_checkout(input))
+    }
+
+    fn set_monthly_credits<'a>(
+        &'a self,
+        customer_id: String,
+        amount_cents: i64,
+    ) -> BillingFuture<'a, ()> {
+        Box::pin(self.set_monthly_credits(customer_id, amount_cents))
+    }
+
+    fn create_byok_checkout<'a>(
+        &'a self,
+        input: BillingByokCheckoutRequest,
+    ) -> BillingFuture<'a, (String, String)> {
+        Box::pin(self.create_byok_checkout(input))
+    }
+
+    fn change_byok_plan<'a>(
+        &'a self,
+        customer_id: String,
+        subscription_id: String,
+        change: BillingByokPlanChange,
+    ) -> BillingFuture<'a, bool> {
+        Box::pin(self.change_byok_plan(customer_id, subscription_id, change))
+    }
+
+    fn end_trial<'a>(&'a self, customer_id: String) -> BillingFuture<'a, ()> {
+        Box::pin(self.end_trial(customer_id))
+    }
+
+    fn end_byok_plans<'a>(&'a self, customer_id: String) -> BillingFuture<'a, ()> {
+        Box::pin(self.end_byok_plans(customer_id))
+    }
+
+    fn update_seats<'a>(&'a self, customer_id: String, seats: i64) -> BillingFuture<'a, ()> {
+        Box::pin(self.update_seats(customer_id, seats))
+    }
+
+    fn cancel_customer_subscriptions<'a>(
+        &'a self,
+        customer_id: String,
+    ) -> BillingFuture<'a, ()> {
+        Box::pin(self.cancel_customer_subscriptions(customer_id))
+    }
+
+    fn grant_balance_credit<'a>(
+        &'a self,
+        customer_id: String,
+        amount_cents: i64,
+        reference: String,
+    ) -> BillingFuture<'a, ()> {
+        Box::pin(self.grant_balance_credit(customer_id, amount_cents, reference))
+    }
+
+    fn create_portal<'a>(
+        &'a self,
+        customer_id: String,
+        return_url: String,
+    ) -> BillingFuture<'a, String> {
+        Box::pin(self.create_portal(customer_id, return_url))
+    }
+
+    fn expire_checkout<'a>(&'a self, id: String) -> BillingFuture<'a, ()> {
+        Box::pin(async move { self.expire_checkout(&id).await })
+    }
+
+    fn expire_open_checkouts<'a>(
+        &'a self,
+        customer_id: String,
+    ) -> BillingFuture<'a, ()> {
+        Box::pin(async move { self.expire_open_checkouts(&customer_id).await })
     }
 }

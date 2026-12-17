@@ -11,10 +11,13 @@
 //! capabilities default to [`BillingError::Unsupported`];
 //! `capabilities()` says which exist.
 
+pub mod emulator;
 pub mod stripe_client;
+pub mod stripe_prices;
 pub mod stripe_purchases;
 pub mod stripe_reads;
 pub mod stripe_webhook;
+pub mod stripe_writes;
 
 use std::fmt;
 use std::future::Future;
