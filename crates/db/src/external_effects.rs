@@ -136,6 +136,21 @@ pub fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
 }
 
+/// The row for one effect id, in a system transaction.
+pub async fn find_by_id(pool: &PgPool, id: &str) -> Result<Option<EffectRow>> {
+    let mut tx = begin(pool, "read a tool effect row", Isolation::ReadCommitted)
+        .await
+        .map_err(DbError::from)?;
+    let sql = format!("SELECT {EFFECT_COLUMNS} FROM external_effects WHERE id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(DbError::from)?;
+    tx.commit().await.map_err(DbError::from)?;
+    row.as_ref().map(row_to_effect).transpose()
+}
+
 /// The row for one idempotency key, in a system transaction
 /// (the worker holds no tenant context for another run's row).
 pub async fn find_by_key(pool: &PgPool, key: &str) -> Result<Option<EffectRow>> {

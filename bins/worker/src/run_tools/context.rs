@@ -249,8 +249,11 @@ pub struct RunToolContext {
     pub lease: Option<RunLease>,
     pub signal: AbortSignal,
     pub state: RunToolState,
-    /// Tool names offered to the model this run.
-    pub offered: BTreeSet<String>,
+    /// Tool names offered to the model this run; filled by
+    /// the registry build, which itself reads the context.
+    offered: Mutex<BTreeSet<String>>,
+    /// Built-in tools the bot's owner disabled (T1-5).
+    pub disabled_tools: HashSet<String>,
     pub areas: AreaState,
     secrets: Mutex<SecretValues>,
 }
@@ -269,10 +272,21 @@ impl RunToolContext {
             lease: scope.lease,
             signal,
             state: RunToolState::default(),
-            offered,
+            offered: Mutex::new(offered),
+            disabled_tools: scope.disabled_tools,
             areas: AreaState::default(),
             secrets: Mutex::new(SecretValues::new()),
         }
+    }
+
+    pub fn set_offered(&self, offered: BTreeSet<String>) {
+        if let Ok(mut slot) = self.offered.lock() {
+            *slot = offered;
+        }
+    }
+
+    pub fn is_offered(&self, name: &str) -> bool {
+        self.offered.lock().map(|offered| offered.contains(name)).unwrap_or(false)
     }
 
     pub fn add_secrets(&self, values: impl IntoIterator<Item = String>) {

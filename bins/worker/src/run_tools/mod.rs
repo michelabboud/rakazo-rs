@@ -5,6 +5,7 @@
 //! order between the markers.
 
 pub mod context;
+pub mod execute;
 pub mod occurrence;
 pub mod probe;
 pub mod registry;
@@ -12,6 +13,7 @@ pub mod reply;
 pub mod schema;
 
 pub use context::{RunSource, RunToolContext, RunToolScope, ToolDeps};
+pub use execute::{CallGate, Decision, NoPersonGate, RunToolExecutor};
 pub use registry::{Registry, ToolRegistrar};
 
 /// Register every area's tools. Empty until the first

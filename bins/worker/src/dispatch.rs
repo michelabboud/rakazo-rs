@@ -41,10 +41,8 @@ use rakazo_adapters::{
     AbortSignal, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
 };
 use rakazo_contracts::ids::RunStatus;
-use rakazo_adapters::tools_executor::{
-    EffectReceiptUnavailable, EffectReceipts, MemoryEffectReceipts,
-};
-use rakazo_db::{ClaimedJob, EffectReceiptRepository, Job};
+use rakazo_adapters::tools_executor::MemoryEffectReceipts;
+use rakazo_db::{ClaimedJob, Job};
 
 use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use crate::config::{QueueKind, WorkerConfig};
@@ -337,61 +335,6 @@ pub fn run_continue_handler_with_tools(
     })
 }
 
-/// Postgres-backed effect receipts for one run (H5-rest step 2): the
-/// durable dedupe that survives reclaim — a reclaimed attempt replays
-/// recorded effects instead of re-running them.
-struct PgEffectReceipts {
-    repo: EffectReceiptRepository,
-    run_id: String,
-}
-
-impl EffectReceipts for PgEffectReceipts {
-    fn get<'a>(
-        &'a self,
-        effect_key: &'a str,
-    ) -> rakazo_adapters::types::BoxFuture<'a, Result<Option<serde_json::Value>, EffectReceiptUnavailable>> {
-        Box::pin(async move {
-            self.repo.get(&self.run_id, effect_key).await.map_err(|_| {
-                tracing::warn!(run_id = %self.run_id, class = "database", "effect receipt read failed");
-                EffectReceiptUnavailable
-            })
-        })
-    }
-
-    fn record<'a>(
-        &'a self,
-        effect_key: &'a str,
-        result: &'a serde_json::Value,
-    ) -> rakazo_adapters::types::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if self.repo.record(&self.run_id, effect_key, result).await.is_err() {
-                tracing::warn!(run_id = %self.run_id, class = "database", "effect receipt write failed");
-            }
-        })
-    }
-}
-
-/// Receipts for one run: durable PG rows on the Postgres store kind,
-/// the shared in-memory set on the memory kind.
-async fn receipts_for_run(
-    store: &RunStore,
-    run_id: &str,
-    memory_receipts: &Arc<MemoryEffectReceipts>,
-) -> Arc<dyn EffectReceipts> {
-    match store {
-        RunStore::Pg(pg) => {
-            let repo = EffectReceiptRepository::new(pg.pool().clone());
-            // OPS-2 S2: tool_effect_receipts ships in migration 0010;
-            // the runtime installer stays in rakazo-db for tests.
-            Arc::new(PgEffectReceipts {
-                repo,
-                run_id: run_id.to_owned(),
-            })
-        }
-        RunStore::Memory(_) => memory_receipts.clone(),
-    }
-}
-
 /// `pi.ai.request` span for one provider usage event (TS pi-usage.ts
 /// allowlisted attributes; content attributes are never set here).
 fn usage_request_span(
@@ -593,16 +536,38 @@ async fn handle_run_continue(
         }
     };
     let mut request = prepared.request;
-    // H5-rest: offer the run's tool catalog and execute model calls
-    // through the executor; completions persist as fenced progress
-    // events (name + outcome + duration only — never raw results).
-    request.tools = tools.catalog();
-    let receipts = receipts_for_run(store.as_ref(), &run_id, memory_receipts).await;
-    request.execute_tool = Some(tools.callback_for_run(
-        &run_id,
-        Arc::new(rakazo_adapters::tools_executor::CoreApprovalGate),
-        Some(receipts),
-    ));
+    // Tool catalog and execution (TOOL-1): PG canonical runs
+    // use the per-run registry executor; memory mode and
+    // public task runs keep the adapters path.
+    let pg_executor = match (&prepared.tool_scope, store.as_ref()) {
+        (Some(scope), RunStore::Pg(pg_store)) if scope.canonical => {
+            Some(
+                crate::run_tools::execute::build_pg_executor(
+                    pg_store.pool().clone(),
+                    scope,
+                    content_ring.clone(),
+                    run_signal.clone(),
+                )
+                .await?,
+            )
+        }
+        _ => None,
+    };
+    if let Some(executor) = &pg_executor {
+        request.tools = executor.catalog();
+        request.unavailable_tool_reasons = executor.unavailable_reasons();
+        request.execute_tool = Some(executor.callback());
+    } else {
+        request.tools = tools.catalog();
+        let receipts =
+            crate::run_tools::execute::receipts_for_run(store.as_ref(), &run_id, memory_receipts)
+                .await;
+        request.execute_tool = Some(tools.callback_for_run(
+            &run_id,
+            Arc::new(rakazo_adapters::tools_executor::CoreApprovalGate),
+            Some(receipts),
+        ));
+    }
     {
         let completion_store = Arc::clone(store);
         let completion_run = run_id.clone();

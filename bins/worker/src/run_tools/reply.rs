@@ -130,6 +130,11 @@ pub struct PreparedCall {
     pub settings_change: bool,
     /// Saved allow rules never cover this call.
     pub ignores_allow_rules: bool,
+    /// Set by the executor from the spec (the gate reads
+    /// these instead of the spec): the call goes through a
+    /// connector route, and its declared read-only flag.
+    pub via_connector: bool,
+    pub declared_read_only: Option<bool>,
 }
 
 impl PreparedCall {
@@ -143,6 +148,8 @@ impl PreparedCall {
             mandatory: false,
             settings_change: false,
             ignores_allow_rules: false,
+            via_connector: false,
+            declared_read_only: None,
         }
     }
 }
