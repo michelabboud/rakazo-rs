@@ -135,7 +135,7 @@ fn resume_prompt(trigger: &str, task_prompt: &str, question: &str, answer: &str)
     parts.join("\n\n")
 }
 
-fn open_stored_blocks(
+pub(super) fn open_stored_blocks(
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,
     thread_id: &str,

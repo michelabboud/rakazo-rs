@@ -3205,8 +3205,44 @@ impl PgStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        // TOOL-11 (T11-15/T11-16): a typed message may
+        // answer or retire the sender's waiting question
+        // instead of starting a run. The message is
+        // already stored above and becomes the answer's
+        // answerMessageId; no new run of its own is made.
+        let mut answered_existing = false;
+        if public.is_none() {
+            let outcome = rakazo_db::run_input::text_answer::handle_text_send_in(
+                &mut tx,
+                self.content_ring.as_ref(),
+                &rakazo_db::run_input::text_answer::TextSendInput {
+                    space_id: actor.space_id.as_str(),
+                    thread_id: &thread_id,
+                    bot_id: input.target.bot_id.as_deref(),
+                    answered_by: actor.user_id.as_str(),
+                    answer: &resolved_text,
+                    answer_message_id: &message_id,
+                    before_message_seq: seq_i32,
+                    reply_to_message_id: reply_to.as_deref(),
+                },
+            )
+            .await
+            .map_err(|error| PgStoreError::Db(error.to_string()))?;
+            if let Some(answered) = outcome.answered {
+                sqlx::query("UPDATE messages SET \"runId\" = $1 WHERE id = $2")
+                    .bind(&answered.run_id)
+                    .bind(&message_id)
+                    .execute(&mut *tx)
+                    .await?;
+                task_id = answered.task_id;
+                run_id = answered.run_id;
+                answered_existing = true;
+            }
+        }
         // Keep the run and its wake atomic with the chat message.
-        if let Some(bot_id) = &input.target.bot_id {
+        if !answered_existing
+            && let Some(bot_id) = &input.target.bot_id
+        {
             let location = rakazo_auth::content_crypto::ContentLocation {
                 table: "rakazo_runs".to_owned(),
                 column: "prompt".to_owned(),
@@ -3380,6 +3416,10 @@ impl PgStore {
             None
         };
         tx.commit().await?;
+        // TOOL-11: the answered waiting run resumes.
+        if answered_existing {
+            rakazo_db::chat_blocks::wake_run(&self.pool, &run_id).await;
+        }
         // H8: wake subscribers after commit (TS `notifyRealtime`); a
         // lost notification is recoverable from the persisted cursor.
         if let Some(event_seq) = appended_event_seq {
