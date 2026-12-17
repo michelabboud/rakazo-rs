@@ -21,6 +21,7 @@ pub mod ai_consent;
 pub mod audit_events;
 pub mod audit_log;
 pub mod branch_db;
+pub mod bot_sections;
 pub mod change_signals;
 pub mod chat_blocks;
 pub mod content_migration;

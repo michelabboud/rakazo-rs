@@ -62,6 +62,12 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "onboarding/signupSurvey",
     "analytics/screen",
     "analytics/modelSignInStep",
+    "botSections/list",
+    "botSections/create",
+    "botSections/update",
+    "botSections/remove",
+    "botAvatars/generation",
+    "botAvatars/createDesigner",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -96,6 +102,9 @@ pub(crate) struct AccountPg {
     /// Pending model sign-ins for step analytics (ACC-9 W2); the
     /// models area supplies the real lookup.
     pub pending_signins: Arc<dyn crate::rpc_onboarding_progress_pg::PendingSignIns>,
+    /// Whether the person has a picture source (ACC-10 A2); the
+    /// models area supplies the real answer.
+    pub picture_source: Arc<dyn crate::rpc_bot_sections_pg::PictureSource>,
 }
 
 impl AccountPg {
@@ -125,6 +134,7 @@ impl AccountPg {
                 std::env::var(name).ok()
             }),
             pending_signins: Arc::new(crate::rpc_onboarding_progress_pg::NoPendingSignIns),
+            picture_source: crate::rpc_bot_sections_pg::no_picture_source(),
             catalog_timeout: std::time::Duration::from_secs(15),
             model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }
@@ -235,6 +245,14 @@ pub(crate) async fn dispatch(
         "analytics/screen" => Some(crate::rpc_onboarding_progress_pg::screen(pg, call).await),
         "analytics/modelSignInStep" => {
             Some(crate::rpc_onboarding_progress_pg::model_sign_in_step(pg, call).await)
+        }
+        "botSections/list" => Some(crate::rpc_bot_sections_pg::list(pg, call).await),
+        "botSections/create" => Some(crate::rpc_bot_sections_pg::create(pg, call).await),
+        "botSections/update" => Some(crate::rpc_bot_sections_pg::update(pg, call).await),
+        "botSections/remove" => Some(crate::rpc_bot_sections_pg::remove(pg, call).await),
+        "botAvatars/generation" => Some(crate::rpc_bot_sections_pg::generation(pg, call).await),
+        "botAvatars/createDesigner" => {
+            Some(crate::rpc_bot_sections_pg::create_designer(pg, call).await)
         }
         _ => None,
     }

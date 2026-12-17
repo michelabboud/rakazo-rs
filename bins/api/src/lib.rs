@@ -29,6 +29,7 @@ pub(crate) mod account_settings;
 pub(crate) mod ai_recipients;
 pub(crate) mod audit_export;
 pub(crate) mod rpc_ai_consent_pg;
+pub(crate) mod rpc_bot_sections_pg;
 pub(crate) mod rpc_account_pg;
 pub(crate) mod rpc_audit_pg;
 pub(crate) mod rpc_api_keys_pg;
