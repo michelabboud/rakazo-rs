@@ -174,3 +174,106 @@ async fn pg_facts_teammates_and_labs_come_from_the_space() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_model_lock_overrides_the_bot_choice() {
+    with_fixture(|db| async move {
+        sqlx::query(
+            r#"INSERT INTO space_policies ("spaceId","modelProvider","modelId","updatedAt")
+               VALUES ($1,'lockprov','lockmodel',$2)"#,
+        )
+        .bind(&db.space)
+        .bind(baseline(0))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let run = db.run("factslock", &db.thread, &db.owner, "user", 0, "hi").await;
+        db.canonical_run(&run, &db.owner, "user", None).await;
+        db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
+            .await;
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+            .await
+            .unwrap();
+        assert_eq!(prepared.request.model.provider, "lockprov");
+        assert_eq!(prepared.request.model.id, "lockmodel");
+        assert_eq!(
+            prepared.model_lock,
+            Some(("lockprov".to_owned(), "lockmodel".to_owned()))
+        );
+        sqlx::query(r#"DELETE FROM space_policies WHERE "spaceId"=$1"#)
+            .bind(&db.space)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_teammates_capped_at_40_oldest_first_without_archived() {
+    with_fixture(|db| async move {
+        let mut ids = Vec::new();
+        // One archived bot, oldest of all: never a teammate.
+        let archived = db.id("teambot_archived");
+        sqlx::query(
+            r#"INSERT INTO bots (id,"spaceId","userId",name,description,instructions,color,"createdAt","updatedAt","modelProvider","modelId","archivedAt")
+               VALUES ($1,$2,$3,'Gone','x','x','red',$4,$4,'local','test',$4)"#,
+        )
+        .bind(&archived)
+        .bind(&db.space)
+        .bind(&db.owner)
+        .bind(baseline(1))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(r#"INSERT INTO threads (id,"spaceId","botId","userId") VALUES ($1,$2,$3,$4)"#)
+            .bind(db.id("teamthread_archived"))
+            .bind(&db.space)
+            .bind(&archived)
+            .bind(&db.owner)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for i in 0..41 {
+            let bot = db.id(&format!("teambot{i}"));
+            sqlx::query(
+                r#"INSERT INTO bots (id,"spaceId","userId",name,description,instructions,color,"createdAt","updatedAt","modelProvider","modelId")
+                   VALUES ($1,$2,$3,$4,'x','x','red',$5,$5,'local','test')"#,
+            )
+            .bind(&bot)
+            .bind(&db.space)
+            .bind(&db.owner)
+            .bind(format!("Mate {i}"))
+            .bind(baseline(100 + i))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            sqlx::query(r#"INSERT INTO threads (id,"spaceId","botId","userId") VALUES ($1,$2,$3,$4)"#)
+                .bind(db.id(&format!("teamthread{i}")))
+                .bind(&db.space)
+                .bind(&bot)
+                .bind(&db.owner)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            ids.push(bot);
+        }
+
+        let run = db.run("factscap", &db.thread, &db.owner, "user", 0, "hi").await;
+        db.canonical_run(&run, &db.owner, "user", None).await;
+        db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
+            .await;
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+            .await
+            .unwrap();
+        let facts = prepared.facts.as_ref().expect("PG load fills facts");
+        assert_eq!(facts.teammates.len(), 40);
+        assert!(facts.teammates.contains(&ids[0]));
+        assert!(facts.teammates.contains(&ids[39]));
+        assert!(!facts.teammates.contains(&ids[40]));
+        assert!(!facts.teammates.contains(&archived));
+    })
+    .await;
+}

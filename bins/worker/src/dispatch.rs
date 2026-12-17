@@ -2,27 +2,20 @@
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/background-job-handlers.ts (`run.continue` handler)
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/run-wakeup.ts (`RunJobPublisher`, `drainRuns`)
 //!
-//! Job dispatch loop and handler registry. The loop claims due jobs under
-//! the queue lease, routes each to its handler, and acks or nacks — the
-//! lease (5 min) reclaims anything a dead worker was running.
+//! Job dispatch loop and handler registry: claim due jobs under the
+//! queue lease, route each to its handler, ack or nack.
 //!
-//! `run.continue` is the one handler this wave ports: it leases the run
-//! (`queued -> leased -> running`, exact core table), feeds the turn to
-//! the scripted agent runtime (`AGENT_RUNTIME=scripted`), records every
-//! runtime event into the run store, and settles the run terminally
-//! (`completed` / `failed`) or paused (`waiting_input` on ask,
-//! `waiting_takeover` on takeover). Past the drain deadline the runtime
-//! ends its turn as `stopped`; the handler hands the run back (`running -> queued`, job nacked) instead of cutting it mid-turn.
+//! `run.continue` leases the run (`queued -> leased -> running`),
+//! feeds the turn to the agent runtime, records runtime events into
+//! the run store, and settles the run terminally (`completed` /
+//! `failed`) or paused (`waiting_input` / `waiting_takeover`). Past
+//! the drain deadline the turn ends `stopped` and hands back queued.
 //!
-//! The runtime is selected at boot (`crate::runtime`): scripted for
-//! `AGENT_RUNTIME=scripted`, Pi for the TS default when a model key
-//! resolves, scripted-with-warning otherwise. Background handlers
-//! register via [`register_background_handlers`] over in-memory stores
-//! (see `crate::routines` / `crate::cleanup`). Still deferred: broader
+//! The runtime is selected at boot (`crate::runtime`). Background
+//! handlers register via [`register_background_handlers`] (see
+//! `crate::routines` / `crate::cleanup`). Still deferred: broader
 //! reconciliation, realtime handoff (`runs:ready`), and the remaining
-//! non-run handlers — jobs with no registered handler are never claimed
-//! (review H11), so unsupported work stays queued for a capable worker
-//! while supported work progresses around it.
+//! non-run handlers — unclaimed jobs stay queued (review H11).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -504,10 +497,8 @@ async fn handle_run_continue(
     let fence_shared = Arc::new(AtomicI64::new(fence));
     let lease_lost = Arc::new(AtomicBool::new(false));
     let run_signal = AbortSignal::new();
-    // Heartbeat (`H4`): renew the queue lease and touch the fenced run
-    // every LEASE_RENEW_INTERVAL; losing either aborts the turn. The
-    // drain signal forwards into the same runtime signal, preserving
-    // the shutdown hand-back.
+    // Heartbeat (`H4`): renew the queue lease and touch the fenced run;
+    // losing either aborts the turn; drain forwards into the signal.
     let heartbeat = lease::Heartbeat::start(
         store, ctx, job, &run_id, &fence_shared, &lease_lost, &run_signal, renew_interval,
     );
@@ -531,8 +522,7 @@ async fn handle_run_continue(
         }
     };
     let mut request = prepared.request;
-    // Tool catalog and execution (TOOL-1): PG canonical runs use the
-    // per-run registry executor; memory/public runs keep the adapters path.
+    // Tool catalog (TOOL-1): PG canonical runs use the registry executor.
     let pg_executor = match (&prepared.tool_scope, store.as_ref()) {
         (Some(scope), RunStore::Pg(pg_store)) if scope.canonical => {
             Some(
@@ -574,6 +564,17 @@ async fn handle_run_continue(
         ctx.drain.clone(),
     )
     .await?;
+    // TOOL-39 step C (T39-21/T39-22): a saved turn pinned to another
+    // model than the space lock fails before the model; the routine
+    // back-off is the MEM-32 seam in `run_turn::start`.
+    if let Some(message) = crate::run_turn::start::locked_turn_error(prepared.model_lock.as_ref(), request.turn_checkpoint.as_deref()) {
+        heartbeat.abort();
+        tracing::warn!(%run_id, "run failed before the model: space model lock");
+        return match crate::run_failure::fail_run(store, &run_id, fence, &message).await {
+            Ok(_) => Ok(HandlerOutcome::Ack),
+            Err(error) => Err(error),
+        };
+    }
     {
         let completion_store = Arc::clone(store);
         let completion_run = run_id.clone();
@@ -610,8 +611,7 @@ async fn handle_run_continue(
             })
         }));
     }
-    // The drain signal is the runtime's yield signal: past the drain
-    // deadline the turn ends at its next step boundary as `stopped`.
+    // Past the drain deadline the turn ends `stopped` at its next boundary.
     let mut stream = runtime.run(request, Some(run_signal.into()));
     let mut outcome = HandlerOutcome::Ack;
 

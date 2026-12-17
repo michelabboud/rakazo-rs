@@ -874,7 +874,7 @@ async fn pg_only_delegated_runs_without_an_origin_get_the_non_owner_note() {
         }
         let other = db.run("other_helper", &db.thread, &db.owner, "helper", 30, "Help").await;
         db.canonical_run(&other, &db.owner, "helper", Some(&parent.run_id)).await;
-        assert!(matches!(db.request(&other, None).await, Err(ContextError::Scope)));
+        assert!(matches!(db.request(&other, None).await, Err(ContextError::OriginUnauthorized)));
     }).await;
 }
 

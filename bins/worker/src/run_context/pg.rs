@@ -322,6 +322,8 @@ pub(super) async fn load(
         )
         .await
         .map_err(|_error| ContextError::Storage)?;
+        // Seam (T39-19): open tool questions from an earlier
+        // attempt expire here once TOOL-37 exists.
     }
     Ok(loaded)
 }
@@ -511,9 +513,21 @@ impl Loader<'_> {
         let stored_model = self.scope.model_provider.as_deref().zip(self.scope.model_id.as_deref());
         let run_model = run.model_provider.as_deref().zip(run.model_id.as_deref());
         let bot_model = self.scope.bot_model_provider.as_deref().zip(self.scope.bot_model_id.as_deref());
+        // TOOL-39 step C (T39-21): the space owner's locked model wins
+        // over the run's and bot's choices; a saved turn pinned to
+        // another model fails before the model in dispatch.
+        let model_lock = rakazo_db::space_policy::read(self.conn, &self.scope.space_id)
+            .await
+            .map_err(|_| ContextError::Storage)?
+            .model
+            .map(|model| (model.provider, model.model_id));
+        let model_choice = model_lock
+            .as_ref()
+            .map(|(provider, id)| (provider.as_str(), id.as_str()))
+            .or_else(|| run_model.or(stored_model));
         // Public API mirrors pin a deployment model, independent of the caller's saved connections.
         let model_limits = if !self.scope.deployment_model
-            && let Some(model) = run_model.or(stored_model)
+            && let Some(model) = model_choice
         {
             let preferred = bot_model.filter(|pair| *pair == model)
                 .and(self.scope.bot_model_connection.as_deref());
@@ -618,7 +632,8 @@ impl Loader<'_> {
                 instructions,
                 reply_mode,
             }),
-            model: model_provider.zip(model_id),
+            model: model_lock.clone().or_else(|| model_provider.zip(model_id)),
+            model_lock,
             model_limits,
             bot_id,
             origin_run_id: self.origin_run_id,

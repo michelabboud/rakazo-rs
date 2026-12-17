@@ -114,6 +114,9 @@ struct Turn {
     profile: Option<Profile>,
     saved_thread: bool,
     model: Option<(String, String)>,
+    /// The space owner's locked model (TOOL-39 step C);
+    /// `None` when the space locks none.
+    model_lock: Option<(String, String)>,
     model_limits: model_settings::Limits,
     bot_id: String,
     /// The proved origin run for a delegated run
@@ -157,6 +160,7 @@ impl Turn {
             profile: None,
             saved_thread: false,
             model: None,
+            model_lock: None,
             model_limits: model_settings::Limits::default(),
             bot_id: String::new(),
             origin_run_id: None,
@@ -303,6 +307,10 @@ pub(crate) struct PreparedRun {
     /// Start-of-run facts (TOOL-39 step B); `None` on
     /// prompt-only and memory paths.
     pub(crate) facts: Option<crate::run_tools::facts::RunFacts>,
+    /// The space owner's locked model (TOOL-39 step C),
+    /// applied over the record model; dispatch fails a
+    /// saved turn pinned to another model before the model.
+    pub(crate) model_lock: Option<(String, String)>,
 }
 
 pub(crate) async fn prepare(
@@ -338,13 +346,19 @@ pub(crate) async fn prepare(
     let tool_scope = turn.tool_scope.clone();
     let origin_run_id = turn.origin_run_id.clone();
     let facts = turn.facts.clone();
+    let model_lock = turn.model_lock.clone();
     turn.populate(&mut request, Utc::now());
+    if let Some((provider, id)) = &model_lock {
+        request.model.provider = provider.clone();
+        request.model.id = id.clone();
+    }
     Ok(PreparedRun {
         request,
         saved_thread,
         tool_scope,
         origin_run_id,
         facts,
+        model_lock,
     })
 }
 

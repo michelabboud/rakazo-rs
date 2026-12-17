@@ -9,6 +9,7 @@
 
 pub mod pause;
 pub mod saved;
+pub mod start;
 pub mod steering;
 
 use std::collections::HashMap;

@@ -9,6 +9,15 @@ use super::Loader;
 use crate::run_context::ContextError;
 use crate::run_tools::facts::RunFacts;
 
+/// T39-23: a read that only improves the answer logs
+/// its class and yields the empty value; the run goes on.
+fn warn_facts_read(what: &str, error: sqlx::Error) {
+    tracing::warn!(
+        class = ContextError::from(error).class(),
+        "{what} read failed; continuing with the empty value"
+    );
+}
+
 /// Gather the run facts (TS `createRunFacts` reads):
 /// teammates, public mail address, labs, and the
 /// derived owner/helper/nonce/reply fields.
@@ -46,9 +55,12 @@ let facts = {
             .bind(&loader.scope.space_id)
             .bind(&loader.scope.bot_id)
             .fetch_all(&mut *loader.conn)
-            .await?
-            .into_iter()
-            .collect()
+            .await
+            .map(|rows| rows.into_iter().collect())
+            .unwrap_or_else(|error| {
+                warn_facts_read("teammates", error);
+                std::collections::HashSet::new()
+            })
         };
     let public_email = match std::env::var("INBOUND_EMAIL_DOMAIN") {
         Ok(domain) if !domain.trim().is_empty() => {
@@ -58,7 +70,11 @@ let facts = {
             )
             .bind(&loader.scope.bot_id)
             .fetch_optional(&mut *loader.conn)
-            .await?
+            .await
+            .unwrap_or_else(|error| {
+                warn_facts_read("public mail address", error);
+                None
+            })
             .flatten();
             name.map(|name| format!("{name}@{}", domain.trim()))
         }
@@ -69,7 +85,11 @@ let facts = {
     )
     .bind(&loader.scope.owner_id)
     .fetch_optional(&mut *loader.conn)
-    .await?
+    .await
+    .unwrap_or_else(|error| {
+        warn_facts_read("labs", error);
+        None
+    })
     .unwrap_or_default();
     let deployment_labs: Vec<String> =
         if std::env::var("TICKET_BOARD_ENABLED").as_deref() == Ok("true") {
