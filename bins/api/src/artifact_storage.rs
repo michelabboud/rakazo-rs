@@ -69,6 +69,15 @@ impl LocalArtifactStorage {
         Ok(())
     }
 
+    /// Whether the object is there to read (the export's
+    /// unreadable-vs-unavailable split).
+    pub async fn object_exists(&self, space_id: &str, storage_key: &str) -> bool {
+        match self.object_path(space_id, storage_key) {
+            Ok(path) => tokio::fs::metadata(path).await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
     fn object_path(&self, space_id: &str, storage_key: &str) -> Result<PathBuf, RpcError> {
         Self::validate_segment(space_id)?;
         Self::validate_segment(storage_key)?;

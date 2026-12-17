@@ -39,6 +39,7 @@ pub mod onboarding_progress;
 pub mod own_migrations;
 pub mod browser_egress;
 pub mod device_connections;
+pub mod account_export;
 pub mod device_invocations;
 pub mod paired_devices;
 pub mod pg_row;
