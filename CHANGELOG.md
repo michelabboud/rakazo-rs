@@ -1,5 +1,11 @@
 # Changelog
 
+## checkpoint/0.2.117 — Steering text forms and the pi loop claim hook (TOOL-10 step 3)
+
+- **Text forms (`crates/adapters/src/pi_loop/steer.rs`):** TS `midTaskMessagePrompt` (through `message_user` when offered, else take-into-account), `midTaskMessageFromPrompt` (member/messaging/webhook/routine sources), `speakerText` and `neutralizeSpeakerLabels` (line-leading `[label]:` becomes `(label):`), the T10-26 composition (the run person's text labelled, others neutralised), and the start-of-turn `prompt_with_steering` heading form.
+- **Loop hook (`pi_runtime.rs`):** `claim_steering_into` claims at turn start and after each tool batch (never when the turn is ending — pause, cap and abort exits return first), tracks seen steering ids across claims, appends mid-task user messages in the wire transcript, and emits the `steered` event in stream order. Recorded deviation: initial steering appends as mid-task user messages after the assembled prompt instead of folding into the prompt text (the Rust loop's wire transcript has no prompt slot to fold into); images ride the initial-prompt path only, mid-turn items append text.
+- **Verified:** 2 steer unit cases (all mid-task forms, label neutralisation incl. mid-line brackets untouched, speaker composition, heading join) and a loop-hook case (seen ids passed to the callback and extended, both text forms, `steered {fromRunUser}` emitted); adapters lib 333 green; Clippy `-D warnings` clean; ratchet green. Checkpoint capture/resume conversion and yield (steps 4–5) land next, with TOOL-5's pause design.
+
 ## checkpoint/0.2.116 — Resume decisions and checkpoint capture (TOOL-10 step 2 finished)
 
 - **Resume classification (`crates/adapters/src/pi_loop/resume.rs`):** TS `pi-runtime-checkpoint.ts` — `is_answered_on_resume_call` (direct `ask_user`/`request_takeover`, or `use_tool` naming one through object arguments or one/two JSON-text layers, never deeper), `is_answered_on_resume_result` resolving wrapped results through the transcript's call, `is_turn_ending_after_tool_batch`, and `should_record_finished_tool_call` (terminating results and synthetic aborted errors from calls that never ran are not retained). `parallel_uncertain_results` builds the T10-13 error results for unresolved non-pending calls in transcript order.

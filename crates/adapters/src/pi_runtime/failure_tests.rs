@@ -165,3 +165,61 @@ async fn tcp_connect_and_tls_handshake_have_distinct_stages() {
     warnings.assert_failure("connection", None, Some("tls"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn steering_claim_appends_forms_and_emits_steered() {
+    use crate::agent_runtime::{AgentSteeringMessage, SteeringClaim, SteeringOrigin};
+    use futures_util::StreamExt as _;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let seen_by_callback: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let recorder = Arc::clone(&seen_by_callback);
+    let claim: SteeringClaim = Arc::new(move |seen| {
+        let recorder = Arc::clone(&recorder);
+        Box::pin(async move {
+            *recorder.lock().unwrap() = seen;
+            vec![
+                AgentSteeringMessage {
+                    id: "s1".to_owned(),
+                    message_id: "m1".to_owned(),
+                    text: "also do X".to_owned(),
+                    origin: Some(SteeringOrigin::User),
+                    history_text: None,
+                    images: None,
+                    image_file_fallback: None,
+                },
+                AgentSteeringMessage {
+                    id: "s2".to_owned(),
+                    message_id: "m2".to_owned(),
+                    text: "ping".to_owned(),
+                    origin: Some(SteeringOrigin::Webhook),
+                    history_text: None,
+                    images: None,
+                    image_file_fallback: None,
+                },
+            ]
+        })
+    });
+
+    let (sender, mut receiver) = futures_channel::mpsc::unbounded();
+    let mut messages = vec![serde_json::json!({"role": "user", "content": "prompt"})];
+    let mut seen: Vec<String> = vec!["s0".to_owned()];
+    claim_steering_into(&claim, &mut seen, &mut messages, &sender, None, true).await;
+
+    assert_eq!(seen, vec!["s0".to_owned(), "s1".to_owned(), "s2".to_owned()]);
+    assert_eq!(seen_by_callback.lock().unwrap().as_slice(), ["s0".to_owned()]);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[1]["content"],
+        serde_json::json!("The person sent this while you were working:\n\nalso do X\n\nIf it asks something or changes the plan, answer briefly with message_user, then continue the task.")
+    );
+    assert_eq!(
+        messages[2]["content"],
+        serde_json::json!("A message arrived from a webhook while you were working:\n\nping")
+    );
+    let event = receiver.next().await.expect("steered event").expect("event ok");
+    assert!(
+        matches!(event, AgentRuntimeEvent::Steered { from_run_user: true }),
+        "{event:?}"
+    );
+}

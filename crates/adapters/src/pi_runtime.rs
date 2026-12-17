@@ -688,6 +688,45 @@ fn cleanup(
 
 /// Stream a turn, executing complete tool calls and resuming replies cut at the output limit.
 #[allow(clippy::too_many_arguments)]
+/// Claim durable steering into the wire transcript
+/// (TOOL-10 T10-19/T10-25): user messages arrive through
+/// the mid-task prompt (through `message_user` when the
+/// run offers it), others labelled by origin; a `steered`
+/// event follows in stream order. Images ride the
+/// initial-prompt path in `pi_history`; mid-turn items
+/// append their text here.
+async fn claim_steering_into(
+    claim: &crate::agent_runtime::SteeringClaim,
+    seen: &mut Vec<String>,
+    messages: &mut Vec<Value>,
+    sender: &Sender,
+    prompt_speaker: Option<&str>,
+    can_message_user: bool,
+) {
+    let items = claim(seen.clone()).await;
+    if items.is_empty() {
+        return;
+    }
+    let from_run_user = items
+        .iter()
+        .any(|item| item.origin == Some(crate::agent_runtime::SteeringOrigin::User));
+    for item in &items {
+        seen.push(item.id.clone());
+        let text = crate::pi_loop::steer::steering_text(
+            &item.text,
+            item.origin,
+            prompt_speaker,
+        );
+        let rendered = if item.origin == Some(crate::agent_runtime::SteeringOrigin::User) {
+            crate::pi_loop::steer::mid_task_message_prompt(&text, can_message_user)
+        } else {
+            crate::pi_loop::steer::mid_task_message_from_prompt(&text, item.origin)
+        };
+        messages.push(json!({"role": "user", "content": rendered}));
+    }
+    let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Steered { from_run_user }));
+}
+
 async fn run_pi(
     client: reqwest::Client,
     env: Arc<HashMap<String, String>>,
@@ -785,6 +824,20 @@ async fn run_pi(
     let mut tool_call_count: u64 = 0;
     let mut wrap_up_sent = false;
     let execute_tool = request.execute_tool.clone();
+    let claim_steering = request.claim_steering.clone();
+    let can_message_user = request.tools.iter().any(|tool| tool.name == "message_user");
+    let mut seen_steering_ids: Vec<String> = Vec::new();
+    if let Some(claim) = &claim_steering {
+        claim_steering_into(
+            claim,
+            &mut seen_steering_ids,
+            &mut messages,
+            &sender,
+            request.prompt_speaker.as_deref(),
+            can_message_user,
+        )
+        .await;
+    }
 
     loop {
     if aborted() {
@@ -1159,6 +1212,20 @@ async fn run_pi(
         let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some("stopped".to_string()))));
         cleanup(&running, &request.run_id, &controller);
         return;
+    }
+    // Mid-turn steering (T10-19): claimed after a step
+    // that ran tools, never when the turn is ending (the
+    // pause/cap/abort exits above already returned).
+    if let Some(claim) = &claim_steering {
+        claim_steering_into(
+            claim,
+            &mut seen_steering_ids,
+            &mut messages,
+            &sender,
+            request.prompt_speaker.as_deref(),
+            can_message_user,
+        )
+        .await;
     }
     }
 }
