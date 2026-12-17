@@ -114,6 +114,17 @@ impl TurnWiring {
                 })
             }));
         }
+        // TOOL-5 step 6: without a saved turn the model
+        // is told in text which approved requests to
+        // call (TS `buildApprovalContinuation`); a
+        // restored turn replays the paused call itself.
+        if request.turn_checkpoint.is_none()
+            && let Some(executor) = &executor
+            && let Some(text) = executor.approval_continuation_text()
+        {
+            request.instructions.push_str("\n\n");
+            request.instructions.push_str(&text);
+        }
         if let (Some(pool), Some(lease)) = (&pool, &lease) {
             request.claim_steering = Some(steering::claim_callback(
                 pool.clone(),

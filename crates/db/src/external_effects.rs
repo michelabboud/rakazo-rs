@@ -285,6 +285,43 @@ pub async fn decide_in(
     settle_in(tx, id, EffectStatus::Intended, to, result).await
 }
 
+/// One approved effect awaiting replay (kind, stored
+/// request, idempotency key).
+#[derive(Clone, Debug)]
+pub struct ApprovedEffect {
+    pub kind: String,
+    pub request: serde_json::Value,
+    pub idempotency_key: String,
+}
+
+/// Approved rows of a run in replay order (TS
+/// `APPROVED_EFFECT_REPLAY_ORDER`: createdAt, then id).
+pub async fn approved_for_run(pool: &PgPool, run_id: &str) -> Result<Vec<ApprovedEffect>> {
+    let mut tx = begin(pool, "read approved tool effects", Isolation::ReadCommitted)
+        .await
+        .map_err(DbError::from)?;
+    let rows = sqlx::query(
+        r#"SELECT kind, request, "idempotencyKey" AS idempotency_key
+           FROM external_effects
+           WHERE "runId" = $1 AND status = 'approved'
+           ORDER BY "createdAt" ASC, id ASC"#,
+    )
+    .bind(run_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(DbError::from)?;
+    tx.commit().await.map_err(DbError::from)?;
+    let mut effects = Vec::with_capacity(rows.len());
+    for row in &rows {
+        effects.push(ApprovedEffect {
+            kind: column(row, "kind")?,
+            request: column(row, "request")?,
+            idempotency_key: column(row, "idempotency_key")?,
+        });
+    }
+    Ok(effects)
+}
+
 /// Denied rows of one run and kind (what the gate already
 /// refused this run may be told about).
 pub async fn denied_requests(pool: &PgPool, run_id: &str, kind: &str) -> Result<Vec<EffectRow>> {

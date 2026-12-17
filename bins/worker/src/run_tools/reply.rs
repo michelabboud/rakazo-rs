@@ -135,6 +135,11 @@ pub struct PreparedCall {
     /// connector route, and its declared read-only flag.
     pub via_connector: bool,
     pub declared_read_only: Option<bool>,
+    /// The approved row's idempotency key when this
+    /// call replays an approved effect (TOOL-5 step
+    /// 6): the execution claims that row instead of
+    /// deriving a key from the live arguments.
+    pub approved_key: Option<String>,
 }
 
 impl PreparedCall {
@@ -150,6 +155,7 @@ impl PreparedCall {
             ignores_allow_rules: false,
             via_connector: false,
             declared_read_only: None,
+            approved_key: None,
         }
     }
 }

@@ -257,6 +257,10 @@ pub struct RunToolContext {
     pub areas: AreaState,
     secrets: Mutex<SecretValues>,
     trust: Arc<super::gate::trust::RunTrust>,
+    /// Approved effects awaiting replay (TOOL-5 step
+    /// 6): loaded at executor build, drained FIFO by
+    /// the calls that replay them.
+    approved_replays: Mutex<super::replay::ApprovedReplays>,
 }
 
 impl RunToolContext {
@@ -284,6 +288,51 @@ impl RunToolContext {
             areas: AreaState::default(),
             secrets: Mutex::new(SecretValues::new()),
             trust,
+            approved_replays: Mutex::new(super::replay::ApprovedReplays::default()),
+        }
+    }
+
+    /// Install the run's approved-effect replay queue
+    /// (loaded at executor build, TOOL-5 step 6).
+    pub fn set_approved_replays(&self, replays: super::replay::ApprovedReplays) {
+        if let Ok(mut queue) = self.approved_replays.lock() {
+            *queue = replays;
+        }
+    }
+
+    /// The head approved replay, if any (kind, stored
+    /// request, idempotency key).
+    pub fn next_approved_replay(&self) -> Option<super::replay::ApprovedReplay> {
+        self.approved_replays
+            .lock()
+            .ok()
+            .and_then(|queue| queue.next().cloned())
+    }
+
+    /// Remove the head approved replay (the caller
+    /// matched it against the live call).
+    pub fn take_approved_replay(&self) {
+        if let Ok(mut queue) = self.approved_replays.lock() {
+            queue.remove_head();
+        }
+    }
+
+    /// Snapshot of the pending approved replays, for
+    /// the continuation text.
+    pub fn approved_replays_snapshot(&self) -> Vec<super::replay::ApprovedReplay> {
+        self.approved_replays
+            .lock()
+            .map(|queue| queue.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// TS `approvedReplays.assertDrained()`: the turn
+    /// may not finish while an approved request was
+    /// never replayed.
+    pub fn assert_approved_drained(&self) -> Result<(), String> {
+        match self.approved_replays.lock() {
+            Ok(queue) => queue.assert_drained(),
+            Err(_) => Err(super::replay::APPROVED_ACTION_NOT_RUN_ERROR.to_owned()),
         }
     }
 

@@ -11,7 +11,9 @@ pub mod gate;
 pub mod occurrence;
 pub mod post;
 pub mod probe;
+pub mod receipts;
 pub mod registry;
+pub mod replay;
 pub mod reply;
 pub mod schema;
 

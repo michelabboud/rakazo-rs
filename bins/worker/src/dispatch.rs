@@ -3,9 +3,8 @@
 //! TS source: ~/projects/rakazo/packages/adapters/src/runs/wakeups/run-wakeup.ts (`RunJobPublisher`, `drainRuns`)
 //!
 //! Job dispatch loop and handler registry. The loop claims due jobs under
-//! the queue lease, routes each to its registered handler, and acks on
-//! success or nacks with a retry delay on failure — the lease (5 min)
-//! reclaims anything a dead worker was running, as Graphile did.
+//! the queue lease, routes each to its handler, and acks or nacks — the
+//! lease (5 min) reclaims anything a dead worker was running.
 //!
 //! `run.continue` is the one handler this wave ports: it leases the run
 //! (`queued -> leased -> running`, exact core table), feeds the turn to
@@ -13,21 +12,17 @@
 //! runtime event into the run store, and settles the run terminally
 //! (`completed` / `failed`) or paused (`waiting_input` on ask,
 //! `waiting_takeover` on takeover). Past the drain deadline the runtime
-//! ends its turn as `stopped`; the handler then hands the run back
-//! (`running -> queued`, job nacked for redelivery) instead of cutting
-//! it mid-turn, mirroring the TS executor's yield.
+//! ends its turn as `stopped`; the handler hands the run back (`running -> queued`, job nacked) instead of cutting it mid-turn.
 //!
 //! The runtime is selected at boot (`crate::runtime`): scripted for
 //! `AGENT_RUNTIME=scripted`, Pi for the TS default when a model key
 //! resolves, scripted-with-warning otherwise. Background handlers
-//! (`routine.wakeup`, `secret.cleanup`, `approval.expire`, `jobs.prune`)
 //! register via [`register_background_handlers`] over in-memory stores
-//! (see `crate::routines` / `crate::cleanup`). Still deferred: the
-//! broader reconciliation passes, realtime handoff (`runs:ready`), and the
-//! remaining non-run handlers (email, messaging, computers, ...) —
-//! jobs with no registered handler are never claimed (review H11), so
-//! unsupported work stays queued for a capable worker while supported
-//! work progresses around it.
+//! (see `crate::routines` / `crate::cleanup`). Still deferred: broader
+//! reconciliation, realtime handoff (`runs:ready`), and the remaining
+//! non-run handlers — jobs with no registered handler are never claimed
+//! (review H11), so unsupported work stays queued for a capable worker
+//! while supported work progresses around it.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -773,13 +768,18 @@ async fn handle_run_continue(
                                 }
                                 false => lease_lost.store(true, Ordering::SeqCst),
                             }
+                        } else if let Some(executor) = &pg_executor
+                            && let Err(message) = executor.assert_approved_drained()
+                        {
+                            // TOOL-5 step 6: an approved request the
+                            // model never replayed fails the run.
+                            if !fail_run(store, &run_id, fence, &message).await? {
+                                lease_lost.store(true, Ordering::SeqCst);
+                            }
+                            break;
                         } else {
-                            // H8 remainder: in PG mode the final text
-                            // persists as the bot's message + creation
-                            // event in the same fenced transaction that
-                            // settles the run (TS persistMessage on
-                            // completion). Empty text and memory mode
-                            // keep the plain transition.
+                            // PG mode: final text persists as the bot's
+                            // message in the settling transaction (H8).
                             let completed = match &**store {
                                 RunStore::Pg(pg_store) if prepared.saved_thread => {
                                     let trimmed = text.as_deref().filter(|t| !t.trim().is_empty());

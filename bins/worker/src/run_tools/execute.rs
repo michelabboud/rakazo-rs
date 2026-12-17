@@ -19,17 +19,15 @@ use rakazo_core::approvals::{
 };
 use rakazo_db::audit_events::{AuditActor, AuditEvent, AuditTarget};
 use rakazo_auth::content_rows::ContentKeyRing;
-use rakazo_adapters::tools_executor::{EffectReceiptUnavailable, EffectReceipts, MemoryEffectReceipts};
 use rakazo_db::error::DbError;
-use rakazo_db::EffectReceiptRepository;
+
+pub use super::receipts::receipts_for_run;
 use rakazo_db::external_effects::{
     EffectRow, EffectStatus, NewEffect, claim_in, complete_in, decide_in, find_by_id, find_by_key,
     is_unique_violation, record_in, settle_uncertain,
 };
 
 use std::collections::BTreeSet;
-
-use crate::run_store::RunStore;
 
 use super::context::{RunToolContext, RunToolScope, ToolDeps};
 use super::registry::ToolRegistrar;
@@ -186,6 +184,19 @@ impl RunToolExecutor {
     /// The context's pool (the dispatch store's pool).
     pub fn pool(&self) -> &sqlx::PgPool {
         &self.ctx.deps.pool
+    }
+
+    /// TS `approvedReplays.assertDrained()` (TOOL-5
+    /// step 6): the turn may not finish while an
+    /// approved request was never replayed.
+    pub fn assert_approved_drained(&self) -> Result<(), String> {
+        self.ctx.assert_approved_drained()
+    }
+
+    /// The approval continuation text; see
+    /// `replay::continuation_text`.
+    pub fn approval_continuation_text(&self) -> Option<String> {
+        super::replay::continuation_text(&self.ctx, &self.registry)
     }
 
     /// Take the pending approval card for one execution
@@ -442,6 +453,13 @@ impl RunToolExecutor {
             }
         }
 
+        // Approved replay (TOOL-5 step 6): the head
+        // approved row must be replayed first, with its
+        // stored request, before any other call runs.
+        if let Some(outcome) = self.apply_approved_replay(spec, &mut prepared) {
+            return Ok(outcome);
+        }
+
         // Read-only calls that need no decision write no row.
         if spec.access == ToolAccess::ReadOnly && !self.gate.needs_person(&ctx, &prepared, spec, &call.execution_id) {
             return self.run_handler_no_row(spec, call, prepared).await;
@@ -559,6 +577,16 @@ impl RunToolExecutor {
         }
     }
 
+    /// TOOL-5 step 6 replay enforcement; see
+    /// `replay::apply_approved_replay`.
+    fn apply_approved_replay(
+        &self,
+        spec: &ToolSpec,
+        prepared: &mut PreparedCall,
+    ) -> Option<ToolOutcome> {
+        super::replay::apply_approved_replay(&self.ctx, spec, prepared)
+    }
+
     async fn execute_with_row(
         &self,
         spec: &ToolSpec,
@@ -578,10 +606,25 @@ impl RunToolExecutor {
         // Record: reuse an existing row of this run, else
         // insert `intended` under the lease check. The loser
         // of an insert race re-reads and takes the reuse path.
-        let mut row = find_by_key(&ctx.deps.pool, &key).await.map_err(|error| {
-            tracing::warn!(error = %error, "effect lookup failed");
-            ToolError::Storage
-        })?;
+        // An approved replay claims its stored row by
+        // the queue's key (TOOL-5 step 6).
+        let lookup = |lookup_key: &str| {
+            let pool = ctx.deps.pool.clone();
+            let lookup_key = lookup_key.to_owned();
+            async move {
+                find_by_key(&pool, &lookup_key).await.map_err(|error| {
+                    tracing::warn!(error = %error, "effect lookup failed");
+                    ToolError::Storage
+                })
+            }
+        };
+        let mut row = match &prepared.approved_key {
+            Some(approved_key) => lookup(approved_key).await?,
+            None => None,
+        };
+        if row.is_none() {
+            row = lookup(&key).await?;
+        }
         let reused = row.is_some();
         if row.is_none() {
             let effect_id = format!(
@@ -894,62 +937,26 @@ pub async fn build_pg_executor(
     let ctx = Arc::new(RunToolContext::new(deps, scope.clone(), signal, BTreeSet::new()));
     let registry = Registry::build(registrar, Arc::clone(&ctx)).await?;
     ctx.set_offered(registry.offered.clone());
+    let approved = rakazo_db::external_effects::approved_for_run(
+        &ctx.deps.pool,
+        &scope.run.run_id,
+    )
+    .await
+    .map_err(|error| format!("approved effects load failed: {error}"))?;
+    ctx.set_approved_replays(super::replay::ApprovedReplays::new(
+        approved
+            .into_iter()
+            .map(|effect| super::replay::ApprovedReplay {
+                kind: effect.kind,
+                request: effect.request,
+                idempotency_key: effect.idempotency_key,
+            })
+            .collect(),
+    ));
     Ok(Arc::new(RunToolExecutor::new(
         ctx,
         Arc::new(registry),
         Arc::new(Occurrences::new()),
         Arc::new(NoPersonGate),
     )))
-}
-
-/// Postgres-backed effect receipts for one run (the legacy
-/// adapters path; memory mode keeps the shared set).
-struct PgEffectReceipts {
-    repo: EffectReceiptRepository,
-    run_id: String,
-}
-
-impl EffectReceipts for PgEffectReceipts {
-    fn get<'a>(
-        &'a self,
-        effect_key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Value>, EffectReceiptUnavailable>> {
-        Box::pin(async move {
-            self.repo.get(&self.run_id, effect_key).await.map_err(|_| {
-                tracing::warn!(run_id = %self.run_id, class = "database", "effect receipt read failed");
-                EffectReceiptUnavailable
-            })
-        })
-    }
-
-    fn record<'a>(
-        &'a self,
-        effect_key: &'a str,
-        result: &'a Value,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            if self.repo.record(&self.run_id, effect_key, result).await.is_err() {
-                tracing::warn!(run_id = %self.run_id, class = "database", "effect receipt write failed");
-            }
-        })
-    }
-}
-
-/// Receipts for one run: durable PG rows on the Postgres
-/// store kind, the shared in-memory set on the memory kind.
-pub(crate) async fn receipts_for_run(
-    store: &RunStore,
-    run_id: &str,
-    memory_receipts: &Arc<MemoryEffectReceipts>,
-) -> Arc<dyn EffectReceipts> {
-    match store {
-        RunStore::Pg(pg) => {
-            let repo = EffectReceiptRepository::new(pg.pool().clone());
-            Arc::new(PgEffectReceipts {
-                repo,
-                run_id: run_id.to_owned(),
-            })
-        }
-        RunStore::Memory(_) => memory_receipts.clone(),
-    }
 }
