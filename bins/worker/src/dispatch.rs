@@ -568,6 +568,18 @@ async fn handle_run_continue(
             Some(receipts),
         ));
     }
+    let turn_wiring = crate::run_turn::TurnWiring::wire(
+        &mut request,
+        match store.as_ref() {
+            RunStore::Pg(pg_store) => Some(pg_store.pool().clone()),
+            RunStore::Memory(_) => None,
+        },
+        content_ring.clone(),
+        prepared.tool_scope.as_ref(),
+        pg_executor.clone(),
+        ctx.drain.clone(),
+    )
+    .await?;
     {
         let completion_store = Arc::clone(store);
         let completion_run = run_id.clone();
@@ -615,6 +627,20 @@ async fn handle_run_continue(
         }
         match item {
             Ok(event) => {
+                if let AgentRuntimeEvent::Yielded { checkpoint, answer } = &event {
+                    let handed = matches!(
+                        turn_wiring.handle_yielded(store.as_ref(), checkpoint, fence).await,
+                        crate::run_turn::YieldDisposition::HandedBack
+                    );
+                    (answer.0)(handed);
+                    if handed {
+                        fence += 1;
+                        fence_shared.store(fence, Ordering::SeqCst);
+                        outcome = HandlerOutcome::Retry { delay_secs: 0 };
+                        break;
+                    }
+                    continue;
+                }
                 let recorded = store
                     .record_event_fenced(&run_id, &event, fence)
                     .await
@@ -680,6 +706,14 @@ async fn handle_run_continue(
                         // turn checkpoint naming the pending call. The
                         // approved replay (decision ingestion) resumes from
                         // this checkpoint; effect receipts dedupe the call.
+                        // TOOL-10: persist the full turn capture
+                        // taken before this call (best-effort; the
+                        // small approval JSON below still drives
+                        // the existing pause until TOOL-5 lands).
+                        if let Err(error) = turn_wiring.save_capture(execution_id).await {
+                            tracing::warn!(%run_id, error = %error, "turn checkpoint not saved for approval pause");
+                            turn_wiring.drop_saved().await;
+                        }
                         let checkpoint = serde_json::json!({
                             "approvalPause": {
                                 "executionId": execution_id,

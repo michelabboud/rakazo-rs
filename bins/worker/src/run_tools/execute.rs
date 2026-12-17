@@ -144,6 +144,16 @@ pub struct RunToolExecutor {
 }
 
 impl RunToolExecutor {
+    /// Saved-turn occurrence assignments for this run.
+    pub fn occurrences_snapshot(&self, run_id: &str) -> Vec<Value> {
+        self.occurrences.snapshot(run_id)
+    }
+
+    /// Restore saved-turn occurrence assignments.
+    pub fn restore_occurrences(&self, run_id: &str, entries: &[Value]) {
+        self.occurrences.restore(run_id, entries);
+    }
+
     pub fn new(
         ctx: Arc<RunToolContext>,
         registry: Arc<Registry>,

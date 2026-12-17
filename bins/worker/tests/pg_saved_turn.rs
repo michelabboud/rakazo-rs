@@ -484,3 +484,146 @@ async fn pg_steering_claimed_once_under_contention() {
     })
     .await;
 }
+
+/// Step 5 wiring: capture stash → save under lease →
+/// reload into the next request; hand-back save +
+/// canonical requeue with wake; drop clears the row.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_turn_wiring_capture_save_requeue() {
+    use std::collections::HashSet;
+    use std::sync::Arc as StdArc;
+
+    use rakazo_adapters::agent_runtime::AgentRunRequest;
+    use rakazo_adapters::types::AbortSignal;
+    use rakazo_worker::run_tools::context::{
+        RunLease, RunScope, RunSource, RunToolScope,
+    };
+    use rakazo_worker::run_turn::TurnWiring;
+
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "turnwire").await;
+        let scope = RunToolScope {
+            run: RunScope {
+                run_id: fx.run_id.clone(),
+                task_id: Some(fx.task.clone()),
+                attempt_id: None,
+                space_id: fx.space.clone(),
+                organization_id: fx.org.clone(),
+                bot_id: fx.bot.clone(),
+                bot_name: "B".to_owned(),
+                bot_owner_id: fx.user.clone(),
+                user_id: fx.user.clone(),
+                thread_id: fx.thread.clone(),
+                group_id: None,
+                private_member_id: None,
+                trigger: "user".to_owned(),
+                routine_id: None,
+                source_message_id: None,
+                client_nonce: None,
+                timezone: None,
+            },
+            source: RunSource::OwnerStarted,
+            lease: Some(RunLease {
+                owner: "worker-test".to_owned(),
+                fence: 7,
+                copy_fence: 1,
+            }),
+            disabled_tools: HashSet::new(),
+            canonical: true,
+        };
+
+        let mut request = AgentRunRequest {
+            run_id: fx.run_id.clone(),
+            ..AgentRunRequest::default()
+        };
+        let wiring = TurnWiring::wire(
+            &mut request,
+            Some(pool.clone()),
+            None,
+            Some(&scope),
+            None,
+            AbortSignal::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(request.turn_checkpoint, None);
+        assert!(request.on_checkpoint.is_some());
+        assert!(request.claim_steering.is_some());
+        assert!(request.yield_signal.is_some());
+
+        // Capture stash + save under the lease.
+        let blob = "{\"version\":1,\"pendingToolCallId\":\"c1\"}".to_owned();
+        let on_checkpoint = request.on_checkpoint.clone().unwrap();
+        on_checkpoint(
+            StdArc::new(move || blob.clone()),
+            "c1".to_owned(),
+        )
+        .await;
+        let missing = wiring.save_capture("nope").await;
+        assert!(missing.is_err(), "unknown execution has no capture");
+        wiring.save_capture("c1").await.unwrap();
+        let loaded = load(&pool, None, &fx.run_id, &fx.space).await.unwrap();
+        assert_eq!(
+            loaded.checkpoint.as_deref(),
+            Some("{\"version\":1,\"pendingToolCallId\":\"c1\"}")
+        );
+
+        // A fresh wiring loads it into the next request.
+        let mut next_request = AgentRunRequest {
+            run_id: fx.run_id.clone(),
+            ..AgentRunRequest::default()
+        };
+        let _next_wiring = TurnWiring::wire(
+            &mut next_request,
+            Some(pool.clone()),
+            None,
+            Some(&scope),
+            None,
+            AbortSignal::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_request.turn_checkpoint.as_deref(),
+            Some("{\"version\":1,\"pendingToolCallId\":\"c1\"}")
+        );
+
+        // Hand-back: save then canonical requeue + wake job.
+        assert!(wiring
+            .save_yield_checkpoint("{\"version\":1,\"pendingToolCallId\":\"\"}")
+            .await);
+        assert!(wiring.requeue_canonical().await);
+        let run_row = sqlx::query(
+            r#"SELECT status, "leaseOwner" AS owner FROM runs WHERE id = $1"#,
+        )
+        .bind(&fx.run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(run_row.get::<String, _>("status"), "queued");
+        assert_eq!(run_row.get::<Option<String>, _>("owner"), None);
+        let wakes: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*) FROM rakazo_jobs WHERE task = 'run.continue' AND key = $1"#,
+        )
+        .bind(format!("run:{}", fx.run_id))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(wakes, 1, "wake job enqueued once");
+
+        // Drop clears the saved turn under the lease again:
+        // re-lease the row first (drop fences on running+owner).
+        sqlx::query(
+            r#"UPDATE runs SET status = 'running', "leaseOwner" = 'worker-test', "leaseFence" = 7 WHERE id = $1"#,
+        )
+        .bind(&fx.run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        wiring.drop_saved().await;
+        assert_eq!(checkpoint_rows(&pool, &fx).await, 0);
+    })
+    .await;
+}

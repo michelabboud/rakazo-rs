@@ -130,6 +130,59 @@ impl Occurrences {
         occurrence
     }
 
+    /// Saved-turn snapshot (TS `effectOccurrences`):
+    /// `{executionId, fingerprint, occurrence}` per handed
+    /// assignment for this run, occurrence being the last
+    /// index handed out. Fingerprint is the base key
+    /// `run:tool:digest`, which binds the triple.
+    pub fn snapshot(&self, run_id: &str) -> Vec<Value> {
+        let counts = self.counts.lock().expect("occurrence lock");
+        let mut entries: Vec<(String, u64)> = counts
+            .iter()
+            .filter(|((run, _, _), count)| run == run_id && **count > 0)
+            .map(|((run, tool, digest), count)| {
+                (format!("{run}:{tool}:{digest}"), count - 1)
+            })
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .map(|(base, occurrence)| {
+                serde_json::json!({
+                    "executionId": base,
+                    "fingerprint": base,
+                    "occurrence": occurrence,
+                })
+            })
+            .collect()
+    }
+
+    /// Restore saved assignments: each fingerprint's next
+    /// index becomes `max(current, occurrence + 1)`.
+    pub fn restore(&self, run_id: &str, entries: &[Value]) {
+        let mut counts = self.counts.lock().expect("occurrence lock");
+        for entry in entries {
+            let Some(fingerprint) = entry.get("fingerprint").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(occurrence) = entry.get("occurrence").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some((rest, digest)) = fingerprint.rsplit_once(':') else {
+                continue;
+            };
+            let Some((run_part, tool)) = rest.rsplit_once(':') else {
+                continue;
+            };
+            if run_part != run_id {
+                continue;
+            }
+            let key = (run_id.to_owned(), tool.to_owned(), digest.to_owned());
+            let slot = counts.entry(key).or_insert(0);
+            *slot = (*slot).max(occurrence + 1);
+        }
+    }
+
     /// The idempotency key for occurrence `n` of a base key.
     pub fn key_for(base: &str, occurrence: u64) -> String {
         if occurrence > 0 {
@@ -209,5 +262,26 @@ mod tests {
         assert_eq!(base, base2);
         assert!(base.starts_with("run1:tool:"));
         assert_eq!(digest.len(), 64);
+    }
+
+    #[test]
+    fn snapshot_restore_continues_numbering() {
+        let first = Occurrences::new();
+        assert_eq!(first.next("run_1", "shell", "abc"), 0);
+        assert_eq!(first.next("run_1", "shell", "abc"), 1);
+        assert_eq!(first.next("run_1", "fetch", "def"), 0);
+        assert_eq!(first.next("run_2", "shell", "abc"), 0);
+        let saved = first.snapshot("run_1");
+        assert_eq!(saved.len(), 2, "other run excluded: {saved:?}");
+        assert_eq!(saved[0]["fingerprint"], json!("run_1:fetch:def"));
+        assert_eq!(saved[0]["occurrence"], json!(0));
+        assert_eq!(saved[1]["fingerprint"], json!("run_1:shell:abc"));
+        assert_eq!(saved[1]["occurrence"], json!(1));
+
+        let restored = Occurrences::new();
+        restored.restore("run_1", &saved);
+        assert_eq!(restored.next("run_1", "shell", "abc"), 2);
+        assert_eq!(restored.next("run_1", "fetch", "def"), 1);
+        assert_eq!(restored.next("run_1", "shell", "xyz"), 0, "unseen digest starts at 0");
     }
 }
