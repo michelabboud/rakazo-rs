@@ -698,6 +698,7 @@ fn cleanup(
 async fn claim_steering_into(
     claim: &crate::agent_runtime::SteeringClaim,
     seen: &mut Vec<String>,
+    represented: &mut Vec<String>,
     messages: &mut Vec<Value>,
     sender: &Sender,
     prompt_speaker: Option<&str>,
@@ -712,6 +713,9 @@ async fn claim_steering_into(
         .any(|item| item.origin == Some(crate::agent_runtime::SteeringOrigin::User));
     for item in &items {
         seen.push(item.id.clone());
+        if !represented.contains(&item.message_id) {
+            represented.push(item.message_id.clone());
+        }
         let text = crate::pi_loop::steer::steering_text(
             &item.text,
             item.origin,
@@ -827,10 +831,19 @@ async fn run_pi(
     let claim_steering = request.claim_steering.clone();
     let can_message_user = request.tools.iter().any(|tool| tool.name == "message_user");
     let mut seen_steering_ids: Vec<String> = Vec::new();
+    let mut represented_history_ids: Vec<String> = request
+        .history
+        .iter()
+        .filter_map(|row| row.id.clone())
+        .collect();
+    if let Some(source) = &request.source_message_id {
+        represented_history_ids.push(source.clone());
+    }
     if let Some(claim) = &claim_steering {
         claim_steering_into(
             claim,
             &mut seen_steering_ids,
+            &mut represented_history_ids,
             &mut messages,
             &sender,
             request.prompt_speaker.as_deref(),
@@ -1093,9 +1106,11 @@ async fn run_pi(
     // Execute the batch in provider order. Malformed arguments and
     // undeclared tools are recoverable error results fed back to the
     // model (TS pi-runtime catch discipline); hook failures sanitize.
+    // The full assistant message (every call) exists
+    // before the first execution, as in TS state: the
+    // per-call checkpoint capture reads it whole.
     let mut assistant_calls: Vec<Value> = Vec::new();
-    let mut tool_messages: Vec<Value> = Vec::new();
-    let mut pause_info: Option<(String, String, String, Value)> = None;
+    let mut batch_call_ids: Vec<String> = Vec::new();
     for (seq, index) in tool_order.iter().enumerate() {
         let call = tools.get(index).expect("tool slot recorded above");
         let execution_id = format!("{}:{}:{}", request.run_id, call.name, seq);
@@ -1104,11 +1119,21 @@ async fn run_pi(
             .clone()
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| execution_id.clone());
+        batch_call_ids.push(call_id.clone());
         assistant_calls.push(json!({
             "id": call_id,
             "type": "function",
             "function": { "name": call.name, "arguments": call.arguments },
         }));
+    }
+    let mut tool_messages: Vec<Value> = Vec::new();
+    let mut pause_info: Option<(String, String, String, Value)> = None;
+    let mut finished_pi: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let mut tool_errors: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for (seq, index) in tool_order.iter().enumerate() {
+        let call = tools.get(index).expect("tool slot recorded above");
+        let execution_id = format!("{}:{}:{}", request.run_id, call.name, seq);
+        let call_id = batch_call_ids[seq].clone();
         let started = std::time::Instant::now();
         let declared = request.tools.iter().any(|tool| tool.name == call.name);
         let parsed = serde_json::from_str::<Value>(&call.arguments);
@@ -1127,6 +1152,49 @@ async fn run_pi(
                 }
                 (true, Ok(args)) => {
                     let pause_args = args.clone();
+                    // Cheap per-call capture (T10-9): the
+                    // callback serializes only when this
+                    // call's pause actually persists.
+                    if let Some(on_checkpoint) = &request.on_checkpoint {
+                        let mut snapshot = messages.clone();
+                        snapshot.push(json!({
+                            "role": "assistant",
+                            "content": if response_text.is_empty() { Value::Null } else { json!(response_text) },
+                            "tool_calls": assistant_calls,
+                        }));
+                        let pi_messages = crate::pi_loop::resume::wire_to_pi_messages(
+                            &snapshot,
+                            &tool_errors,
+                        );
+                        let checkpoint = crate::pi_loop::resume::build_turn_checkpoint(
+                            &crate::pi_loop::resume::BuildCheckpoint {
+                                sent_context: None,
+                                state_messages: &pi_messages,
+                                restoring_calls: false,
+                                tool_execution_modes: &HashMap::new(),
+                                pending_tool_call_id: &call_id,
+                                tool_call_count,
+                                computer_mode: None,
+                                backup_model: None,
+                                provider: &provider_name,
+                                model_id: &model_name,
+                                system_prompt: &request.instructions,
+                                represented_history_ids: &represented_history_ids,
+                                found_connector_tools: None,
+                            },
+                        );
+                        let finished = finished_pi.clone();
+                        let pending = call_id.clone();
+                        let serializer: Arc<dyn Fn() -> String + Send + Sync> =
+                            Arc::new(move || {
+                                crate::pi_loop::resume::serialize_captured_turn_checkpoint(
+                                    &checkpoint,
+                                    &pending,
+                                    &finished,
+                                )
+                            });
+                        on_checkpoint(serializer, call_id.clone()).await;
+                    }
                     match execute_tool(call.name.clone(), args, execution_id.clone(), None, None)
                         .await
                     {
@@ -1153,6 +1221,7 @@ async fn run_pi(
                     }
                 }
             };
+        let is_error = error_value.is_some();
         if let Some(on_completed) = &request.on_tool_completed {
             on_completed(AgentToolCompletion {
                 name: call.name.clone(),
@@ -1163,6 +1232,24 @@ async fn run_pi(
                 paused: pause_info.is_some(),
             })
             .await;
+        }
+        tool_errors.insert(call_id.clone(), is_error);
+        if crate::pi_loop::resume::should_record_finished_tool_call(
+            pause_info.is_some(),
+            is_error,
+            Some(started.elapsed().as_millis() as f64),
+            aborted(),
+        ) {
+            finished_pi.insert(
+                call_id.clone(),
+                json!({
+                    "role": "toolResult",
+                    "toolCallId": call_id,
+                    "toolName": call.name,
+                    "content": [{"type": "text", "text": content}],
+                    "isError": is_error,
+                }),
+            );
         }
         if let Some((tool, exec_id, effect_key, pause_args)) = pause_info.take() {
             let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::ApprovalPause {
@@ -1220,6 +1307,7 @@ async fn run_pi(
         claim_steering_into(
             claim,
             &mut seen_steering_ids,
+            &mut represented_history_ids,
             &mut messages,
             &sender,
             request.prompt_speaker.as_deref(),
@@ -1603,6 +1691,69 @@ mod tests {
             }
             other => panic!("expected done, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn capture_hook_serializes_pending_call_before_execution() {
+        use crate::agent_runtime::CheckpointCallback;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let responses = vec![sse_response(&tool_call_body(
+            "{\"path\":\"/x.txt\"}",
+        ))];
+        let (port, captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-capture", m);
+        req.tools = vec![file_read_tool()];
+        req.execute_tool = Some(Arc::new(move |name, _args, execution_id, _m, _o| {
+            Box::pin(async move {
+                Ok(crate::tools_executor::approval_paused_result(
+                    &name,
+                    &execution_id,
+                    "run-capture:file_read:deadbeef",
+                ))
+            })
+        }));
+        let captured_pending: Arc<StdMutex<Option<(String, String)>>> =
+            Arc::new(StdMutex::new(None));
+        let sink = Arc::clone(&captured_pending);
+        let on_checkpoint: CheckpointCallback = Arc::new(move |serialize, pending_id| {
+            let sink = Arc::clone(&sink);
+            Box::pin(async move {
+                *sink.lock().unwrap() = Some((pending_id, serialize()));
+            })
+        });
+        req.on_checkpoint = Some(on_checkpoint);
+
+        let _events = collect(&runtime, req).await;
+        let _bodies = captured.await.unwrap();
+        let (pending, blob) = captured_pending
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("capture invoked before execution");
+        assert_eq!(pending, "call_1");
+        let saved: serde_json::Value = serde_json::from_str(&blob).expect("checkpoint parses");
+        assert_eq!(saved["version"], serde_json::json!(1));
+        assert_eq!(saved["pendingToolCallId"], serde_json::json!("call_1"));
+        assert_eq!(saved["executionMode"], serde_json::json!("parallel"));
+        assert_eq!(saved["systemPrompt"], serde_json::json!("Be brief."));
+        let messages = saved["messages"].as_array().expect("messages");
+        let assistant = messages
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant message captured");
+        let call = assistant["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "toolCall")
+            .expect("pending call inside the assistant message");
+        assert_eq!(call["id"], serde_json::json!("call_1"));
+        assert_eq!(call["name"], serde_json::json!("file_read"));
+        assert_eq!(call["arguments"], serde_json::json!({"path": "/x.txt"}));
     }
 
     #[tokio::test]

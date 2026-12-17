@@ -1,5 +1,11 @@
 # Changelog
 
+## checkpoint/0.2.118 — Wire/pi conversion and the capture hook (TOOL-10 step 4a)
+
+- **Conversion (`pi_loop/resume.rs`):** `wire_to_pi_messages` (system dropped to the checkpoint field, user passthrough, assistant text/tool_calls to pi parts with parsed arguments and stopReason, tool messages to toolResults regaining tool name and error flag) and `pi_to_wire_messages` (thinking dropped, text joined, toolCall parts to correlated tool_calls with stringified arguments, toolResults to wire tool messages). Lossy edges recorded: wire tool messages carry no error flag of their own, so capture takes it from the loop's side map.
+- **Capture hook (`pi_runtime.rs`):** the batch's full assistant message is built before execution; before each executed call the loop invokes `on_checkpoint` with a lazy serializer over a snapshot capture (sent context folded in, finished siblings tracked through `should_record_finished_tool_call`, represented history ids from loaded history, source message and claimed steering). With no callback wired the loop behaves exactly as before. Recorded gaps: no per-tool execution modes exist on wire tools yet (sequential detection needs resume-side `restoringCalls`), and effect occurrences live in the worker executor, not the loop, so captured checkpoints carry none until the wiring slice.
+- **Verified:** conversion round-trip and thinking-drop unit cases; a full-loop stub-server case (capture invoked once before a pausing call, serialized checkpoint carries pending id, parallel mode, system prompt, and the pending toolCall with parsed arguments); adapters lib 336 green; Clippy `-D warnings` clean; ratchet green. Resume replay, yield, and worker wiring (steps 4b–5) land next.
+
 ## checkpoint/0.2.117 — Steering text forms and the pi loop claim hook (TOOL-10 step 3)
 
 - **Text forms (`crates/adapters/src/pi_loop/steer.rs`):** TS `midTaskMessagePrompt` (through `message_user` when offered, else take-into-account), `midTaskMessageFromPrompt` (member/messaging/webhook/routine sources), `speakerText` and `neutralizeSpeakerLabels` (line-leading `[label]:` becomes `(label):`), the T10-26 composition (the run person's text labelled, others neutralised), and the start-of-turn `prompt_with_steering` heading form.

@@ -204,7 +204,17 @@ async fn steering_claim_appends_forms_and_emits_steered() {
     let (sender, mut receiver) = futures_channel::mpsc::unbounded();
     let mut messages = vec![serde_json::json!({"role": "user", "content": "prompt"})];
     let mut seen: Vec<String> = vec!["s0".to_owned()];
-    claim_steering_into(&claim, &mut seen, &mut messages, &sender, None, true).await;
+    let mut represented: Vec<String> = Vec::new();
+    claim_steering_into(
+        &claim,
+        &mut seen,
+        &mut represented,
+        &mut messages,
+        &sender,
+        None,
+        true,
+    )
+    .await;
 
     assert_eq!(seen, vec!["s0".to_owned(), "s1".to_owned(), "s2".to_owned()]);
     assert_eq!(seen_by_callback.lock().unwrap().as_slice(), ["s0".to_owned()]);
