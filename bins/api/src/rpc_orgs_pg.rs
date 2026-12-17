@@ -1,0 +1,216 @@
+//! Organizations over Postgres (ORG-2): the same 28
+//! routes as the seeded memory router, with the seven
+//! organization procedures over the real tables and the
+//! rest answering not-connected instead of seeded data.
+//! TS source: `apps/api/src/routes/organizations.ts`.
+//! The memory router keeps serving memory mode; `app.rs`
+//! chooses by store kind.
+
+mod organizations;
+
+use std::future::Future;
+
+use axum::body::Bytes;
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::post;
+use axum::{Router, middleware};
+use rakazo_db::organization_members::OrgError;
+use rakazo_db::organizations::Organizations;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+use crate::auth_guard::{ActorContext, SignedInGuard, signed_in_guard};
+use crate::rpc::RpcError;
+use crate::rpc_orgs::{bad_request, envelope_input, require_actor};
+
+/// One PG organizations mount: the database struct, the
+/// pool (audit/signal writes), and the web origin the
+/// invitation links are built from.
+#[derive(Clone)]
+pub struct OrgsPgState {
+    pub organizations: Organizations,
+    pub pool: PgPool,
+    pub web_origin: String,
+}
+
+impl OrgsPgState {
+    pub fn new(pool: PgPool, web_origin: String) -> Self {
+        Self {
+            organizations: Organizations::new(pool.clone()),
+            pool,
+            web_origin,
+        }
+    }
+}
+
+/// The unguarded mount (the app's own guard layer applies).
+pub fn router(state: OrgsPgState) -> Router {
+    build_router(state, None)
+}
+
+/// The mount with the signed-in guard, for tests.
+pub fn router_with_guard(state: OrgsPgState, guard: SignedInGuard) -> Router {
+    build_router(state, Some(guard))
+}
+
+fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
+    let router = Router::new()
+        .route("/rpc/organizations/list", post(organizations::list_h))
+        .route("/rpc/organizations/create", post(organizations::create_h))
+        .route("/rpc/organizations/rename", post(organizations::rename_h))
+        .route("/rpc/organizations/remove", post(not_connected_h))
+        .route(
+            "/rpc/organizations/members/list",
+            post(organizations::members_list_h),
+        )
+        .route(
+            "/rpc/organizations/members/setRole",
+            post(organizations::members_set_role_h),
+        )
+        .route("/rpc/organizations/members/remove", post(not_connected_h))
+        .route(
+            "/rpc/organizations/members/addAllowedDomain",
+            post(organizations::add_domain_h),
+        )
+        .route(
+            "/rpc/organizations/members/removeAllowedDomain",
+            post(organizations::remove_domain_h),
+        )
+        .route(
+            "/rpc/organizations/invitations/create",
+            post(not_connected_h),
+        )
+        .route(
+            "/rpc/organizations/invitations/cancel",
+            post(not_connected_h),
+        )
+        .route(
+            "/rpc/organizations/invitations/preview",
+            post(not_connected_h),
+        )
+        .route(
+            "/rpc/organizations/invitations/accept",
+            post(not_connected_h),
+        )
+        .route("/rpc/organizations/vault/settings", post(not_connected_h))
+        .route("/rpc/organizations/vault/list", post(not_connected_h))
+        .route("/rpc/organizations/vault/create", post(not_connected_h))
+        .route("/rpc/organizations/vault/setAgents", post(not_connected_h))
+        .route("/rpc/organizations/vault/remove", post(not_connected_h))
+        .route(
+            "/rpc/organizations/vault/revokeSession",
+            post(not_connected_h),
+        )
+        .route("/rpc/organizations/vault/signIn", post(not_connected_h))
+        .route("/rpc/spaces/rename", post(not_connected_h))
+        .route("/rpc/spaces/remove", post(not_connected_h))
+        .route("/rpc/spaces/members/list", post(not_connected_h))
+        .route("/rpc/spaces/members/add", post(not_connected_h))
+        .route("/rpc/spaces/members/remove", post(not_connected_h))
+        .route("/rpc/spaces/members/leave", post(not_connected_h))
+        .route("/rpc/spaces/invites/create", post(not_connected_h))
+        .route("/rpc/spaces/invites/preview", post(not_connected_h))
+        .route("/rpc/spaces/invites/accept", post(not_connected_h))
+        .route("/rpc/spaces/invites/cancel", post(not_connected_h))
+        .with_state(state);
+    match guard {
+        Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
+        None => router,
+    }
+}
+
+/// The shared handler shape: actor, envelope, work, and
+/// the memory router's response envelope.
+pub(crate) async fn run_pg<F, Fut>(
+    actor: &Option<Extension<ActorContext>>,
+    body: &Bytes,
+    work: F,
+) -> Response
+where
+    F: FnOnce(rakazo_contracts::ids::Actor, Value) -> Fut,
+    Fut: Future<Output = Result<Value, RpcError>>,
+{
+    let result = async {
+        let actor = require_actor(actor)?;
+        let input = envelope_input(body)?;
+        work(actor, input).await
+    }
+    .await;
+    match result {
+        Ok(output) => Json(json!({ "json": output })).into_response(),
+        Err(err) => {
+            let status =
+                StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (
+                status,
+                Json(json!({
+                    "code": err.code,
+                    "message": err.message,
+                    "status": err.status,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The answer for a procedure this mount does not serve
+/// yet (ORG-3+): a 503, never seeded data.
+async fn not_connected_h(
+    State(_state): State<OrgsPgState>,
+    actor: Option<Extension<ActorContext>>,
+    body: Bytes,
+) -> Response {
+    run_pg(&actor, &body, |_actor, _input| async {
+        Err(RpcError {
+            code: "SERVICE_UNAVAILABLE",
+            message: "This procedure is not connected yet".to_string(),
+            status: 503,
+        })
+    })
+    .await
+}
+
+/// The TS answers for the organization errors (B13-B25).
+pub(crate) fn org_error(error: OrgError) -> RpcError {
+    match error {
+        OrgError::NotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Resource not found".to_string(),
+            status: 404,
+        },
+        OrgError::AdminRequired => RpcError {
+            code: "FORBIDDEN",
+            message: "Only the organization's owner and admins can do that".to_string(),
+            status: 403,
+        },
+        OrgError::MemberNotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Member not found".to_string(),
+            status: 404,
+        },
+        OrgError::OwnerUnchangeable => {
+            bad_request("The organization's owner cannot be removed or given another role")
+        }
+        OrgError::InvalidDomain { too_many } => RpcError {
+            code: "INVALID_ALLOWED_DOMAIN",
+            message: if too_many {
+                "Add at most 20 allowed domains".to_string()
+            } else {
+                "Enter a domain such as example.com".to_string()
+            },
+            status: 400,
+        },
+        OrgError::Limit => bad_request("You can have up to 10 organizations."),
+        OrgError::Database(error) => {
+            tracing::error!(error = %error, "organization procedure failed");
+            RpcError {
+                code: "INTERNAL",
+                message: "Internal server error".to_string(),
+                status: 500,
+            }
+        }
+    }
+}

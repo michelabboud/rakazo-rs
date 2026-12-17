@@ -774,7 +774,7 @@ fn build_router(
             threads_store,
         )))
         .merge(computer_router)
-        .merge(crate::rpc_orgs::router())
+        .merge(match &product_mail_pool { Some(pool) => crate::rpc_orgs_pg::router(crate::rpc_orgs_pg::OrgsPgState::new(pool.clone(), crate::browser_egress_routes::web_origin_from_env())), None => crate::rpc_orgs::router() })
         .merge(crate::rpc_models2::router())
         .merge(crate::rpc_messaging2::router())
         .merge(crate::rpc_pages2::router())

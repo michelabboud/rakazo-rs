@@ -65,6 +65,9 @@ pub mod system_tx;
 pub mod tenant;
 pub mod product_emails;
 pub mod lifecycle_mail;
+pub mod home_rows;
+pub mod organizations;
+pub mod organization_members;
 pub(crate) mod text_limits;
 
 pub use branch_db::{

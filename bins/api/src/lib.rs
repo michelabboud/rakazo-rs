@@ -77,6 +77,8 @@ pub mod rpc_messaging2;
 pub mod rpc_misc2;
 pub mod rpc_models2;
 pub mod rpc_orgs;
+pub mod rpc_orgs_pg;
+mod names;
 pub mod rpc_pages2;
 pub mod rpc_registry_fill;
 pub mod rpc_routines2;

@@ -17,6 +17,8 @@ pub const MAX_ATTEMPTS: usize = 3;
 pub enum Isolation {
     /// `BEGIN ISOLATION LEVEL READ COMMITTED`.
     ReadCommitted,
+    /// `BEGIN ISOLATION LEVEL REPEATABLE READ`.
+    RepeatableRead,
     /// `BEGIN ISOLATION LEVEL SERIALIZABLE`.
     Serializable,
 }
@@ -25,6 +27,7 @@ impl Isolation {
     pub(crate) fn begin_sql(self) -> &'static str {
         match self {
             Isolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Isolation::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
             Isolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
         }
     }

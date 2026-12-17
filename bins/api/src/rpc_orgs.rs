@@ -109,7 +109,7 @@ fn id_of(value: &str) -> Id {
     Id::new(value.to_owned()).unwrap_or_else(|_| Id::new("unknown").expect("non-empty"))
 }
 
-fn bad_request(message: impl Into<String>) -> RpcError {
+pub(crate) fn bad_request(message: impl Into<String>) -> RpcError {
     RpcError::bad_request(message)
 }
 
@@ -480,7 +480,7 @@ impl OrgsStore {
     }
 }
 
-fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
+pub(crate) fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -2084,7 +2084,7 @@ fn unauthorized() -> RpcError {
     }
 }
 
-fn require_actor(actor: &Option<Extension<ActorContext>>) -> Result<Actor, RpcError> {
+pub(crate) fn require_actor(actor: &Option<Extension<ActorContext>>) -> Result<Actor, RpcError> {
     actor
         .as_ref()
         .map(|Extension(ctx)| ctx.actor.clone())
@@ -2093,7 +2093,7 @@ fn require_actor(actor: &Option<Extension<ActorContext>>) -> Result<Actor, RpcEr
 
 /// Unwrap the oRPC `{"json": ...}` request envelope (bare JSON and
 /// empty bodies accepted, mirroring `rpc::handle_rpc`).
-fn envelope_input(body: &Bytes) -> Result<Value, RpcError> {
+pub(crate) fn envelope_input(body: &Bytes) -> Result<Value, RpcError> {
     if body.is_empty() {
         return Ok(Value::Null);
     }

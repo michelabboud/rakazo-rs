@@ -3,17 +3,12 @@
 use std::{ffi::OsString, time::Duration};
 
 use chrono::{DateTime, Utc};
-use rakazo_auth::{
-    content_crypto::{ContentLocation, DataKey, seal_text},
-    content_rows::{ContentKeyRing, MasterKey, master_keys_from_env},
-};
-use sqlx::{ConnectOptions, PgConnection, PgPool, Postgres, Transaction};
+use rakazo_auth::content_rows::{MasterKey, master_keys_from_env};
+use sqlx::{ConnectOptions, PgPool, Postgres, Transaction};
 
 pub(crate) const PERSONAL_SPACE_NAME: &str = "Personal";
 const PERSONAL_SLUG_PREFIX: &str = "user-";
 const PERSONAL_SLUG_LENGTH: usize = 12;
-const OWNER_ROLE: &str = "owner";
-const HOME_MEMORY_PATH: &str = "MEMORY.md";
 const HOME_MEMORY: &str =
     "# Space memory\n\nPreferences and context kept within this space live here.\n";
 
@@ -32,8 +27,6 @@ enum HomeError {
     Database(#[from] sqlx::Error),
     #[error("personal organization slugs are already in use")]
     SlugConflict,
-    #[error("could not open the existing personal space key")]
-    InvalidSpaceKey,
 }
 
 impl From<HomeError> for sqlx::Error {
@@ -173,44 +166,22 @@ async fn create_home_rows(
     now: DateTime<Utc>,
     masters: Option<&[MasterKey]>,
 ) -> Result<(), HomeError> {
-    sqlx::query(r#"INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt")
-        VALUES ($1, $2, $3, $4, $5)"#)
-        .bind(new_row_id()?)
-        .bind(space_id)
-        .bind(user_id)
-        .bind(OWNER_ROLE)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(r#"INSERT INTO "spaces"
-        ("id", "organizationId", "name", "isDefault", "createdByUserId", "createdAt")
-        VALUES ($1, $1, $2, TRUE, $3, $4)"#)
-        .bind(space_id)
-        .bind(PERSONAL_SPACE_NAME)
-        .bind(user_id)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-    sqlx::query(r#"INSERT INTO "space_members"
-        ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
-        VALUES ($1, $2, $2, $3, $4, $5)"#)
-        .bind(new_row_id()?)
-        .bind(space_id)
-        .bind(user_id)
-        .bind(OWNER_ROLE)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-
-    set_workspace_tenant(tx, space_id, user_id).await?;
-    create_home_memory(tx, space_id, user_id, now, masters).await?;
-    sqlx::query(r#"INSERT INTO "notification_preferences" ("id", "spaceId", "userId")
-        VALUES ($1, $2, $3) ON CONFLICT ("spaceId", "userId") DO NOTHING"#)
-        .bind(new_row_id()?)
-        .bind(space_id)
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
+    // The shared home writer (ORG-2 step 2): member, default
+    // space, space member, sealed first memory document,
+    // notification preference. Sign-up alone also records
+    // the deployment settings row.
+    rakazo_db::home_rows::insert(
+        tx,
+        &rakazo_db::home_rows::HomeRows {
+            organization_id: space_id,
+            user_id,
+            name: PERSONAL_SPACE_NAME,
+            now,
+            memory_text: HOME_MEMORY,
+            masters,
+        },
+    )
+    .await?;
     sqlx::query(r#"INSERT INTO "deployment_settings" ("updatedAt")
         VALUES ($1) ON CONFLICT ("id") DO NOTHING"#)
         .bind(now)
@@ -219,54 +190,7 @@ async fn create_home_rows(
     Ok(())
 }
 
-async fn create_home_memory(
-    tx: &mut Transaction<'_, Postgres>,
-    space_id: &str,
-    user_id: &str,
-    now: DateTime<Utc>,
-    masters: Option<&[MasterKey]>,
-) -> Result<(), HomeError> {
-    let exists: bool = sqlx::query_scalar(r#"SELECT EXISTS (
-        SELECT 1 FROM "memory_documents" WHERE "spaceId" = $1 AND "userId" = $2
-            AND "scope" = 'user' AND "botId" IS NULL AND "path" = $3)"#)
-        .bind(space_id)
-        .bind(user_id)
-        .bind(HOME_MEMORY_PATH)
-        .fetch_one(&mut **tx)
-        .await?;
-    if exists {
-        return Ok(());
-    }
-    let id = new_row_id()?;
-    let content = match masters {
-        Some(masters) => {
-            let ring = ContentKeyRing::new(masters.to_vec());
-            let key = home_memory_key(tx, &ring, space_id).await?;
-            let location = ContentLocation {
-                table: "memory_documents".into(),
-                column: "content".into(),
-                row_id: id.clone(),
-                owner: user_id.into(),
-            };
-            seal_text(&key, &location, HOME_MEMORY)
-        }
-        None => HOME_MEMORY.to_owned(),
-    };
-    sqlx::query(r#"INSERT INTO "memory_documents"
-        ("id", "spaceId", "userId", "scope", "path", "content", "createdAt", "updatedAt")
-        VALUES ($1, $2, $3, 'user', $4, $5, $6, $6)"#)
-        .bind(id)
-        .bind(space_id)
-        .bind(user_id)
-        .bind(HOME_MEMORY_PATH)
-        .bind(content)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-fn home_master_keys(
+pub(crate) fn home_master_keys(
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<Vec<MasterKey>>, sqlx::Error> {
     let invalid = || configuration_error("invalid personal workspace encryption configuration");
@@ -288,50 +212,6 @@ fn home_master_keys(
     })
     .map(Some)
     .map_err(|_| invalid())
-}
-
-async fn home_memory_key(
-    conn: &mut PgConnection,
-    ring: &ContentKeyRing,
-    space_id: &str,
-) -> Result<DataKey, HomeError> {
-    const LATEST_KEY_SQL: &str = r#"SELECT "id", "version", "masterKeyId", "wrappedKey"
-        FROM "space_keys" WHERE "spaceId" = $1 ORDER BY "version" DESC LIMIT 1"#;
-    type KeyRow = (String, i32, String, String);
-    let open = |(id, version, master, wrapped): KeyRow| {
-        ring.register_record(&id, space_id, i64::from(version), &master, &wrapped)
-            .map_err(|_| HomeError::InvalidSpaceKey)
-    };
-    if let Some(row) = sqlx::query_as(LATEST_KEY_SQL)
-        .bind(space_id)
-        .fetch_optional(&mut *conn)
-        .await?
-    {
-        return open(row);
-    }
-    // Keep keys created here private to this transaction until its commit.
-    const FIRST_VERSION: i32 = 1;
-    let id = format!("key_{space_id}_{FIRST_VERSION}");
-    let (key, master, wrapped) = ring.mint_space_key(&id, space_id, i64::from(FIRST_VERSION));
-    let inserted = sqlx::query(r#"INSERT INTO "space_keys"
-        ("id", "spaceId", "version", "masterKeyId", "wrappedKey")
-        VALUES ($1, $2, $3, $4, $5) ON CONFLICT ("spaceId", "version") DO NOTHING"#)
-        .bind(id)
-        .bind(space_id)
-        .bind(FIRST_VERSION)
-        .bind(master)
-        .bind(wrapped)
-        .execute(&mut *conn)
-        .await?;
-    if inserted.rows_affected() == 1 {
-        return Ok(key);
-    }
-    let row = sqlx::query_as(LATEST_KEY_SQL)
-        .bind(space_id)
-        .fetch_optional(conn)
-        .await?
-        .ok_or(HomeError::InvalidSpaceKey)?;
-    open(row)
 }
 
 async fn accounts_without_home<'e>(
@@ -364,7 +244,11 @@ fn account_retryable(code: &str) -> bool {
 fn skipped_account_class(error: &HomeError) -> Option<std::borrow::Cow<'_, str>> {
     match error {
         HomeError::SlugConflict => Some("slug_conflict".into()),
-        HomeError::InvalidSpaceKey => Some("invalid_space_key".into()),
+        // The shared home-rows insert reports an unreadable
+        // existing space key as a configuration error; the
+        // backfill skips that account, as it did when the
+        // key check lived here.
+        HomeError::Database(sqlx::Error::Configuration(_)) => Some("invalid_space_key".into()),
         HomeError::Database(error) => error.as_database_error()?.code().filter(|code| {
             account_retryable(code) || code.starts_with("22") || code.starts_with("23")
         }),
