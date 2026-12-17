@@ -56,6 +56,7 @@ pub trait CallReviewer: Send + Sync {
 /// A pause waiting for its card to post (built by
 /// `card.rs` at pause time from these facts).
 pub struct CardPending {
+    pub review_reason: Option<String>,
     pub facts: Arc<CallFacts>,
     pub row_id: String,
     pub effect_key: String,
@@ -429,15 +430,15 @@ async fn decide_with_facts(
             }
         }
         GateOutcome::Judge => match &gate.reviewer {
-            None => ask_card(&ctx, prepared, row, execution_id, facts),
+            None => ask_card(&ctx, prepared, row, execution_id, facts, None),
             Some(reviewer) => {
                 match reviewer.review(Arc::clone(&ctx), &facts, prepared).await {
                     Ok(ReviewOutcome::Pass) => {
                         PersonGate::mark_given(&ctx, &facts, prepared);
                         Decision::Run { reviewed: true }
                     }
-                    Ok(ReviewOutcome::Flagged { .. }) => {
-                        ask_card(&ctx, prepared, row, execution_id, facts)
+                    Ok(ReviewOutcome::Flagged { reason }) => {
+                        ask_card(&ctx, prepared, row, execution_id, facts, Some(reason))
                     }
                     Ok(ReviewOutcome::Failed { reason }) => Decision::Refuse {
                         code: "review_failed",
@@ -453,7 +454,7 @@ async fn decide_with_facts(
                 }
             }
         },
-        GateOutcome::Ask => ask_card(&ctx, prepared, row, execution_id, facts),
+        GateOutcome::Ask => ask_card(&ctx, prepared, row, execution_id, facts, None),
     }
 }
 
@@ -465,6 +466,7 @@ fn ask_card(
     row: Option<&EffectRow>,
     execution_id: &str,
     facts: Arc<CallFacts>,
+    review_reason: Option<String>,
 ) -> Decision {
     let state = PersonGate::state(ctx);
     if !state.take_card_request() {
@@ -476,6 +478,7 @@ fn ask_card(
     state.store_card(
         execution_id,
         CardPending {
+            review_reason,
             facts,
             row_id: row.id.clone(),
             effect_key: row.idempotency_key.clone(),

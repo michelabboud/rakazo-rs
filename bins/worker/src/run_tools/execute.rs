@@ -183,6 +183,23 @@ impl RunToolExecutor {
         self.ctx.secret_values()
     }
 
+    /// The context's pool (the dispatch store's pool).
+    pub fn pool(&self) -> &sqlx::PgPool {
+        &self.ctx.deps.pool
+    }
+
+    /// Take the pending approval card for one execution
+    /// (TOOL-5): the dispatch pause posts it once.
+    pub fn take_approval_card(
+        &self,
+        execution_id: &str,
+    ) -> Option<super::gate::decide::CardPending> {
+        self.ctx
+            .areas
+            .get_or_init::<super::gate::decide::PersonGateState>()
+            .take_card(execution_id)
+    }
+
     /// Saved-turn occurrence assignments for this run.
     pub fn occurrences_snapshot(&self, run_id: &str) -> Vec<Value> {
         self.occurrences.snapshot(run_id)

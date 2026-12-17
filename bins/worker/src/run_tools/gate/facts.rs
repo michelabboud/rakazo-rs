@@ -132,6 +132,8 @@ pub struct CallFacts {
     pub gated: bool,
     pub mode: ApprovalMode,
     pub outside_screenshot: bool,
+    /// The spec's route JSON, kept for the card builder.
+    pub route: Option<Value>,
     /// An immediate refusal (bad fetch URL, unresolved
     /// approval scope), settled before any effect row.
     pub refusal: Option<FactRefusal>,
@@ -163,7 +165,7 @@ fn route_bool(route: Option<&Value>, key: &str) -> bool {
 
 /// TS `batchActions`: the actions a batch call runs;
 /// `complete` is false when an entry names no action.
-fn batch_actions(shape_items: &str, shape_action: &str, accepts_single: bool, scoped: bool, args: &Value) -> BatchFacts {
+pub(crate) fn batch_actions(shape_items: &str, shape_action: &str, accepts_single: bool, scoped: bool, args: &Value) -> BatchFacts {
     let value = args.get(shape_items);
     let items: Vec<Value> = match value {
         Some(Value::Array(items)) => items.clone(),
@@ -539,6 +541,7 @@ pub async fn derive_facts(
         gated: requires_approval_by_default || review_only,
         mode,
         outside_screenshot,
+        route: route.cloned(),
         refusal,
     })
 }

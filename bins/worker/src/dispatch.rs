@@ -709,36 +709,37 @@ async fn handle_run_continue(
                         args,
                         effect_key,
                     } => {
-                        // TS approval pause: fenced `waiting_input` with the
-                        // turn checkpoint naming the pending call. The
-                        // approved replay (decision ingestion) resumes from
-                        // this checkpoint; effect receipts dedupe the call.
-                        // TOOL-10: persist the full turn capture
-                        // taken before this call (best-effort; the
-                        // small approval JSON below still drives
-                        // the existing pause until TOOL-5 lands).
-                        if let Err(error) = turn_wiring.save_capture(execution_id).await {
-                            tracing::warn!(%run_id, error = %error, "turn checkpoint not saved for approval pause");
-                            turn_wiring.drop_saved().await;
-                        }
-                        let checkpoint = serde_json::json!({
-                            "approvalPause": {
-                                "executionId": execution_id,
-                                "tool": tool,
-                                "args": args,
-                                "effectKey": effect_key,
-                            },
-                        });
-                        match store
-                            .pause_for_approval_fenced(&run_id, fence, checkpoint)
-                            .await
-                            .map_err(err_string)?
-                        {
-                            true => {
-                                fence += 1;
-                                fence_shared.store(fence, Ordering::SeqCst);
+                        // TOOL-5: the gate's pending card posts for
+                        // real; otherwise keep the TOOL-10 small
+                        // approval JSON pause. Both save the turn
+                        // capture first (best-effort).
+                        let card = pg_executor
+                            .as_deref()
+                            .and_then(|executor| executor.take_approval_card(execution_id));
+                        match (card, prepared.tool_scope.as_ref(), store.as_ref()) {
+                            (Some(card), Some(scope), RunStore::Pg(_pg_store)) => {
+                                if let Err(error) = turn_wiring.save_capture(execution_id).await {
+                                    tracing::warn!(%run_id, error = %error, "turn checkpoint not saved for approval pause");
+                                    turn_wiring.drop_saved().await;
+                                }
+                                let paused = crate::run_turn::pause::handle_dispatch_approval(
+                                    pg_executor.as_deref(), scope, content_ring.as_ref(), card,
+                                )
+                                .await;
+                                crate::run_turn::pause::apply_pause_outcome(paused, &mut fence, &fence_shared, &lease_lost, &run_id);
                             }
-                            false => lease_lost.store(true, Ordering::SeqCst),
+                            _ => {
+                                if let Err(error) = turn_wiring.save_capture(execution_id).await {
+                                    tracing::warn!(%run_id, error = %error, "turn checkpoint not saved for approval pause");
+                                    turn_wiring.drop_saved().await;
+                                }
+                                let paused = crate::run_turn::pause::small_json_approval_pause(
+                                    store.as_ref(), &run_id, fence, execution_id, tool, args, effect_key,
+                                )
+                                .await
+                                .map_err(err_string)?;
+                                crate::run_turn::pause::apply_pause_outcome(Ok(paused), &mut fence, &fence_shared, &lease_lost, &run_id);
+                            }
                         }
                         break;
                     }

@@ -4,6 +4,8 @@
 //! expiry. TS: `runs/tools/run-tool-gate.ts`,
 //! `runs/assembly/run-trust.ts`.
 
+pub mod card;
 pub mod decide;
+pub mod draft;
 pub mod facts;
 pub mod trust;

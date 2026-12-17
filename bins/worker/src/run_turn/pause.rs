@@ -103,6 +103,183 @@ pub fn apply_pause_outcome(
     }
 }
 
+/// Inputs for [`pause_for_approval`].
+pub struct PauseForApproval<'a> {
+    pub pool: &'a PgPool,
+    pub ring: Option<&'a Arc<ContentKeyRing>>,
+    pub scope: &'a RunToolScope,
+    pub secrets: &'a [String],
+    pub pending: crate::run_tools::gate::decide::CardPending,
+    pub allow_outgoing_draft: bool,
+}
+
+/// TS `showApprovalCard`'s pause (TOOL-5 T5-19/T5-20):
+/// post the approval card fenced in one transaction,
+/// scheduling the unattended expiry inside it. The
+/// caller saves the turn capture first. `Ok(false)`
+/// means the lease was lost (renew failed); the turn
+/// exits silently with no card.
+pub async fn pause_for_approval(input: PauseForApproval<'_>) -> Result<bool, String> {
+    let run = &input.scope.run;
+    let lease = input
+        .scope
+        .lease
+        .as_ref()
+        .ok_or_else(|| "approval pause without a run lease".to_owned())?;
+    let block = crate::run_tools::gate::card::build_approval_block(
+        &crate::run_tools::gate::card::CardBuild {
+            pending: &input.pending,
+            secrets: input.secrets,
+            bot_id: &run.bot_id,
+            allow_outgoing_draft: input.allow_outgoing_draft,
+        },
+    );
+    let effect_id = input.pending.row_id.clone();
+    let run_id = run.run_id.clone();
+    let trigger = run.trigger.clone();
+    let expire_ms = rakazo_core::approvals::unattended_approval_expire_after_ms_from_env();
+    let extra = expiry_extra(effect_id, run_id, expire_ms);
+    let extra_ref = rakazo_core::approvals::approval_card_expires(&trigger)
+        .then_some(&extra as rakazo_db::run_input::PauseExtra<'_>);
+    let mut tx = input
+        .pool
+        .begin()
+        .await
+        .map_err(|error| format!("approval pause transaction: {error}"))?;
+    let paused = match pause_run_in(
+        &mut tx,
+        input.ring,
+        PauseInput {
+            space_id: &run.space_id,
+            thread_id: &run.thread_id,
+            bot_id: &run.bot_id,
+            run_id: &run.run_id,
+            attempt_id: run.attempt_id.as_deref(),
+            lease: RunLeaseRef {
+                owner: &lease.owner,
+                fence: lease.fence,
+            },
+            blocks: vec![block],
+            offered_actions: None,
+            request_thread_id: None,
+        },
+        extra_ref,
+    )
+    .await
+    {
+        Ok(paused) => paused,
+        Err(RunInputError::RunLost) => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    tx.commit()
+        .await
+        .map_err(|error| format!("approval pause commit: {error}"))?;
+    rakazo_db::chat_blocks::notify_thread(
+        input.pool,
+        &paused.notify.thread_id,
+        paused.notify.seq,
+    )
+    .await;
+    if let Some(continuation) = &paused.continuation_run_id {
+        rakazo_db::chat_blocks::wake_run(input.pool, continuation).await;
+    }
+    Ok(true)
+}
+
+/// The expiry enqueue committed with an approval pause
+/// (T5-20): `approval.expire` at the unattended window.
+fn expiry_extra(
+    effect_id: String,
+    run_id: String,
+    expire_ms: i64,
+) -> impl Fn(&mut sqlx::PgConnection) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), RunInputError>> + Send + '_>,
+> + Send
++ Sync {
+    move |tx: &mut sqlx::PgConnection| {
+        let effect_id = effect_id.clone();
+        let run_id = run_id.clone();
+        Box::pin(async move {
+            let at = chrono::Utc::now() + chrono::Duration::milliseconds(expire_ms);
+            sqlx::query(rakazo_db::queue::ENQUEUE_JOB_SQL)
+                .bind("approval.expire")
+                .bind(serde_json::json!({"runId": run_id, "effectId": effect_id}))
+                .bind(None::<String>)
+                .bind(Some(at))
+                .bind(None::<i32>)
+                .bind(Some(format!("approval.expire:{effect_id}")))
+                .execute(&mut *tx)
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// Dispatch ApprovalPause handling (TOOL-5): the
+/// gate's pending card pauses for real on canonical
+/// PG runs; the caller keeps the small-JSON fallback.
+pub async fn handle_dispatch_approval(
+    executor: Option<&crate::run_tools::execute::RunToolExecutor>,
+    scope: &RunToolScope,
+    ring: Option<&Arc<ContentKeyRing>>,
+    pending: crate::run_tools::gate::decide::CardPending,
+) -> Result<bool, String> {
+    let Some(executor) = executor else {
+        return Err("approval pause without an executor".to_owned());
+    };
+    let secrets = executor.secret_values();
+    let allow_draft = matches!(
+        scope.source,
+        crate::run_tools::context::RunSource::OwnerStarted
+            | crate::run_tools::context::RunSource::PrivateChat
+            | crate::run_tools::context::RunSource::Group
+    ) && scope.run.trigger != "messaging"
+        && scope.run.group_id.is_none();
+    // The pool is the executor context's pool (the
+    // dispatch store's PG variant supplies the same).
+    pause_for_approval(PauseForApproval {
+        pool: executor_pool(executor),
+        ring,
+        scope,
+        secrets: &secrets,
+        pending,
+        allow_outgoing_draft: allow_draft,
+    })
+    .await
+}
+
+/// The executor context's pool (dispatch and executor
+/// are built from the same store pool).
+fn executor_pool(executor: &crate::run_tools::execute::RunToolExecutor) -> &PgPool {
+    executor.pool()
+}
+
+/// The pre-TOOL-5 fallback pause: fenced
+/// `waiting_input` with the small approval JSON naming
+/// the pending call (memory mode, non-gate pauses).
+pub async fn small_json_approval_pause(
+    store: &crate::run_store::RunStore,
+    run_id: &str,
+    fence: i64,
+    execution_id: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    effect_key: &str,
+) -> Result<bool, String> {
+    let checkpoint = serde_json::json!({
+        "approvalPause": {
+            "executionId": execution_id,
+            "tool": tool,
+            "args": args,
+            "effectKey": effect_key,
+        },
+    });
+    store
+        .pause_for_approval_fenced(run_id, fence, checkpoint)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
