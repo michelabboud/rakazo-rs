@@ -256,6 +256,7 @@ pub struct RunToolContext {
     pub disabled_tools: HashSet<String>,
     pub areas: AreaState,
     secrets: Mutex<SecretValues>,
+    trust: Arc<super::gate::trust::RunTrust>,
 }
 
 impl RunToolContext {
@@ -265,6 +266,12 @@ impl RunToolContext {
         signal: AbortSignal,
         offered: BTreeSet<String>,
     ) -> Self {
+        let trust = Arc::new(super::gate::trust::RunTrust::new(
+            deps.pool.clone(),
+            deps.ring.clone(),
+            &scope.run,
+            scope.source,
+        ));
         Self {
             deps,
             run: scope.run,
@@ -276,7 +283,36 @@ impl RunToolContext {
             disabled_tools: scope.disabled_tools,
             areas: AreaState::default(),
             secrets: Mutex::new(SecretValues::new()),
+            trust,
         }
+    }
+
+    /// The run's trust loaders (TOOL-5).
+    pub fn trust(&self) -> &Arc<super::gate::trust::RunTrust> {
+        &self.trust
+    }
+
+    /// Whether outside content has entered this run
+    /// (TS `isRunTainted`): tainted state, more than one
+    /// attempt, or a claimed outside message.
+    pub async fn is_run_tainted(&self) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if self.state.is_tainted_beyond_own_computer() {
+            return Ok(true);
+        }
+        if self.trust.earlier_attempt().await? || self.trust.received_outside_message().await? {
+            self.state.taint();
+            self.state.taint_beyond_own_computer();
+        }
+        Ok(self.state.is_tainted())
+    }
+
+    /// Like `is_run_tainted`, but the owner's own
+    /// computer output does not count.
+    pub async fn is_run_tainted_beyond_own_computer(
+        &self,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        self.is_run_tainted().await?;
+        Ok(self.state.is_tainted_beyond_own_computer())
     }
 
     pub fn set_offered(&self, offered: BTreeSet<String>) {

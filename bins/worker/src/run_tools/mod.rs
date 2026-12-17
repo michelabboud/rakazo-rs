@@ -7,6 +7,7 @@
 pub mod ask_user;
 pub mod context;
 pub mod execute;
+pub mod gate;
 pub mod occurrence;
 pub mod post;
 pub mod probe;
