@@ -16,7 +16,10 @@ pub mod forward;
 pub mod hub;
 pub mod protocol;
 
-pub use client::{ClientError, ConnectedDevice, PairedComputers, ValueStream};
+pub use client::{
+    ClientError, ConnectedDevice, DeviceSummary, PairedComputers, RequestFuture,
+    RequestStream, UserDeviceGateway, ValueStream,
+};
 pub use egress_relay::{
     BrowseBegin, ByteHalves, ByteSocketReader, ByteSocketWriter, EgressAuthorizer, EgressClock,
     EgressRelay, INTERNAL_PATH, SystemClock, TunnelStart, tungstenite_halves,

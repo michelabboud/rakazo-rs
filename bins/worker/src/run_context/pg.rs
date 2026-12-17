@@ -116,6 +116,7 @@ struct Loader<'a> {
     origin_run_id: Option<String>,
     origin_trigger: Option<String>,
     origin_source_is_user: bool,
+    computers: Option<&'a dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
 }
 
 #[derive(FromRow)]
@@ -151,6 +152,7 @@ pub(super) async fn load(
     run: &RunRecord,
     ring: Option<&ContentKeyRing>,
     model_secret_key: Option<&str>,
+    computers: Option<&dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
 ) -> Result<Turn, ContextError> {
     // A repeatable-read snapshot across the run's space; the system
     // context makes it readable as the runtime login (S5 audit, T5).
@@ -289,6 +291,7 @@ pub(super) async fn load(
         origin_run_id,
         origin_trigger,
         origin_source_is_user,
+        computers,
     }
     .turn(run, prompt, model_secret_key)
     .await?;
@@ -550,6 +553,7 @@ impl Loader<'_> {
         let disabled_tools = rakazo_contracts::bots_builtin::disabled_builtin_tool_set(Some(
             &self.scope.disabled_builtin_tools,
         ));
+        let computers = self.computers;
         let facts = facts::build_facts(
             &mut self,
             &prompt,
@@ -558,6 +562,7 @@ impl Loader<'_> {
             &disabled_tools,
             source.as_ref().and_then(|row| row.nonce.clone()),
             outside,
+            computers,
         )
         .await?;
         let tool_scope = {
@@ -596,6 +601,13 @@ impl Loader<'_> {
                 lease,
                 disabled_tools: disabled_tools.clone(),
                 canonical: scope.canonical_run,
+                user_computer_owner: facts.user_computer_owner.clone(),
+                user_computer: facts.user_computer,
+                user_computer_connected: facts.user_computer_connected,
+                phone_app_usage: facts.phone_app_usage,
+                owner_computer_routine: facts.owner_computer_routine,
+                user_computer_shell: facts.user_computer_shell,
+                user_computer_screen: facts.user_computer_screen,
             }
         };
         let Scope {

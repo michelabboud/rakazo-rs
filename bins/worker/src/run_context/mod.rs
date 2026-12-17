@@ -317,11 +317,12 @@ pub(crate) async fn prepare(
     store: &RunStore,
     record: &RunRecord,
     ring: Option<&ContentKeyRing>,
+    computers: Option<&dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
 ) -> Result<PreparedRun, ContextError> {
     let turn = match store {
         RunStore::Pg(store) => {
             let key = std::env::var("ENCRYPTION_KEY").ok();
-            pg::load(store.pool(), record, ring, key.as_deref()).await?
+            pg::load(store.pool(), record, ring, key.as_deref(), computers).await?
         }
         RunStore::Memory(_) => {
             if record.prompt.starts_with(CIPHERTEXT_PREFIX) {

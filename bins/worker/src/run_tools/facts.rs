@@ -48,12 +48,48 @@ pub struct RunFacts {
     pub fleet_running: bool,
     /// The run's own trigger.
     pub trigger: String,
+    /// The user's paired computer (ACC-24 F3):
+    /// paired, unpaired, or not asked (no owner, the
+    /// shell tool disabled, or no gateway).
+    pub user_computer: UserComputerState,
+    /// Whether any paired computer is connected now,
+    /// set only when paired (F3).
+    pub user_computer_connected: bool,
+    /// Whether the phone app-usage grant offers its
+    /// tool (ACC-16; always false until then).
+    pub phone_app_usage: bool,
+    /// The person whose computer or phone this run
+    /// may use (D1), when it has one.
+    pub user_computer_owner: Option<String>,
+    /// Whether this is an approved owner-computer
+    /// routine run (D2), rechecked at call time (D3).
+    pub owner_computer_routine: bool,
+    /// Whether any paired computer can run commands
+    /// (F1's shell offering).
+    pub user_computer_shell: bool,
+    /// Whether any paired computer can control its
+    /// screen (F2's screen offering).
+    pub user_computer_screen: bool,
     /// The task prompt carries a routine watch note.
     pub routine_watch_note: bool,
     /// Source classification inputs (TS `runSource`).
     pub group_id: Option<String>,
     pub member_user_id: Option<String>,
     pub external: bool,
+}
+
+/// Paired-computer state for the offering rules (F3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UserComputerState {
+    /// At least one computer can run commands or
+    /// control a screen.
+    Paired,
+    /// The user has no paired computer.
+    Unpaired,
+    /// Not asked: no owner, the shell tool is
+    /// disabled, or no gateway is wired.
+    #[default]
+    None,
 }
 
 impl RunFacts {

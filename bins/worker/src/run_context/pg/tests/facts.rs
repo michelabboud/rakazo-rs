@@ -18,7 +18,7 @@ async fn pg_facts_owner_started_user_run() {
             nonce: Some("call:xyz:1"),
         })
         .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -44,7 +44,7 @@ async fn pg_facts_follow_up_without_user_source_is_not_owner_started() {
             .run("factsfollow", &db.thread, &db.owner, "follow_up", 0, "continue")
             .await;
         db.canonical_run(&run, &db.owner, "follow_up", None).await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -65,7 +65,7 @@ async fn pg_facts_routine_watch_note_taints_the_prompt() {
         db.canonical_run(&run, &db.owner, "routine", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "start")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -98,7 +98,7 @@ async fn pg_facts_helper_origin_gates_and_refuses_missing_origin() {
             .await;
         db.canonical_run(&run, &db.owner, "helper_result", Some(&origin.run_id))
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -111,7 +111,7 @@ async fn pg_facts_helper_origin_gates_and_refuses_missing_origin() {
             .await;
         db.canonical_run(&refused, &db.owner, "helper_result", Some("missing-origin"))
             .await;
-        let err = prepare(&RunStore::pg(db.pool.clone()), &refused, None)
+        let err = prepare(&RunStore::pg(db.pool.clone()), &refused, None, None)
             .await
             .err()
             .expect("missing origin is refused");
@@ -163,7 +163,7 @@ async fn pg_facts_teammates_and_labs_come_from_the_space() {
         db.canonical_run(&run, &db.owner, "user", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -192,7 +192,7 @@ async fn pg_model_lock_overrides_the_bot_choice() {
         db.canonical_run(&run, &db.owner, "user", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         assert_eq!(prepared.request.model.provider, "lockprov");
@@ -265,7 +265,7 @@ async fn pg_teammates_capped_at_40_oldest_first_without_archived() {
         db.canonical_run(&run, &db.owner, "user", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -274,6 +274,192 @@ async fn pg_teammates_capped_at_40_oldest_first_without_archived() {
         assert!(facts.teammates.contains(&ids[39]));
         assert!(!facts.teammates.contains(&ids[40]));
         assert!(!facts.teammates.contains(&archived));
+    })
+    .await;
+}
+
+/// ACC-24 (acceptance 13): the turn-start fill reads
+/// the paired list through the gateway and lands the
+/// owner, pairing state, and capability flags on facts.
+struct ListGateway {
+    devices: Result<Vec<rakazo_adapters::paired_computer::DeviceSummary>, String>,
+}
+
+impl rakazo_adapters::paired_computer::UserDeviceGateway for ListGateway {
+    fn connected<'a>(
+        &'a self,
+        _user_id: &'a str,
+        _device_id: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<rakazo_adapters::paired_computer::ConnectedDevice>,
+                        String,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn list<'a>(
+        &'a self,
+        _user_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Vec<rakazo_adapters::paired_computer::DeviceSummary>,
+                        String,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.devices.clone() })
+    }
+
+    fn paired_since<'a>(
+        &'a self,
+        _user_id: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<chrono::NaiveDateTime>, String>> + Send + 'a>,
+    > {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn request<'a>(
+        &'a self,
+        _user_id: &'a str,
+        _request: rakazo_adapters::paired_computer::HostComputerRequest,
+        _device_id: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        std::pin::Pin<
+                            Box<
+                                dyn futures_util::Stream<
+                                        Item = Result<
+                                            serde_json::Value,
+                                            rakazo_adapters::paired_computer::ClientError,
+                                        >,
+                                    > + Send,
+                            >,
+                        >,
+                        rakazo_adapters::paired_computer::ClientError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Err(rakazo_adapters::paired_computer::ClientError::Offline)
+        })
+    }
+}
+
+fn listed(id: &str, platform: &str, connected: bool, screen_only: bool) -> rakazo_adapters::paired_computer::DeviceSummary {
+    rakazo_adapters::paired_computer::DeviceSummary {
+        device_id: id.to_owned(),
+        name: format!("Computer {id}"),
+        platform: Some(platform.to_owned()),
+        connected,
+        bound: Some(true),
+        screen_only,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_facts_user_computer_fill_reads_the_paired_list() {
+    with_fixture(|db| async move {
+        let run = db
+            .run("factsuc", &db.thread, &db.owner, "user", 0, "hi")
+            .await;
+        db.canonical_run(&run, &db.owner, "user", None).await;
+        db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
+            .await;
+
+        // A connected Mac desktop: paired, shell and
+        // screen capable; the phone grant stays ACC-16's.
+        let gateway = ListGateway {
+            devices: Ok(vec![listed("dev1", "darwin", true, false)]),
+        };
+        let prepared = prepare(
+            &RunStore::pg(db.pool.clone()),
+            &run,
+            None,
+            Some(&gateway),
+        )
+        .await
+        .unwrap();
+        let facts = prepared.facts.as_ref().expect("PG load fills facts");
+        assert_eq!(facts.user_computer_owner.as_deref(), Some(db.owner.as_str()));
+        assert_eq!(
+            facts.user_computer,
+            crate::run_tools::facts::UserComputerState::Paired
+        );
+        assert!(facts.user_computer_connected);
+        assert!(facts.user_computer_shell);
+        assert!(facts.user_computer_screen);
+        assert!(!facts.phone_app_usage);
+        assert!(!facts.owner_computer_routine);
+
+        // No paired computers: unpaired, capability
+        // flags off, owner still recorded.
+        let gateway = ListGateway { devices: Ok(vec![]) };
+        let prepared = prepare(
+            &RunStore::pg(db.pool.clone()),
+            &run,
+            None,
+            Some(&gateway),
+        )
+        .await
+        .unwrap();
+        let facts = prepared.facts.as_ref().expect("PG load fills facts");
+        assert_eq!(
+            facts.user_computer,
+            crate::run_tools::facts::UserComputerState::Unpaired
+        );
+        assert!(!facts.user_computer_connected);
+        assert!(!facts.user_computer_shell);
+        assert!(!facts.user_computer_screen);
+        assert_eq!(facts.user_computer_owner.as_deref(), Some(db.owner.as_str()));
+
+        // A failed paired read degrades to no computer
+        // instead of failing the turn.
+        let gateway = ListGateway {
+            devices: Err("hub down".to_owned()),
+        };
+        let prepared = prepare(
+            &RunStore::pg(db.pool.clone()),
+            &run,
+            None,
+            Some(&gateway),
+        )
+        .await
+        .unwrap();
+        let facts = prepared.facts.as_ref().expect("PG load fills facts");
+        assert_eq!(
+            facts.user_computer,
+            crate::run_tools::facts::UserComputerState::None
+        );
+        assert!(!facts.user_computer_shell);
+        assert!(!facts.user_computer_screen);
+
+        // Without a gateway nothing is paired.
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+            .await
+            .unwrap();
+        let facts = prepared.facts.as_ref().expect("PG load fills facts");
+        assert_eq!(
+            facts.user_computer,
+            crate::run_tools::facts::UserComputerState::None
+        );
+        assert_eq!(facts.user_computer_owner.as_deref(), Some(db.owner.as_str()));
     })
     .await;
 }

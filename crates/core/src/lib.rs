@@ -25,6 +25,7 @@ pub mod sites;
 pub mod messages;
 pub mod messaging_commands;
 pub mod run_origin;
+pub mod computers;
 pub mod runs;
 
 #[cfg(test)]

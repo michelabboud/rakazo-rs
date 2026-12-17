@@ -26,6 +26,9 @@ pub struct ToolDeps {
     pub ring: Option<Arc<ContentKeyRing>>,
     pub queue: Arc<PgJobQueue>,
     pub env: EnvFn,
+    /// The paired-computer gateway (ACC-24); absent on
+    /// memory and test paths without one.
+    pub computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -39,7 +42,19 @@ impl ToolDeps {
             pool,
             ring,
             env: Arc::new(|name| std::env::var(name).ok()),
+            computers: None,
         }
+    }
+}
+
+impl ToolDeps {
+    /// Attach the paired-computer gateway (ACC-24).
+    pub fn with_computers(
+        mut self,
+        computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
+    ) -> Self {
+        self.computers = computers;
+        self
     }
 }
 
@@ -157,6 +172,26 @@ pub struct RunToolScope {
     pub lease: Option<RunLease>,
     pub disabled_tools: HashSet<String>,
     pub canonical: bool,
+    /// Whose computer or phone this run may use (ACC-24
+    /// D1), when it has one.
+    pub user_computer_owner: Option<String>,
+    /// Paired-computer state at turn start (F3).
+    pub user_computer: super::facts::UserComputerState,
+    /// Whether any paired computer was connected at
+    /// turn start (F3).
+    pub user_computer_connected: bool,
+    /// Whether the phone app-usage tool is offered
+    /// (ACC-16 fills this; false until then).
+    pub phone_app_usage: bool,
+    /// Whether this is an approved owner-computer
+    /// routine run (D2).
+    pub owner_computer_routine: bool,
+    /// Whether any paired computer can run commands
+    /// (F1).
+    pub user_computer_shell: bool,
+    /// Whether any paired computer can control its
+    /// screen (F2).
+    pub user_computer_screen: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -276,6 +311,26 @@ pub struct RunToolContext {
     /// Start-of-run facts (TOOL-39 step B), installed
     /// by dispatch after the turn loads.
     facts: Mutex<Option<super::facts::RunFacts>>,
+    /// Whose computer or phone this run may use
+    /// (ACC-24 D1), from the turn scope.
+    pub user_computer_owner: Option<String>,
+    /// Paired-computer state at turn start (F3).
+    pub user_computer: super::facts::UserComputerState,
+    /// Whether any paired computer was connected at
+    /// turn start (F3).
+    pub user_computer_connected: bool,
+    /// Whether the phone app-usage tool is offered
+    /// (ACC-16 fills this).
+    pub phone_app_usage: bool,
+    /// Whether this is an approved owner-computer
+    /// routine run (D2).
+    owner_computer_routine: bool,
+    /// Whether any paired computer can run commands
+    /// (F1).
+    pub user_computer_shell: bool,
+    /// Whether any paired computer can control its
+    /// screen (F2).
+    pub user_computer_screen: bool,
 }
 
 impl RunToolContext {
@@ -305,6 +360,13 @@ impl RunToolContext {
             trust,
             approved_replays: Mutex::new(super::replay::ApprovedReplays::default()),
             facts: Mutex::new(None),
+            user_computer_owner: scope.user_computer_owner,
+            user_computer: scope.user_computer,
+            user_computer_connected: scope.user_computer_connected,
+            phone_app_usage: scope.phone_app_usage,
+            owner_computer_routine: scope.owner_computer_routine,
+            user_computer_shell: scope.user_computer_shell,
+            user_computer_screen: scope.user_computer_screen,
         }
     }
 
@@ -424,6 +486,12 @@ impl RunToolContext {
 
     pub fn is_offered(&self, name: &str) -> bool {
         self.offered.lock().map(|offered| offered.contains(name)).unwrap_or(false)
+    }
+
+    /// Whether this is an approved owner-computer
+    /// routine run (ACC-24 D2), from the turn scope.
+    pub fn is_owner_computer_routine(&self) -> bool {
+        self.owner_computer_routine
     }
 
     /// Whether this call runs in a subagent (TS

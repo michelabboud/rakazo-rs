@@ -125,6 +125,13 @@ fn scope(fx: &Fx, trigger: &str, source: RunSource, fence: i32) -> RunToolScope 
         }),
         disabled_tools: HashSet::new(),
         canonical: true,
+        user_computer_owner: None,
+        user_computer: rakazo_worker::run_tools::facts::UserComputerState::None,
+        user_computer_connected: false,
+        phone_app_usage: false,
+        owner_computer_routine: false,
+        user_computer_shell: false,
+        user_computer_screen: false,
     }
 }
 
@@ -559,6 +566,7 @@ async fn replay_executor(
         &scope(fx, trigger, source, 7),
         None,
         AbortSignal::new(),
+        None,
     )
     .await
     .unwrap()

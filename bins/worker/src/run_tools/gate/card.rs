@@ -398,13 +398,9 @@ fn escape_card_title(value: &str) -> String {
         .collect()
 }
 
-/// TS `userComputerAppName`.
+/// TS `userComputerAppName` (core `host_screen::app_name`).
 fn user_computer_app_name(value: &str) -> String {
-    let filtered: String = value
-        .chars()
-        .filter(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '.' | '&' | '\'' | '+' | '-'))
-        .collect();
-    filtered.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect()
+    rakazo_core::computers::host_screen::app_name(&Value::String(value.to_owned()))
 }
 
 fn web_fetch_site(tool_name: &str, args: &Value) -> Option<String> {

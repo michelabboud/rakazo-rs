@@ -25,9 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use rakazo_adapters::{
-    AbortSignal, AgentRuntime, AgentRuntimeEvent, AgentUsage, UsageOperationKind,
-};
+use rakazo_adapters::{AbortSignal, AgentRuntime, AgentRuntimeEvent};
 use rakazo_contracts::ids::RunStatus;
 use rakazo_adapters::tools_executor::MemoryEffectReceipts;
 use rakazo_db::{ClaimedJob, Job};
@@ -41,10 +39,10 @@ use crate::run_failure::{fail_run, runtime_failure_message, settle_context_error
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
 mod lease;
+mod usage;
 
 use crate::telemetry::{
-    SPAN_NAME_AGENT_RUN, SPAN_NAME_PI_AGENT_TOOL, SPAN_NAME_PI_AI_REQUEST, SpanAttr, SpanExporter,
-    SpanRecord,
+    SPAN_NAME_AGENT_RUN, SPAN_NAME_PI_AGENT_TOOL, SpanAttr, SpanExporter, SpanRecord,
 };
 
 /// Graphile task identifier for run turns (unchanged wire name).
@@ -209,10 +207,21 @@ pub fn default_registry_with_exporter(
     runtime: WorkerRuntime,
     exporter: Arc<dyn SpanExporter>,
 ) -> HandlerRegistry {
+    default_registry_with_computers(store, runtime, exporter, None)
+}
+
+/// Registry with the paired-computer gateway wired
+/// into `run.continue` (ACC-24).
+pub fn default_registry_with_computers(
+    store: Arc<RunStore>,
+    runtime: WorkerRuntime,
+    exporter: Arc<dyn SpanExporter>,
+    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
+) -> HandlerRegistry {
     let mut registry = HandlerRegistry::new();
     registry.register(
         RUN_CONTINUE_TASK,
-        run_continue_handler(store, runtime, exporter),
+        run_continue_handler_with_computers(store, runtime, exporter, computers),
     );
     registry
 }
@@ -274,7 +283,18 @@ pub fn run_continue_handler(
     runtime: WorkerRuntime,
     exporter: Arc<dyn SpanExporter>,
 ) -> JobHandler {
-    run_continue_handler_with_tools(store, runtime, exporter, build_run_tools())
+    run_continue_handler_with_computers(store, runtime, exporter, None)
+}
+
+/// `run.continue` with the paired-computer gateway
+/// wired into the per-run executor (ACC-24).
+pub fn run_continue_handler_with_computers(
+    store: Arc<RunStore>,
+    runtime: WorkerRuntime,
+    exporter: Arc<dyn SpanExporter>,
+    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
+) -> JobHandler {
+    run_continue_handler_with_tools(store, runtime, exporter, build_run_tools(), computers)
 }
 
 /// The per-run tool registry (H5-rest). Builtin tool registrations
@@ -291,6 +311,7 @@ pub fn run_continue_handler_with_tools(
     runtime: WorkerRuntime,
     exporter: Arc<dyn SpanExporter>,
     tools: Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
+    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
 ) -> JobHandler {
     // Memory-store receipts live for the process; PG receipts are durable
     // per run (see `receipts_for_run`).
@@ -306,6 +327,7 @@ pub fn run_continue_handler_with_tools(
         let tools = Arc::clone(&tools);
         let memory_receipts = Arc::clone(&memory_receipts);
         let content_ring = content_ring.clone();
+        let computers = computers.clone();
         Box::pin(async move {
             handle_run_continue(
                 &store,
@@ -316,57 +338,12 @@ pub fn run_continue_handler_with_tools(
                 &tools,
                 &memory_receipts,
                 &content_ring,
+                &computers,
                 LEASE_RENEW_INTERVAL,
             )
             .await
         })
     })
-}
-
-/// `pi.ai.request` span for one provider usage event (TS pi-usage.ts
-/// allowlisted attributes; content attributes are never set here).
-fn usage_request_span(
-    run_id: &str,
-    provider: &str,
-    model: &str,
-    operation_kind: &Option<UsageOperationKind>,
-    usage: &AgentUsage,
-) -> SpanRecord {
-    let mut attributes = vec![
-        (
-            "rakazo.run.id".to_string(),
-            SpanAttr::Str(run_id.to_string()),
-        ),
-        (
-            "pi.ai.provider".to_string(),
-            SpanAttr::Str(provider.to_string()),
-        ),
-        ("pi.ai.model".to_string(), SpanAttr::Str(model.to_string())),
-    ];
-    if let Some(kind) = operation_kind {
-        attributes.push((
-            "pi.ai.operation".to_string(),
-            SpanAttr::Str(format!("{kind:?}").to_lowercase()),
-        ));
-    }
-    let mut push_tokens = |key: &str, value: Option<u64>| {
-        if let Some(v) = value {
-            attributes.push((
-                key.to_string(),
-                SpanAttr::I64(i64::try_from(v).unwrap_or(i64::MAX)),
-            ));
-        }
-    };
-    push_tokens("pi.ai.usage.input_tokens", usage.input_tokens);
-    push_tokens("pi.ai.usage.output_tokens", usage.output_tokens);
-    push_tokens("pi.ai.usage.cache_read_tokens", usage.cache_read_tokens);
-    push_tokens("pi.ai.usage.cache_write_tokens", usage.cache_write_tokens);
-    push_tokens("pi.ai.usage.reasoning_tokens", usage.reasoning_tokens);
-    push_tokens("pi.ai.usage.total_tokens", usage.total_tokens);
-    if let Some(cost) = usage.cost_usd {
-        attributes.push(("pi.ai.usage.cost".to_string(), SpanAttr::F64(cost)));
-    }
-    SpanRecord::new(SPAN_NAME_PI_AI_REQUEST, attributes)
 }
 
 /// Seed a run and enqueue its `run.continue` job (ids-only payload, as
@@ -411,6 +388,7 @@ async fn handle_run_continue(
     tools: &Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
     memory_receipts: &Arc<MemoryEffectReceipts>,
     content_ring: &Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    computers: &Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
     renew_interval: Duration,
 ) -> Result<HandlerOutcome, String> {
     let run_id = job
@@ -503,7 +481,14 @@ async fn handle_run_continue(
         store, ctx, job, &run_id, &fence_shared, &lease_lost, &run_signal, renew_interval,
     );
 
-    let prepared = match crate::run_context::prepare(store, &record, content_ring.as_deref()).await {
+    let prepared = match crate::run_context::prepare(
+        store,
+        &record,
+        content_ring.as_deref(),
+        computers.as_ref().map(|c| c.as_ref()),
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => {
             tracing::warn!(%run_id, class = error.class(), "run context could not be loaded");
@@ -527,7 +512,11 @@ async fn handle_run_continue(
         (Some(scope), RunStore::Pg(pg_store)) if scope.canonical => {
             Some(
                 crate::run_tools::execute::build_pg_executor(
-                    pg_store.pool().clone(), scope, content_ring.clone(), run_signal.clone(),
+                    pg_store.pool().clone(),
+                    scope,
+                    content_ring.clone(),
+                    run_signal.clone(),
+                    computers.clone(),
                 )
                 .await?,
             )
@@ -654,7 +643,7 @@ async fn handle_run_continue(
                         operation_kind,
                         usage,
                         ..
-                    } => exporter.export_span(&usage_request_span(
+                    } => exporter.export_span(&usage::usage_request_span(
                         &run_id,
                         provider,
                         model,

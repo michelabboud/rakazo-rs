@@ -207,7 +207,7 @@ impl Fixture {
         run: &RunRecord,
         ring: Option<&ContentKeyRing>,
     ) -> Result<rakazo_adapters::AgentRunRequest, ContextError> {
-        prepare(&RunStore::pg(self.pool.clone()), run, ring)
+        prepare(&RunStore::pg(self.pool.clone()), run, ring, None)
             .await
             .map(|prepared| prepared.request)
     }
@@ -1020,25 +1020,25 @@ async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_se
         }
         sqlx::query(r#"UPDATE bots SET "modelProvider"='openai',"modelId"='selected',"modelCredentialId"=$2 WHERE id=$1"#)
             .bind(&db.bot).bind(db.id("credential_owner")).execute(&db.pool).await.unwrap();
-        let turn = load(&db.pool, &run, None, Some(&key)).await.unwrap();
+        let turn = load(&db.pool, &run, None, Some(&key), None).await.unwrap();
         let mut request = rakazo_adapters::AgentRunRequest::default();
         turn.populate(&mut request, baseline(0));
         assert_eq!(request.model.context_window, Some(80_000));
         assert_eq!(request.model.max_tokens, Some(700));
-        assert!(matches!(load(&db.pool, &run, None, Some("wrong key")).await, Err(ContextError::ModelSettings)));
+        assert!(matches!(load(&db.pool, &run, None, Some("wrong key"), None).await, Err(ContextError::ModelSettings)));
         let member_secret = db.id("secret_member");
         sqlx::query("UPDATE secrets SET ciphertext='unreadable' WHERE id=$1")
             .bind(&member_secret).execute(&db.pool).await.unwrap();
-        assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        assert!(matches!(load(&db.pool, &run, None, Some(&key), None).await, Err(ContextError::ModelSettings)));
         sqlx::query("DELETE FROM secrets WHERE id=$1")
             .bind(&member_secret).execute(&db.pool).await.unwrap();
-        let turn = load(&db.pool, &run, None, None).await.unwrap();
+        let turn = load(&db.pool, &run, None, None, None).await.unwrap();
         let mut request = rakazo_adapters::AgentRunRequest::default();
         turn.populate(&mut request, baseline(0));
         assert_eq!((request.model.context_window, request.model.max_tokens), (None, None));
         sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
             .bind(&db.bot).bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
-        assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        assert!(matches!(load(&db.pool, &run, None, Some(&key), None).await, Err(ContextError::ModelSettings)));
 
         // The real schema forbids a dangling credential reference, so
         // the missing organization connection is a credential whose
@@ -1054,7 +1054,7 @@ async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_se
         sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
             .bind(&db.bot).bind(&missing_credential)
             .execute(&db.pool).await.unwrap();
-        assert!(matches!(load(&db.pool, &run, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        assert!(matches!(load(&db.pool, &run, None, Some(&key), None).await, Err(ContextError::ModelSettings)));
         sqlx::query(r#"UPDATE bots SET "modelCredentialId"=$2 WHERE id=$1"#)
             .bind(&db.bot).bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
         sqlx::query("DELETE FROM user_model_credentials WHERE id=$1")
@@ -1065,21 +1065,21 @@ async fn pg_model_window_uses_the_run_users_connection_and_reports_unreadable_se
         sqlx::query("UPDATE user_model_credentials SET provider='openai-compatible' WHERE id=$1")
             .bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
         let compatible = run.clone().with_model("openai-compatible", "selected");
-        assert!(matches!(load(&db.pool, &compatible, None, Some(&key)).await, Err(ContextError::ModelSettings)));
+        assert!(matches!(load(&db.pool, &compatible, None, Some(&key), None).await, Err(ContextError::ModelSettings)));
         sqlx::query(r#"UPDATE bots SET "modelCredentialId"=NULL WHERE id=$1"#)
             .bind(&db.bot).execute(&db.pool).await.unwrap();
 
         let api = db.run("deployment_limits", &db.thread, &db.member, "api", 2, "Test").await;
         sqlx::query("UPDATE public.rakazo_runs SET model_provider='openai',model_id='selected' WHERE run_id=$1")
             .bind(&api.run_id).execute(&db.pool).await.unwrap();
-        let turn = load(&db.pool, &api, None, None).await.unwrap();
+        let turn = load(&db.pool, &api, None, None, None).await.unwrap();
         let mut request = rakazo_adapters::AgentRunRequest::default();
         turn.populate(&mut request, baseline(0));
         assert_eq!(request.model.context_window, None);
 
         sqlx::query(r#"DELETE FROM user_model_credentials WHERE id=$1"#)
             .bind(db.id("credential_member")).execute(&db.pool).await.unwrap();
-        let turn = load(&db.pool, &run, None, Some(&key)).await.unwrap();
+        let turn = load(&db.pool, &run, None, Some(&key), None).await.unwrap();
         let mut request = rakazo_adapters::AgentRunRequest::default();
         turn.populate(&mut request, baseline(0));
         assert_eq!(request.model.context_window, None);

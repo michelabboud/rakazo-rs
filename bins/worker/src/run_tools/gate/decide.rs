@@ -228,6 +228,43 @@ impl CallGate for PersonGate {
                     }
                 }
             }
+            // ACC-24 (G4): a connected computer that cannot
+            // run this tool refuses before any card or row.
+            if rakazo_core::computers::host_screen::USER_COMPUTER_TOOLS
+                .contains(&prepared.name.as_str())
+                && prepared.approved_key.is_none()
+                && ctx
+                    .approved_replays_snapshot()
+                    .first()
+                    .map(|replay| replay.kind != prepared.name)
+                    .unwrap_or(true)
+            {
+                let blocked = match ctx.trust().load_approval_rules().await {
+                    Ok(rules) => resolve_call(&facts, prepared, &rules).decision
+                        == RuleDecision::Deny,
+                    Err(_) => false,
+                };
+                let verdict = super::super::user_computer::decide::verdict(
+                    &ctx,
+                    facts.mode,
+                    blocked,
+                    prepared,
+                )
+                .await;
+                if verdict == super::super::user_computer::decide::UcVerdict::Ask
+                    && let Some(message) = super::super::user_computer::mismatch(
+                        &ctx,
+                        &prepared.name.clone(),
+                        &prepared.args,
+                    )
+                    .await
+                {
+                    return Ok(GatePlan::Refuse {
+                        code: "user_computer_unsupported",
+                        message,
+                    });
+                }
+            }
             Self::state(&ctx).store_facts(execution_id, Arc::new(facts));
             Ok(GatePlan::Proceed)
         })
@@ -240,9 +277,13 @@ impl CallGate for PersonGate {
         spec: &ToolSpec,
         execution_id: &str,
     ) -> bool {
+        let own_computer = rakazo_core::computers::host_screen::USER_COMPUTER_TOOLS
+            .contains(&prepared.name.as_str());
         match Self::state(ctx).facts_for(execution_id) {
-            Some(facts) => facts.gated || default_needs_person(ctx, prepared, spec),
-            None => default_needs_person(ctx, prepared, spec),
+            Some(facts) => {
+                facts.gated || own_computer || default_needs_person(ctx, prepared, spec)
+            }
+            None => own_computer || default_needs_person(ctx, prepared, spec),
         }
     }
 
@@ -271,6 +312,50 @@ fn rewrite_watch_url(value: &mut Value, url: &str) {
     {
         watch["url"] = Value::String(url.to_owned());
     }
+}
+
+/// Resolve the standing rules for one call (the
+/// resolution `decide_with_facts` and the plan's
+/// own-computer check share).
+fn resolve_call(
+    facts: &CallFacts,
+    prepared: &PreparedCall,
+    rules: &[rakazo_contracts::integrations::ActionApprovalRule],
+) -> ResolvedApproval {
+    let name = prepared.name.as_str();
+    let alias_refs: Vec<&str> = facts
+        .approval_aliases
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let tools: Vec<ToolRef<'_>> = facts
+        .approval_tool_names
+        .iter()
+        .map(|tool_name| ToolRef {
+            name: tool_name,
+            aliases: if tool_name == &facts.approval_name {
+                &alias_refs
+            } else {
+                &[]
+            },
+            connector_kind: facts.via_connector.then_some(facts.connector_kind.as_str()),
+            read_only: facts.declared_read_only_for(tool_name),
+            connection_id: facts.approval_scope.as_ref().and_then(|scope| scope.connection_id.as_deref()),
+            connection_revision: facts.approval_scope.as_ref().and_then(|scope| scope.connection_revision),
+        })
+        .collect();
+    let wrapper = WrapperRef {
+        tool: ToolRef {
+            name,
+            aliases: &alias_refs,
+            connector_kind: facts.via_connector.then_some(facts.connector_kind.as_str()),
+            read_only: prepared.declared_read_only,
+            connection_id: facts.approval_scope.as_ref().and_then(|scope| scope.connection_id.as_deref()),
+            connection_revision: facts.approval_scope.as_ref().and_then(|scope| scope.connection_revision),
+        },
+        force_ask: facts.approval_scope.is_some(),
+    };
+    resolve_action_approval_for_tools(&tools, Some(&wrapper), facts.site.as_deref(), rules)
 }
 
 async fn decide_with_facts(
@@ -337,48 +422,13 @@ async fn decide_with_facts(
         }
     }
 
-    if !facts.gated {
+    if !facts.gated
+        && !rakazo_core::computers::host_screen::USER_COMPUTER_TOOLS.contains(&name)
+    {
         return Decision::Run { reviewed: false };
     }
 
-    let alias_refs: Vec<&str> = facts
-        .approval_aliases
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let tools: Vec<ToolRef<'_>> = facts
-        .approval_tool_names
-        .iter()
-        .map(|tool_name| ToolRef {
-            name: tool_name,
-            aliases: if tool_name == &facts.approval_name {
-                &alias_refs
-            } else {
-                &[]
-            },
-            connector_kind: facts.via_connector.then_some(facts.connector_kind.as_str()),
-            read_only: facts.declared_read_only_for(tool_name),
-            connection_id: facts.approval_scope.as_ref().and_then(|scope| scope.connection_id.as_deref()),
-            connection_revision: facts.approval_scope.as_ref().and_then(|scope| scope.connection_revision),
-        })
-        .collect();
-    let wrapper = WrapperRef {
-        tool: ToolRef {
-            name,
-            aliases: &alias_refs,
-            connector_kind: facts.via_connector.then_some(facts.connector_kind.as_str()),
-            read_only: prepared.declared_read_only,
-            connection_id: facts.approval_scope.as_ref().and_then(|scope| scope.connection_id.as_deref()),
-            connection_revision: facts.approval_scope.as_ref().and_then(|scope| scope.connection_revision),
-        },
-        force_ask: facts.approval_scope.is_some(),
-    };
-    let resolved = resolve_action_approval_for_tools(
-        &tools,
-        Some(&wrapper),
-        facts.site.as_deref(),
-        &rules,
-    );
+    let resolved = resolve_call(&facts, prepared, &rules);
     let mode = if name == "suggest_approval_rule" && facts.mode == ApprovalMode::Never {
         ApprovalMode::Ask
     } else {
@@ -394,17 +444,41 @@ async fn decide_with_facts(
         && (facts.outside_screenshot
             || ((name == "respond_agent_connection" || name == "place_call")
                 && (!owner_started || tainted)));
-    let outcome = plan_action_gate(&GateInput {
-        resolved: &resolved,
-        mode,
-        mandatory: facts.mandatory_in_any_run,
-        steerable,
-        consequential: facts.requires_approval_by_default,
-        review_only: facts.review_only,
-        checker_configured: gate.reviewer.is_some(),
-        new_destination: facts.site_new,
-        purchase: facts.paying,
-    });
+    // ACC-24 (G1/G2): the own-computer tools take the
+    // computer gate's verdict instead of the mode plan.
+    let uc_verdict = if rakazo_core::computers::host_screen::USER_COMPUTER_TOOLS
+        .contains(&name)
+    {
+        Some(
+            super::super::user_computer::decide::verdict(
+                &ctx,
+                facts.mode,
+                resolved.decision == RuleDecision::Deny,
+                prepared,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    if let Some(super::super::user_computer::decide::UcVerdict::Allow) = uc_verdict {
+        return Decision::Run { reviewed: false };
+    }
+    let outcome = match uc_verdict {
+        Some(super::super::user_computer::decide::UcVerdict::Ask) => GateOutcome::Ask,
+        Some(super::super::user_computer::decide::UcVerdict::DenyBlocked) => GateOutcome::Deny,
+        _ => plan_action_gate(&GateInput {
+            resolved: &resolved,
+            mode,
+            mandatory: facts.mandatory_in_any_run,
+            steerable,
+            consequential: facts.requires_approval_by_default,
+            review_only: facts.review_only,
+            checker_configured: gate.reviewer.is_some(),
+            new_destination: facts.site_new,
+            purchase: facts.paying,
+        }),
+    };
     match outcome {
         GateOutcome::Allow => {
             PersonGate::mark_given(&ctx, &facts, prepared);

@@ -532,6 +532,13 @@ async fn pg_turn_wiring_capture_save_requeue() {
             }),
             disabled_tools: HashSet::new(),
             canonical: true,
+        user_computer_owner: None,
+        user_computer: rakazo_worker::run_tools::facts::UserComputerState::None,
+        user_computer_connected: false,
+        phone_app_usage: false,
+        owner_computer_routine: false,
+        user_computer_shell: false,
+        user_computer_screen: false,
         };
 
         let mut request = AgentRunRequest {

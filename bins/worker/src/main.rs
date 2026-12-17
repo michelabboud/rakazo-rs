@@ -136,10 +136,29 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let pg_routines = dispatch::pg_routine_repository(&config)
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-    let mut registry = dispatch::default_registry_with_exporter(
+    // ACC-14: the paired-computer client (the worker holds no
+    // sockets; requests forward to the API process holding them).
+    // ACC-24: consumed by the own-computer tools.
+    let paired_computers = job_queue.pool().map(|pool| {
+        let store: Arc<dyn rakazo_adapters::paired_computer::hub::DeviceStore> =
+            Arc::new(rakazo_db::device_connections::PgDeviceStore::new(pool));
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Arc::new(rakazo_adapters::paired_computer::PairedComputers::new(
+            store,
+            None,
+            &std::env::var("ENCRYPTION_KEY").unwrap_or_default(),
+            http,
+        ))
+    });
+
+    let mut registry = dispatch::default_registry_with_computers(
         Arc::clone(&store),
         worker_runtime,
         Arc::clone(&span_exporter),
+        paired_computers.map(|c| c as Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>),
     );
     register_background_handlers(
         &mut registry,
@@ -187,24 +206,6 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             messaging_delivery::messaging_reply_handler(delivery),
         );
     }
-
-    // ACC-14: the paired-computer client (the worker holds no
-    // sockets; requests forward to the API process holding them).
-    // The computer tools consume it from ACC-24.
-    let _paired_computers = job_queue.pool().map(|pool| {
-        let store: Arc<dyn rakazo_adapters::paired_computer::hub::DeviceStore> =
-            Arc::new(rakazo_db::device_connections::PgDeviceStore::new(pool));
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
-        Arc::new(rakazo_adapters::paired_computer::PairedComputers::new(
-            store,
-            None,
-            &std::env::var("ENCRYPTION_KEY").unwrap_or_default(),
-            http,
-        ))
-    });
 
     let stopping = AbortSignal::new();
     let drain = RunDrain::new(

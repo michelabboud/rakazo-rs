@@ -120,6 +120,13 @@ fn scope(fx: &Fx) -> RunToolScope {
         }),
         disabled_tools: HashSet::new(),
         canonical: true,
+        user_computer_owner: None,
+        user_computer: rakazo_worker::run_tools::facts::UserComputerState::None,
+        user_computer_connected: false,
+        phone_app_usage: false,
+        owner_computer_routine: false,
+        user_computer_shell: false,
+        user_computer_screen: false,
     }
 }
 
@@ -418,7 +425,7 @@ async fn pg_gate_installed_in_pg_executor() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "gateinstall").await;
-        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new())
+        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new(), None)
             .await
             .expect("production executor builds");
         let catalog = executor.catalog();

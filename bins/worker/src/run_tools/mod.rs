@@ -12,6 +12,7 @@ pub mod facts;
 pub mod feedback;
 pub mod gate;
 pub mod occurrence;
+pub mod owner_device;
 pub mod post;
 pub mod preferences;
 pub mod probe;
@@ -20,6 +21,7 @@ pub mod registry;
 pub mod replay;
 pub mod reply;
 pub mod schema;
+pub mod user_computer;
 
 pub use context::{RunSource, RunToolContext, RunToolScope, ToolDeps};
 pub use execute::{CallGate, Decision, GatePlan, NoPersonGate, RunToolExecutor};
@@ -34,6 +36,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     ask_user::register(registrar, _deps);
     feedback::register(registrar, _deps);
     preferences::register(registrar, _deps);
+    user_computer::register(registrar, _deps);
     // areas:end
     let _ = registrar;
 }

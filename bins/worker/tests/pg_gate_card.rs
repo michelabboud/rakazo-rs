@@ -118,6 +118,13 @@ fn scope(fx: &Fx, trigger: &str) -> RunToolScope {
         }),
         disabled_tools: HashSet::new(),
         canonical: true,
+        user_computer_owner: None,
+        user_computer: rakazo_worker::run_tools::facts::UserComputerState::None,
+        user_computer_connected: false,
+        phone_app_usage: false,
+        owner_computer_routine: false,
+        user_computer_shell: false,
+        user_computer_screen: false,
     }
 }
 
@@ -207,6 +214,13 @@ fn ctx_lease_scope(ctx: &RunToolContext) -> RunToolScope {
         lease: ctx.lease.clone(),
         disabled_tools: ctx.disabled_tools.clone(),
         canonical: true,
+        user_computer_owner: None,
+        user_computer: rakazo_worker::run_tools::facts::UserComputerState::None,
+        user_computer_connected: false,
+        phone_app_usage: false,
+        owner_computer_routine: false,
+        user_computer_shell: false,
+        user_computer_screen: false,
     }
 }
 

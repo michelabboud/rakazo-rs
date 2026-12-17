@@ -4,7 +4,7 @@ use super::*;
 async fn no_canonical_thread_preserves_a_memory_run_prompt() {
     let store = RunStore::new();
     let run = RunRecord::new("run", "bot", "legacy-thread", "hello").with_model("local", "test");
-    let prepared = prepare(&store, &run, None).await.unwrap();
+    let prepared = prepare(&store, &run, None, None).await.unwrap();
     assert!(!prepared.saved_thread);
     let request = prepared.request;
     assert_eq!(request.prompt, "hello");
@@ -18,7 +18,7 @@ async fn no_key_ring_refuses_a_sealed_memory_run_prompt() {
     let store = RunStore::new();
     let run = RunRecord::new("run", "bot", "legacy-thread", "rkz1:key:unreadable");
     assert!(matches!(
-        prepare(&store, &run, None).await,
+        prepare(&store, &run, None, None).await,
         Err(ContextError::Content(ContentReadError::MissingKeyRing))
     ));
 }

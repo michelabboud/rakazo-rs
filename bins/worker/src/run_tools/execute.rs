@@ -368,6 +368,14 @@ impl RunToolExecutor {
     fn taint_if(&self, tool_name: &str) {
         if tool_result_taints_run(tool_name) {
             self.ctx.state.taint();
+            // ACC-24 (Y6): own-computer results taint the
+            // run but not beyond the own computer; every
+            // other outside result does both.
+            if !rakazo_core::computers::host_screen::USER_COMPUTER_TOOLS
+                .contains(&tool_name)
+            {
+                self.ctx.state.taint_beyond_own_computer();
+            }
         }
     }
 
@@ -949,8 +957,9 @@ pub async fn build_pg_executor(
     scope: &RunToolScope,
     ring: Option<Arc<ContentKeyRing>>,
     signal: rakazo_adapters::types::AbortSignal,
+    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
 ) -> Result<Arc<RunToolExecutor>, String> {
-    let deps = ToolDeps::from_pool(pool, ring);
+    let deps = ToolDeps::from_pool(pool, ring).with_computers(computers);
     let mut registrar = ToolRegistrar::default();
     register_areas(&mut registrar, &deps);
     let ctx = Arc::new(RunToolContext::new(deps, scope.clone(), signal, BTreeSet::new()));

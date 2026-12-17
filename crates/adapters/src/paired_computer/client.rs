@@ -66,6 +66,57 @@ pub struct ConnectedDevice {
     pub device_id: String,
     pub name: String,
     pub platform: String,
+    /// Screen control only, no shell (TS `screenOnly`); paired
+    /// desktops are never screen-only.
+    pub screen_only: bool,
+}
+
+/// One paired computer as the tools see it (TS
+/// `UserComputerSummary`): the wire summary plus
+/// screen-only-ness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSummary {
+    pub device_id: String,
+    pub name: String,
+    pub platform: Option<String>,
+    pub connected: bool,
+    pub bound: Option<bool>,
+    pub screen_only: bool,
+}
+
+/// The gateway the run tools reach paired computers through
+/// (TS `UserDeviceGateway`). `PairedComputers` is the
+/// production implementation; tests substitute a fake.
+/// One computer request's frame stream.
+pub type RequestStream = Pin<Box<dyn Stream<Item = Result<Value, ClientError>> + Send>>;
+
+/// The future producing a request stream.
+pub type RequestFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<RequestStream, ClientError>> + Send + 'a>>;
+
+pub trait UserDeviceGateway: Send + Sync {
+    fn connected<'a>(
+        &'a self,
+        user_id: &'a str,
+        device_id: Option<&'a str>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<ConnectedDevice>, String>> + Send + 'a>>;
+
+    fn list<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<DeviceSummary>, String>> + Send + 'a>>;
+
+    fn paired_since<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<NaiveDateTime>, String>> + Send + 'a>>;
+
+    fn request<'a>(
+        &'a self,
+        user_id: &'a str,
+        request: HostComputerRequest,
+        device_id: Option<&'a str>,
+    ) -> RequestFuture<'a>;
 }
 
 enum RawSource {
@@ -225,6 +276,7 @@ impl PairedComputers {
             device_id: row.device_id,
             name: row.name,
             platform: row.platform,
+            screen_only: false,
         }))
     }
 
@@ -386,5 +438,60 @@ impl PairedComputers {
                 .await;
         }
         Ok(())
+    }
+}
+
+impl UserDeviceGateway for PairedComputers {
+    fn connected<'a>(
+        &'a self,
+        user_id: &'a str,
+        device_id: Option<&'a str>,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<ConnectedDevice>, String>> + Send + 'a>>
+    {
+        Box::pin(async move { self.connected(user_id, device_id).await })
+    }
+
+    fn list<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<DeviceSummary>, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Ok(self
+                .list(user_id)
+                .await?
+                .into_iter()
+                .map(|row| DeviceSummary {
+                    device_id: row.device_id,
+                    name: row.name,
+                    platform: row.platform,
+                    connected: row.connected,
+                    bound: row.bound,
+                    screen_only: false,
+                })
+                .collect())
+        })
+    }
+
+    fn paired_since<'a>(
+        &'a self,
+        user_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<NaiveDateTime>, String>> + Send + 'a>>
+    {
+        Box::pin(async move { self.paired_since(user_id).await })
+    }
+
+    fn request<'a>(
+        &'a self,
+        user_id: &'a str,
+        request: HostComputerRequest,
+        device_id: Option<&'a str>,
+    ) -> Pin<Box<dyn std::future::Future<
+        Output = Result<Pin<Box<dyn Stream<Item = Result<Value, ClientError>> + Send>>, ClientError>,
+    > + Send + 'a>> {
+        Box::pin(async move {
+            let stream = self.request(user_id, &request, device_id).await?;
+            Ok(Box::pin(stream) as Pin<Box<dyn Stream<Item = Result<Value, ClientError>> + Send>>)
+        })
     }
 }

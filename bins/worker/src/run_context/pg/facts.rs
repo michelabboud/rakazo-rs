@@ -21,6 +21,7 @@ fn warn_facts_read(what: &str, error: sqlx::Error) {
 /// Gather the run facts (TS `createRunFacts` reads):
 /// teammates, public mail address, labs, and the
 /// derived owner/helper/nonce/reply fields.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn build_facts(
     loader: &mut Loader<'_>,
     prompt: &str,
@@ -29,6 +30,7 @@ pub(super) async fn build_facts(
     disabled_tools: &HashSet<String>,
     source_nonce: Option<String>,
     external: bool,
+    computers: Option<&dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
 ) -> Result<RunFacts, ContextError> {
 // TOOL-39 step B: gather the start-of-run facts
 // once, in this snapshot (TS createRunFacts).
@@ -91,6 +93,63 @@ let facts = {
         None
     })
     .unwrap_or_default();
+    // ACC-24 (A:623-655): whose computer this run may
+    // use (D1 over a D2-checked routine), and whether
+    // one is paired. The phone grant is ACC-16's fill.
+    let owner_computer_routine = if loader.scope.trigger == "routine" {
+        crate::run_tools::owner_device::routine_run_uses_owner_computer(
+            &mut *loader.conn,
+            &crate::run_tools::owner_device::RoutineRunRef {
+                trigger: &loader.scope.trigger,
+                routine_id: loader.scope.routine_id.as_deref(),
+                user_id: &loader.scope.user_id,
+                bot_id: &loader.scope.bot_id,
+                task_id: loader.scope.task_id.as_deref(),
+                thread_is_group: loader.scope.group_id.is_some(),
+            },
+        )
+        .await?
+    } else {
+        false
+    };
+    let user_computer_owner = crate::run_tools::owner_device::user_computer_owner(
+        conversation_trigger,
+        conversation_source_is_user,
+        non_owner_chat,
+        &loader.scope.user_id,
+        &loader.scope.owner_id,
+        owner_computer_routine,
+    );
+    let (user_computer, user_computer_connected, user_computer_shell, user_computer_screen) = match (&user_computer_owner, computers) {
+        (Some(owner), Some(gateway)) if !disabled_tools.contains("user_computer_shell") => {
+            match gateway.list(owner).await {
+                Ok(devices) if !devices.is_empty() => {
+                    let shell = devices.iter().any(|device| !device.screen_only);
+                    let screen = devices.iter().any(|device| {
+                        rakazo_core::computers::host_screen::has_screen_control(
+                            device.platform.as_deref(),
+                        )
+                    });
+                    if shell || screen {
+                        (
+                            crate::run_tools::facts::UserComputerState::Paired,
+                            devices.iter().any(|device| device.connected),
+                            shell,
+                            screen,
+                        )
+                    } else {
+                        (crate::run_tools::facts::UserComputerState::None, false, false, false)
+                    }
+                }
+                Ok(_) => (crate::run_tools::facts::UserComputerState::Unpaired, false, false, false),
+                Err(error) => {
+                    tracing::warn!(error = %error, "paired computers read failed; continuing not asked");
+                    (crate::run_tools::facts::UserComputerState::None, false, false, false)
+                }
+            }
+        }
+        _ => (crate::run_tools::facts::UserComputerState::None, false, false, false),
+    };
     let deployment_labs: Vec<String> =
         if std::env::var("TICKET_BOARD_ENABLED").as_deref() == Ok("true") {
             vec!["board".to_owned()]
@@ -131,6 +190,13 @@ let facts = {
         member_user_id: loader.scope.member_user_id.clone(),
         external,
         trigger: loader.scope.trigger.clone(),
+        user_computer,
+        user_computer_connected,
+        phone_app_usage: false,
+        user_computer_owner,
+        owner_computer_routine,
+        user_computer_shell,
+        user_computer_screen,
     }
 };
     Ok(facts)
