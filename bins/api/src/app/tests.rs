@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) mod labs;
+
 #[test]
 fn store_kind_defaults_to_memory() {
     assert_eq!(store_kind(None), StoreKind::Memory);

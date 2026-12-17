@@ -568,6 +568,7 @@ pub struct UserRecord {
     pub password_hash: Option<String>,
     pub email_verified: bool,
     pub image: Option<String>,
+    pub labs: crate::auth_guard::UserLabs,
     /// Directory deactivation stamp (TS `deactivatedAt` additional
     /// field, directory.ts `DEACTIVATED_AT_FIELD`); `None` is active.
     pub deactivated_at_unix: Option<i64>,
@@ -715,6 +716,7 @@ pub(crate) fn otp_user(email: AdmittedEmail, name: Option<&str>, now_unix: i64) 
         password_hash: None,
         email_verified: true,
         image: None,
+        labs: Vec::new(),
         deactivated_at_unix: None,
         created_at_unix: now_unix,
         updated_at_unix: now_unix,
@@ -750,6 +752,7 @@ fn external_user(
         password_hash: None,
         email_verified,
         image,
+        labs: Vec::new(),
         deactivated_at_unix: None,
         created_at_unix: now,
         updated_at_unix: now,

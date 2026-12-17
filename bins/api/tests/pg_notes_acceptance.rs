@@ -2,12 +2,15 @@
 
 mod support;
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use support::{Area, Session, wait_for_blocked_requests, with_area};
+use support::{Area, ExpectedReply, Session, wait_for_blocked_requests, with_area};
 
 const MISSING: &str = "Resource not found";
 const LOCKED: &str = "Only this bot's creator or a Space owner can change this bot's settings.";
+const PAUSED: &str = "This space is paused";
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
@@ -44,6 +47,9 @@ async fn trusted_link_sites_are_account_scoped_and_durable() {
         let snapshot = async || trusted_rows(&area.pool).await;
         let before = snapshot().await;
         assert_eq!(before.as_array().expect("trusted rows").len(), 3);
+        assert!(before.as_array().unwrap().iter().any(|row| {
+            row["userId"] == area.owner.user_id && row["site"] == "alice.github.io"
+        }));
         for (value, message) in [
             (
                 json!({"url": "mailto:owner@example.com"}),
@@ -100,6 +106,46 @@ async fn trusted_link_sites_are_account_scoped_and_durable() {
         )
         .await;
 
+        trust(&area, &area.member, "https://member.example").await;
+        let snapshot = async || trusted_rows(&area.pool).await;
+        // A site is a value, and an account's list follows its user across spaces.
+        area.assert_scoped(
+            &area.owner,
+            &area.other,
+            &[
+                (
+                    "trustedLinkSites/list",
+                    Value::Null,
+                    ExpectedReply::Ok(json!(["alice.github.io", "zeta.example"])),
+                ),
+                (
+                    "trustedLinkSites/remove",
+                    json!({"site": "member.example"}),
+                    ExpectedReply::Ok(json!({"ok": true})),
+                ),
+            ],
+            snapshot,
+        )
+        .await;
+        area.assert_scoped(
+            &area.member,
+            &area.primary,
+            &[
+                (
+                    "trustedLinkSites/list",
+                    Value::Null,
+                    ExpectedReply::Ok(json!(["member.example", "zeta.example"])),
+                ),
+                (
+                    "trustedLinkSites/remove",
+                    json!({"site": "alice.github.io"}),
+                    ExpectedReply::Ok(json!({"ok": true})),
+                ),
+            ],
+            snapshot,
+        )
+        .await;
+
         for _ in 0..2 {
             assert_eq!(
                 area.rpc(
@@ -119,8 +165,33 @@ async fn trusted_link_sites_are_account_scoped_and_durable() {
         );
         assert_eq!(
             sites(&area, &area.member, &area.primary).await,
-            json!(["zeta.example"])
+            json!(["member.example", "zeta.example"])
         );
+        area.pause_primary().await;
+        let before = snapshot().await;
+        area.rpc(
+            Some(&area.owner),
+            &area.primary,
+            "trustedLinkSites/list",
+            Value::Null,
+        )
+        .await
+        .error(403, "SPACE_PAUSED", PAUSED);
+        area.rpc(
+            Some(&area.owner),
+            &area.primary,
+            "trustedLinkSites/remove",
+            json!({"site": "alice.github.io"}),
+        )
+        .await
+        .error(403, "SPACE_PAUSED", PAUSED);
+        assert!(
+            snapshot().await == before,
+            "paused calls changed trusted sites"
+        );
+        area.rpc(Some(&area.owner), &area.primary, "spaces/list", Value::Null)
+            .await
+            .ok();
     })
     .await;
 }
@@ -278,6 +349,9 @@ async fn scratchpad_is_durable_and_applies_member_and_locked_bot_rules() {
             json!([member_note])
         );
         let before = scratch_state(&area.pool).await;
+        assert!(before["items"].as_array().unwrap().iter().any(|row| {
+            row["id"] == *id && row["spaceId"] == area.primary && row["title"] == "Plan revised"
+        }));
 
         let calls = [
             ("scratchpad/list", json!({"botId": shared})),
@@ -293,6 +367,17 @@ async fn scratchpad_is_durable_and_applies_member_and_locked_bot_rules() {
         ];
         area.assert_refused(&calls, async || scratch_state(&area.pool).await)
             .await;
+        let foreign_calls = calls.clone().map(|(procedure, input)| {
+            (
+                procedure,
+                input,
+                ExpectedReply::Error(404, "NOT_FOUND", MISSING),
+            )
+        });
+        area.assert_scoped(&area.owner, &area.other, &foreign_calls, async || {
+            scratch_state(&area.pool).await
+        })
+        .await;
         for bot in [foreign, archived] {
             area.rpc(
                 Some(&area.owner),
@@ -373,21 +458,24 @@ async fn scratchpad_is_durable_and_applies_member_and_locked_bot_rules() {
         .await
         .unwrap();
         let with_history = scratch_state(&area.pool).await;
-        for (procedure, input) in [
-            (
-                "scratchpad/update",
-                json!({"itemId": historical, "title": "Denied"}),
-            ),
-            ("scratchpad/remove", json!({"itemId": historical})),
-        ] {
-            area.rpc(Some(&area.member), &area.primary, procedure, input)
-                .await
-                .error(403, "FORBIDDEN", LOCKED);
-        }
-        assert!(
-            scratch_state(&area.pool).await == with_history,
-            "locked operations changed rows"
-        );
+        area.assert_scoped(
+            &area.member,
+            &area.primary,
+            &[
+                (
+                    "scratchpad/update",
+                    json!({"itemId": historical, "title": "Denied"}),
+                    ExpectedReply::Error(403, "FORBIDDEN", LOCKED),
+                ),
+                (
+                    "scratchpad/remove",
+                    json!({"itemId": historical}),
+                    ExpectedReply::Error(403, "FORBIDDEN", LOCKED),
+                ),
+            ],
+            async || scratch_state(&area.pool).await,
+        )
+        .await;
         assert_eq!(
             with_history["items"].as_array().unwrap().len(),
             before["items"].as_array().unwrap().len() + 1
@@ -428,8 +516,65 @@ async fn scratchpad_is_durable_and_applies_member_and_locked_bot_rules() {
             list(&area, &area.owner, json!({"botId": private})).await,
             json!([owner_note])
         );
+        area.pause_primary().await;
+        let before = scratch_state(&area.pool).await;
+        area.rpc(
+            Some(&area.owner),
+            &area.primary,
+            "scratchpad/list",
+            json!({"botId": private}),
+        )
+        .await
+        .error(403, "SPACE_PAUSED", PAUSED);
+        area.rpc(
+            Some(&area.owner),
+            &area.primary,
+            "scratchpad/create",
+            json!({"botId": private, "title": "Paused"}),
+        )
+        .await
+        .error(403, "SPACE_PAUSED", PAUSED);
+        assert!(
+            scratch_state(&area.pool).await == before,
+            "paused calls changed scratchpad rows"
+        );
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn list_calls_do_not_wait_on_row_updates_and_private_threads_are_idempotent() {
+    with_area(false, async |area| {
+        let bot = area.bot(&area.primary, &area.owner, "private", false).await;
+        let mut holder = area.pool.begin().await.expect("begin row lock fixture");
+        for (lock, id) in [
+            ("SELECT id FROM spaces WHERE id = $1 FOR NO KEY UPDATE", &area.primary),
+            (r#"SELECT id FROM space_members WHERE "userId" = $1 AND "spaceId" = $2 FOR NO KEY UPDATE"#, &area.member.user_id),
+            ("SELECT id FROM bots WHERE id = $1 FOR NO KEY UPDATE", &bot),
+        ] {
+            let query = sqlx::query(lock).bind(id);
+            let query = if id == &area.member.user_id { query.bind(&area.primary) } else { query };
+            query.fetch_one(&mut *holder).await.expect("hold fixture row lock");
+        }
+        let (first, second, trusted) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                list(&area, &area.member, json!({"botId": bot})),
+                list(&area, &area.member, json!({"botId": bot})),
+                sites(&area, &area.member, &area.primary),
+            )
+        }).await.expect("list calls should finish while the row locks are held");
+        for reply in [first, second, trusted] {
+            assert_eq!(reply, json!([]));
+        }
+        holder.rollback().await.expect("release fixture row locks");
+        let count: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM threads WHERE "spaceId" = $1 AND "memberBotId" = $2 AND "memberUserId" = $3"#,
+        )
+        .bind(&area.primary).bind(bot).bind(&area.member.user_id)
+        .fetch_one(&area.pool).await.expect("count private threads");
+        assert_eq!(count, 1);
+    }).await;
 }
 
 #[tokio::test]

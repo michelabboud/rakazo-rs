@@ -72,6 +72,18 @@ pub struct ActorContext {
     pub native_session_id: Option<String>,
 }
 
+impl ActorContext {
+    /// A feature is enabled by the deployment or by the authenticated account.
+    pub fn lab_enabled(&self, feature: &str) -> bool {
+        deployment_lab_enabled(feature) || self.user_labs.iter().any(|lab| lab == feature)
+    }
+}
+
+fn deployment_lab_enabled(feature: &str) -> bool {
+    // TS deploymentLabsFromEnv only recognizes the literal value "true".
+    feature == "board" && std::env::var("TICKET_BOARD_ENABLED").as_deref() == Ok("true")
+}
+
 /// The credential shape a request presents, before any session lookup:
 /// the space header plus the cookie/Bearer pair the session read consumes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

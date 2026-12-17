@@ -100,21 +100,11 @@ fn check_id(id: &str) -> Result<(), RpcError> {
 }
 
 fn title(value: &str) -> Result<&str, RpcError> {
-    let trimmed = rpc_pg::trim(value);
-    if trimmed.is_empty()
-        || trimmed.encode_utf16().count() > SCRATCHPAD_ITEM_TITLE_MAX_LENGTH
-        || trimmed.contains('\0')
-    {
-        return Err(RpcError::validation_failed());
-    }
-    Ok(trimmed)
+    rpc_pg::validate_text(rpc_pg::trim(value), 1..=SCRATCHPAD_ITEM_TITLE_MAX_LENGTH)
 }
 
 fn notes(value: &str) -> Result<&str, RpcError> {
-    if value.encode_utf16().count() > MAX_NOTES_LENGTH || value.contains('\0') {
-        return Err(RpcError::validation_failed());
-    }
-    Ok(rpc_pg::trim(value))
+    rpc_pg::validate_text(value, 0..=MAX_NOTES_LENGTH).map(rpc_pg::trim)
 }
 
 fn status_name(status: ScratchpadItemStatus) -> &'static str {

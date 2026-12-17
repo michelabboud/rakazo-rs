@@ -4,6 +4,13 @@
 
 mod support;
 
+#[path = "pg_tickets/updates.rs"]
+mod updates;
+#[path = "pg_tickets/validation.rs"]
+mod validation;
+#[path = "pg_tickets/wakes.rs"]
+mod wake_cases;
+
 use std::{
     panic::{AssertUnwindSafe, resume_unwind},
     time::Duration,
@@ -12,10 +19,11 @@ use std::{
 use futures_util::{FutureExt, future::join_all};
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgListener};
-use support::{Area, Reply, Session, wait_for_blocked_requests, with_area};
+use support::{Area, ExpectedReply, Reply, Session, wait_for_blocked_requests, with_area};
 
 const CONCURRENT_CALLS: usize = 8;
 const NOTICE_WAIT: Duration = Duration::from_secs(10);
+const REFUSAL_FENCE: &str = "rakazo_ticket_acceptance_fence";
 const MISSING: &str = "Resource not found";
 const PREFIX_FIXED: &str = "Cannot change the ticket prefix once tickets exist.";
 const FIXED_UPDATED_AT: &str = "2002-01-01T00:00:00.123Z";
@@ -150,6 +158,8 @@ async fn first_ticket_commit_fixes_prefix_before_waiting_rename() {
                 reply = &mut create => panic!("create finished before the board write lock was released ({})", reply.status),
                 () = wait_for_blocked_requests(&area.pool, holder, 1) => {}
             }
+            // A timeout can indicate a second checkout inside a transaction.
+            // The holder, create, rename and lock probe use all four connections.
             let rename = owner_reply(&area, "boards/rename", json!({"name": "Denied", "ticketPrefix": "OPS"}));
             tokio::pin!(rename);
             tokio::select! {
@@ -327,11 +337,89 @@ async fn board_gate_access_and_ticket_errors_match_the_reference() {
             .await
             .ok();
         area.restart();
-        area.assert_refused(&all_routes(&own, id(&own_ticket)), async || {
-            ticket_rows(&area.pool).await
-        })
+        let mut listener = PgListener::connect_with(&area.pool)
+            .await
+            .expect("connect refusal listener");
+        listener
+            .listen("rakazo_events")
+            .await
+            .expect("listen for board signals");
+        listener
+            .listen(REFUSAL_FENCE)
+            .await
+            .expect("listen for refusal fence");
+        let snapshot = async || ticket_rows(&area.pool).await;
+        area.assert_refused(&all_routes(&own, id(&own_ticket)), snapshot)
+            .await;
+        area.assert_scoped(
+            &area.owner,
+            &area.other,
+            &[
+                (
+                    "tickets/list",
+                    json!({}),
+                    ExpectedReply::Ok(json!({"tickets": [other_ticket]})),
+                ),
+                (
+                    "tickets/list",
+                    json!({"boardId": board["id"]}),
+                    ExpectedReply::Error(400, "BAD_REQUEST", "Unknown board."),
+                ),
+                (
+                    "tickets/get",
+                    json!({"id": own_ticket["id"]}),
+                    ExpectedReply::Error(404, "NOT_FOUND", MISSING),
+                ),
+                (
+                    "tickets/comments",
+                    json!({"ticketId": own_ticket["id"]}),
+                    ExpectedReply::Error(404, "NOT_FOUND", MISSING),
+                ),
+                (
+                    "tickets/update",
+                    json!({"id": own_ticket["id"], "title": "Denied"}),
+                    ExpectedReply::Error(400, "BAD_REQUEST", "Ticket not found."),
+                ),
+                (
+                    "tickets/move",
+                    json!({"id": own_ticket["id"], "status": "doing"}),
+                    ExpectedReply::Error(400, "BAD_REQUEST", "Ticket not found."),
+                ),
+                (
+                    "tickets/comment",
+                    json!({"ticketId": own_ticket["id"], "body": "Denied"}),
+                    ExpectedReply::Error(400, "BAD_REQUEST", "Ticket not found."),
+                ),
+                (
+                    "tickets/create",
+                    json!({"assigneeBotId": own, "title": "Denied"}),
+                    ExpectedReply::Error(404, "NOT_FOUND", MISSING),
+                ),
+            ],
+            snapshot,
+        )
         .await;
-        let before = ticket_rows(&area.pool).await;
+        enable_board(&area, &area.member).await;
+        // Members with the lab can edit tickets, but only a bot owner can assign their bot.
+        area.assert_scoped(
+            &area.member,
+            &area.primary,
+            &[
+                (
+                    "tickets/update",
+                    json!({"id": own_ticket["id"], "assigneeBotId": own}),
+                    ExpectedReply::Error(400, "BAD_REQUEST", "Unknown bot."),
+                ),
+                (
+                    "tickets/create",
+                    json!({"title": "Denied", "assigneeBotId": own}),
+                    ExpectedReply::Error(400, "BAD_REQUEST", "Unknown bot."),
+                ),
+            ],
+            snapshot,
+        )
+        .await;
+        let before = snapshot().await;
         for (procedure, input, status, code, message) in [
             (
                 "tickets/list",
@@ -447,6 +535,7 @@ async fn board_gate_access_and_ticket_errors_match_the_reference() {
             ticket_rows(&area.pool).await == before,
             "refused operations changed ticket data"
         );
+        assert_no_board_signal(&area, &mut listener).await;
     })
     .await;
 }
@@ -666,7 +755,9 @@ async fn ticket_rows(pool: &PgPool) -> Value {
             (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM tickets t),
             (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM ticket_comments c),
             (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM runs r),
-            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM tasks t))"#,
+            (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM tasks t),
+            (SELECT jsonb_agg(to_jsonb(j) ORDER BY j.id) FROM public.rakazo_jobs j
+             JOIN runs r ON r.id = j.payload->>'runId' WHERE j.task = 'run.continue'))"#,
     )
     .fetch_one(pool)
     .await
@@ -741,6 +832,37 @@ async fn board_notice(listener: &mut PgListener, space_id: &str) {
     })
     .await
     .expect("board change signalled");
+}
+
+async fn assert_no_board_signal(area: &Area, listener: &mut PgListener) {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(REFUSAL_FENCE)
+        .bind(&area.primary)
+        .execute(&area.pool)
+        .await
+        .expect("send notification fence");
+    let topics = [
+        format!("space-changes:{}", area.primary),
+        format!("space-changes:{}", area.other),
+    ];
+    tokio::time::timeout(NOTICE_WAIT, async {
+        loop {
+            let notice = listener.recv().await.expect("receive notification fence");
+            if notice.channel() == REFUSAL_FENCE && notice.payload() == area.primary {
+                break;
+            }
+            if notice.channel() == "rakazo_events"
+                && let Ok(value) = serde_json::from_str::<Value>(notice.payload())
+            {
+                assert!(
+                    !topics.iter().any(|topic| value["topic"] == *topic),
+                    "a scoped or refused ticket call published an event"
+                );
+            }
+        }
+    })
+    .await
+    .expect("receive notification fence");
 }
 
 async fn wakes(area: &Area, owner: &Session, bot_id: &str) -> usize {

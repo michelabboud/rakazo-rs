@@ -1,5 +1,7 @@
 //! Common PostgreSQL RPC boundary for parsing, serialization, and safe errors.
 
+use std::ops::RangeInclusive;
+
 use rakazo_contracts::ids::Actor;
 use rakazo_db::tenant::{Tenant, TenantError};
 use serde::{Serialize, de::DeserializeOwned};
@@ -14,11 +16,12 @@ pub(crate) fn tenant(actor: &Actor) -> Tenant<'_> {
     }
 }
 
+/// Refuse explicit null for the named top-level fields that allow omission only.
 pub(crate) fn input<T: DeserializeOwned>(
     value: &Value,
-    optional_fields: &[&str],
+    non_null_if_present: &[&str],
 ) -> Result<T, RpcError> {
-    if optional_fields
+    if non_null_if_present
         .iter()
         .any(|field| value.get(field).is_some_and(Value::is_null))
     {
@@ -71,6 +74,14 @@ pub(crate) fn trim(value: &str) -> &str {
     value.trim_matches(|ch: char| ch == '\u{feff}' || (ch != '\u{85}' && ch.is_whitespace()))
 }
 
+/// Match the TypeScript string length and PostgreSQL's text representation.
+pub(crate) fn validate_text(value: &str, length: RangeInclusive<usize>) -> Result<&str, RpcError> {
+    if value.contains('\0') || !length.contains(&value.encode_utf16().count()) {
+        return Err(RpcError::validation_failed());
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -86,6 +97,24 @@ mod tests {
         auth_guard::ActorContext,
         rpc_misc2::{self, Misc2Store},
     };
+
+    #[tokio::test]
+    async fn trusted_site_rejects_nul_before_accessing_storage() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        pool.close().await;
+        let repo = rakazo_db::trusted_link_sites::TrustedLinkSitesRepository::new(pool);
+        let result = crate::rpc_trusted_link_sites_pg::dispatch(
+            &repo,
+            &rpc_misc2::fixture_actor(),
+            "trust",
+            &json!({"url": "https://example.com/\u{0}"}),
+        )
+        .await;
+        let error = result.expect_err("NUL must fail validation before storage");
+        assert_eq!(error.status, 400);
+        assert_eq!(error.message, "Input validation failed");
+    }
 
     #[tokio::test]
     async fn postgres_areas_fail_closed_on_unavailable_storage() {

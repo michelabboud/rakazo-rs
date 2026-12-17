@@ -37,11 +37,8 @@ pub(crate) async fn dispatch(
         }
         "trust" => {
             let input: TrustInput = rpc_pg::input(input, &[])?;
-            if input.url.is_empty() || input.url.encode_utf16().count() > MAX_URL_LENGTH {
-                return Err(RpcError::validation_failed());
-            }
-            let site =
-                url_site(&input.url).ok_or_else(|| RpcError::bad_request("Not a web link."))?;
+            let url = rpc_pg::validate_text(&input.url, 1..=MAX_URL_LENGTH)?;
+            let site = url_site(url).ok_or_else(|| RpcError::bad_request("Not a web link."))?;
             repo.trust(tenant, &site)
                 .await
                 .map_err(|error| rpc_pg::tenant_error("trustedLinkSites.trust", error))?;
@@ -49,13 +46,8 @@ pub(crate) async fn dispatch(
         }
         "remove" => {
             let input: RemoveInput = rpc_pg::input(input, &[])?;
-            if input.site.is_empty()
-                || input.site.encode_utf16().count() > MAX_SITE_LENGTH
-                || input.site.contains('\0')
-            {
-                return Err(RpcError::validation_failed());
-            }
-            repo.remove(tenant, &input.site)
+            let site = rpc_pg::validate_text(&input.site, 1..=MAX_SITE_LENGTH)?;
+            repo.remove(tenant, site)
                 .await
                 .map_err(|error| rpc_pg::tenant_error("trustedLinkSites.remove", error))?;
             Ok(json!({ "ok": true }))

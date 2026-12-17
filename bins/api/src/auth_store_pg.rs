@@ -120,7 +120,7 @@ pub const USER_BY_EMAIL_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
   u."name" AS name, a."password" AS password_hash,
   u."emailVerified" AS email_verified, u."createdAt" AS created_at,
   u."updatedAt" AS updated_at, u."image" AS image,
-  u."deactivatedAt" AS deactivated_at
+  u."deactivatedAt" AS deactivated_at, to_jsonb(u.labs) AS labs
   FROM "user" u
   LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
   WHERE u."email" = $1"#;
@@ -130,7 +130,7 @@ pub const USER_BY_ID_SQL: &str = r#"SELECT u."id" AS id, u."email" AS email,
   u."name" AS name, a."password" AS password_hash,
   u."emailVerified" AS email_verified, u."createdAt" AS created_at,
   u."updatedAt" AS updated_at, u."image" AS image,
-  u."deactivatedAt" AS deactivated_at
+  u."deactivatedAt" AS deactivated_at, to_jsonb(u.labs) AS labs
   FROM "user" u
   LEFT JOIN "account" a ON a."userId" = u."id" AND a."providerId" = 'credential'
   WHERE u."id" = $1"#;
@@ -163,7 +163,7 @@ pub const SESSION_BY_TOKEN_SQL: &str = r#"SELECT s."id" AS session_id,
   u."id" AS id, u."email" AS email, u."name" AS name,
   a."password" AS password_hash, u."emailVerified" AS email_verified,
   u."createdAt" AS created_at, u."updatedAt" AS updated_at,
-  u."image" AS image, u."deactivatedAt" AS deactivated_at,
+  u."image" AS image, u."deactivatedAt" AS deactivated_at, to_jsonb(u.labs) AS labs,
   ($2 AND EXISTS (SELECT 1 FROM "account" o
     WHERE o."userId" = u."id" AND o."providerId" = 'oidc')) AS oidc_bypass
   FROM "session" s
@@ -508,10 +508,24 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> PgAuthResult<UserRecord> {
             .try_get("email_verified")
             .map_err(registration_db_error)?,
         image: row.try_get::<Option<String>, _>("image").map_err(registration_db_error)?,
+        labs: user_labs(row.try_get("labs").map_err(registration_db_error)?),
         deactivated_at_unix: deactivated.map(dt_to_unix),
         created_at_unix: dt_to_unix(created),
         updated_at_unix: dt_to_unix(updated),
     })
+}
+
+fn user_labs(value: Option<serde_json::Value>) -> crate::auth_guard::UserLabs {
+    match value {
+        Some(serde_json::Value::Array(labs)) => labs
+            .into_iter()
+            .filter_map(|lab| match lab {
+                serde_json::Value::String(feature) => Some(feature),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn unix_ms_to_dt(ms: i64) -> DateTime<Utc> {

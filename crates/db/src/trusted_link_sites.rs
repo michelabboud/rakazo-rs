@@ -17,7 +17,7 @@ impl TrustedLinkSitesRepository {
     }
 
     pub async fn list(&self, tenant: Tenant<'_>) -> Result<Vec<String>, TenantError> {
-        let (mut tx, _) = tenant.begin(&self.pool).await?;
+        let (mut tx, _) = tenant.read(&self.pool).await?;
         let sites = sqlx::query_scalar(
             r#"SELECT site FROM trusted_link_sites WHERE "userId" = $1 ORDER BY site ASC"#,
         )

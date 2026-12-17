@@ -85,7 +85,7 @@ impl Area {
         join(&mut tx, &primary, &member, "member").await;
         join(&mut tx, &primary, &former, "member").await;
         join(&mut tx, &other, &former, "member").await;
-        join(&mut tx, &other, &owner, "member").await;
+        join(&mut tx, &other, &owner, "owner").await;
         join(&mut tx, &other, &outsider, "owner").await;
         tx.commit().await.expect("commit acceptance fixture");
 
@@ -116,6 +116,16 @@ impl Area {
                 .await
                 .expect("revoke test membership");
         assert_eq!(deleted.rows_affected(), 1);
+    }
+
+    #[allow(dead_code, reason = "each area compiles its own copy of the fixture")]
+    pub async fn pause_primary(&self) {
+        let updated = sqlx::query(r#"UPDATE spaces SET "pausedAt" = now() WHERE id = $1"#)
+            .bind(&self.primary)
+            .execute(&self.pool)
+            .await
+            .expect("pause test space");
+        assert_eq!(updated.rows_affected(), 1);
     }
 
     pub async fn rpc(
@@ -149,7 +159,7 @@ impl Area {
         Reply {
             procedure: procedure.to_owned(),
             status,
-            body: body.get("json").cloned().expect("RPC envelope"),
+            envelope: body,
         }
     }
 
@@ -175,6 +185,43 @@ impl Area {
                     "{procedure} changed rows for {name}"
                 );
             }
+        }
+    }
+
+    /// Exercise area-level scope with a session that passes the sign-in guard.
+    pub async fn assert_scoped<T: PartialEq>(
+        &self,
+        session: &Session,
+        space: &str,
+        calls: &[(&str, Value, ExpectedReply)],
+        snapshot: impl AsyncFn() -> T,
+    ) {
+        let before = snapshot().await;
+        for (procedure, input, expected) in calls {
+            let reply = self
+                .rpc(Some(session), space, procedure, input.clone())
+                .await;
+            match expected {
+                ExpectedReply::Error(status, code, message) => {
+                    reply.error(*status, code, message);
+                    assert!(
+                        reply.envelope
+                            == json!({"json": {"status": status, "code": code, "message": message}}),
+                        "{procedure} returned data outside the expected error"
+                    );
+                }
+                ExpectedReply::Ok(value) => {
+                    assert_eq!(reply.status, StatusCode::OK, "{procedure}");
+                    assert!(
+                        reply.envelope == json!({"json": value}),
+                        "{procedure} returned data outside the caller's scope"
+                    );
+                }
+            }
+            assert!(
+                snapshot().await == before,
+                "{procedure} changed scoped rows"
+            );
         }
     }
 
@@ -210,31 +257,33 @@ impl Area {
     }
 }
 
+pub enum ExpectedReply {
+    Error(u16, &'static str, &'static str),
+    Ok(Value),
+}
+
 pub struct Reply {
     procedure: String,
     pub status: StatusCode,
-    body: Value,
+    envelope: Value,
 }
 
 impl Reply {
-    pub fn ok(self) -> Value {
+    pub fn ok(mut self) -> Value {
         assert_eq!(self.status, StatusCode::OK, "{}", self.procedure);
-        self.body
+        self.envelope.get_mut("json").expect("RPC envelope").take()
     }
 
-    pub fn error(self, status: u16, code: &str, message: &str) {
+    pub fn error(&self, status: u16, code: &str, message: &str) {
         assert_eq!(self.status.as_u16(), status, "{}", self.procedure);
+        let body = self.envelope.get("json").expect("RPC envelope");
+        assert!(body["code"] == code, "{} expected {code}", self.procedure);
         assert!(
-            self.body["code"] == code,
-            "{} expected {code}",
-            self.procedure
-        );
-        assert!(
-            self.body["message"] == message,
+            body["message"] == message,
             "{} expected {message}",
             self.procedure
         );
-        assert_eq!(self.body["status"], status, "{}", self.procedure);
+        assert_eq!(body["status"], status, "{}", self.procedure);
     }
 }
 

@@ -602,6 +602,7 @@ impl PublicFailure {
 pub struct KeyCaller {
     pub user_id: String,
     pub email: String,
+    pub user_labs: crate::auth_guard::UserLabs,
     pub key_id: String,
     persisted_key: bool,
 }
@@ -1058,6 +1059,7 @@ impl PublicApiState {
             return Ok(KeyCaller {
                 user_id,
                 email: user.email,
+                user_labs: Vec::new(),
                 key_id,
                 persisted_key,
             });
@@ -1077,6 +1079,7 @@ impl PublicApiState {
                 return Ok(KeyCaller {
                     user_id,
                     email: record.email,
+                    user_labs: record.labs,
                     key_id,
                     persisted_key,
                 });
@@ -1322,6 +1325,7 @@ impl PublicApiState {
                 .get(&bot.owner_user_id)
                 .map(|user| user.email.clone())
                 .unwrap_or_else(|| bot.owner_user_id.clone()),
+            user_labs: Vec::new(),
             key_id: String::new(),
             persisted_key: false,
         };
@@ -3245,6 +3249,7 @@ mod tests {
         let state = PublicApiState::empty();
         let mut caller = KeyCaller {
             user_id: "member".to_owned(),
+            user_labs: Vec::new(),
             key_id: "primary".to_owned(),
             email: String::new(),
             persisted_key: false,
@@ -3271,6 +3276,7 @@ mod tests {
         let store = Arc::new(crate::store::InMemoryStore::new());
         let caller = KeyCaller {
             user_id: "fixture_member".to_owned(),
+            user_labs: Vec::new(),
             key_id: "fixture_key".to_owned(),
             email: "member@example.test".to_owned(),
             persisted_key: false,

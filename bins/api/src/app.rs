@@ -499,8 +499,7 @@ pub fn session_actor_resolver(
     session_actor_resolver_with_pg(auth, store, None)
 }
 
-/// Resolve the session and selected space before dispatch. Postgres reads
-/// membership and pause state together.
+/// Resolve the session, labs and selected space before dispatch.
 pub fn session_actor_resolver_with_pg(
     auth: crate::auth_routes::AuthStore,
     store: std::sync::Arc<crate::store::InMemoryStore>,
@@ -572,12 +571,12 @@ pub fn session_actor_resolver_with_pg(
                 actor: rakazo_contracts::ids::Actor {
                     user_id,
                     space_id,
-                    email: user.email.clone(),
+                    email: user.email,
                     is_deployment_owner: false,
                 },
-                session_id: Some(session.id.clone()),
+                session_id: Some(session.id),
                 space_paused: Some(space_paused),
-                user_labs: vec![],
+                user_labs: user.labs,
                 browser_session_cookie: None,
                 native_session_id: None,
             }))
@@ -805,7 +804,8 @@ fn build_router(
         .merge(bts_router)
         .merge(bots2_router)
         .merge(fill_router);
-    // Layer once after all mounts so new routes require an actor by default.
+    #[cfg(test)]
+    let router = router.merge(tests::labs::probe_router());
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(
             guard,

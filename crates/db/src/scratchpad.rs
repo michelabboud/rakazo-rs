@@ -90,11 +90,10 @@ impl ScratchpadRepository {
         status: Option<&str>,
         include_done: bool,
     ) -> Result<Vec<ScratchpadRecord>, ScratchpadError> {
-        let (mut tx, _) = tenant.begin(&self.pool).await?;
-        // Use one mode for the bot check and the item read.
+        let (mut tx, _) = tenant.read(&self.pool).await?;
         let private: bool = sqlx::query_scalar(
             r#"SELECT COALESCE("conversationMode" = 'private', false) FROM bots
-               WHERE "spaceId" = $1 AND id = $2 AND "archivedAt" IS NULL FOR SHARE"#,
+               WHERE "spaceId" = $1 AND id = $2 AND "archivedAt" IS NULL"#,
         )
         .bind(tenant.space_id)
         .bind(bot_id)

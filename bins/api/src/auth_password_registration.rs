@@ -134,6 +134,7 @@ pub(crate) async fn password_user(
         password_hash: Some(password_hash),
         email_verified: false,
         image: None,
+        labs: Vec::new(),
         deactivated_at_unix: None,
         created_at_unix: now_unix,
         updated_at_unix: now_unix,
