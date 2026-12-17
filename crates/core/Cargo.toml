@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 rakazo-contracts = { path = "../contracts" }
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 tokio = { workspace = true }

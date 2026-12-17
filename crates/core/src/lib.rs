@@ -7,6 +7,7 @@ pub const TS_SOURCE: &str = "packages/core/src/index.ts";
 pub mod app_connect;
 pub mod search_text;
 pub mod zip_write;
+pub mod bot_export;
 pub mod bot_intro;
 pub mod primitives;
 pub mod routines;

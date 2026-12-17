@@ -46,19 +46,41 @@ pub fn random_token() -> String {
     base64url(&bytes)
 }
 
-/// L1: mint a one-time token for this person.
-pub async fn issue(store: &AuthStore, user_id: &str) -> AuthResult<String> {
+/// `BOTS_EXPORT_TOKEN_PREFIX`: the chosen-bots download link;
+/// its value is the grant JSON text.
+pub const BOTS_PREFIX: &str = "bots-export-";
+
+/// Mint a one-time token under `prefix` holding `value`.
+pub async fn issue_value(store: &AuthStore, prefix: &str, value: &str) -> AuthResult<String> {
     let token = random_token();
     let now = now_ms();
     store
-        .create_verification(
-            &format!("{PREFIX}{token}"),
-            user_id,
-            now + TOKEN_TTL_MS,
-            now,
-        )
+        .create_verification(&format!("{prefix}{token}"), value, now + TOKEN_TTL_MS, now)
         .await?;
     Ok(token)
+}
+
+/// L1: mint a one-time token for this person.
+pub async fn issue(store: &AuthStore, user_id: &str) -> AuthResult<String> {
+    issue_value(store, PREFIX, user_id).await
+}
+
+/// Spend a token under `prefix` at once; the value inside its
+/// minute, or nothing (an expired row is spent either way).
+pub async fn consume_value(
+    store: &AuthStore,
+    prefix: &str,
+    token: &str,
+) -> AuthResult<Option<String>> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let found = store
+        .consume_verification(&format!("{prefix}{token}"))
+        .await?;
+    Ok(found
+        .filter(|record| record.expires_at_ms > now_ms())
+        .map(|record| record.value))
 }
 
 /// L1: the owner this token names, still inside its minute.

@@ -38,6 +38,7 @@ pub(crate) mod rpc_search_pg;
 pub(crate) mod rpc_bot_sections_pg;
 pub(crate) mod rpc_devices_pg;
 pub mod account_export_routes;
+pub mod bot_export_pg;
 pub mod export_links;
 pub(crate) mod rpc_account_pg;
 pub(crate) mod rpc_audit_pg;
