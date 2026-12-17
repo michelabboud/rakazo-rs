@@ -54,6 +54,18 @@ pub async fn lock_name(tx: &mut PgConnection, name: &str) -> Result<(), sqlx::Er
     Ok(())
 }
 
+/// The shared form (TS `pg_advisory_xact_lock_shared`):
+/// held until the transaction ends, so an exclusive
+/// taker (a deletion claim, a pause) either committed
+/// first and is seen by the caller or waits for it.
+pub async fn lock_name_shared(tx: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 /// Begin a system transaction: row security does not narrow it, so every
 /// query on it must itself name the user, space or organization.
 ///

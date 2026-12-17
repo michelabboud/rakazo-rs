@@ -2827,25 +2827,33 @@ pub struct Threads2State {
 /// Router without the auth guard: handlers see no actor extension and
 /// answer typed 401 (mirroring `rpc_bts`).
 pub fn router(store: Arc<Threads2Store>) -> Router {
-    build_router(Threads2State { store }, None, true)
+    build_router(Threads2State { store }, None, true, true)
 }
 
 /// Router without the head/get reads: in Postgres mode
 /// the thread-reads mount serves them over the real
 /// tables (ORG-31), so the seeded reads must not shadow.
 pub fn router_without_reads(store: Arc<Threads2Store>) -> Router {
-    build_router(Threads2State { store }, None, false)
+    build_router(Threads2State { store }, None, false, true)
+}
+
+/// Router without the reads and without stop/stopHelper/
+/// retry: in Postgres mode the thread-runs mount serves
+/// those over the real tables (ORG-15).
+pub fn router_without_reads_runs(store: Arc<Threads2Store>) -> Router {
+    build_router(Threads2State { store }, None, false, false)
 }
 
 /// Router with the `signedIn` guard layered over these procedures only.
 pub fn router_with_guard(store: Arc<Threads2Store>, guard: SignedInGuard) -> Router {
-    build_router(Threads2State { store }, Some(guard), true)
+    build_router(Threads2State { store }, Some(guard), true, true)
 }
 
 fn build_router(
     state: Threads2State,
     guard: Option<SignedInGuard>,
     include_reads: bool,
+    include_runs: bool,
 ) -> Router {
     let mut router = Router::new();
     if include_reads {
@@ -2853,14 +2861,17 @@ fn build_router(
             .route("/rpc/threads/head", post(threads_head))
             .route("/rpc/threads/get", post(threads_get));
     }
+    if include_runs {
+        router = router
+            .route("/rpc/threads/stop", post(threads_stop))
+            .route("/rpc/threads/stopHelper", post(threads_stop_helper))
+            .route("/rpc/threads/retry", post(threads_retry));
+    }
     let router = router
         .route("/rpc/threads/pins", post(threads_pins))
         .route("/rpc/threads/setPin", post(threads_set_pin))
         .route("/rpc/threads/react", post(threads_react))
         .route("/rpc/threads/skipImage", post(threads_skip_image))
-        .route("/rpc/threads/stop", post(threads_stop))
-        .route("/rpc/threads/stopHelper", post(threads_stop_helper))
-        .route("/rpc/threads/retry", post(threads_retry))
         .route("/rpc/threads/followUp", post(threads_follow_up))
         .route("/rpc/threads/endCall", post(threads_end_call))
         .route("/rpc/threads/answerCall", post(threads_answer_call))

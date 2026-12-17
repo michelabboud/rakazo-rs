@@ -69,11 +69,12 @@ fn build_router(state: ThreadReadsPgState, guard: Option<SignedInGuard>) -> Rout
 }
 
 /// The app mount: Postgres swaps the memory threads
-/// router's get/head for these handlers; memory mode
-/// keeps the seeded router whole.
+/// router's get/head for these handlers and its
+/// stop/stopHelper/retry for the thread-runs mount's
+/// (ORG-15); memory mode keeps the seeded router whole.
 pub fn mount(pool: Option<PgPool>, store: Arc<crate::rpc_threads2::Threads2Store>) -> Router {
     match pool {
-        Some(pool) => crate::rpc_threads2::router_without_reads(store).merge(router(pool)),
+        Some(pool) => crate::rpc_threads2::router_without_reads_runs(store).merge(router(pool)),
         None => crate::rpc_threads2::router(store),
     }
 }

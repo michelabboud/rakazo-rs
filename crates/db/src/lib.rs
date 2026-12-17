@@ -73,6 +73,7 @@ pub mod departures;
 pub mod space_members;
 pub mod space_navigation;
 pub mod leases;
+pub mod run_retry;
 pub mod space_deletion;
 pub mod run_teardown;
 pub mod thread_stop;

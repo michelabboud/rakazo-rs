@@ -84,6 +84,7 @@ pub mod rpc_models2;
 pub mod rpc_orgs;
 pub mod rpc_orgs_pg;
 pub mod rpc_thread_reads_pg;
+pub mod rpc_thread_runs_pg;
 pub mod rpc_groups_pg;
 mod names;
 pub mod rpc_pages2;
