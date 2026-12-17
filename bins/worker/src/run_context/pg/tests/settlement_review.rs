@@ -3,6 +3,9 @@ use rakazo_db::public_tasks::TASK_FAILURE_MESSAGE;
 
 use super::*;
 
+#[path = "settlement_recovery.rs"]
+mod recovery;
+
 const FOREIGN: &str = "typescript:fixture";
 const SAFE_ERROR: &str = "The model provider returned HTTP 500.";
 const UNSAFE_ERROR: &str = "unfiltered provider diagnostics";
@@ -218,7 +221,7 @@ async fn pg_worker_predeployment_null_fence_requires_the_delivery_owner() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn pg_worker_sweep_and_repair_leave_newer_foreign_attempts_for_typescript() {
+async fn pg_worker_sweep_requeues_only_expired_foreign_work_and_repair_leaves_it_alone() {
     with_fixture(|db| async move {
         for live in [true, false] {
             let run = paired_run(
@@ -235,12 +238,14 @@ async fn pg_worker_sweep_and_repair_leave_newer_foreign_attempts_for_typescript(
             set_foreign_lease(&db, &run, live).await;
             age_copy(&db, &run, RunStatus::Running).await;
             let active = snapshot(&db, &run).await;
-            assert!(
-                !crate::run_failure::settle_abandoned_run(&db.pool, &run.run_id, fence)
+            assert_eq!(
+                crate::run_failure::settle_abandoned_run(&db.pool, &run.run_id, fence)
                     .await
-                    .unwrap()
+                    .unwrap(),
+                !live
             );
             assert!(active == snapshot(&db, &run).await);
+            assert_eq!(recovery::delivery_count(&db, &run).await, i64::from(!live));
             age_copy(&db, &run, RunStatus::Failed).await;
             let terminal = snapshot(&db, &run).await;
             repair_terminal_runs(&db.pool).await.unwrap();
