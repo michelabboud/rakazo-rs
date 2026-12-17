@@ -8,9 +8,11 @@ pub mod ask_user;
 pub mod context;
 pub mod execute;
 pub mod facts;
+pub mod feedback;
 pub mod gate;
 pub mod occurrence;
 pub mod post;
+pub mod preferences;
 pub mod probe;
 pub mod receipts;
 pub mod registry;
@@ -28,6 +30,8 @@ pub use registry::{Registry, ToolRegistrar};
 pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     // areas:start
     ask_user::register(registrar, _deps);
+    feedback::register(registrar, _deps);
+    preferences::register(registrar, _deps);
     // areas:end
     let _ = registrar;
 }

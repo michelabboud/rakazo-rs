@@ -34,6 +34,7 @@ pub struct AccountRow {
     pub composer_model_picker: Option<bool>,
     pub stream_replies: Option<bool>,
     pub notification_sounds: bool,
+    pub marketing_email_opt_out_at: Option<DateTime<Utc>>,
     pub labs: Vec<String>,
     pub signup_surface: Option<String>,
     pub billing_trial_used_at: Option<DateTime<Utc>>,
@@ -49,6 +50,11 @@ pub struct PreferencePatch {
     pub composer_model_picker: Option<bool>,
     pub stream_replies: Option<bool>,
     pub notification_sounds: Option<bool>,
+    /// Product-email opt-out tri-state (ACC-23): outer
+    /// `None` leaves the column, `Some(None)` clears it
+    /// (subscribed again), `Some(Some(at))` records the
+    /// opt-out moment.
+    pub marketing_email_opt_out_at: Option<Option<DateTime<Utc>>>,
 }
 
 impl PreferencePatch {
@@ -58,6 +64,7 @@ impl PreferencePatch {
             && self.composer_model_picker.is_none()
             && self.stream_replies.is_none()
             && self.notification_sounds.is_none()
+            && self.marketing_email_opt_out_at.is_none()
     }
 }
 
@@ -83,7 +90,7 @@ impl LabsChange {
 
 const ACCOUNT_COLUMNS: &str = r#"id, email, name, "emailVerified", timezone, locale,
     "botAvatarSet", "composerModelPicker", "streamReplies", "notificationSounds",
-    labs, "signupSurface", "billingTrialUsedAt""#;
+    labs, "signupSurface", "billingTrialUsedAt", "marketingEmailOptOutAt""#;
 
 /// Load one account's preference row plus whether a signup survey
 /// exists. `None` when there is no such user.
@@ -113,6 +120,7 @@ pub async fn load_account(pool: &PgPool, user_id: &str) -> Result<Option<Account
         composer_model_picker: column(&row, "composerModelPicker")?,
         stream_replies: column(&row, "streamReplies")?,
         notification_sounds: column(&row, "notificationSounds")?,
+        marketing_email_opt_out_at: optional_utc_timestamp(&row, "marketingEmailOptOutAt")?,
         labs: column::<Option<Vec<String>>>(&row, "labs")?.unwrap_or_default(),
         signup_surface: column(&row, "signupSurface")?,
         billing_trial_used_at: optional_utc_timestamp(&row, "billingTrialUsedAt")?,
@@ -137,6 +145,8 @@ pub(crate) async fn apply_patch(
              "streamReplies" = COALESCE($5, "streamReplies"),
              "notificationSounds" = COALESCE($6, "notificationSounds"),
              labs = COALESCE($7, labs),
+             "marketingEmailOptOutAt" = CASE WHEN $8 THEN $9
+                                             ELSE "marketingEmailOptOutAt" END,
              "updatedAt" = now()
            WHERE id = $1"#,
     )
@@ -147,6 +157,8 @@ pub(crate) async fn apply_patch(
     .bind(patch.stream_replies)
     .bind(patch.notification_sounds)
     .bind(labs.map(|labs| labs.to_vec()))
+    .bind(patch.marketing_email_opt_out_at.is_some())
+    .bind(patch.marketing_email_opt_out_at.flatten())
     .execute(&mut *conn)
     .await?;
     Ok(())

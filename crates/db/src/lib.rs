@@ -30,6 +30,7 @@ mod conversation_scope;
 pub mod deferred;
 pub mod effect_receipts;
 pub mod error;
+pub mod feedback_reports;
 pub mod memory_queue;
 pub mod messaging_outbound;
 pub mod migrate;

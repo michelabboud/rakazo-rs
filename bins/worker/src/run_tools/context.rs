@@ -426,6 +426,21 @@ impl RunToolContext {
         self.offered.lock().map(|offered| offered.contains(name)).unwrap_or(false)
     }
 
+    /// Whether this call runs in a subagent (TS
+    /// `isSubagentToolExecution`): the pi execution id
+    /// is `["pi-tool", agent, callId]` with an agent
+    /// other than `main`.
+    pub fn is_subagent_execution(&self, execution_id: &str) -> bool {
+        let Some(parts) = serde_json::from_str::<Vec<String>>(execution_id).ok() else {
+            return false;
+        };
+        parts.len() == 3
+            && parts[0] == "pi-tool"
+            && !parts[1].is_empty()
+            && parts[1] != "main"
+            && !parts[2].is_empty()
+    }
+
     pub fn add_secrets(&self, values: impl IntoIterator<Item = String>) {
         if let Ok(mut secrets) = self.secrets.lock() {
             secrets.add(values);

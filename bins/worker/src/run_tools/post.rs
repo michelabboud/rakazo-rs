@@ -18,7 +18,7 @@ use serde_json::Value;
 use super::context::RunToolContext;
 use super::reply::ToolError;
 
-fn history_error(error: HistoryError) -> ToolError {
+pub(crate) fn history_error(error: HistoryError) -> ToolError {
     match error {
         HistoryError::RunLost | HistoryError::ThreadGone => ToolError::RunLost,
         HistoryError::Storage(error) => {
@@ -47,7 +47,7 @@ fn jitter() -> Duration {
 }
 
 impl RunToolContext {
-    fn run_write(&self) -> rakazo_db::run_history::RunWrite<'_> {
+    pub(crate) fn run_write(&self) -> rakazo_db::run_history::RunWrite<'_> {
         rakazo_db::run_history::RunWrite {
             run_id: &self.run.run_id,
             space_id: &self.run.space_id,

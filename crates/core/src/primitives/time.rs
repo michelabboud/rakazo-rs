@@ -47,6 +47,15 @@ pub fn instant_of_wall_time(wall: i64, offset_at: ZoneOffsetFn<'_>) -> i64 {
     later
 }
 
+/// Whether a name is a time zone the IANA database knows, as TS
+/// `isValidTimeZone` decides through `Intl.DateTimeFormat` (which
+/// also accepts fixed offsets; callers that must reject those check
+/// for a leading `+` or `-` themselves, as the account tool does).
+/// Vetted dependency: `docs/reports/dependency-jiff.md`.
+pub fn is_valid_iana_timezone(name: &str) -> bool {
+    !name.is_empty() && jiff::tz::TimeZone::get(name).is_ok()
+}
+
 /// TS resolves the zone through `Intl.DateTimeFormat` and falls back to UTC
 /// on failure. Without a tz database this accepts IANA-shaped names
 /// (`Area/Location`, `UTC`) and falls back to `"UTC"` for anything else;

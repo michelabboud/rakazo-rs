@@ -399,6 +399,7 @@ pub(crate) async fn update(pg: &AccountPg, call: &Call<'_>) -> Result<Value, Rpc
             .chat_preferences
             .as_ref()
             .and_then(|c| c.notification_sounds),
+        marketing_email_opt_out_at: None,
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
     if let Some(timezone) = &parsed.timezone {

@@ -15,5 +15,5 @@ pub use retry_policy::{
 };
 pub use time::{
     DAY_MS, ZoneOffsetFn, civil_from_days, days_from_civil, instant_of_wall_time,
-    valid_timezone_or_utc, wall_time, weekday_from_days,
+    is_valid_iana_timezone, valid_timezone_or_utc, wall_time, weekday_from_days,
 };
