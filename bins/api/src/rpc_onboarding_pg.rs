@@ -241,6 +241,18 @@ pub(crate) async fn choose(pg: &AccountPg, call: &Call<'_>) -> Result<Value> {
     if !claimed {
         return Ok(ok());
     }
+    // N1: the answered opener is a product event (ACC-9).
+    crate::rpc_onboarding_progress_pg::capture_event(
+        &pg.events,
+        user_id,
+        rakazo_contracts::account::AnalyticsEvent::OnboardingOpenerAnswered {
+            opener: rakazo_contracts::account::OnboardingOpener::FocusChoice,
+            method: rakazo_contracts::account::OnboardingOpenerMethod::Option,
+            option_id: Some(option.id.to_owned()),
+        },
+        None,
+        &[],
+    );
     let post = |blocks: Value, mark_unread: bool| {
         let pool = pg.pool.clone();
         let ring_keys = pg.keys.clone();
@@ -346,7 +358,7 @@ pub(crate) async fn dismiss_focus(pg: &AccountPg, call: &Call<'_>) -> Result<Val
     let thread_id = require_bot_thread(&pg.pool, space_id, user_id, &bot_id)
         .await
         .map_err(|error| db_error(&error))?;
-    answer_pending_choice(
+    let claimed = answer_pending_choice(
         &pg.pool,
         ring(pg),
         space_id,
@@ -357,6 +369,20 @@ pub(crate) async fn dismiss_focus(pg: &AccountPg, call: &Call<'_>) -> Result<Val
     )
     .await
     .map_err(|error| db_error(&error))?;
+    if claimed {
+        // N1: the dismissed opener is a product event (ACC-9).
+        crate::rpc_onboarding_progress_pg::capture_event(
+            &pg.events,
+            user_id,
+            rakazo_contracts::account::AnalyticsEvent::OnboardingOpenerAnswered {
+                opener: rakazo_contracts::account::OnboardingOpener::FocusChoice,
+                method: rakazo_contracts::account::OnboardingOpenerMethod::Dismissed,
+                option_id: None,
+            },
+            None,
+            &[],
+        );
+    }
     Ok(ok())
 }
 

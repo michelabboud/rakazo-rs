@@ -58,6 +58,10 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "onboarding/choose",
     "onboarding/dismissFocus",
     "onboarding/appConnected",
+    "onboarding/checklist",
+    "onboarding/signupSurvey",
+    "analytics/screen",
+    "analytics/modelSignInStep",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -87,6 +91,11 @@ pub(crate) struct AccountPg {
     /// Whether a model is set up (ACC-8 G1), env-only until the
     /// models area replaces it.
     pub model: Arc<dyn crate::rpc_me_pg::ModelSummary + Send + Sync>,
+    /// The product analytics sender (ACC-9); env-built at startup.
+    pub events: rakazo_adapters::product_events::ProductEvents,
+    /// Pending model sign-ins for step analytics (ACC-9 W2); the
+    /// models area supplies the real lookup.
+    pub pending_signins: Arc<dyn crate::rpc_onboarding_progress_pg::PendingSignIns>,
 }
 
 impl AccountPg {
@@ -112,6 +121,10 @@ impl AccountPg {
             reviewer: crate::rpc_approvals_pg::env_reviewer(),
             account,
             catalogs: Arc::new(crate::rpc_onboarding_pg::EmptyAppCatalogs),
+            events: rakazo_adapters::product_events::ProductEvents::from_env(|name| {
+                std::env::var(name).ok()
+            }),
+            pending_signins: Arc::new(crate::rpc_onboarding_progress_pg::NoPendingSignIns),
             catalog_timeout: std::time::Duration::from_secs(15),
             model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }
@@ -213,6 +226,16 @@ pub(crate) async fn dispatch(
         "onboarding/choose" => Some(crate::rpc_onboarding_pg::choose(pg, call).await),
         "onboarding/dismissFocus" => Some(crate::rpc_onboarding_pg::dismiss_focus(pg, call).await),
         "onboarding/appConnected" => Some(crate::rpc_onboarding_pg::app_connected(pg, call).await),
+        "onboarding/checklist" => {
+            Some(crate::rpc_onboarding_progress_pg::checklist(pg, call).await)
+        }
+        "onboarding/signupSurvey" => {
+            Some(crate::rpc_onboarding_progress_pg::signup_survey(pg, call).await)
+        }
+        "analytics/screen" => Some(crate::rpc_onboarding_progress_pg::screen(pg, call).await),
+        "analytics/modelSignInStep" => {
+            Some(crate::rpc_onboarding_progress_pg::model_sign_in_step(pg, call).await)
+        }
         _ => None,
     }
 }

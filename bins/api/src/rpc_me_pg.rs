@@ -198,6 +198,8 @@ pub(crate) async fn me(pg: &AccountPg, context: &ActorContext) -> Result<Me, Rpc
         && deployment.default_model_provider.is_none();
     let labs = resolve_labs(&row.labs, &settings.deployment_labs);
     let sandbox_provider = effective_sandbox_provider(&deployment, &settings.sandbox_provider_env);
+    let experiments = rakazo_adapters::experiments::Experiments::from_env();
+    let billing_enabled = crate::rpc_onboarding_progress_pg::billing_configured();
     let is_admin = row.email_verified
         && settings
             .admin_emails
@@ -257,10 +259,19 @@ pub(crate) async fn me(pg: &AccountPg, context: &ActorContext) -> Result<Me, Rpc
         }),
         timezone: Some(row.timezone.clone()),
         locale: Some(row.locale.clone()),
-        billing_enabled: false,
-        needs_signup_survey: Some(false),
-        signup_survey_before_payment: Some(false),
-        onboarding_walkthrough: Some(false),
+        billing_enabled,
+        needs_signup_survey: Some(billing_enabled && !row.has_signup_survey),
+        signup_survey_before_payment: Some(
+            billing_enabled
+                && !row.has_signup_survey
+                && row.billing_trial_used_at.is_none()
+                && matches!(row.signup_surface.as_deref(), Some("web" | "desktop"))
+                && experiments.variant("signup-survey-order", user_id) == "survey-first",
+        ),
+        onboarding_walkthrough: Some(
+            billing_enabled
+                && experiments.variant("onboarding-walkthrough", user_id) == "walkthrough",
+        ),
         payment_wallet_provider: Some(None),
     })
 }

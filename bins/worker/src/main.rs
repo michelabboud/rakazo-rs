@@ -298,7 +298,16 @@ async fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    match run().await {
+    // ACC-9 P8: the worker's analytics sender, flushed at shutdown.
+    let _events =
+        rakazo_adapters::product_events::ProductEvents::from_env(|name| std::env::var(name).ok());
+    let result = run().await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        rakazo_adapters::product_events::flush_all_product_events(),
+    )
+    .await;
+    match result {
         Ok(code) => code,
         Err(error) => {
             error!("worker startup failed: {error}");

@@ -34,6 +34,7 @@ pub mod messaging_outbound;
 pub mod migrate;
 pub mod onboarding_chat;
 pub mod onboarding_connected;
+pub mod onboarding_progress;
 pub mod own_migrations;
 pub mod pg_row;
 pub mod pg_timestamp;

@@ -8,9 +8,9 @@
 //! runs against the copy, and drops it afterwards — pass or panic.
 
 pub(crate) async fn with_schema(exercise: impl AsyncFnOnce(sqlx::PgPool)) {
+    use futures_util::FutureExt;
     use sqlx::postgres::PgPoolOptions;
     use std::panic::{AssertUnwindSafe, resume_unwind};
-    use futures_util::FutureExt;
 
     let url = std::env::var("TEST_DATABASE_URL")
         .ok()
@@ -73,12 +73,10 @@ pub(crate) async fn with_schema(exercise: impl AsyncFnOnce(sqlx::PgPool)) {
     .execute(&admin)
     .await
     .expect("terminate test backends");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE \"{dbname}\""
-    )))
-    .execute(&admin)
-    .await
-    .expect("drop test database");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{dbname}\"")))
+        .execute(&admin)
+        .await
+        .expect("drop test database");
     admin.close().await;
     if let Err(panic) = result {
         resume_unwind(panic);
@@ -155,12 +153,10 @@ pub(crate) async fn with_two_pools(exercise: impl AsyncFnOnce(sqlx::PgPool, sqlx
     .execute(&admin)
     .await
     .expect("terminate test backends");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE \"{dbname}\""
-    )))
-    .execute(&admin)
-    .await
-    .expect("drop test database");
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{dbname}\"")))
+        .execute(&admin)
+        .await
+        .expect("drop test database");
     admin.close().await;
     if let Err(panic) = result {
         resume_unwind(panic);
@@ -200,13 +196,12 @@ async fn ensure_template(options: &sqlx::postgres::PgConnectOptions) -> String {
         .execute(&mut lock_conn)
         .await
         .expect("take template advisory lock");
-    let exists: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM pg_database WHERE datname = $1",
-    )
-    .bind(&template)
-    .fetch_one(&mut lock_conn)
-    .await
-    .expect("check template database");
+    let exists: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM pg_database WHERE datname = $1")
+            .bind(&template)
+            .fetch_one(&mut lock_conn)
+            .await
+            .expect("check template database");
     if exists == 0 {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE DATABASE \"{template}\""

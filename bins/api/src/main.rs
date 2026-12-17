@@ -86,7 +86,14 @@ async fn serve_until_shutdown(
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.
-    drain_server(server, &mail, http_drain_timeout, AUTH_MAIL_DRAIN_TIMEOUT).await
+    let drained = drain_server(server, &mail, http_drain_timeout, AUTH_MAIL_DRAIN_TIMEOUT).await;
+    // ACC-9 P8: delivery on the way out, bounded like the HTTP drain.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        rakazo_adapters::product_events::flush_all_product_events(),
+    )
+    .await;
+    drained
 }
 
 async fn drain_server(
