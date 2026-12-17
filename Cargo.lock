@@ -2256,6 +2256,7 @@ dependencies = [
  "jiff",
  "lettre",
  "libc",
+ "rakazo-auth",
  "rakazo-contracts",
  "rakazo-core",
  "reqwest",

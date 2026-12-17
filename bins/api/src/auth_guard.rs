@@ -451,6 +451,7 @@ pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
     (&["POST"], &["/api/csp-report"], "Violation reports need no sign-in; bounded and reduced to an allow list"),
     (&["GET", "HEAD"], &["/.well-known/apple-app-site-association", "/.well-known/assetlinks.json"], "Public app association files"),
     (&["GET", "HEAD"], &["/api/dev/emails"], "Mounted only with the local mail emulator in development"),
+    (&["GET", "POST"], &["/api/v1/email/unsubscribe"], "One-click unsubscribe asks for nothing but its signed link"),
     (
         &["GET", "HEAD", "POST"],
         &["/api/auth/callback/{id}"],

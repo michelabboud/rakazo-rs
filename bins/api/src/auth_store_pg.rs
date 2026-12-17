@@ -825,6 +825,7 @@ impl PgAuthStore {
             .insert_session_on(&mut tx, &user, None, now_unix)
             .await?;
         tx.commit().await.map_err(registration_db_error)?;
+        crate::product_mail::welcome_after_session(&user.id).await;
         Ok(session)
     }
 

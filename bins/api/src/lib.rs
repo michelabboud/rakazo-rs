@@ -17,6 +17,7 @@ pub mod env;
 pub mod health;
 pub mod meeting_answers;
 pub mod monitoring;
+pub mod product_mail;
 pub mod native_monitoring;
 pub mod csp_report;
 pub mod app_association;

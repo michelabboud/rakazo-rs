@@ -80,6 +80,7 @@ impl PgAuthStore {
             .insert_session_on(&mut tx, &user, Some(&oauth.provider_id), now)
             .await?;
         tx.commit().await.map_err(registration_db_error)?;
+        crate::product_mail::welcome_after_session(&user.id).await;
         Ok((user, token, session))
     }
 
@@ -221,6 +222,7 @@ impl PgAuthStore {
             .await
             .map_err(registration_db_error)
             .map_err(storage)?;
+        crate::product_mail::welcome_after_session(&user.id).await;
         Ok((user, token, session))
     }
 }

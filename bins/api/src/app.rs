@@ -722,15 +722,11 @@ fn build_router(
         None => crate::rpc_computer2::router(),
     };
     let artifacts_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(pg_store) => {
-            crate::rpc_artifacts2::router_pg(pg_store.pool().clone())
-        }
+        rpc_bts::BtsStore::Postgres(pg_store) => crate::rpc_artifacts2::router_pg(pg_store.pool().clone()),
         rpc_bts::BtsStore::Memory(_) => crate::rpc_artifacts2::router(),
     };
     let subscribe_router = match &guard {
-        Some(guard) => {
-            threads_stream::threads_subscribe_router_with_session(threads_state, guard.resolver())
-        }
+        Some(guard) => threads_stream::threads_subscribe_router_with_session(threads_state, guard.resolver()),
         None => threads_stream::threads_subscribe_router(threads_state),
     };
     let mcp_store = crate::rpc_mcp2::McpStore::new_seeded();
@@ -738,14 +734,15 @@ fn build_router(
         rpc_bts::BtsStore::Memory(memory) => mcp_store.with_memory_assignments(memory.clone()),
         rpc_bts::BtsStore::Postgres(_) => mcp_store,
     };
+    let product_mail_pool = match &bts_store { rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()), _ => None };
+    if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store && let Some(secret) = auth_store.secret() {
+        crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret));
+    }
     let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
     let misc_store = match bts_store {
-        rpc_bts::BtsStore::Memory(memory) => misc_store
-            .with_memory_space_policy(memory.clone())
+        rpc_bts::BtsStore::Memory(memory) => misc_store.with_memory_space_policy(memory.clone())
             .with_thread_search(std::sync::Arc::new(move |actor, query| memory.search_thread_messages(actor, query))),
-        rpc_bts::BtsStore::Postgres(pg) => misc_store
-            .with_pg_thread_search(pg.clone())
-            .with_pg_pool(pg.pool().clone()),
+        rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg.clone()).with_pg_pool(pg.pool().clone()),
     };
     // ACC-1: capture the events pool before `state` moves into the main router; it mounts the call-events layers below.
     let events_pool = state.pool.clone();
@@ -799,6 +796,7 @@ fn build_router(
             crate::app_association::AppAssociation::from_env(),
         ))
         .merge(crate::dev_emails::mounted_from_env())
+        .merge(crate::product_mail::routes_from(product_mail_pool, auth_store.secret()))
         .merge(bts_router)
         .merge(bots2_router)
         .merge(fill_router);

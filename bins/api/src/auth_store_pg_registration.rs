@@ -137,6 +137,9 @@ impl PgAuthStore {
             )
         };
         tx.commit().await.map_err(registration_db_error)?;
+        if let Some(_session) = &session {
+            crate::product_mail::welcome_after_session(&user.id).await;
+        }
         Ok(PasswordRegistration {
             user,
             session,
@@ -180,6 +183,7 @@ impl PgAuthStore {
         }
         let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
         tx.commit().await.map_err(registration_db_error)?;
+        crate::product_mail::welcome_after_session(&user.id).await;
         Ok(PasswordSignIn::SignedIn(user, token, session))
     }
 
@@ -233,6 +237,9 @@ impl PgAuthStore {
             None
         };
         tx.commit().await.map_err(registration_db_error)?;
+        if let Some(_session) = &session {
+            crate::product_mail::welcome_after_session(&user.id).await;
+        }
         Ok(session)
     }
 
@@ -264,6 +271,7 @@ impl PgAuthStore {
         }
         let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
         tx.commit().await.map_err(registration_db_error)?;
+        crate::product_mail::welcome_after_session(&user.id).await;
         Ok((user, token, session))
     }
 
@@ -663,6 +671,7 @@ impl PgAuthStore {
         };
         let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
         tx.commit().await.map_err(registration_db_error)?;
+        crate::product_mail::welcome_after_session(&user.id).await;
         if !ended_devices.is_empty()
             && let Err(error) = crate::session_end::after_commit(
                 &self.pool,

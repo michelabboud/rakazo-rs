@@ -15,6 +15,7 @@ pub mod context;
 pub mod experiments;
 pub mod fake_sandbox;
 pub mod mailer;
+pub mod email;
 pub mod memory_providers;
 pub mod messaging_rest;
 pub mod messaging_twa;

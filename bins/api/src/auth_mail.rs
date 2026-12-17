@@ -43,6 +43,9 @@ struct Worker {
 struct Job {
     message: Option<TransactionalEmail>,
     delivered: Option<oneshot::Sender<bool>>,
+    /// Product mail (ACC-21 W3): the failure log line replaces
+    /// the authentication one.
+    label: Option<&'static str>,
 }
 
 pub(super) struct MailPermit(mpsc::OwnedPermit<Job>);
@@ -50,6 +53,12 @@ pub(super) struct MailPermit(mpsc::OwnedPermit<Job>);
 impl AuthMailQueue {
     pub fn from_process() -> Self {
         Self::new(super::default_dev_mailer())
+    }
+
+    /// The queue the router build scoped, or a process queue
+    /// over the default dev mailer (product mail, ACC-21).
+    pub fn current() -> Self {
+        Self::for_router(super::default_dev_mailer)
     }
 
     /// Build a queue around a provider, with space and senders reserved for identity codes.
@@ -159,6 +168,41 @@ impl AuthMailQueue {
             abort.abort();
         }
     }
+    /// Queue one product mail on the general queue (ACC-21
+    /// W3): a full queue drops it with the product failure log
+    /// line; the caller has already claimed the send by then,
+    /// exactly as TS claims before building.
+    pub fn submit_product(&self, message: TransactionalEmail) {
+        const LABEL: &str = "welcome email delivery failed";
+        let submitted = {
+            let mut worker = self.0.lock().expect("auth mail queue poisoned");
+            let reserved = worker
+                .senders
+                .as_ref()
+                .and_then(|senders| senders.general.clone().try_reserve_owned().ok());
+            match reserved {
+                Some(permit) => {
+                    if let Some((receivers, mailer)) = worker.start.take() {
+                        let task =
+                            tokio::spawn(send_loop(receivers, mailer, worker.general_concurrency));
+                        worker.abort = Some(task.abort_handle());
+                        worker.task = Some(task);
+                    }
+                    permit.send(Job {
+                        message: Some(message),
+                        delivered: None,
+                        label: Some(LABEL),
+                    });
+                    true
+                }
+                None => false,
+            }
+        };
+        if !submitted {
+            tracing::warn!(class = "queue_full", "{LABEL}");
+        }
+    }
+
 }
 
 impl MailPermit {
@@ -166,6 +210,7 @@ impl MailPermit {
         self.0.send(Job {
             message,
             delivered: None,
+            label: None,
         });
     }
 
@@ -174,6 +219,7 @@ impl MailPermit {
         self.0.send(Job {
             message: Some(message),
             delivered: Some(delivered),
+            label: None,
         });
         if receipt.await == Ok(true) {
             Ok(())
@@ -204,7 +250,7 @@ async fn send_jobs(mut receiver: mpsc::Receiver<Job>, mailer: &SharedMailer, con
             if let Some(message) = job.message {
                 let result = mailer.send(message).await;
                 if let Err(error) = &result {
-                    log_mail_failure(error);
+                    log_mail_failure_labeled(error, job.label);
                 }
                 if let Some(delivered) = job.delivered {
                     let _ = delivered.send(result.is_ok());
@@ -215,6 +261,10 @@ async fn send_jobs(mut receiver: mpsc::Receiver<Job>, mailer: &SharedMailer, con
 }
 
 pub(super) fn log_mail_failure(error: &EmailError) {
+    log_mail_failure_labeled(error, None);
+}
+
+fn log_mail_failure_labeled(error: &EmailError, label: Option<&'static str>) {
     let class = match error {
         EmailError::RecipientRejected(_) => "recipient_rejected",
         EmailError::ShuttingDown(_) => "provider_shutting_down",
@@ -223,10 +273,11 @@ pub(super) fn log_mail_failure(error: &EmailError) {
         EmailError::TimedOut => "provider_timeout",
         EmailError::EmulatedFailure => "emulated_failure",
     };
+    let message = label.unwrap_or("authentication mail delivery failed");
     if error.is_recipient_rejected() {
-        tracing::warn!(class, "authentication mail delivery failed");
+        tracing::warn!(class, "{message}");
     } else {
-        tracing::error!(class, "authentication mail delivery failed");
+        tracing::error!(class, "{message}");
     }
 }
 
