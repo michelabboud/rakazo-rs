@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::pi_loop::convert::pi_to_wire_messages;
 use super::checkpoint::{
     TurnCheckpoint, serialize_turn_checkpoint, unresolved_turn_checkpoint_calls,
 };
@@ -327,176 +328,301 @@ pub fn serialize_captured_turn_checkpoint(
 }
 
 
-/// Wire (OpenAI-shaped loop) messages to pi wire shape
-/// for checkpoint capture. System messages are dropped
-/// (the system prompt rides its own checkpoint field);
-/// tool results regain their tool name from the calls
-/// and their error flag from `tool_errors` when known.
-pub fn wire_to_pi_messages(
-    wire: &[Value],
-    tool_errors: &std::collections::HashMap<String, bool>,
-) -> Vec<Value> {
-    let mut tool_names: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    for message in wire {
-        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                let name = call
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !id.is_empty() {
-                    tool_names.insert(id.to_owned(), name.to_owned());
-                }
-            }
-        }
-    }
-    let mut out: Vec<Value> = Vec::new();
-    for message in wire {
-        match message.get("role").and_then(Value::as_str) {
-            Some("system") => {}
-            Some("user") => out.push(json!({
-                "role": "user",
-                "content": message.get("content").cloned().unwrap_or(Value::Null),
-            })),
-            Some("assistant") => {
-                let mut parts: Vec<Value> = Vec::new();
-                match message.get("content") {
-                    Some(Value::String(text)) if !text.is_empty() => {
-                        parts.push(json!({"type": "text", "text": text}));
-                    }
-                    Some(Value::Array(items)) => parts.extend(items.iter().cloned()),
-                    _ => {}
-                }
-                let calls = message
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for call in &calls {
-                    let function = call.get("function");
-                    let raw_args = function
-                        .and_then(|f| f.get("arguments"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let arguments = match &raw_args {
-                        Value::String(text) => serde_json::from_str(text)
-                            .unwrap_or_else(|_| Value::String(text.clone())),
-                        other => other.clone(),
-                    };
-                    parts.push(json!({
-                        "type": "toolCall",
-                        "id": call.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "name": function
-                            .and_then(|f| f.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                        "arguments": arguments,
-                    }));
-                }
-                out.push(json!({
-                    "role": "assistant",
-                    "content": parts,
-                    "stopReason": if calls.is_empty() { "stop" } else { "toolUse" },
-                }));
-            }
-            Some("tool") => {
-                let call_id = message
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let text = match message.get("content") {
-                    Some(Value::String(text)) => text.clone(),
-                    Some(other) => other.to_string(),
-                    None => String::new(),
-                };
-                let mut result = json!({
-                    "role": "toolResult",
-                    "toolCallId": call_id,
-                    "toolName": tool_names.get(call_id).cloned().unwrap_or_default(),
-                    "content": [{"type": "text", "text": text}],
-                });
-                if let Some(is_error) = tool_errors.get(call_id) {
-                    result["isError"] = json!(is_error);
-                }
-                out.push(result);
-            }
-            _ => out.push(message.clone()),
-        }
-    }
-    out
+/// What resume replay hands back to the loop: the wire
+/// transcript to continue from, or an approval pause the
+/// loop must emit and stop on.
+pub struct ResumeOutcome {
+    pub messages: Vec<Value>,
+    pub tool_call_count: u64,
+    pub represented_history_ids: Vec<String>,
+    pub pause: Option<(String, String, String, Value)>,
 }
 
-/// Pi wire shape to the loop's wire messages for resume:
-/// thinking parts drop, assistant text parts join,
-/// toolCall parts become `tool_calls`, tool results
-/// become correlated tool messages.
-pub fn pi_to_wire_messages(pi: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    for message in pi {
-        match message.get("role").and_then(Value::as_str) {
-            Some("assistant") => {
-                let content = message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut text = String::new();
-                let mut tool_calls: Vec<Value> = Vec::new();
-                for part in &content {
-                    match part.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(part_text) = part.get("text").and_then(Value::as_str) {
-                                text.push_str(part_text);
-                            }
-                        }
-                        Some("toolCall") => tool_calls.push(json!({
-                            "id": part.get("id").and_then(Value::as_str).unwrap_or(""),
-                            "type": "function",
-                            "function": {
-                                "name": part.get("name").and_then(Value::as_str).unwrap_or(""),
-                                "arguments": serde_json::to_string(
-                                    part.get("arguments").unwrap_or(&Value::Null)
-                                )
-                                .unwrap_or_default(),
-                            },
-                        })),
-                        _ => {}
-                    }
-                }
-                out.push(json!({
-                    "role": "assistant",
-                    "content": if text.is_empty() { Value::Null } else { Value::String(text) },
-                    "tool_calls": tool_calls,
-                }));
+/// Convert one loaded history row to a wire message, the
+/// way `pi_history` initial assembly does (no budget
+/// selection: intervening rows during a pause are few).
+fn history_row_to_wire(row: &crate::agent_runtime::HistoryMessage) -> Value {
+    use crate::agent_runtime::HistoryRole;
+    match (&row.role, row.speaker.as_deref()) {
+        (HistoryRole::System, _) if !row.content.trim().is_empty() => {
+            json!({"role": "user", "content": format!("System note: {}", row.content)})
+        }
+        (_, Some(speaker)) => {
+            json!({"role": "user", "content": format!("[{speaker}]: {}", row.content)})
+        }
+        (HistoryRole::Assistant, None) => {
+            json!({"role": "assistant", "content": row.content, "tool_calls": []})
+        }
+        _ => json!({"role": "user", "content": row.content}),
+    }
+}
+
+fn resume_result_text(content_parts: &[Value]) -> String {
+    content_parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// Resume a restored turn into wire messages (T10-13,
+/// T10-14, T10-17): parallel siblings get uncertain
+/// results, the pending call is answered or re-executed
+/// through the normal hook, intervening history joins on
+/// the side the checkpoint shape dictates, held steering
+/// appends, trailing historical replies pop, and an
+/// answered interaction whose tail moved gets its choice
+/// text re-carried as the final user message.
+#[allow(clippy::too_many_arguments)]
+pub async fn resume_turn(
+    restored: &TurnCheckpoint,
+    provider: &str,
+    model_id: &str,
+    prompt: &str,
+    prompt_speaker: Option<&str>,
+    resume_tool_result: Option<&crate::agent_runtime::ResumeToolResult>,
+    history: &[crate::agent_runtime::HistoryMessage],
+    held_steering: &[crate::agent_runtime::AgentSteeringMessage],
+    tool_names: &std::collections::HashSet<String>,
+    execute_tool: Option<&crate::agent_runtime::ExecuteToolCallback>,
+    on_checkpoint: Option<&crate::agent_runtime::CheckpointCallback>,
+    can_message_user: bool,
+) -> Result<ResumeOutcome, String> {
+    let mut represented: Vec<String> = restored
+        .history_message_ids
+        .clone()
+        .unwrap_or_default();
+    let mut wire: Vec<Value> = vec![json!({
+        "role": "system",
+        "content": restored.system_prompt,
+    })];
+    wire.extend(pi_to_wire_messages(&restored.messages));
+
+    let mut unresolved = unresolved_turn_checkpoint_calls(&restored.messages);
+    if restored.execution_mode.as_deref() != Some("sequential") {
+        for extra in parallel_uncertain_results(&restored.messages, &restored.pending_tool_call_id)
+        {
+            wire.extend(pi_to_wire_messages(std::slice::from_ref(&extra)));
+        }
+        // The uncertain results consumed their calls.
+        unresolved.retain(|call| {
+            call.get("id").and_then(Value::as_str) == Some(&restored.pending_tool_call_id)
+        });
+    }
+
+    let mut tool_call_count = restored.tool_call_count.unwrap_or(0);
+    let mut resumed_answered = false;
+    let mut pause: Option<(String, String, String, Value)> = None;
+    'replay: for message in &restored.messages {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for call in content {
+            if call.get("type").and_then(Value::as_str) != Some("toolCall") {
+                continue;
             }
-            Some("toolResult") => {
-                let text = message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .map(|parts| {
-                        parts
+            let Some(position) = unresolved.iter().position(|open| open == call) else {
+                continue;
+            };
+            unresolved.remove(position);
+            let call_id = call.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let call_name = call.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            if !tool_names.contains(&call_name) {
+                return Err("Pending checkpoint tool is no longer available".to_owned());
+            }
+            let interaction = call_id == restored.pending_tool_call_id
+                && is_answered_on_resume_call(&call_name, call.get("arguments"));
+            let result_text: String;
+            if interaction {
+                resumed_answered = true;
+                result_text = match resume_tool_result {
+                    Some(result) => {
+                        let parts: Vec<Value> = result
+                            .content
                             .iter()
-                            .filter(|part| {
-                                part.get("type").and_then(Value::as_str) == Some("text")
+                            .map(|part| {
+                                json!({"type": part.content_type, "text": part.text})
                             })
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("")
-                    })
-                    .unwrap_or_default();
-                out.push(json!({
-                    "role": "tool",
-                    "tool_call_id": message.get("toolCallId").and_then(Value::as_str).unwrap_or(""),
-                    "content": text,
-                }));
+                            .collect();
+                        resume_result_text(&parts)
+                    }
+                    None => {
+                        let texts: Vec<String> =
+                            held_steering.iter().map(|item| item.text.clone()).collect();
+                        crate::pi_loop::steer::prompt_with_steering(prompt, &texts)
+                    }
+                };
+            } else {
+                let Some(execute) = execute_tool else {
+                    return Err("Pending checkpoint tool is no longer available".to_owned());
+                };
+                if let Some(on_checkpoint) = on_checkpoint {
+                    let snapshot = wire.clone();
+                    let pi_messages = crate::pi_loop::convert::wire_to_pi_messages(&snapshot, &std::collections::HashMap::new());
+                    let checkpoint = build_turn_checkpoint(&BuildCheckpoint {
+                        sent_context: None,
+                        state_messages: &pi_messages,
+                        restoring_calls: true,
+                        tool_execution_modes: &std::collections::HashMap::new(),
+                        pending_tool_call_id: &call_id,
+                        tool_call_count,
+                        computer_mode: restored.computer_mode.clone(),
+                        backup_model: restored.backup_model.clone(),
+                        provider,
+                        model_id,
+                        system_prompt: &restored.system_prompt,
+                        represented_history_ids: &represented,
+                        found_connector_tools: restored.found_connector_tools.clone(),
+                    });
+                    let serializer: std::sync::Arc<dyn Fn() -> String + Send + Sync> =
+                        std::sync::Arc::new(move || serialize_turn_checkpoint(&checkpoint));
+                    on_checkpoint(serializer, call_id.clone()).await;
+                }
+                let args = call.get("arguments").cloned().unwrap_or(Value::Null);
+                let pause_args = args.clone();
+                match execute(call_name.clone(), args, call_id.clone(), None, None).await {
+                    Ok(value) => {
+                        if let Some((tool, exec_id, effect_key)) =
+                            crate::tools_executor::approval_pause_from_result(&value)
+                        {
+                            pause = Some((tool, exec_id, effect_key, pause_args));
+                            wire.push(json!({
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": match &value {
+                                    Value::String(text) => text.clone(),
+                                    Value::Null => String::new(),
+                                    other => other.to_string(),
+                                },
+                            }));
+                            tool_call_count += 1;
+                            break 'replay;
+                        }
+                        result_text = match &value {
+                            Value::String(text) => text.clone(),
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                    }
+                    Err(error) => result_text = error,
+                }
             }
-            _ => out.push(message.clone()),
+            wire.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": result_text,
+            }));
+            tool_call_count += 1;
         }
     }
-    out
+
+    if let Some(ids) = resume_tool_result.and_then(|r| r.history_message_ids.as_ref()) {
+        for id in ids {
+            if !represented.contains(id) {
+                represented.push(id.clone());
+            }
+        }
+    }
+
+    if pause.is_none() {
+        let steering_message_ids: std::collections::HashSet<&str> = held_steering
+            .iter()
+            .map(|item| item.message_id.as_str())
+            .collect();
+        let added: Vec<&crate::agent_runtime::HistoryMessage> = history
+            .iter()
+            .filter(|row| {
+                row.id.as_ref().is_some_and(|id| {
+                    !represented.contains(id) && !steering_message_ids.contains(id.as_str())
+                })
+            })
+            .collect();
+        let replayed: Vec<Value> = added.iter().map(|row| history_row_to_wire(row)).collect();
+        let predates = restored
+            .history_message_ids
+            .as_ref()
+            .is_none_or(|ids| ids.is_empty())
+            && !replayed.is_empty();
+        if predates {
+            let tail = wire.split_off(1);
+            wire.extend(replayed.iter().cloned());
+            wire.extend(tail);
+        } else {
+            wire.extend(replayed.iter().cloned());
+        }
+        for row in &added {
+            if let Some(id) = &row.id {
+                represented.push(id.clone());
+            }
+        }
+        for item in held_steering {
+            if represented.contains(&item.message_id) {
+                continue;
+            }
+            represented.push(item.message_id.clone());
+            let text = crate::pi_loop::steer::steering_text(
+                &item.text,
+                item.origin,
+                prompt_speaker,
+            );
+            let rendered = if item.origin == Some(crate::agent_runtime::SteeringOrigin::User) {
+                crate::pi_loop::steer::mid_task_message_prompt(&text, can_message_user)
+            } else {
+                crate::pi_loop::steer::mid_task_message_from_prompt(&text, item.origin)
+            };
+            wire.push(json!({"role": "user", "content": rendered}));
+        }
+        while wire.last().is_some_and(|message| {
+            message.get("role").and_then(Value::as_str) == Some("assistant")
+                && message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_none_or(|calls| calls.is_empty())
+        }) {
+            wire.pop();
+        }
+        if resumed_answered && !predates && !replayed.is_empty() {
+            let ends_on_answered = wire.last().is_some_and(|tail| {
+                tail.get("role").and_then(Value::as_str) == Some("tool")
+                    && is_answered_on_resume_result(
+                        &json!({
+                            "role": "toolResult",
+                            "toolCallId": tail.get("tool_call_id").and_then(Value::as_str).unwrap_or(""),
+                            "toolName": "",
+                        }),
+                        &restored.messages,
+                    )
+            });
+            if !ends_on_answered {
+                let choice_text = resume_tool_result
+                    .map(|result| {
+                        result
+                            .content
+                            .iter()
+                            .map(|part| part.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .trim()
+                            .to_owned()
+                    })
+                    .unwrap_or_default();
+                if !choice_text.is_empty() {
+                    wire.push(json!({"role": "user", "content": choice_text}));
+                }
+            }
+        }
+    }
+
+    Ok(ResumeOutcome {
+        messages: wire,
+        tool_call_count,
+        represented_history_ids: represented,
+        pause,
+    })
 }
 
 #[cfg(test)]
@@ -708,51 +834,4 @@ mod tests {
         assert_eq!(saved["messages"].as_array().unwrap().len(), 1);
     }
 
-    #[test]
-    fn wire_pi_round_trip() {
-        let wire = vec![
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": "hello"}),
-            json!({"role": "assistant", "content": "checking", "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "file_read", "arguments": "{\"path\":\"/x.txt\"}"}},
-            ]}),
-            json!({"role": "tool", "tool_call_id": "c1", "content": "bytes"}),
-        ];
-        let mut errors = std::collections::HashMap::new();
-        errors.insert("c1".to_owned(), false);
-        let pi = wire_to_pi_messages(&wire, &errors);
-        assert_eq!(pi.len(), 3, "system dropped: {pi:?}");
-        assert_eq!(pi[1]["content"][0], json!({"type": "text", "text": "checking"}));
-        assert_eq!(pi[1]["content"][1]["type"], json!("toolCall"));
-        assert_eq!(pi[1]["content"][1]["arguments"], json!({"path": "/x.txt"}));
-        assert_eq!(pi[1]["stopReason"], json!("toolUse"));
-        assert_eq!(pi[2]["role"], json!("toolResult"));
-        assert_eq!(pi[2]["toolName"], json!("file_read"));
-        assert_eq!(pi[2]["isError"], json!(false));
-
-        let back = pi_to_wire_messages(&pi);
-        assert_eq!(back[1]["content"], json!("checking"));
-        assert_eq!(back[1]["tool_calls"][0]["function"]["name"], json!("file_read"));
-        assert_eq!(
-            serde_json::from_str::<Value>(back[1]["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap(),
-            json!({"path": "/x.txt"})
-        );
-        assert_eq!(back[2], json!({"role": "tool", "tool_call_id": "c1", "content": "bytes"}));
-    }
-
-    #[test]
-    fn pi_to_wire_drops_thinking_and_joins_text() {
-        let pi = vec![
-            json!({"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "secret", "thinkingSignature": "sig"},
-                {"type": "text", "text": "ans"},
-            ], "stopReason": "stop"}),
-            json!({"role": "toolResult", "toolCallId": "c9", "toolName": "x",
-                   "content": [{"type": "text", "text": "o"}, {"type": "image", "data": "zz"}]}),
-        ];
-        let wire = pi_to_wire_messages(&pi);
-        assert_eq!(wire[0]["content"], json!("ans"));
-        assert_eq!(wire[0]["tool_calls"], json!([]));
-        assert_eq!(wire[1]["content"], json!("o"), "non-text parts do not reach the wire tool message");
-    }
 }

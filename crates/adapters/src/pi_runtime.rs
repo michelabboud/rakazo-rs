@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use crate::agent_runtime::{
     AgentRunModel, AgentRunRequest, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeError,
-    AgentRuntimeEvent, AgentToolCompletion, AgentUsage,
+    AgentRuntimeEvent, AgentSteeringMessage, AgentToolCompletion, AgentUsage, YieldedAnswer,
 };
 use crate::pi_sse::{SseAccumulator, SseChunk};
 use crate::types::{AbortSignal, AdapterDescriptor, BoxFuture, PartialAdapterContext};
@@ -695,24 +695,32 @@ fn cleanup(
 /// event follows in stream order. Images ride the
 /// initial-prompt path in `pi_history`; mid-turn items
 /// append their text here.
-async fn claim_steering_into(
+async fn claim_collect(
     claim: &crate::agent_runtime::SteeringClaim,
     seen: &mut Vec<String>,
+) -> Vec<AgentSteeringMessage> {
+    let items = claim(seen.clone()).await;
+    for item in &items {
+        seen.push(item.id.clone());
+    }
+    items
+}
+
+fn append_steering(
+    items: &[AgentSteeringMessage],
     represented: &mut Vec<String>,
     messages: &mut Vec<Value>,
     sender: &Sender,
     prompt_speaker: Option<&str>,
     can_message_user: bool,
 ) {
-    let items = claim(seen.clone()).await;
     if items.is_empty() {
         return;
     }
     let from_run_user = items
         .iter()
         .any(|item| item.origin == Some(crate::agent_runtime::SteeringOrigin::User));
-    for item in &items {
-        seen.push(item.id.clone());
+    for item in items {
         if !represented.contains(&item.message_id) {
             represented.push(item.message_id.clone());
         }
@@ -729,6 +737,26 @@ async fn claim_steering_into(
         messages.push(json!({"role": "user", "content": rendered}));
     }
     let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Steered { from_run_user }));
+}
+
+async fn claim_steering_into(
+    claim: &crate::agent_runtime::SteeringClaim,
+    seen: &mut Vec<String>,
+    represented: &mut Vec<String>,
+    messages: &mut Vec<Value>,
+    sender: &Sender,
+    prompt_speaker: Option<&str>,
+    can_message_user: bool,
+) {
+    let items = claim_collect(claim, seen).await;
+    append_steering(
+        &items,
+        represented,
+        messages,
+        sender,
+        prompt_speaker,
+        can_message_user,
+    );
 }
 
 async fn run_pi(
@@ -839,7 +867,77 @@ async fn run_pi(
     if let Some(source) = &request.source_message_id {
         represented_history_ids.push(source.clone());
     }
-    if let Some(claim) = &claim_steering {
+    let yield_signal = request.yield_signal.clone();
+    let mut hand_back_failed = false;
+    let mut restoring_sequential = false;
+    if let Some(blob) = request.turn_checkpoint.clone() {
+        // TS claims initial steering before restoring, then
+        // holds it until the replay has landed (T10-17).
+        let mut held_steering: Vec<AgentSteeringMessage> = Vec::new();
+        if let Some(claim) = &claim_steering {
+            held_steering = claim_collect(claim, &mut seen_steering_ids).await;
+        }
+        match crate::pi_loop::checkpoint::restore_turn_checkpoint(
+            &blob,
+            &provider_name,
+            &model_name,
+        ) {
+            Ok(restored) => {
+                restoring_sequential =
+                    restored.execution_mode.as_deref() == Some("sequential");
+                let tool_names: std::collections::HashSet<String> =
+                    request.tools.iter().map(|tool| tool.name.clone()).collect();
+                match crate::pi_loop::resume::resume_turn(
+                    &restored,
+                    &provider_name,
+                    &model_name,
+                    &request.prompt,
+                    request.prompt_speaker.as_deref(),
+                    request.resume_tool_result.as_ref(),
+                    &request.history,
+                    &held_steering,
+                    &tool_names,
+                    execute_tool.as_ref(),
+                    request.on_checkpoint.as_ref(),
+                    can_message_user,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        if let Some((tool, exec_id, effect_key, pause_args)) = outcome.pause {
+                            let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::ApprovalPause {
+                                execution_id: exec_id,
+                                tool,
+                                args: pause_args,
+                                effect_key,
+                            }));
+                            cleanup(&running, &request.run_id, &controller);
+                            return;
+                        }
+                        if !held_steering.is_empty() {
+                            let from_run_user = held_steering.iter().any(|item| {
+                                item.origin
+                                    == Some(crate::agent_runtime::SteeringOrigin::User)
+                            });
+                            let _ = sender
+                                .unbounded_send(Ok(AgentRuntimeEvent::Steered { from_run_user }));
+                        }
+                        messages = outcome.messages;
+                        tool_call_count = outcome.tool_call_count;
+                        represented_history_ids = outcome.represented_history_ids;
+                    }
+                    Err(message) => {
+                        fail(message, "checkpoint", None, None);
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                fail(error.to_string(), "checkpoint", None, None);
+                return;
+            }
+        }
+    } else if let Some(claim) = &claim_steering {
         claim_steering_into(
             claim,
             &mut seen_steering_ids,
@@ -1128,6 +1226,7 @@ async fn run_pi(
     }
     let mut tool_messages: Vec<Value> = Vec::new();
     let mut pause_info: Option<(String, String, String, Value)> = None;
+    let mut batch_executed = 0usize;
     let mut finished_pi: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut tool_errors: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     for (seq, index) in tool_order.iter().enumerate() {
@@ -1162,7 +1261,7 @@ async fn run_pi(
                             "content": if response_text.is_empty() { Value::Null } else { json!(response_text) },
                             "tool_calls": assistant_calls,
                         }));
-                        let pi_messages = crate::pi_loop::resume::wire_to_pi_messages(
+                        let pi_messages = crate::pi_loop::convert::wire_to_pi_messages(
                             &snapshot,
                             &tool_errors,
                         );
@@ -1170,7 +1269,7 @@ async fn run_pi(
                             &crate::pi_loop::resume::BuildCheckpoint {
                                 sent_context: None,
                                 state_messages: &pi_messages,
-                                restoring_calls: false,
+                                restoring_calls: restoring_sequential,
                                 tool_execution_modes: &HashMap::new(),
                                 pending_tool_call_id: &call_id,
                                 tool_call_count,
@@ -1195,6 +1294,7 @@ async fn run_pi(
                             });
                         on_checkpoint(serializer, call_id.clone()).await;
                     }
+                    batch_executed += 1;
                     match execute_tool(call.name.clone(), args, execution_id.clone(), None, None)
                         .await
                     {
@@ -1299,6 +1399,65 @@ async fn run_pi(
         let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::done(Some("stopped".to_string()))));
         cleanup(&running, &request.run_id, &controller);
         return;
+    }
+    // Hand-back between steps (T10-28): a stopping
+    // process offers the saved turn once; refused or
+    // failed, the turn goes on and never retries.
+    if !hand_back_failed
+        && batch_executed > 0
+        && !aborted()
+        && yield_signal
+            .as_ref()
+            .is_some_and(|signal| signal.is_aborted())
+    {
+        let pi_messages =
+            crate::pi_loop::convert::wire_to_pi_messages(&messages, &tool_errors);
+        let checkpoint = crate::pi_loop::resume::build_turn_checkpoint(
+            &crate::pi_loop::resume::BuildCheckpoint {
+                sent_context: None,
+                state_messages: &pi_messages,
+                restoring_calls: restoring_sequential,
+                tool_execution_modes: &HashMap::new(),
+                pending_tool_call_id: "",
+                tool_call_count,
+                computer_mode: None,
+                backup_model: None,
+                provider: &provider_name,
+                model_id: &model_name,
+                system_prompt: &request.instructions,
+                represented_history_ids: &represented_history_ids,
+                found_connector_tools: None,
+            },
+        );
+        let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel::<bool>();
+        let answer_tx = std::sync::Mutex::new(Some(answer_tx));
+        let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Yielded {
+            checkpoint: crate::pi_loop::checkpoint::serialize_turn_checkpoint(&checkpoint),
+            answer: YieldedAnswer(Arc::new(move |handed_back: bool| {
+                if let Ok(mut slot) = answer_tx.lock()
+                    && let Some(tx) = slot.take()
+                {
+                    let _ = tx.send(handed_back);
+                }
+            })),
+        }));
+        let handed_back = loop {
+            if aborted() {
+                break false;
+            }
+            match tokio::time::timeout(std::time::Duration::from_millis(25), &mut answer_rx)
+                .await
+            {
+                Ok(Ok(ok)) => break ok,
+                Ok(Err(_)) => break false,
+                Err(_) => continue,
+            }
+        };
+        if handed_back {
+            cleanup(&running, &request.run_id, &controller);
+            return;
+        }
+        hand_back_failed = true;
     }
     // Mid-turn steering (T10-19): claimed after a step
     // that ran tools, never when the turn is ending (the
@@ -1691,6 +1850,159 @@ mod tests {
             }
             other => panic!("expected done, got {other:?}"),
         }
+    }
+
+    fn saved_turn_blob(pending_id: &str, pending_name: &str, extra_calls: Vec<Value>) -> String {
+        let mut parts = extra_calls;
+        parts.push(json!({"type": "toolCall", "id": pending_id, "name": pending_name, "arguments": {}}));
+        let checkpoint = crate::pi_loop::resume::build_turn_checkpoint(
+            &crate::pi_loop::resume::BuildCheckpoint {
+                sent_context: None,
+                state_messages: &[json!({"role": "assistant", "content": parts, "stopReason": "toolUse"})],
+                restoring_calls: false,
+                tool_execution_modes: &std::collections::HashMap::new(),
+                pending_tool_call_id: pending_id,
+                tool_call_count: 0,
+                computer_mode: None,
+                backup_model: None,
+                provider: "openai-compatible",
+                model_id: "test-model",
+                system_prompt: "Be brief.",
+                represented_history_ids: &[],
+                found_connector_tools: None,
+            },
+        );
+        crate::pi_loop::checkpoint::serialize_turn_checkpoint(&checkpoint)
+    }
+
+    #[tokio::test]
+    async fn resume_answers_pending_question_without_rerunning_it() {
+        use crate::agent_runtime::{ConnectorTool, ResumeTextContent, ResumeToolResult};
+        let (port, captured) = stub_server_seq(vec![sse_response(&text_body("the answer lands"))]).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-resume-q", m);
+        req.tools = vec![ConnectorTool {
+            name: "ask_user".to_owned(),
+            previous_name: None,
+            description: "ask".to_owned(),
+            input_schema: json!({}),
+            read_only: Some(true),
+            label: None,
+        }];
+        req.turn_checkpoint = Some(saved_turn_blob("c1", "ask_user", vec![]));
+        req.resume_tool_result = Some(ResumeToolResult {
+            content: vec![ResumeTextContent {
+                content_type: "text".to_owned(),
+                text: "Blue".to_owned(),
+            }],
+            history_message_ids: None,
+        });
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        req.execute_tool = Some(Arc::new(move |name, _args, _id, _m, _o| {
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                recorded.lock().unwrap().push(name);
+                Ok(json!("should not run"))
+            })
+        }));
+        let events = collect(&runtime, req).await;
+        let bodies = captured.await.unwrap();
+        assert!(bodies[0].contains("Blue"), "answer rides the first resumed request: {}", bodies[0]);
+        assert!(calls.lock().unwrap().is_empty(), "ask_user not re-run");
+        match events.last().unwrap() {
+            Ok(AgentRuntimeEvent::Done { text }) => {
+                assert_eq!(text.as_deref(), Some("the answer lands"));
+            }
+            other => panic!("expected done, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_replays_pending_call_through_execute_hook() {
+        let (port, captured) = stub_server_seq(vec![sse_response(&text_body("after replay"))]).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-resume-exec", m);
+        req.tools = vec![file_read_tool()];
+        req.turn_checkpoint = Some(saved_turn_blob("c1", "file_read", vec![]));
+        let calls: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        req.execute_tool = Some(Arc::new(move |name, _args, execution_id, _m, _o| {
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                recorded.lock().unwrap().push((name, execution_id));
+                Ok(json!("replayed contents"))
+            })
+        }));
+        let events = collect(&runtime, req).await;
+        let bodies = captured.await.unwrap();
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [("file_read".to_owned(), "c1".to_owned())],
+            "pending call replays once under its saved id"
+        );
+        assert!(bodies[0].contains("replayed contents"), "{}", bodies[0]);
+        match events.last().unwrap() {
+            Ok(AgentRuntimeEvent::Done { text }) => {
+                assert_eq!(text.as_deref(), Some("after replay"));
+            }
+            other => panic!("expected done, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn yield_hands_back_checkpoint_and_ends_silently() {
+        use crate::types::AbortSignal as TurnSignal;
+        use futures_util::StreamExt as _;
+        let responses = vec![
+            sse_response(&tool_call_body("{\"path\":\"/x.txt\"}")),
+            sse_response(&text_body("never reached")),
+        ];
+        let (port, _captured) = stub_server_seq(responses).await;
+        let runtime = PiAgentRuntime::with_env(env(&[]));
+        let mut m = model("openai-compatible", "test-model");
+        m.base_url = Some(format!("http://127.0.0.1:{port}"));
+        let mut req = request("run-yield", m);
+        req.tools = vec![file_read_tool()];
+        req.execute_tool = Some(Arc::new(move |_name, _args, _id, _m, _o| {
+            Box::pin(async move { Ok(json!("file contents here")) })
+        }));
+        let yield_signal = TurnSignal::new();
+        yield_signal.abort();
+        req.yield_signal = Some(yield_signal);
+
+        let mut stream = runtime.run(req, None);
+        let mut yielded_checkpoint: Option<String> = None;
+        let mut saw_done = false;
+        while let Some(event) = stream.next().await {
+            match event.expect("event ok") {
+                AgentRuntimeEvent::Yielded { checkpoint, answer } => {
+                    yielded_checkpoint = Some(checkpoint);
+                    answer.0(true);
+                }
+                AgentRuntimeEvent::Done { .. } => saw_done = true,
+                _ => {}
+            }
+            if yielded_checkpoint.is_some() {
+                // One more poll should end the stream silently.
+                match tokio::time::timeout(std::time::Duration::from_secs(5), stream.next()).await {
+                    Ok(None) => break,
+                    Ok(Some(Ok(AgentRuntimeEvent::Done { .. }))) => saw_done = true,
+                    Ok(Some(_)) => {}
+                    Err(_) => panic!("stream did not end after hand-back"),
+                }
+                break;
+            }
+        }
+        let blob = yielded_checkpoint.expect("yielded event emitted");
+        let saved: Value = serde_json::from_str(&blob).expect("checkpoint parses");
+        assert_eq!(saved["pendingToolCallId"], serde_json::json!(""));
+        assert!(!saw_done, "accepted hand-back ends the turn silently");
     }
 
     #[tokio::test]
