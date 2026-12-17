@@ -269,6 +269,38 @@ pub trait ComputerSupervisor: Send + Sync {
         call: &SupervisorCall,
         mapped: &Value,
     ) -> Result<(), SupervisorError>;
+    /// Cancel one run's work on its computer (ORG-34
+    /// teardown): the run is already cancelled in the
+    /// database; this only stops its native commands.
+    async fn cancel_run_work(
+        &self,
+        _call: &SupervisorCall,
+        _computer_id: &str,
+        _run_id: &str,
+    ) -> Result<(), SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "cancel_run_work is not available on this supervisor".to_string(),
+        ))
+    }
+
+    /// Release a run's screen lease, with its orphaned
+    /// browser work when `cancel_run_work` (ORG-34).
+    async fn release_screen(
+        &self,
+        _call: &SupervisorCall,
+        _cancel_run_work: bool,
+    ) -> Result<(), SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "release_screen is not available on this supervisor".to_string(),
+        ))
+    }
+
+    /// Destroy a computer outright (its owner deletes it).
+    async fn destroy(&self, _call: &SupervisorCall) -> Result<(), SupervisorError> {
+        Err(SupervisorError::Unavailable(
+            "destroy is not available on this supervisor".to_string(),
+        ))
+    }
     /// Read-only liveness probe for status; `None` means "cannot say".
     async fn probe_running(
         &self,
@@ -404,6 +436,38 @@ impl ComputerSupervisor for FakeSupervisor {
         mapped: &Value,
     ) -> Result<(), SupervisorError> {
         self.record(format!("input:{}:{mapped}", call.bot_id));
+        Ok(())
+    }
+
+    async fn cancel_run_work(
+        &self,
+        call: &SupervisorCall,
+        computer_id: &str,
+        run_id: &str,
+    ) -> Result<(), SupervisorError> {
+        self.record(format!(
+            "cancel-run-work:{}:{}:{}",
+            call.bot_id, computer_id, run_id
+        ));
+        Ok(())
+    }
+
+    async fn release_screen(
+        &self,
+        call: &SupervisorCall,
+        _cancel_run_work: bool,
+    ) -> Result<(), SupervisorError> {
+        self.record(format!(
+            "release-screen:{}:{}:{}",
+            call.bot_id,
+            call.computer_id,
+            call.screen_lease_id.as_deref().unwrap_or_default()
+        ));
+        Ok(())
+    }
+
+    async fn destroy(&self, call: &SupervisorCall) -> Result<(), SupervisorError> {
+        self.record(format!("destroy:{}:{}", call.bot_id, call.computer_id));
         Ok(())
     }
 
@@ -589,6 +653,44 @@ impl ComputerSupervisor for HttpComputerSupervisor {
             url: session.url.unwrap_or_default(),
             single_use_screen: session.single_use_sign_in.map(|s| s.screen),
         })
+    }
+
+    async fn cancel_run_work(
+        &self,
+        call: &SupervisorCall,
+        computer_id: &str,
+        run_id: &str,
+    ) -> Result<(), SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let mut context = call.adapter_context("stop");
+        context.run_id = Some(run_id.to_string());
+        context.cancel_run_work = true;
+        self.provider
+            .cancel_run_work(&call.computer_ref(), computer_id, run_id, &context)
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn release_screen(
+        &self,
+        call: &SupervisorCall,
+        cancel_run_work: bool,
+    ) -> Result<(), SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        let mut context = call.adapter_context("stop");
+        context.cancel_run_work = cancel_run_work;
+        self.provider
+            .release_screen(&call.computer_ref(), &context)
+            .await
+            .map_err(supervisor_error)
+    }
+
+    async fn destroy(&self, call: &SupervisorCall) -> Result<(), SupervisorError> {
+        use rakazo_adapters::computers::SandboxProvider as _;
+        self.provider
+            .destroy(&call.computer_ref(), &call.adapter_context("destroy"), false)
+            .await
+            .map_err(supervisor_error)
     }
 
     async fn connect_terminal(

@@ -8,6 +8,7 @@ pub mod artifacts_pg;
 pub mod auth_guard;
 mod auth_home_pg;
 mod invitation_mail;
+pub mod run_stop;
 mod auth_rate_limit;
 pub mod auth_routes;
 pub mod auth_store_pg;
