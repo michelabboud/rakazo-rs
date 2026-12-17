@@ -13,7 +13,6 @@ use rakazo_adapters::agent_runtime::ExecuteToolCallback;
 use rakazo_adapters::tools_executor::humanize_tool_name;
 use rakazo_adapters::types::BoxFuture;
 use rakazo_contracts::account::{AuditActorType, AuditOutcome};
-use rakazo_contracts::bots_builtin::FLEET_WRITE_TOOL_NAMES;
 use rakazo_core::approvals::{
     outside_run_tool_requires_approval, tool_requires_approval, tool_requires_explicit_approval,
     tool_result_taints_run,
@@ -124,35 +123,9 @@ pub struct ToolOutcome {
 }
 
 /// The text a model reads for an interrupted execution
-/// (TS `uncertainEffectResult`).
+/// (TS `uncertainEffectResult`, in core for TOOL-10 reuse).
 pub fn uncertain_result(tool_name: &str, args: &Value) -> Value {
-    let verify = if matches!(tool_name, "set_child_bot_model" | "create_child_routine") {
-        "Ask the owner to verify the outcome before proposing another change; do not retry automatically."
-    } else if FLEET_WRITE_TOOL_NAMES.contains(&tool_name)
-        || (tool_name == "update_bot" && argument_given(args.get("bot_id")))
-    {
-        "Call list_fleet to check whether it happened before retrying."
-    } else {
-        "Verify the destination before proposing another action."
-    };
-    json!({
-        "error": format!(
-            "The earlier {tool_name} execution was interrupted, so its outcome is unknown. \
-             It was not replayed to avoid a duplicate side effect. {verify}"
-        ),
-        "uncertain": true,
-    })
-}
-
-fn argument_given(value: Option<&Value>) -> bool {
-    match value {
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Number(_)) => true,
-        Some(Value::Bool(true)) => true,
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(_)) => true,
-        _ => false,
-    }
+    rakazo_core::effect_uncertain::uncertain_effect_result(tool_name, Some(args))
 }
 
 /// The exact refusal text for a denied stored row (T1-15).

@@ -15,6 +15,7 @@ pub mod threads;
 
 pub mod approvals;
 pub mod approval_policy;
+pub mod effect_uncertain;
 pub mod approval_rules;
 pub mod review_predicates;
 pub mod secret_values;
