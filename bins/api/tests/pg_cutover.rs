@@ -64,7 +64,7 @@ async fn pg_cutover_http_flow_over_postgres() {
 
     pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()), device_hub: None, paired_computers: None };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"
@@ -263,7 +263,7 @@ async fn pg_threads_send_creates_durable_run_and_job() {
 
     pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()), device_hub: None, paired_computers: None };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -406,7 +406,7 @@ async fn pg_task_lookup_from_fresh_state() {
 
     pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()), device_hub: None, paired_computers: None };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -603,7 +603,7 @@ async fn pg_content_codec_seals_blocks_and_tokens() {
         );
     }
     pg_test_schema::with_schema(async move |pool| {
-    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()), device_hub: None, paired_computers: None };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

@@ -68,7 +68,9 @@ async fn bot_row(pool: &PgPool, bot_id: &str) -> (Option<String>, DateTime<Utc>,
     .unwrap();
     (
         row.try_get("cid").unwrap(),
-        row.try_get::<chrono::NaiveDateTime, _>("u").unwrap().and_utc(),
+        row.try_get::<chrono::NaiveDateTime, _>("u")
+            .unwrap()
+            .and_utc(),
         row.try_get("sw").unwrap(),
     )
 }
@@ -94,7 +96,12 @@ async fn pg_set_computer_switch_both_ways_over_postgres() {
 }
 
 async fn exercise(pool: PgPool, url: String) {
-    let state = AppState { database_url: Some(url), pool: Some(pool.clone()) };
+    let state = AppState {
+        database_url: Some(url),
+        pool: Some(pool.clone()),
+        device_hub: None,
+        paired_computers: None,
+    };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"

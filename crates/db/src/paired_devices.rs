@@ -277,7 +277,7 @@ pub struct AuthenticatedDevice {
     pub platform: String,
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -289,7 +289,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// `Authorization: Bearer <64 lowercase hex>` exactly (D5).
-fn bearer_token(header: Option<&str>) -> Option<&str> {
+pub(crate) fn bearer_token(header: Option<&str>) -> Option<&str> {
     let token = header?.strip_prefix("Bearer ")?;
     if token.len() == 64
         && token
@@ -303,62 +303,18 @@ fn bearer_token(header: Option<&str>) -> Option<&str> {
 }
 
 /// D5: authenticate a computer by its bearer credential. A revoked
-/// device, or one whose sign-in ended (E4), is no credential.
+/// device, or one whose sign-in ended (E4), is no credential. The
+/// connect-path lookup in `device_connections` names the refusal
+/// reason; this is it with the reasons folded away.
 pub async fn authenticate(
     pool: &PgPool,
     caller: &Caller,
     authorization: Option<&str>,
 ) -> Result<Option<AuthenticatedDevice>> {
-    let Some(token) = bearer_token(authorization) else {
-        return Ok(None);
-    };
-    let presented_hash = hash_device_token(token);
-    let row = sqlx::query(
-        r#"SELECT id, "userId", name, platform, kind, "revokedAt", "sessionId", "tokenHash"
-           FROM user_devices WHERE "tokenHash" = $1"#,
-    )
-    .bind(&presented_hash)
-    .fetch_optional(pool)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let stored_hash: String = row.try_get("tokenHash")?;
-    if !constant_time_eq(stored_hash.as_bytes(), presented_hash.as_bytes()) {
-        return Ok(None);
+    match crate::device_connections::authenticate_connect(pool, caller, authorization).await? {
+        crate::device_connections::ConnectAuth::Device(device) => Ok(Some(device)),
+        _ => Ok(None),
     }
-    let kind: String = row.try_get("kind")?;
-    if kind != PAIRED_DEVICE_KIND_COMPUTER {
-        return Ok(None);
-    }
-    if row
-        .try_get::<Option<NaiveDateTime>, _>("revokedAt")?
-        .is_some()
-    {
-        return Ok(None);
-    }
-    let device = AuthenticatedDevice {
-        id: row.try_get("id")?,
-        user_id: row.try_get("userId")?,
-        name: row.try_get("name")?,
-        platform: row.try_get("platform")?,
-    };
-    let release = ReleaseDevice {
-        id: device.id.clone(),
-        session_id: row.try_get("sessionId")?,
-        kind,
-    };
-    let revoked = revoke_signed_out(
-        pool,
-        caller,
-        &device.user_id,
-        std::slice::from_ref(&release),
-    )
-    .await?;
-    if !revoked.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(device))
 }
 
 /// Whether the device's sign-in still lives (E4): its own session,

@@ -19,7 +19,11 @@ sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
 reqwest = { workspace = true }
+getrandom = "0.3"
+libc = "0.2"
+bytes = "1"
 # Lettre 0.11.26 fixes SMTP command injection and TLS downgrade issues.
 lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rakazo-core = { path = "../core" }
+rakazo-contracts = { path = "../contracts" }

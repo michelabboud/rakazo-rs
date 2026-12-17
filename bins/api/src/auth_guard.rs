@@ -513,6 +513,14 @@ pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
         &["/api/devices/self", "/api/devices/{deviceId}"],
         "Revokes authenticate the device bearer or the owner session themselves",
     ),
+    (
+        &["POST"],
+        &[
+            "/internal/user-devices/request",
+            "/internal/user-devices/disconnect",
+        ],
+        "Internal forwarding authenticates the derived forward secret, never a session",
+    ),
 ];
 
 /// The mounted auth subsystem owns credential and session checks within this namespace.
@@ -567,6 +575,23 @@ pub(crate) async fn require_product_session(
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
+    // ACC-14 C1: a WebSocket upgrade anywhere but the device
+    // connect path is refused here, empty, exactly as the TS
+    // upgrade listener refuses it before routing.
+    let is_upgrade = request
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if is_upgrade && path != Some("/api/devices/connect") {
+        let mut response = axum::body::Body::empty().into_response();
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        response.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            "close".parse().expect("static header"),
+        );
+        return response;
+    }
     let exempt = path.is_some_and(|path| session_exemption(request.method(), path).is_some());
     let is_rpc = path.is_some_and(|path| path.starts_with("/rpc/"));
     let bearer = request

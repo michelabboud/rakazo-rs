@@ -144,6 +144,16 @@ impl AccountPg {
             model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }
     }
+
+    /// The live device sockets (ACC-14's hub) replacing the empty
+    /// default, when this process holds them.
+    pub(crate) fn with_live_devices(
+        mut self,
+        live: Arc<dyn crate::paired_devices::LiveDevices>,
+    ) -> Self {
+        self.live_devices = live;
+        self
+    }
 }
 
 /// One area call: the signed-in context, the network caller and the

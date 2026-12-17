@@ -80,7 +80,7 @@ async fn pg_bots2_and_auth_persistence_over_postgres() {
 
     pg_test_schema::with_schema(async move |pool| {
 
-    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
+    let state = AppState { database_url: Some(url.clone()), pool: Some(pool.clone()), device_hub: None, paired_computers: None };
     assert!(
         selected_pg_stores(&state).is_some(),
         "RAKAZO_STORE=postgres + pool must resolve the PG store twins"

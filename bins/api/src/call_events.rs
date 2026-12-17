@@ -261,10 +261,12 @@ pub(crate) fn mount_events(
     router: Router,
     pool: &Option<PgPool>,
     auth: crate::auth_routes::AuthStore,
+    live_devices: std::sync::Arc<dyn crate::paired_devices::LiveDevices>,
 ) -> Router {
     match pool {
         Some(pool) => {
-            let account_pg = crate::rpc_account_pg::AccountPg::new(pool.clone(), auth);
+            let account_pg = crate::rpc_account_pg::AccountPg::new(pool.clone(), auth)
+                .with_live_devices(live_devices);
             router
                 .route_layer(middleware::from_fn_with_state(
                     account_pg,
@@ -597,7 +599,9 @@ mod tests {
                     .oneshot(
                         Request::post("/rpc/vault/remove")
                             .header("content-type", "application/json")
-                            .body(Body::from(json!({"json": {"scope": "space", "name": "k1"}}).to_string()))
+                            .body(Body::from(
+                                json!({"json": {"scope": "space", "name": "k1"}}).to_string(),
+                            ))
                             .unwrap(),
                     )
                     .await

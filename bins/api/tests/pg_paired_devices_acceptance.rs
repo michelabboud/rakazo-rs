@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::sync::Arc;
 
 #[path = "../src/pg_test_schema.rs"]
 mod pg_test_schema;
@@ -34,12 +35,31 @@ unsafe fn set_env(vars: &[(&str, &str)]) {
 }
 
 async fn serve(url: &str, pool: &PgPool) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // ACC-14: the connect route lives on the hub, so the harness
+    // stands one up like a real process (flag-off still unmounts
+    // the pair/list routes through their own gate).
+    let store: Arc<dyn rakazo_adapters::paired_computer::hub::DeviceStore> = Arc::new(
+        rakazo_db::device_connections::PgDeviceStore::new(pool.clone()),
+    );
+    let hub = rakazo_adapters::paired_computer::DeviceHub::new(
+        store.clone(),
+        format!("http://{addr}"),
+        std::time::Duration::from_secs(3600),
+    );
+    let computers = Arc::new(rakazo_adapters::paired_computer::PairedComputers::new(
+        store,
+        Some(hub.clone()),
+        "test-encryption-key-for-device-tests",
+        reqwest::Client::new(),
+    ));
     let state = rakazo_api::app::AppState {
         database_url: Some(url.to_owned()),
         pool: Some(pool.clone()),
+        device_hub: Some(hub),
+        paired_computers: Some(computers),
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, rakazo_api::app::live_router(state))
             .await

@@ -44,7 +44,7 @@ async fn postgres_live_router_honors_space_pause_before_validation() {
         std::env::set_var("NODE_ENV", "test");
     }
     pg_test_schema::with_schema(async |pool| {
-        let app = live_router(AppState { database_url: Some(database_url), pool: Some(pool.clone()) });
+        let app = live_router(AppState { database_url: Some(database_url), pool: Some(pool.clone()), device_hub: None, paired_computers: None });
         let run = format!(
             "{}-{}",
             std::process::id(),

@@ -169,6 +169,24 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         );
     }
 
+    // ACC-14: the paired-computer client (the worker holds no
+    // sockets; requests forward to the API process holding them).
+    // The computer tools consume it from ACC-24.
+    let _paired_computers = job_queue.pool().map(|pool| {
+        let store: Arc<dyn rakazo_adapters::paired_computer::hub::DeviceStore> =
+            Arc::new(rakazo_db::device_connections::PgDeviceStore::new(pool));
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Arc::new(rakazo_adapters::paired_computer::PairedComputers::new(
+            store,
+            None,
+            &std::env::var("ENCRYPTION_KEY").unwrap_or_default(),
+            http,
+        ))
+    });
+
     let stopping = AbortSignal::new();
     let drain = RunDrain::new(
         stopping.clone(),

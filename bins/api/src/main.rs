@@ -6,7 +6,7 @@
 //! Unix SIGUSR2 uses the same 25-second shutdown budget. Worker-owned runs
 //! drain in the worker.
 
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use axum::Router;
 use rakazo_api::{app, auth_routes::AuthMailQueue, env::AppEnv};
@@ -64,6 +64,7 @@ async fn serve_until_shutdown(
     mail: AuthMailQueue,
     mut signals: ShutdownSignals,
     http_drain_timeout: Duration,
+    device_hub: Option<Arc<rakazo_adapters::paired_computer::DeviceHub>>,
 ) -> io::Result<()> {
     let (stop, stopped) = oneshot::channel();
     let server = async move {
@@ -83,6 +84,11 @@ async fn serve_until_shutdown(
     };
 
     warn!(signal, "shutdown signal received");
+    // ACC-14: paired computers get their 1001 close and lose
+    // their connection rows before the HTTP drain begins.
+    if let Some(hub) = &device_hub {
+        hub.close().await;
+    }
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.
@@ -137,7 +143,7 @@ async fn run() -> io::Result<()> {
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let env = AppEnv::from_process();
     let addr = env.socket_addr();
-    let state = app::AppState::new(env.database_url.clone());
+    let mut state = app::AppState::new(env.database_url.clone());
     let postgres = match app::parse_store_kind(std::env::var("RAKAZO_STORE").ok().as_deref()) {
         Ok(app::StoreKind::Postgres) if state.pool.is_none() => {
             let msg = "RAKAZO_STORE=postgres requires a valid DATABASE_URL";
@@ -150,6 +156,29 @@ async fn run() -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
     };
+    // ACC-14: the paired-computer hub and client (Postgres mode,
+    // devices enabled); a bad forward origin stops startup.
+    if postgres && let Some(pool) = state.pool.clone() {
+        match rakazo_api::device_connect::build_for_process(
+            pool,
+            &env.api_host,
+            env.api_port,
+            env.database_url.as_deref(),
+        )
+        .await
+        {
+            Ok(Some((hub, computers))) => {
+                state.device_hub = Some(hub);
+                state.paired_computers = Some(computers);
+            }
+            Ok(None) => {}
+            Err(message) => {
+                tracing::error!("{message}");
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            }
+        }
+    }
+    let device_hub = state.device_hub.clone();
     let startup_pool = state.pool.clone().filter(|_| postgres);
     let mail = AuthMailQueue::from_process();
     let application = app::try_live_router_ready(state, &mail)
@@ -166,9 +195,16 @@ async fn run() -> io::Result<()> {
         tracing::error!(%addr, error = %err, "api bind failed");
     })?;
     info!(addr = %listener.local_addr()?, "rakazo-api listening");
-    serve_until_shutdown(listener, application, mail, signals, HTTP_DRAIN_TIMEOUT)
-        .await
-        .inspect_err(|err| tracing::error!(error = %err, "api server error"))
+    serve_until_shutdown(
+        listener,
+        application,
+        mail,
+        signals,
+        HTTP_DRAIN_TIMEOUT,
+        device_hub,
+    )
+    .await
+    .inspect_err(|err| tracing::error!(error = %err, "api server error"))
 }
 
 #[cfg(all(test, unix))]
@@ -339,6 +375,7 @@ mod tests {
             AuthMailQueue::from_process(),
             signals,
             Duration::from_secs(1),
+            None,
         )
         .await
         .unwrap();

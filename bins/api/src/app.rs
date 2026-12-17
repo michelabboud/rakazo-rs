@@ -3,7 +3,10 @@
 
 use std::{
     io,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -39,6 +42,9 @@ const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct AppState {
     pub database_url: Option<String>,
     pub pool: Option<PgPool>,
+    /// The paired-computer socket hub and client of this process (ACC-14).
+    pub device_hub: Option<Arc<rakazo_adapters::paired_computer::DeviceHub>>,
+    pub paired_computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
 }
 
 impl AppState {
@@ -52,14 +58,11 @@ impl AppState {
                 .connect_lazy(url)
                 .ok()
         });
-        Self { database_url, pool }
+        Self { database_url, pool, device_hub: None, paired_computers: None }
     }
 
     pub fn without_database() -> Self {
-        Self {
-            database_url: None,
-            pool: None,
-        }
+        Self { database_url: None, pool: None, device_hub: None, paired_computers: None }
     }
 }
 
@@ -751,6 +754,8 @@ fn build_router(
     // ACC-1: capture the events pool before `state` moves into the
     // main router; it mounts the call-events layers below.
     let events_pool = state.pool.clone();
+    let live_devices = crate::device_connect::live_devices(state.paired_computers.clone());
+    let device_hub = state.device_hub.clone();
     let main = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
@@ -765,7 +770,8 @@ fn build_router(
             account_store,
         )))
         .merge(crate::audit_export::mounted(&events_pool, &guard))
-        .merge(crate::paired_devices::mounted(&events_pool, &guard))
+        .merge(crate::paired_devices::mounted(&events_pool, &guard, live_devices.clone()))
+        .merge(crate::device_connect::mounted_env(&events_pool, &device_hub))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(
@@ -798,7 +804,7 @@ fn build_router(
         .merge(fill_router);
     // ACC-1: call-events layers (after_call + account area), still
     // inside the session guard layered just below.
-    let router = crate::call_events::mount_events(router, &events_pool, auth_store);
+    let router = crate::call_events::mount_events(router, &events_pool, auth_store, live_devices);
     // Layer once after all mounts so new routes require an actor by default.
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(

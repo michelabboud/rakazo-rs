@@ -23,6 +23,7 @@ pub mod pi_runtime;
 pub mod plugin_marketplace;
 pub mod plugin_preview;
 pub mod product_events;
+pub mod paired_computer;
 pub mod pi_sse;
 pub mod registry;
 pub mod safe_http;

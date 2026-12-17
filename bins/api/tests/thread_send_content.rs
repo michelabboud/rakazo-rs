@@ -277,7 +277,7 @@ async fn pg_send_content_artifacts_and_quotes() {
         std::env::set_var("ENCRYPTION_KEY", "cd".repeat(32));
     }
     pg_test_schema::with_schema(async move |pool| {
-    let state = rakazo_api::app::AppState { database_url: Some(url.clone()), pool: Some(pool.clone()) };
+    let state = rakazo_api::app::AppState { database_url: Some(url.clone()), pool: Some(pool.clone()), device_hub: None, paired_computers: None };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

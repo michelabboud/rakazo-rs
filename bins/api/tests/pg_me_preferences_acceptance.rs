@@ -70,6 +70,8 @@ async fn serve(url: &str, pool: &PgPool) -> String {
     let state = rakazo_api::app::AppState {
         database_url: Some(url.to_owned()),
         pool: Some(pool.clone()),
+        device_hub: None,
+        paired_computers: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1423,6 +1425,8 @@ async fn pg_me_bad_env_refuses_start() {
                 rakazo_api::app::live_router(rakazo_api::app::AppState {
                     database_url: Some(url),
                     pool: Some(pool),
+device_hub: None,
+paired_computers: None,
                 })
             }))
         };

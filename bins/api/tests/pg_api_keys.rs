@@ -18,6 +18,8 @@ async fn serve(url: &str, pool: &PgPool) -> String {
     let state = rakazo_api::app::AppState {
         database_url: Some(url.to_owned()),
         pool: Some(pool.clone()),
+        device_hub: None,
+        paired_computers: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -485,7 +487,10 @@ async fn pg_api_keys_limit() {
         assert_eq!(third.status(), 409, "third key at limit 2 refused");
         let body = third.json::<Value>().await.unwrap();
         assert_eq!(body["json"]["code"], "CONFLICT");
-        assert_eq!(body["json"]["message"], "Delete a key before adding another");
+        assert_eq!(
+            body["json"]["message"],
+            "Delete a key before adding another"
+        );
 
         // One place left, two creates at the same moment: exactly
         // one passes (the user row lock serializes the count).
@@ -533,6 +538,8 @@ async fn pg_api_keys_bad_limit_refuses_start() {
             let state = rakazo_api::app::AppState {
                 database_url: Some(url.clone()),
                 pool: Some(pool.clone()),
+                device_hub: None,
+                paired_computers: None,
             };
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rakazo_api::app::live_router(state)
@@ -547,6 +554,8 @@ async fn pg_api_keys_bad_limit_refuses_start() {
         let state = rakazo_api::app::AppState {
             database_url: Some(url.clone()),
             pool: Some(pool.clone()),
+            device_hub: None,
+            paired_computers: None,
         };
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rakazo_api::app::live_router(state)

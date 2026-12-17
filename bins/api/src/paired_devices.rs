@@ -1,5 +1,6 @@
 //! Paired user devices on the HTTP surface (ACC-13): pair, list,
-//! connect refusal, tie, and both revokes. The routes authenticate
+//! tie, and both revokes (the socket upgrade is ACC-14's
+//! `device_connect`). The routes authenticate
 //! themselves (they are session-exempt in the guard): the browser
 //! session for pairing, listing and owner revoke, the device
 //! bearer credential for tie and self revoke.
@@ -150,7 +151,11 @@ struct DevicesState {
 
 /// The device routes when Postgres, the session guard and the
 /// `USER_DEVICES_ENABLED` flag all allow (D1).
-pub(crate) fn mounted(pool: &Option<PgPool>, guard: &Option<ProductSessionGuard>) -> Router {
+pub(crate) fn mounted(
+    pool: &Option<PgPool>,
+    guard: &Option<ProductSessionGuard>,
+    live: Arc<dyn LiveDevices>,
+) -> Router {
     let enabled = user_devices_enabled().unwrap_or_else(|error| panic!("{error}"));
     let (Some(pool), Some(guard)) = (pool, guard) else {
         return Router::new();
@@ -162,7 +167,7 @@ pub(crate) fn mounted(pool: &Option<PgPool>, guard: &Option<ProductSessionGuard>
     router(
         pool.clone(),
         guard.clone(),
-        Arc::new(NoLiveDevices),
+        live,
         pairing_secret(&encryption_key),
     )
 }
@@ -176,7 +181,6 @@ pub(crate) fn router(
     Router::new()
         .route("/api/devices", get(list))
         .route("/api/devices/pair", post(pair))
-        .route("/api/devices/connect", get(connect))
         .route("/api/devices/self/session", post(tie))
         .route("/api/devices/self", delete(revoke_self))
         .route("/api/devices/{deviceId}", delete(revoke_by_id))
@@ -450,11 +454,6 @@ async fn list(State(state): State<DevicesState>, headers: HeaderMap) -> Response
         Ok(list) => axum::Json(list).into_response(),
         Err(error) => storage_failure("list user devices", &error),
     }
-}
-
-/// `GET /api/devices/connect` (R2): the socket upgrade is ACC-14's.
-async fn connect() -> Response {
-    json_error(StatusCode::UPGRADE_REQUIRED, "Upgrade required")
 }
 
 async fn authenticate_device(

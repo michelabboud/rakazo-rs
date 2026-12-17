@@ -4,10 +4,15 @@
 //! and after the wake was lost (repair re-enqueues it). A winner
 //! written by an unlocked TS-format writer is recovered too.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 async fn serve(url: &str, pool: &sqlx::PgPool) -> String {
-    let state = rakazo_api::app::AppState { database_url: Some(url.to_owned()), pool: Some(pool.clone()) };
+    let state = rakazo_api::app::AppState {
+        database_url: Some(url.to_owned()),
+        pool: Some(pool.clone()),
+        device_hub: None,
+        paired_computers: None,
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

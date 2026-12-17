@@ -24,6 +24,7 @@ pub mod public_api;
 pub mod release_freshness;
 mod routine_conversations;
 pub(crate) mod http_body;
+pub mod device_connect;
 pub(crate) mod paired_devices;
 pub(crate) mod session_end;
 pub mod rpc;
