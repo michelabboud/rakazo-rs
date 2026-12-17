@@ -118,7 +118,7 @@ fn messaging_channel_id(blocks: &[Value]) -> Option<String> {
 /// `readMessageBlocks` does: known blocks in order, with
 /// `intact` false when any entry was dropped (or the
 /// sealed text would not open).
-fn read_blocks(
+pub(crate) fn read_blocks(
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,
     thread_id: &str,
@@ -507,4 +507,282 @@ pub async fn claim(
             }
         })
         .collect())
+}
+
+struct PendingRow {
+    id: String,
+    message_id: String,
+    user_id: String,
+    origin_trigger: Option<String>,
+    model_provider: Option<String>,
+    model_id: Option<String>,
+    thinking_level: Option<String>,
+    blocks: Vec<Value>,
+    intact: bool,
+}
+
+fn pending_origin(row: &PendingRow) -> String {
+    match row.origin_trigger.as_deref() {
+        Some("webhook") => "webhook".to_owned(),
+        Some("routine") => "routine".to_owned(),
+        Some("messaging") => match messaging_channel_id(&row.blocks) {
+            Some(channel) => format!("channel:{channel}"),
+            None => {
+                if row.intact {
+                    "private".to_owned()
+                } else {
+                    "channel:unknown".to_owned()
+                }
+            }
+        },
+        _ => "private".to_owned(),
+    }
+}
+
+async fn blocking_run_exists(
+    tx: &mut PgConnection,
+    thread_id: &str,
+    bot_id: &str,
+    ignore_waiting_automation: bool,
+) -> Result<bool, SteeringError> {
+    let holding: Vec<String> = rakazo_core::runs::run_state::QUEUE_HOLDING_RUN_STATUSES
+        .iter()
+        .map(|status| {
+            serde_json::to_value(status)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+        .collect();
+    let found: Option<String> = sqlx::query_scalar(
+        r#"SELECT id FROM runs
+           WHERE "threadId" = $1 AND "botId" = $2 AND status = ANY($3::text[])
+             AND NOT (trigger = 'routine' AND EXISTS (
+               SELECT 1 FROM routines ro
+               WHERE ro.id = runs."routineId" AND NOT ro."inChat"))
+             AND (NOT $4 OR NOT (status = 'queued' AND "startedAt" IS NULL
+               AND trigger = ANY($5::text[])))
+           LIMIT 1"#,
+    )
+    .bind(thread_id)
+    .bind(bot_id)
+    .bind(&holding)
+    .bind(ignore_waiting_automation)
+    .bind(rakazo_core::runs::run_state::CHAT_WAITING_RUN_TRIGGERS)
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Start a queued continuation run for pending steering
+/// in this conversation (TS `createPendingSteeringRun`):
+/// one origin (private first) and one sender per run;
+/// nothing when the space is paused, nothing is pending,
+/// or another run already holds the chat. The canonical
+/// run and its worker mirror row are created together.
+pub async fn create_pending_steering_run(
+    tx: &mut PgConnection,
+    ring: Option<&Arc<ContentKeyRing>>,
+    space_id: &str,
+    thread_id: &str,
+    bot_id: &str,
+) -> Result<Option<String>, SteeringError> {
+    let paused_at: Option<String> = sqlx::query_scalar(
+        r#"SELECT "pausedAt"::text FROM spaces WHERE id = $1"#,
+    )
+    .bind(space_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    if paused_at.is_some() {
+        return Ok(None);
+    }
+    let rows = sqlx::query(
+        r#"SELECT s.id, s."messageId" AS message_id, s."userId" AS user_id,
+                  s."originTrigger" AS origin_trigger,
+                  s."modelProvider" AS model_provider, s."modelId" AS model_id,
+                  s."thinkingLevel" AS thinking_level, m.blocks
+           FROM steering_messages s
+           JOIN messages m ON m.id = s."messageId"
+           WHERE s."botId" = $1 AND s."runId" IS NULL AND m."threadId" = $2
+           ORDER BY m.seq ASC, s.id ASC"#,
+    )
+    .bind(bot_id)
+    .bind(thread_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut pending: Vec<PendingRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let message_id: String = row.get("message_id");
+        let stored: Value = row.get("blocks");
+        let (blocks, intact) = read_blocks(ring, space_id, thread_id, &message_id, &stored);
+        pending.push(PendingRow {
+            id: row.get("id"),
+            message_id,
+            user_id: row.get("user_id"),
+            origin_trigger: row.get("origin_trigger"),
+            model_provider: row.get("model_provider"),
+            model_id: row.get("model_id"),
+            thinking_level: row.get("thinking_level"),
+            blocks,
+            intact,
+        });
+    }
+    let origins: Vec<String> = pending.iter().map(pending_origin).collect();
+    let mut origin = if origins.iter().any(|value| value == "private") {
+        "private".to_owned()
+    } else {
+        origins[0].clone()
+    };
+    let mut automatic = origin == "webhook" || origin == "routine";
+    if blocking_run_exists(tx, thread_id, bot_id, !automatic).await? {
+        let channel = if automatic {
+            origins
+                .iter()
+                .find(|candidate| candidate.starts_with("channel:"))
+                .cloned()
+        } else {
+            None
+        };
+        match channel {
+            Some(channel) if !blocking_run_exists(tx, thread_id, bot_id, true).await? => {
+                origin = channel;
+                automatic = false;
+            }
+            _ => return Ok(None),
+        }
+    }
+    let user_id = pending
+        .iter()
+        .zip(&origins)
+        .find(|(_, candidate)| **candidate == origin)
+        .map(|(row, _)| row.user_id.clone())
+        .expect("origin picked from pending rows");
+    let batch: Vec<&PendingRow> = pending
+        .iter()
+        .zip(&origins)
+        .filter(|(row, candidate)| **candidate == origin && row.user_id == user_id)
+        .map(|(row, _)| row)
+        .collect();
+    let source = batch.last().expect("batch non-empty");
+    let prompt = if automatic {
+        rakazo_core::messages::attachments::blocks_to_agent_history_text(&source.blocks)
+    } else {
+        "Respond to the user's steering context.".to_owned()
+    };
+    let model_pin = match (source_model_pin(&batch),) {
+        (Some(pin),) => Some(pin),
+        _ => None,
+    };
+
+    let task_id = crate::chat_blocks::new_id("task");
+    let sealed_prompt = match ring.and_then(|ring| ring.current_for_space(space_id)) {
+        Some(key) => rakazo_auth::content_crypto::seal_text(
+            &key,
+            &rakazo_auth::content_crypto::ContentLocation {
+                table: "tasks".to_owned(),
+                column: "prompt".to_owned(),
+                row_id: task_id.clone(),
+                owner: thread_id.to_owned(),
+            },
+            &prompt,
+        ),
+        None => prompt.clone(),
+    };
+    sqlx::query(
+        r#"INSERT INTO tasks (id, "spaceId", "botId", "threadId", "userId", prompt, status, "createdAt", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, 'queued', now(), now())"#,
+    )
+    .bind(&task_id)
+    .bind(space_id)
+    .bind(bot_id)
+    .bind(thread_id)
+    .bind(&user_id)
+    .bind(&sealed_prompt)
+    .execute(&mut *tx)
+    .await?;
+
+    let trigger = if automatic {
+        origin.clone()
+    } else if origin == "private"
+        && batch.iter().all(|row| {
+            row.origin_trigger.is_none() && channel_block(&row.blocks).is_none()
+        }) {
+        "follow_up".to_owned()
+    } else {
+        "messaging".to_owned()
+    };
+    let run_id = crate::chat_blocks::new_id("run");
+    let (pin_provider, pin_model, pin_thinking, pin_pinned) = match &model_pin {
+        Some((provider, model, thinking)) => {
+            (Some(provider.as_str()), Some(model.as_str()), thinking.as_deref(), true)
+        }
+        None => (None, None, None, false),
+    };
+    sqlx::query(
+        r#"INSERT INTO runs (id, "spaceId", "botId", "threadId", "taskId", "userId",
+               status, trigger, "sourceMessageId", "modelProvider", "modelId",
+               "thinkingLevel", "modelPinned", "createdAt", "updatedAt")
+           VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $9, $10, $11, $12, now(), now())"#,
+    )
+    .bind(&run_id)
+    .bind(space_id)
+    .bind(bot_id)
+    .bind(thread_id)
+    .bind(&task_id)
+    .bind(&user_id)
+    .bind(&trigger)
+    .bind(&source.message_id)
+    .bind(pin_provider)
+    .bind(pin_model)
+    .bind(pin_thinking)
+    .bind(pin_pinned)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO rakazo_runs
+             (run_id, bot_id, thread_id, prompt, model_provider, model_id, status,
+              status_history, task_id, space_id, user_id, created_at, updated_at, trigger)
+           VALUES ($1, $2, $3, $4, $5, $6, 'queued', '["queued"]'::jsonb, $7, $8, $9, now(), now(), $10)"#,
+    )
+    .bind(&run_id)
+    .bind(bot_id)
+    .bind(thread_id)
+    .bind(&prompt)
+    .bind(pin_provider)
+    .bind(pin_model)
+    .bind(&task_id)
+    .bind(space_id)
+    .bind(&user_id)
+    .bind(&trigger)
+    .execute(&mut *tx)
+    .await?;
+
+    let batch_ids: Vec<&str> = batch.iter().map(|row| row.id.as_str()).collect();
+    sqlx::query(
+        r#"UPDATE steering_messages SET "runId" = $1, "claimedAt" = NULL
+           WHERE id = ANY($2::text[]) AND "runId" IS NULL"#,
+    )
+    .bind(&run_id)
+    .bind(&batch_ids)
+    .execute(&mut *tx)
+    .await?;
+    Ok(Some(run_id))
+}
+
+fn source_model_pin(
+    batch: &[&PendingRow],
+) -> Option<(String, String, Option<String>)> {
+    let first = batch.first()?;
+    let provider = first.model_provider.as_ref()?;
+    let model = first.model_id.as_ref()?;
+    let agreed = batch.iter().all(|row| {
+        row.model_provider.as_ref() == Some(provider)
+            && row.model_id.as_ref() == Some(model)
+            && row.thinking_level == first.thinking_level
+    });
+    agreed.then(|| (provider.clone(), model.clone(), first.thinking_level.clone()))
 }

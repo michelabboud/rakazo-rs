@@ -77,6 +77,7 @@ pub mod bot_lifecycle;
 pub mod member_computers;
 pub mod run_retry;
 pub mod run_history;
+pub mod run_input;
 pub mod run_turns;
 pub mod steering;
 pub mod other_space;
