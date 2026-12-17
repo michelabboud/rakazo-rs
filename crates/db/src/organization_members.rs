@@ -395,3 +395,135 @@ pub async fn change_domain(
     tx.commit().await?;
     Ok((domains, true))
 }
+
+/// TS `emailMatchesAllowedDomains`
+/// (`organization-domains.ts`): any address when the
+/// list is empty, else only an address whose whole
+/// domain is listed, so a subdomain or a look-alike
+/// suffix never matches.
+pub fn email_matches_allowed_domains(email: &str, allowed_domains: &[String]) -> bool {
+    if allowed_domains.is_empty() {
+        return true;
+    }
+    let lowered = email.trim().to_lowercase();
+    let parts: Vec<&str> = lowered.split('@').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return false;
+    }
+    allowed_domains.iter().any(|domain| domain == parts[1])
+}
+
+/// TS `requireInvitableAddress` (M:363-382): an address
+/// a manager may invite to the organization or one of
+/// its spaces — on an allowed domain, or belonging to a
+/// non-guest member (literal `lower()` equality: an
+/// underscore in an address is no wildcard).
+pub async fn require_invitable(
+    conn: &mut PgConnection,
+    organization_id: &str,
+    email: &str,
+) -> Result<(), crate::organization_invitations::InviteError> {
+    use crate::organization_invitations::InviteError;
+    let allowed_domains: Vec<String> = sqlx::query_scalar(
+        r#"SELECT "allowedDomains" FROM organization WHERE id = $1"#,
+    )
+    .bind(organization_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if email_matches_allowed_domains(email, &allowed_domains) {
+        return Ok(());
+    }
+    let member: Option<String> = sqlx::query_scalar(
+        r#"SELECT m.id FROM member m
+           JOIN "user" u ON u.id = m."userId"
+           WHERE m."organizationId" = $1 AND m.role <> 'guest'
+             AND lower(u.email) = lower($2)
+           LIMIT 1"#,
+    )
+    .bind(organization_id)
+    .bind(email)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if member.is_none() {
+        return Err(InviteError::DomainNotAllowedManager);
+    }
+    Ok(())
+}
+
+/// TS `enforceSpaceInviteDomain` (M:388-415): someone
+/// joining from outside an organization that limits
+/// its domains needs an address on one of them,
+/// proven when the server sends mail. Its own members
+/// may join any of its spaces.
+pub async fn enforce_join_domain(
+    conn: &mut PgConnection,
+    organization_id: &str,
+    allowed_domains: &[String],
+    user_id: &str,
+    require_verified: bool,
+) -> Result<(), crate::organization_invitations::InviteError> {
+    use crate::organization_invitations::InviteError;
+    if allowed_domains.is_empty() {
+        return Ok(());
+    }
+    let member: Option<String> = sqlx::query_scalar(
+        r#"SELECT id FROM member
+           WHERE "organizationId" = $1 AND "userId" = $2 AND role <> 'guest'"#,
+    )
+    .bind(organization_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if member.is_some() {
+        return Ok(());
+    }
+    let caller: Option<(String, bool)> =
+        sqlx::query_as(r#"SELECT email, "emailVerified" FROM "user" WHERE id = $1"#)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((email, verified)) = caller else {
+        return Err(InviteError::DomainNotAllowedInvitee);
+    };
+    if !email_matches_allowed_domains(&email, allowed_domains) {
+        return Err(InviteError::DomainNotAllowedInvitee);
+    }
+    if require_verified && !verified {
+        return Err(InviteError::EmailNotVerified);
+    }
+    Ok(())
+}
+
+/// TS `lockJoinChecks` (M:340-357): row-lock the
+/// organization always and, when it limits domains, the
+/// caller's user and member rows, so the domain and
+/// address an earlier check read are still current at
+/// the claim. Answers the locked allowed domains.
+pub async fn lock_join_checks(
+    tx: &mut PgConnection,
+    organization_id: &str,
+    user_id: &str,
+) -> Result<Vec<String>, crate::organization_invitations::InviteError> {
+    let domains: Option<Vec<String>> = sqlx::query_scalar(
+        r#"SELECT "allowedDomains" FROM organization WHERE id = $1 FOR SHARE"#,
+    )
+    .bind(organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let domains = domains.unwrap_or_default();
+    if !domains.is_empty() {
+        sqlx::query(r#"SELECT id FROM "user" WHERE id = $1 FOR SHARE"#)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            r#"SELECT id FROM member
+               WHERE "organizationId" = $1 AND "userId" = $2 FOR SHARE"#,
+        )
+        .bind(organization_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(domains)
+}

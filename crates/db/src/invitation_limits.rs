@@ -118,8 +118,23 @@ pub async fn allowance(
 }
 
 /// Record one allowed invitation email in the caller's
-/// transaction, under the inviter, naming the
-/// organization and the recipient key.
+/// transaction, under the inviter, with the caller's
+/// metadata (an organization invitation names its
+/// organization; a space invite names its space).
+pub async fn record_sent_with(
+    tx: &mut PgConnection,
+    inviter_id: &str,
+    metadata: &Map<String, Value>,
+) -> InviteLimitResult<()> {
+    let caller = Caller::default();
+    let event = SecurityEvent::new(INVITATION_SENT, &caller, metadata)
+        .with_user_space(Some(inviter_id), None);
+    record_in(tx, &event).await?;
+    Ok(())
+}
+
+/// Record one allowed organization-invitation email,
+/// naming the organization and the recipient key.
 pub async fn record_sent(
     tx: &mut PgConnection,
     inviter_id: &str,
@@ -135,11 +150,7 @@ pub async fn record_sent(
         "recipient".to_string(),
         Value::String(recipient.to_string()),
     );
-    let caller = Caller::default();
-    let event = SecurityEvent::new(INVITATION_SENT, &caller, &metadata)
-        .with_user_space(Some(inviter_id), None);
-    record_in(tx, &event).await?;
-    Ok(())
+    record_sent_with(tx, inviter_id, &metadata).await
 }
 
 #[cfg(test)]

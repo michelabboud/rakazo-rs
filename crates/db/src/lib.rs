@@ -70,6 +70,7 @@ pub mod invitation_limits;
 pub mod organization_invitations;
 pub mod own_space;
 pub mod space_members;
+pub mod space_invites;
 pub mod spaces;
 pub mod organizations;
 pub mod organization_members;

@@ -8,6 +8,7 @@
 
 mod invitations;
 mod organizations;
+mod space_invites;
 mod spaces;
 
 use std::future::Future;
@@ -20,6 +21,7 @@ use axum::routing::post;
 use axum::{Router, middleware};
 use rakazo_db::organization_invitations::InviteError;
 use rakazo_db::spaces::SpaceError;
+use rakazo_db::space_invites::SpaceInviteError;
 use rakazo_db::organization_members::OrgError;
 use rakazo_db::organizations::Organizations;
 use serde_json::{Value, json};
@@ -130,10 +132,10 @@ fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
         .route("/rpc/spaces/members/add", post(spaces::members_add_h))
         .route("/rpc/spaces/members/remove", post(not_connected_h))
         .route("/rpc/spaces/members/leave", post(not_connected_h))
-        .route("/rpc/spaces/invites/create", post(not_connected_h))
-        .route("/rpc/spaces/invites/preview", post(not_connected_h))
-        .route("/rpc/spaces/invites/accept", post(not_connected_h))
-        .route("/rpc/spaces/invites/cancel", post(not_connected_h))
+        .route("/rpc/spaces/invites/create", post(space_invites::create_h))
+        .route("/rpc/spaces/invites/preview", post(space_invites::preview_h))
+        .route("/rpc/spaces/invites/accept", post(space_invites::accept_h))
+        .route("/rpc/spaces/invites/cancel", post(space_invites::cancel_h))
         .with_state(state);
     match guard {
         Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
@@ -343,6 +345,53 @@ pub(crate) fn space_error(error: SpaceError) -> RpcError {
         },
         SpaceError::Database(error) => {
             tracing::error!(error = %error, "space procedure failed");
+            RpcError {
+                code: "INTERNAL",
+                message: "Internal server error".to_string(),
+                status: 500,
+            }
+        }
+    }
+}
+
+/// The TS answers for the space-invite errors (V2-V14).
+/// The domain, verified and rate answers are the
+/// organization invitation ones, counted together.
+pub(crate) fn space_invite_error(error: SpaceInviteError) -> RpcError {
+    match error {
+        SpaceInviteError::SpaceNotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Space not found".to_string(),
+            status: 404,
+        },
+        SpaceInviteError::Paused => RpcError {
+            code: "SPACE_PAUSED",
+            message: "This space is paused".to_string(),
+            status: 403,
+        },
+        SpaceInviteError::OwnerRequired => RpcError {
+            code: "FORBIDDEN",
+            message: "Only the space owner can do that".to_string(),
+            status: 403,
+        },
+        SpaceInviteError::InviteLimit => bad_request(
+            "Too many open invite links; wait for some to be used or expire",
+        ),
+        SpaceInviteError::InviteNotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "This invite link is invalid or has expired".to_string(),
+            status: 404,
+        },
+        SpaceInviteError::DomainNotAllowedManager => {
+            invite_error(InviteError::DomainNotAllowedManager)
+        }
+        SpaceInviteError::DomainNotAllowedInvitee => {
+            invite_error(InviteError::DomainNotAllowedInvitee)
+        }
+        SpaceInviteError::EmailNotVerified => invite_error(InviteError::EmailNotVerified),
+        SpaceInviteError::Rate => invite_error(InviteError::Rate),
+        SpaceInviteError::Database(error) => {
+            tracing::error!(error = %error, "space invite procedure failed");
             RpcError {
                 code: "INTERNAL",
                 message: "Internal server error".to_string(),

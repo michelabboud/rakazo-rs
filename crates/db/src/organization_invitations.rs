@@ -17,7 +17,9 @@ use rakazo_contracts::spaces::OrganizationRole;
 use sqlx::{PgConnection, PgPool, Row};
 
 use crate::invitation_limits::{self, InviteLimitError};
-use crate::organization_members::{OrgError, lock, require_manager, shown_role};
+use crate::organization_members::{
+    OrgError, email_matches_allowed_domains, lock, require_manager, shown_role,
+};
 use crate::organizations::live_organization_sql;
 use crate::own_space;
 use crate::system_tx::{self, Isolation};
@@ -114,21 +116,6 @@ pub struct AcceptedInvitation {
 /// TS `normalizeEmail`: trimmed and lowercase.
 fn normalize_email(email: &str) -> String {
     email.trim().to_lowercase()
-}
-
-/// TS `emailMatchesAllowedDomains`: any address when the
-/// list is empty, else only an address whose whole
-/// domain is listed.
-fn email_matches_allowed_domains(email: &str, allowed_domains: &[String]) -> bool {
-    if allowed_domains.is_empty() {
-        return true;
-    }
-    let lowered = email.trim().to_lowercase();
-    let parts: Vec<&str> = lowered.split('@').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-        return false;
-    }
-    allowed_domains.iter().any(|domain| domain == parts[1])
 }
 
 fn new_row_id() -> Result<String, InviteError> {
@@ -479,26 +466,7 @@ async fn accept_once(
     // The address and allowed domains find_invitation
     // checked are still current: row-lock them before the
     // claim, as TS `lockJoinChecks` does.
-    let domains: Option<Vec<String>> = sqlx::query_scalar(
-        r#"SELECT "allowedDomains" FROM organization WHERE id = $1 FOR SHARE"#,
-    )
-    .bind(&organization_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if domains.as_ref().is_some_and(|d| !d.is_empty()) {
-        sqlx::query(r#"SELECT id FROM "user" WHERE id = $1 FOR SHARE"#)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            r#"SELECT id FROM member
-               WHERE "organizationId" = $1 AND "userId" = $2 FOR SHARE"#,
-        )
-        .bind(&organization_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    }
+    crate::organization_members::lock_join_checks(&mut tx, &organization_id, user_id).await?;
     // Row-locked after the locks above, as deletions take
     // them: no live default space, no join (I16).
     let live_default: Option<String> = sqlx::query_scalar(
