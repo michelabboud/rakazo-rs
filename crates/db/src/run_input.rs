@@ -58,6 +58,8 @@ pub enum RunInputError {
     AttemptLost,
     /// A secret answer longer than a saved value may be.
     AnswerTooLong,
+    /// Sealed text that cannot be opened here.
+    Unreadable,
     History(HistoryError),
     Steering(SteeringError),
     Storage(sqlx::Error),
@@ -71,6 +73,7 @@ impl std::fmt::Display for RunInputError {
                 write!(formatter, "Active run attempt was not available to pause")
             }
             RunInputError::AnswerTooLong => write!(formatter, "This answer is too long."),
+            RunInputError::Unreadable => write!(formatter, "stored text cannot be opened"),
             RunInputError::History(error) => write!(formatter, "{error}"),
             RunInputError::Steering(error) => write!(formatter, "{error}"),
             RunInputError::Storage(error) => write!(formatter, "{error}"),
@@ -89,6 +92,15 @@ impl From<sqlx::Error> for RunInputError {
 impl From<HistoryError> for RunInputError {
     fn from(error: HistoryError) -> Self {
         RunInputError::History(error)
+    }
+}
+
+impl From<crate::run_turns::TurnError> for RunInputError {
+    fn from(error: crate::run_turns::TurnError) -> Self {
+        match error {
+            crate::run_turns::TurnError::Storage(inner) => RunInputError::Storage(inner),
+            _ => RunInputError::Unreadable,
+        }
     }
 }
 

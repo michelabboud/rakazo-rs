@@ -345,7 +345,7 @@ fn space_key(
     ring.and_then(|ring| ring.current_for_space(space_id))
 }
 
-fn seal_blocks(
+pub(crate) fn seal_blocks(
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,
     thread_id: &str,

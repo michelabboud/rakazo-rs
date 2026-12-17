@@ -248,3 +248,425 @@ async fn pg_pause_without_actions_keeps_checkpoint() {
     })
     .await;
 }
+
+use rakazo_db::run_input::answer::{AnswerInput, answer_run_input};
+
+fn answer_input<'a>(
+    fx: &'a Fx,
+    message_id: &'a str,
+    answered_by: String,
+    answer: &str,
+) -> AnswerInput<'a> {
+    AnswerInput {
+        answer_message_id: None,
+        space_id: &fx.space,
+        thread_id: &fx.thread,
+        run_id: &fx.run_id,
+        message_id,
+        answered_by,
+        answer: answer.to_owned(),
+        client_nonce: None,
+        login_fields: None,
+        username: None,
+        remember: None,
+        dismiss: false,
+        expired: false,
+    }
+}
+
+async fn pause_card(pool: &PgPool, fx: &Fx, blocks: Vec<Value>, with_actions: bool) {
+    let mut input = pause_input(fx, 7, blocks);
+    if !with_actions {
+        input.offered_actions = None;
+    }
+    let mut tx = pool.begin().await.unwrap();
+    pause_run_in(&mut tx, None, input, None).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn card_message_id(pool: &PgPool, fx: &Fx) -> String {
+    sqlx::query_scalar(
+        r#"SELECT id FROM messages WHERE "threadId" = $1 AND "runId" = $2 AND role = 'bot' ORDER BY seq DESC LIMIT 1"#,
+    )
+    .bind(&fx.thread)
+    .bind(&fx.run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn task_prompt(pool: &PgPool, fx: &Fx) -> String {
+    sqlx::query_scalar("SELECT prompt FROM tasks WHERE id = $1")
+        .bind(&fx.task)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn run_status(pool: &PgPool, fx: &Fx) -> String {
+    sqlx::query_scalar("SELECT status FROM runs WHERE id = $1")
+        .bind(&fx.run_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn reset_to_running(pool: &PgPool, fx: &Fx) {
+    sqlx::query(
+        r#"UPDATE runs SET status = 'running', "leaseOwner" = 'worker-test',
+             "leaseFence" = 7, checkpoint = NULL WHERE id = $1"#,
+    )
+    .bind(&fx.run_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE rakazo_runs SET status = 'running' WHERE run_id = $1")
+        .bind(&fx.run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"UPDATE attempts SET status = 'running', "finishedAt" = NULL WHERE id = $1"#,
+    )
+    .bind(&fx.attempt_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn stored_card(pool: &PgPool, message_id: &str) -> Value {
+    sqlx::query_scalar(r#"SELECT blocks FROM messages WHERE id = $1"#)
+        .bind(message_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Case 2: a free-text answer queues the run, replaces
+/// the prompt (conversational), edits only the card
+/// block, and emits the update event.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_free_question() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansfree").await;
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "Favourite colour?"})],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        let answered = answer_run_input(
+            &pool,
+            None,
+            &[],
+            &answer_input(&fx, &card_id, fx.user.clone(), "Blue"),
+        )
+        .await
+        .unwrap();
+        let answered = answered.expect("answer lands");
+        assert_eq!(answered.thread_id, fx.thread);
+        assert_eq!(run_status(&pool, &fx).await, "queued");
+        let mirror: String = sqlx::query_scalar("SELECT status FROM rakazo_runs WHERE run_id = $1")
+            .bind(&fx.run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(mirror, "queued");
+        assert_eq!(task_prompt(&pool, &fx).await, "Blue");
+        let blocks = stored_card(&pool, &card_id).await;
+        assert_eq!(blocks[0]["status"], json!("answered"));
+        assert_eq!(blocks[0]["answer"], json!("Blue"));
+        let updated: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(*) FROM events WHERE "threadId" = $1 AND type = 'thread.message.updated'"#,
+        )
+        .bind(&fx.thread).fetch_one(&pool).await.unwrap();
+        assert_eq!(updated, 1);
+    })
+    .await;
+}
+
+/// Case 3: choice by id, by label, and by other text.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_choice_forms() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "anschoice").await;
+        let cases: [(&str, &str, &str); 3] = [
+            ("a", "a", "Selected choice a: One"),
+            ("two", "b", "Selected choice b: Two"),
+            ("maybe", "maybe", "maybe"),
+        ];
+        for (given, recorded, prompt) in cases {
+            pause_card(&pool, &fx, ask_blocks(), true).await;
+            let card_id = card_message_id(&pool, &fx).await;
+            let answered = answer_run_input(
+                &pool,
+                None,
+                &[],
+                &answer_input(&fx, &card_id, fx.user.clone(), given),
+            )
+            .await
+            .unwrap()
+            .expect("choice lands");
+            assert_eq!(answered.seq > 0, true);
+            let blocks = stored_card(&pool, &card_id).await;
+            assert_eq!(blocks[0]["answer"], json!(recorded), "given {given}");
+            assert_eq!(task_prompt(&pool, &fx).await, prompt, "given {given}");
+            let checkpoint: Option<String> =
+                sqlx::query_scalar("SELECT checkpoint FROM runs WHERE id = $1")
+                    .bind(&fx.run_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(checkpoint, None, "choice checkpoint cleared");
+            reset_to_running(&pool, &fx).await;
+        }
+    })
+    .await;
+}
+
+/// Case 4: two answers at once — one lands, one is
+/// refused, one prompt stands.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_concurrent_only_one_lands() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansrace").await;
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "Say something"})],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        let mut handles = Vec::new();
+        for text in ["first", "second"] {
+            let pool = pool.clone();
+            let space = fx.space.clone();
+            let thread = fx.thread.clone();
+            let run_id = fx.run_id.clone();
+            let user = fx.user.clone();
+            let card_id = card_id.clone();
+            handles.push(tokio::spawn(async move {
+                let input = AnswerInput {
+                    answer_message_id: None,
+                    space_id: &space,
+                    thread_id: &thread,
+                    run_id: &run_id,
+                    message_id: &card_id,
+                    answered_by: user,
+                    answer: text.to_owned(),
+                    client_nonce: None,
+                    login_fields: None,
+                    username: None,
+                    remember: None,
+                    dismiss: false,
+                    expired: false,
+                };
+                answer_run_input(&pool, None, &[], &input).await.unwrap().is_some()
+            }));
+        }
+        let mut results: Vec<bool> = Vec::new();
+        for handle in handles {
+            results.push(handle.await.unwrap());
+        }
+        assert_eq!(results.iter().filter(|landed| **landed).count(), 1, "{results:?}");
+        let prompt = task_prompt(&pool, &fx).await;
+        assert!(prompt == "first" || prompt == "second", "one prompt stands: {prompt}");
+    })
+    .await;
+}
+
+/// Case 6: another member's answer is refused and
+/// changes nothing.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_by_other_member_refused() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansother").await;
+        let other = format!("user_other_{}", nonce());
+        sqlx::query(r#"INSERT INTO "user" (id, email, name, "createdAt", "updatedAt") VALUES ($1, $2, $1, now(), now())"#)
+            .bind(&other).bind(format!("{other}@example.test")).execute(&pool).await.unwrap();
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "Favourite colour?"})],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        let refused = answer_run_input(
+            &pool,
+            None,
+            &[],
+            &answer_input(&fx, &card_id, other, "Blue"),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_none());
+        assert_eq!(run_status(&pool, &fx).await, "waiting_input");
+        let blocks = stored_card(&pool, &card_id).await;
+        assert_eq!(blocks[0].get("status"), None, "block untouched");
+        assert_eq!(task_prompt(&pool, &fx).await, "work");
+    })
+    .await;
+}
+
+/// Case 7: a routine's card keeps instructions and the
+/// earlier exchange in the prompt.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_routine_prompt_keeps_context() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansroutine").await;
+        sqlx::query("UPDATE runs SET trigger = 'routine' WHERE id = $1")
+            .bind(&fx.run_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET prompt = 'Do the rounds.' WHERE id = $1")
+            .bind(&fx.task).execute(&pool).await.unwrap();
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "Any exceptions?"} )],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        answer_run_input(
+            &pool,
+            None,
+            &[],
+            &answer_input(&fx, &card_id, fx.user.clone(), "None today."),
+        )
+        .await
+        .unwrap()
+        .expect("answer lands");
+        assert_eq!(
+            task_prompt(&pool, &fx).await,
+            "Do the rounds.\n\nAny exceptions?\nAnswer: None today."
+        );
+    })
+    .await;
+}
+
+/// Case 8: a composer answer to the creation intro
+/// becomes the user's turn and retires the saved intro.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_created_intro_becomes_user_turn() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "anscreated").await;
+        sqlx::query("UPDATE runs SET trigger = 'created' WHERE id = $1")
+            .bind(&fx.run_id).execute(&pool).await.unwrap();
+        // An intro effect plus a saved turn carrying it.
+        sqlx::query(
+            r#"INSERT INTO external_effects (id, "spaceId", "runId", kind, "idempotencyKey", status, request, result, "createdAt", "updatedAt")
+               VALUES ('eff_intro', $1, $2, 'send_email', '["send_email","e1"]', 'completed', '{}'::jsonb, '{}'::jsonb, now(), now())"#,
+        )
+        .bind(&fx.space).bind(&fx.run_id).execute(&pool).await.unwrap();
+        rakazo_db::run_turns::save(
+            &pool, None, &fx.run_id, &fx.space, "worker-test", 7, "intro blob",
+        )
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        rakazo_db::run_turns::retire_in(&mut tx, &fx.run_id, &fx.space).await.unwrap();
+        tx.commit().await.unwrap();
+
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "What should I call you?"})],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        let answer_msg = format!("msg_ans_{}", nonce());
+        sqlx::query(r#"INSERT INTO messages (id, "threadId", seq, role, blocks, "botId", "authorUserId", "searchTokens", "createdAt") VALUES ($1, $2, 7, 'user', '[{"kind":"text","text":"Sam"}]'::jsonb, $3, $4, '{}', now())"#)
+            .bind(&answer_msg).bind(&fx.thread).bind(&fx.bot).bind(&fx.user).execute(&pool).await.unwrap();
+        let mut input = answer_input(&fx, &card_id, fx.user.clone(), "Sam");
+        input.answer_message_id = Some(&answer_msg);
+        answer_run_input(&pool, None, &[], &input).await.unwrap().expect("lands");
+
+        let row = sqlx::query(
+            r#"SELECT trigger, "sourceMessageId" AS source FROM runs WHERE id = $1"#,
+        )
+        .bind(&fx.run_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("trigger"), "user");
+        assert_eq!(row.get::<Option<String>, _>("source").as_deref(), Some(answer_msg.as_str()));
+        let saved = rakazo_db::run_turns::load(&pool, None, &fx.run_id, &fx.space).await.unwrap();
+        assert_eq!(saved.checkpoint, None, "retire nulls the saved text, receipts remain");
+        assert_eq!(saved.intro_effects.len(), 1, "intro receipts snapshotted");
+        assert_eq!(saved.intro_effects[0].kind, "send_email");
+        let blocks = stored_card(&pool, &card_id).await;
+        assert_eq!(blocks[0]["answerMessageId"], json!(answer_msg));
+    })
+    .await;
+}
+
+/// Case 9: unknown block fields survive the answer edit.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_preserves_unknown_block_fields() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansunknown").await;
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "?", "futureField": {"x": [1, 2]}})],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        answer_run_input(
+            &pool,
+            None,
+            &[],
+            &answer_input(&fx, &card_id, fx.user.clone(), "yes"),
+        )
+        .await
+        .unwrap()
+        .expect("lands");
+        let blocks = stored_card(&pool, &card_id).await;
+        assert_eq!(blocks[0]["futureField"], json!({"x": [1, 2]}));
+        assert_eq!(blocks[0]["answer"], json!("yes"));
+    })
+    .await;
+}
+
+/// Case 13 (db half): an approval card has no branch yet
+/// — the answer is refused and nothing changes.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_answer_branchless_approval_refused() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansapproval").await;
+        pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "Run it?", "approvalEffectId": "eff_1",
+                "actions": [{"id": "allow", "label": "Allow"}, {"id": "deny", "label": "Deny"}]})],
+            false,
+        )
+        .await;
+        let card_id = card_message_id(&pool, &fx).await;
+        let refused = answer_run_input(
+            &pool,
+            None,
+            &[],
+            &answer_input(&fx, &card_id, fx.user.clone(), "allow"),
+        )
+        .await
+        .unwrap();
+        assert!(refused.is_none());
+        assert_eq!(run_status(&pool, &fx).await, "waiting_input");
+        let blocks = stored_card(&pool, &card_id).await;
+        assert_eq!(blocks[0].get("status"), None);
+    })
+    .await;
+}
