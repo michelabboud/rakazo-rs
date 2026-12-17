@@ -710,15 +710,13 @@ fn build_router(
         Some(auth) => account_store.with_api_key_auth(auth),
         None => account_store,
     };
+    let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
+        match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
+            Some(supervisor) => std::sync::Arc::new(supervisor),
+            None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
+        };
     let computer_router = match &state.pool {
-        Some(pool) => {
-            let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
-                match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
-                    Some(supervisor) => std::sync::Arc::new(supervisor),
-                    None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
-                };
-            crate::rpc_computer2::router_pg(pool.clone(), supervisor)
-        }
+        Some(pool) => crate::rpc_computer2::router_pg(pool.clone(), supervisor.clone()),
         None => crate::rpc_computer2::router(),
     };
     let artifacts_router = match &bts_store {
@@ -752,7 +750,7 @@ fn build_router(
     let main = Router::new()
         .merge(health::router())
         .route("/rpc/{domain}/{procedure}", post(rpc::handle_rpc))
-        .with_state(state);
+        .with_state(state.clone());
     let auth_router = crate::call_events::layer_auth(auth_router, &events_pool);
     let router = main
         .merge(subscribe_router)
@@ -785,7 +783,7 @@ fn build_router(
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))
         .merge(crate::rpc_mail2::router())
         .merge(crate::rpc_routines2::router())
-        .merge(crate::rpc_vault2::router())
+        .merge(crate::rpc_groups_pg::mount(state.pool.clone(), supervisor.clone()))
         .merge(crate::rpc_voice2::router())
         .merge(artifacts_router)
         .merge(crate::rpc_billing2::router_with_store(billing_store))

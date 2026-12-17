@@ -76,6 +76,8 @@ pub mod space_invites;
 pub mod spaces;
 pub mod organizations;
 pub mod organization_members;
+pub mod row_cascade;
+pub mod groups;
 pub(crate) mod text_limits;
 
 pub use branch_db::{

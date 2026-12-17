@@ -1710,15 +1710,27 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store.
 pub fn router_with_store(store: Arc<Vault2Store>) -> Router {
-    build_router(store, None)
+    build_router(store, None, true)
 }
 
 /// Router with the `signedIn` guard layered over these procedures.
 pub fn router_with_guard(store: Arc<Vault2Store>, guard: SignedInGuard) -> Router {
-    build_router(store, Some(guard))
+    build_router(store, Some(guard), true)
 }
 
-fn build_router(store: Arc<Vault2Store>, guard: Option<SignedInGuard>) -> Router {
+/// Router without the group routes: in Postgres mode the
+/// groups mount serves its procedures over the real
+/// tables (ORG-10), so the seeded group routes must not
+/// shadow them.
+pub fn router_without_groups() -> Router {
+    build_router(Arc::new(Vault2Store::new_seeded()), None, false)
+}
+
+fn build_router(
+    store: Arc<Vault2Store>,
+    guard: Option<SignedInGuard>,
+    include_groups: bool,
+) -> Router {
     let mut router = Router::new();
     for procedure in [
         "list", "bots", "put", "reveal", "import", "activity", "remove",
@@ -1726,19 +1738,21 @@ fn build_router(store: Arc<Vault2Store>, guard: Option<SignedInGuard>) -> Router
         let path = format!("/rpc/vault/{procedure}");
         router = router.route(&path, procedure_route("vault", procedure));
     }
-    for procedure in [
-        "create",
-        "list",
-        "listArchived",
-        "get",
-        "duplicate",
-        "update",
-        "archive",
-        "restore",
-        "remove",
-    ] {
-        let path = format!("/rpc/groups/{procedure}");
-        router = router.route(&path, procedure_route("groups", procedure));
+    if include_groups {
+        for procedure in [
+            "create",
+            "list",
+            "listArchived",
+            "get",
+            "duplicate",
+            "update",
+            "archive",
+            "restore",
+            "remove",
+        ] {
+            let path = format!("/rpc/groups/{procedure}");
+            router = router.route(&path, procedure_route("groups", procedure));
+        }
     }
     let router = router.with_state(Vault2State { store });
     match guard {
