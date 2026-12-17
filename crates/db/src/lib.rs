@@ -54,6 +54,7 @@ pub mod space_changes;
 pub mod space_keys;
 pub mod space_overrides;
 pub mod space_policy;
+pub mod space_search;
 pub mod settings_scope;
 pub mod system_tx;
 pub mod tenant;

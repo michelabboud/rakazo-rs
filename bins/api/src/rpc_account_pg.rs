@@ -68,6 +68,7 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "botSections/remove",
     "botAvatars/generation",
     "botAvatars/createDesigner",
+    "search/query",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -254,6 +255,7 @@ pub(crate) async fn dispatch(
         "botAvatars/createDesigner" => {
             Some(crate::rpc_bot_sections_pg::create_designer(pg, call).await)
         }
+        "search/query" => Some(crate::rpc_search_pg::query(pg, call).await),
         _ => None,
     }
 }
