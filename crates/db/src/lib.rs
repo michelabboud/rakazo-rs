@@ -76,6 +76,7 @@ pub mod leases;
 pub mod bot_lifecycle;
 pub mod member_computers;
 pub mod run_retry;
+pub mod run_history;
 pub mod other_space;
 pub mod external_effects;
 pub mod space_deletion;
