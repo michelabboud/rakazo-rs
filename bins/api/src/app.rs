@@ -652,10 +652,19 @@ fn build_router(
     threads_state: threads_stream::ThreadsStreamState,
     public_state: public_api::PublicApiState,
 ) -> Router {
+    let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
+        match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
+            Some(supervisor) => std::sync::Arc::new(supervisor),
+            None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
+        };
+    let product_mail_pool = match &bts_store { rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()), _ => None };
+    // BIL-9: billing built once in the PG branch (U1/U2 stop the start).
+    let billing_pg = product_mail_pool.as_ref().map(|pool| crate::billing_pg::provider::build_from_process(
+        pool.clone(), crate::browser_egress_routes::web_origin_from_env(), guard.as_ref().map(|g| g.resolver())));
     let account_auth = auth.as_ref().map(|(store, _)| store.clone());
     let (auth_store, auth_router) = match auth {
         Some((store, limits)) => {
-            let router = crate::auth_routes::auth_router_with_limits(store.clone(), limits);
+            let router = crate::auth_routes::auth_router_with_limits_and_production_deletion(store.clone(), limits, state.pool.clone(), supervisor.clone(), &billing_pg);
             (store, router)
         }
         None => {
@@ -705,11 +714,6 @@ fn build_router(
         Some(auth) => account_store.with_api_key_auth(auth),
         None => account_store,
     };
-    let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
-        match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
-            Some(supervisor) => std::sync::Arc::new(supervisor),
-            None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
-        };
     let computer_router = match &state.pool {
         Some(pool) => crate::rpc_computer2::router_pg(pool.clone(), supervisor.clone()),
         None => crate::rpc_computer2::router(),
@@ -727,10 +731,6 @@ fn build_router(
         rpc_bts::BtsStore::Memory(memory) => mcp_store.with_memory_assignments(memory.clone()),
         rpc_bts::BtsStore::Postgres(_) => mcp_store,
     };
-    let product_mail_pool = match &bts_store { rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()), _ => None };
-    // BIL-9: billing built once in the PG branch (U1/U2 stop the start).
-    let billing_pg = product_mail_pool.as_ref().map(|pool| crate::billing_pg::provider::build_from_process(
-        pool.clone(), crate::browser_egress_routes::web_origin_from_env(), guard.as_ref().map(|g| g.resolver())));
     if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store && let Some(secret) = auth_store.secret() {
         crate::referral_mail::start_if_enabled(pg_store.pool().clone(), secret.clone());
         crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret));

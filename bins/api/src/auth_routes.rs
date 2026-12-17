@@ -135,6 +135,10 @@ use crate::{
 mod mounts;
 use mounts::auth_router_with_queue;
 
+#[path = "auth_account_deletion.rs"]
+mod account_deletion_handlers;
+pub use account_deletion_handlers::{DeletesAccount, PgAccountDeleter};
+
 #[path = "auth_mail.rs"]
 mod mail;
 
@@ -480,6 +484,31 @@ impl AuthError {
             "EMAIL_CODE_UNAVAILABLE",
             "Email codes are not available",
             400,
+        )
+    }
+
+    /// TS `/request-account-deletion` unavailable guard
+    /// (account-security.ts:63-76): no mail delivery, or the
+    /// account has a password.
+    pub fn email_deletion_unavailable() -> Self {
+        Self::new(
+            "EMAIL_DELETION_UNAVAILABLE",
+            "Email deletion is not available",
+            400,
+        )
+    }
+
+    /// R6: an unknown, expired, used or foreign deletion token.
+    pub fn invalid_deletion_token() -> Self {
+        Self::new("INVALID_TOKEN", "Invalid token", 404)
+    }
+
+    /// R7: no password, no token, and no fresh provider proof.
+    pub fn reauthentication_required() -> Self {
+        Self::new(
+            "REAUTHENTICATION_REQUIRED",
+            "Sign in again or use an email code to delete your account",
+            403,
         )
     }
 
@@ -2751,7 +2780,7 @@ pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -2798,6 +2827,10 @@ pub struct AuthState {
     mail: AuthMailQueue,
     redirects: AuthResult<AuthRedirects>,
     pub(crate) limits: AuthRateLimits,
+    /// ACC-25: the account deleter the sign-in routes hand
+    /// their work to; absent in memory mode, where the
+    /// deletion routes answer 404 as before.
+    pub(crate) account_deletion: Option<Arc<dyn DeletesAccount>>,
 }
 
 impl AuthState {
@@ -2914,7 +2947,7 @@ fn session_cookie_value(store: &AuthStore, token: &str) -> String {
     )
 }
 
-fn clear_cookie_value(store: &AuthStore) -> String {
+pub(crate) fn clear_cookie_value(store: &AuthStore) -> String {
     format!(
         "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
         secure_cookie_suffix(store),
@@ -2974,6 +3007,41 @@ async fn reserve_password_attempt(
     Ok(false)
 }
 
+/// The shared session-password check (confirm-identity and,
+/// ACC-25 R5/R11, account deletion): reserve an attempt slot
+/// first, verify through the bounded worker, and clear the
+/// slots on success. A wrong password keeps its reserved
+/// attempt until lockout; a capacity timeout reserves none.
+pub(crate) async fn check_session_password(
+    store: &AuthStore,
+    user_id: &str,
+    hash: &str,
+    password: &str,
+    now_ms: i64,
+) -> AuthResult<()> {
+    // A capacity timeout must leave the password lockout untouched.
+    let permit = password_registration::acquire_password_worker().await?;
+    if !reserve_password_attempt(store, user_id, now_ms).await? {
+        return Err(AuthError::identity_too_many_requests());
+    }
+    let password = password.to_owned();
+    let hash = hash.to_owned();
+    let ok = password_registration::password_work(permit, move || {
+        verify_password(&password, &hash)
+            .map_err(|_| AuthError::internal("Could not verify the password"))
+    })
+    .await?;
+    if !ok {
+        return Err(AuthError::invalid_password());
+    }
+    for slot in 0..IDENTITY_PASSWORD_FAILURES {
+        store
+            .delete_verification(&identity_attempt_key(user_id, slot))
+            .await?;
+    }
+    Ok(())
+}
+
 /// `POST /confirm-identity` (identity-confirmation.ts:117-178).
 /// Password accounts confirm with their password; accounts without
 /// one consume a single-use emailed code. Either way the session
@@ -2991,27 +3059,7 @@ async fn confirm_identity(
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .ok_or_else(AuthError::invalid_password)?;
-        // A capacity timeout must leave the password lockout untouched.
-        let permit = password_registration::acquire_password_worker().await?;
-        if !reserve_password_attempt(&state.store, &user.id, now).await? {
-            return Err(AuthError::identity_too_many_requests());
-        }
-        // A wrong password keeps its reserved attempt until lockout.
-        let password = password.to_owned();
-        let hash = hash.clone();
-        let ok = password_registration::password_work(permit, move || {
-            verify_password(&password, &hash)
-                .map_err(|_| AuthError::internal("Could not verify the password"))
-        }).await?;
-        if !ok {
-            return Err(AuthError::invalid_password());
-        }
-        for slot in 0..IDENTITY_PASSWORD_FAILURES {
-            state
-                .store
-                .delete_verification(&identity_attempt_key(&user.id, slot))
-                .await?;
-        }
+        check_session_password(&state.store, &user.id, hash, password, now).await?;
     } else {
         let code = body
             .get("code")
@@ -3355,7 +3403,7 @@ async fn optional_session(
     Some((user, session, token))
 }
 
-async fn require_session(
+pub(crate) async fn require_session(
     store: &AuthStore,
     headers: &HeaderMap,
 ) -> AuthResult<(UserRecord, SessionRecord)> {
@@ -6075,8 +6123,18 @@ pub fn auth_router(store: AuthStore) -> Router {
 
 /// [`auth_router`] with an explicit mailer (tests inject the emulator).
 pub fn auth_router_with_mailer(store: AuthStore, mailer: SharedMailer) -> Router {
+    auth_router_with_mailer_and_deletion(store, mailer, None)
+}
+
+/// [`auth_router_with_mailer`] carrying the ACC-25 account
+/// deleter the deletion routes hand their work to.
+pub fn auth_router_with_mailer_and_deletion(
+    store: AuthStore,
+    mailer: SharedMailer,
+    account_deletion: Option<Arc<dyn DeletesAccount>>,
+) -> Router {
     let limits = configured_limits(&store);
-    auth_router_with_queue(store, AuthMailQueue::new(mailer), limits)
+    auth_router_with_queue(store, AuthMailQueue::new(mailer), limits, account_deletion)
 }
 
 fn configured_limits(store: &AuthStore) -> AuthRateLimits {
@@ -6084,7 +6142,42 @@ fn configured_limits(store: &AuthStore) -> AuthRateLimits {
 }
 
 pub(crate) fn auth_router_with_limits(store: AuthStore, limits: AuthRateLimits) -> Router {
-    auth_router_with_queue(store, AuthMailQueue::for_router(default_dev_mailer), limits)
+    auth_router_with_limits_and_deletion(store, limits, None)
+}
+
+/// [`auth_router_with_limits`] with the production
+/// ACC-25 deleter when a pool is present (the `app.rs`
+/// PostgreSQL branch): the same supervisor and billing
+/// the other routers use, billing joining only when a
+/// provider is configured, as the admin command wires it.
+pub(crate) fn auth_router_with_limits_and_production_deletion(
+    store: AuthStore,
+    limits: AuthRateLimits,
+    pool: Option<sqlx::PgPool>,
+    supervisor: Arc<dyn crate::rpc_computer2::ComputerSupervisor>,
+    billing: &Option<crate::billing_pg::BillingPg>,
+) -> Router {
+    let account_deletion = pool.map(|pool| {
+        let billing = billing.as_ref().filter(|b| b.enabled()).cloned();
+        Arc::new(PgAccountDeleter::production(pool, supervisor, billing))
+            as Arc<dyn DeletesAccount>
+    });
+    auth_router_with_limits_and_deletion(store, limits, account_deletion)
+}
+
+/// [`auth_router_with_limits`] carrying the ACC-25 account
+/// deleter (the PostgreSQL app build in `app.rs`).
+pub(crate) fn auth_router_with_limits_and_deletion(
+    store: AuthStore,
+    limits: AuthRateLimits,
+    account_deletion: Option<Arc<dyn DeletesAccount>>,
+) -> Router {
+    auth_router_with_queue(
+        store,
+        AuthMailQueue::for_router(default_dev_mailer),
+        limits,
+        account_deletion,
+    )
 }
 
 async fn scim_handler(

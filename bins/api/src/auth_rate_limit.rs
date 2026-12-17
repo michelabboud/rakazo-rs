@@ -87,9 +87,10 @@ pub(super) fn route_rule<'a>(method: &Method, path: &'a str) -> Option<(&'a str,
         "/sign-in/email" | "/sign-up/email" | "/request-password-reset" | "/reset-password"
         | "/email-otp/send-verification-otp" | "/sign-in/email-otp"
         | "/confirm-identity" | "/passkey/verify-authentication"
-        | "/passkey/verify-registration" | "/mobile-passkey/exchange" => CREDENTIAL_LIMIT,
+        | "/passkey/verify-registration" | "/mobile-passkey/exchange"
+        | "/delete-user" => CREDENTIAL_LIMIT,
         "/sign-in/passkey" => return Some(("/passkey/verify-authentication", CREDENTIAL_LIMIT)),
-        "/request-identity-code" => IDENTITY_CODE_LIMIT,
+        "/request-identity-code" | "/request-account-deletion" => IDENTITY_CODE_LIMIT,
         "/passkey/generate-authenticate-options" | "/mobile-passkey/start" => CHALLENGE_LIMIT,
         _ => return None,
     };

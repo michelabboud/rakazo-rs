@@ -53,6 +53,9 @@ fn mounted_routes(mut note: impl FnMut(&'static str, Method)) -> [Router<AuthSta
         "/account-security" => GET account_security;
         "/confirm-identity" => POST confirm_identity;
         "/request-identity-code" => POST request_identity_code;
+        "/request-account-deletion" => POST account_deletion_handlers::request_account_deletion;
+        "/delete-user" => POST account_deletion_handlers::delete_user;
+        "/delete-user/callback" => GET account_deletion_handlers::delete_user_callback;
         "/callback/{id}" => GET oauth_callback, POST oauth_callback_post;
         "/expo-authorization-proxy" => GET expo_authorization_proxy;
         "/capabilities" => GET auth_capabilities;
@@ -85,12 +88,13 @@ pub(super) fn auth_router_with_queue(
     store: AuthStore,
     mail: AuthMailQueue,
     limits: AuthRateLimits,
+    account_deletion: Option<Arc<dyn DeletesAccount>>,
 ) -> Router {
     let redirects = AuthRedirects::from_process(&store.base_url());
     let [password, passkey, other] = mounted_routes(|_, _| {});
     let password = password.route_layer(from_fn_with_state(store.signup_policy.clone(), password_auth_route));
     let passkey = passkey.route_layer(from_fn_with_state(store.signup_policy.clone(), passkey_auth_route));
-    let state = AuthState { store, mail, redirects, limits };
+    let state = AuthState { store, mail, redirects, limits, account_deletion };
     password.merge(passkey).merge(other)
         .route_layer(from_fn_with_state(state.clone(), check_auth_request_limit))
         .with_state(state)
