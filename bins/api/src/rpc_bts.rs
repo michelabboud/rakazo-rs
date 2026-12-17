@@ -696,10 +696,65 @@ async fn spaces_create(
             BtsStore::Memory(store) => store
                 .create_space(&ctx.actor, &input)
                 .map_err(store_error)?,
-            BtsStore::Postgres(store) => store
-                .create_space(&ctx.actor, &input)
+            // Postgres: the shared db creation (ORG-4):
+            // home organization, deletion and limit guards,
+            // sealed first memory document; audit and the
+            // roster signal follow the commit (M5, M6).
+            BtsStore::Postgres(store) => {
+                let masters = crate::auth_home_pg::home_master_keys(|name| {
+                    std::env::var_os(name)
+                })
+                .map_err(|error| {
+                    crate::rpc_orgs_pg::space_error(
+                        rakazo_db::spaces::SpaceError::Database(error),
+                    )
+                })?;
+                let created = rakazo_db::spaces::create_for_member(
+                    store.pool(),
+                    &rakazo_db::spaces::NewSpace {
+                        user_id: ctx.actor.user_id.as_str(),
+                        current_space_id: ctx.actor.space_id.as_str(),
+                        name: &input.name,
+                    },
+                    masters.as_deref(),
+                )
                 .await
-                .map_err(pg_error)?,
+                .map_err(crate::rpc_orgs_pg::space_error)?;
+                let mut event = rakazo_db::audit_events::AuditEvent::new(
+                    "space.created",
+                    rakazo_db::audit_events::AuditActor::user(ctx.actor.user_id.as_str()),
+                );
+                event.space_id = Some(created.id.clone());
+                event.target = Some(
+                    rakazo_db::audit_events::AuditTarget::new("space")
+                        .with_id(Some(&created.id))
+                        .with_label(Some(&created.name)),
+                );
+                rakazo_db::audit_events::record(store.pool(), &event).await;
+                rakazo_db::change_signals::roster(
+                    store.pool(),
+                    &[],
+                    &[ctx.actor.user_id.as_str()],
+                );
+                Space {
+                    id: rakazo_contracts::ids::Id::new(created.id)
+                        .unwrap_or_else(|_| {
+                            rakazo_contracts::ids::Id::new("unknown").expect("non-empty")
+                        }),
+                    name: created.name,
+                    is_default: false,
+                    has_content: false,
+                    can_rename: Some(true),
+                    can_delete: Some(true),
+                    shared: None,
+                    has_guests: None,
+                    bot_count: Some(0),
+                    bots: Vec::new(),
+                    groups: Vec::new(),
+                    external_conversations: Vec::new(),
+                    bot_sections: Vec::new(),
+                }
+            }
         };
         respond(space)
     })

@@ -8,6 +8,7 @@
 
 mod invitations;
 mod organizations;
+mod spaces;
 
 use std::future::Future;
 
@@ -18,6 +19,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use axum::{Router, middleware};
 use rakazo_db::organization_invitations::InviteError;
+use rakazo_db::spaces::SpaceError;
 use rakazo_db::organization_members::OrgError;
 use rakazo_db::organizations::Organizations;
 use serde_json::{Value, json};
@@ -122,10 +124,10 @@ fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
             post(not_connected_h),
         )
         .route("/rpc/organizations/vault/signIn", post(not_connected_h))
-        .route("/rpc/spaces/rename", post(not_connected_h))
+        .route("/rpc/spaces/rename", post(spaces::rename_h))
         .route("/rpc/spaces/remove", post(not_connected_h))
-        .route("/rpc/spaces/members/list", post(not_connected_h))
-        .route("/rpc/spaces/members/add", post(not_connected_h))
+        .route("/rpc/spaces/members/list", post(spaces::members_list_h))
+        .route("/rpc/spaces/members/add", post(spaces::members_add_h))
         .route("/rpc/spaces/members/remove", post(not_connected_h))
         .route("/rpc/spaces/members/leave", post(not_connected_h))
         .route("/rpc/spaces/invites/create", post(not_connected_h))
@@ -285,6 +287,62 @@ pub(crate) fn invite_error(error: InviteError) -> RpcError {
         },
         InviteError::Database(error) => {
             tracing::error!(error = %error, "invitation procedure failed");
+            RpcError {
+                code: "INTERNAL",
+                message: "Internal server error".to_string(),
+                status: 500,
+            }
+        }
+    }
+}
+
+/// The TS answers for the space errors (M1-M17's
+/// `ClientError` classes). Shared with the `rpc_bts`
+/// `spaces/create` handler, which answers through the
+/// same mapping.
+pub(crate) fn space_error(error: SpaceError) -> RpcError {
+    match error {
+        SpaceError::Name => {
+            bad_request("Space name must be readable and between 1 and 60 characters")
+        }
+        SpaceError::LimitReached => bad_request("Space limit reached"),
+        SpaceError::BeingDeleted => RpcError {
+            code: "CONFLICT",
+            message: "Space deletion is already in progress".to_string(),
+            status: 409,
+        },
+        SpaceError::ResourceNotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Resource not found".to_string(),
+            status: 404,
+        },
+        SpaceError::NotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Space not found".to_string(),
+            status: 404,
+        },
+        SpaceError::Paused => RpcError {
+            code: "SPACE_PAUSED",
+            message: "This space is paused".to_string(),
+            status: 403,
+        },
+        SpaceError::CannotRename => RpcError {
+            code: "FORBIDDEN",
+            message: "Only the space owner can rename it".to_string(),
+            status: 403,
+        },
+        SpaceError::OwnerRequired => RpcError {
+            code: "FORBIDDEN",
+            message: "Only the space owner can do that".to_string(),
+            status: 403,
+        },
+        SpaceError::MemberNotFound => RpcError {
+            code: "NOT_FOUND",
+            message: "Member not found".to_string(),
+            status: 404,
+        },
+        SpaceError::Database(error) => {
+            tracing::error!(error = %error, "space procedure failed");
             RpcError {
                 code: "INTERNAL",
                 message: "Internal server error".to_string(),

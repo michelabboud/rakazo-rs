@@ -75,7 +75,7 @@ use rakazo_contracts::{
     bots_rpc::{RemoveBotInput, RemoveBotOutput},
     ids::{Actor, ConversationMode, Id, ReplyMode, ThinkingLevel},
     spaces::{
-        CreateSpaceInput, Group, GroupMember, Space, SpaceBot, SpaceGroup, SpaceIdInput,
+        Group, GroupMember, Space, SpaceBot, SpaceGroup, SpaceIdInput,
         SpaceNavigation, SpaceNavigationCurrent,
     },
     threads::{
@@ -611,37 +611,6 @@ pub const SPACE_FOR_MEMBER_SQL: &str = r#"SELECT sm."spaceId" AS space_id,
   FROM "space_members" sm
   JOIN "spaces" s ON s."id" = sm."spaceId"
   WHERE sm."spaceId" = $1 AND sm."userId" = $2"#;
-
-/// Home-organization probe (`spaces.create`): the membership row for
-/// one space, with the organization role (`member` table) alongside.
-pub const HOME_MEMBERSHIP_SQL: &str = r#"SELECT sm."organizationId" AS organization_id,
-  m."role" AS member_role
-  FROM "space_members" sm
-  LEFT JOIN "member" m ON m."organizationId" = sm."organizationId" AND m."userId" = sm."userId"
-  WHERE sm."spaceId" = $1 AND sm."userId" = $2"#;
-
-/// Oldest membership of the user (own-organization fallback).
-pub const OLDEST_MEMBERSHIP_SQL: &str = r#"SELECT sm."organizationId" AS organization_id,
-  m."role" AS member_role
-  FROM "space_members" sm
-  LEFT JOIN "member" m ON m."organizationId" = sm."organizationId" AND m."userId" = sm."userId"
-  WHERE sm."userId" = $1
-  ORDER BY sm."createdAt" ASC, sm."spaceId" ASC LIMIT 1"#;
-
-/// Oldest organization the user owns (guest fallback, TS
-/// `ownedOrganizationId`).
-pub const OWNED_ORGANIZATION_SQL: &str = r#"SELECT "organizationId" AS organization_id FROM "member"
-  WHERE "userId" = $1 AND "role" = 'owner'
-  ORDER BY "createdAt" ASC, "organizationId" ASC LIMIT 1"#;
-
-/// `spaces.create` rows: the space, then the creator's owner
-/// membership (TS `createSpace`).
-pub const INSERT_SPACE_SQL: &str = r#"INSERT INTO "spaces"
-  ("id", "organizationId", "name", "isDefault", "createdByUserId", "createdAt")
-  VALUES ($1, $2, $3, $4, $5, $6)"#;
-pub const INSERT_SPACE_MEMBER_SQL: &str = r#"INSERT INTO "space_members"
-  ("id", "spaceId", "organizationId", "userId", "role", "createdAt")
-  VALUES ($1, $2, $3, $4, $5, $6)"#;
 
 /// Member count of one space (`Space.shared` is count > 1).
 pub const SPACE_MEMBER_COUNT_SQL: &str =
@@ -3573,109 +3542,6 @@ impl PgStore {
         Ok(Self::space_from_parts(&space_id, name, is_default, parts))
     }
 
-    /// `spaces.create` (TS `createSpaceForMember`): trimmed name
-    /// 1..=60 chars; the new space lands in the actor's home
-    /// organization with the creator as owner member. The TS member
-    /// limit and deletion-in-progress guards have no in-memory
-    /// counterpart and are not reimplemented here.
-    pub async fn create_space(
-        &self,
-        actor: &Actor,
-        input: &CreateSpaceInput,
-    ) -> PgStoreResult<Space> {
-        let name = input.name.trim();
-        let len = name.chars().count();
-        if len == 0 || len > 60 {
-            return Err(PgStoreError::BadRequest(
-                "Space name must be 1 to 60 characters".into(),
-            ));
-        }
-        let organization_id = self.home_organization_id(actor).await?;
-        let space_id = new_id("space");
-        let member_id = new_id("space_member");
-        let now = Utc::now();
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(INSERT_SPACE_SQL)
-            .bind(&space_id)
-            .bind(&organization_id)
-            .bind(name)
-            .bind(false)
-            .bind(actor.user_id.as_str())
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(INSERT_SPACE_MEMBER_SQL)
-            .bind(&member_id)
-            .bind(&space_id)
-            .bind(&organization_id)
-            .bind(actor.user_id.as_str())
-            .bind("owner")
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        let parts = self.space_parts(actor, &space_id).await?;
-        Ok(Self::space_from_parts(
-            &space_id,
-            name.to_owned(),
-            false,
-            parts,
-        ))
-    }
-
-    /// Home organization for `spaces.create` (TS `homeOrganizationId`):
-    /// the current space's organization, or the oldest owned one for
-    /// guest members. Falls back to the user's oldest membership when
-    /// the current space has no row yet (Rust bootstrap has no
-    /// auto-provisioned space); belongs nowhere reads `NotFound`.
-    async fn home_organization_id(&self, actor: &Actor) -> PgStoreResult<String> {
-        let probe = |sql: &'static str, binds: Vec<String>| {
-            let pool = self.pool.clone();
-            async move {
-                let mut query = sqlx::query(sql);
-                for bind in &binds {
-                    query = query.bind(bind.clone());
-                }
-                query.fetch_optional(&pool).await
-            }
-        };
-        let current = probe(
-            HOME_MEMBERSHIP_SQL,
-            vec![
-                actor.space_id.as_str().to_owned(),
-                actor.user_id.as_str().to_owned(),
-            ],
-        )
-        .await?;
-        let row = match current {
-            Some(row) => Some(row),
-            None => {
-                probe(
-                    OLDEST_MEMBERSHIP_SQL,
-                    vec![actor.user_id.as_str().to_owned()],
-                )
-                .await?
-            }
-        };
-        let Some(row) = row else {
-            return not_found();
-        };
-        let organization_id: String = row.try_get("organization_id").map_err(db_err)?;
-        let member_role: Option<String> = row.try_get("member_role").map_err(db_err)?;
-        if member_role.as_deref() == Some("guest") {
-            let owned = probe(
-                OWNED_ORGANIZATION_SQL,
-                vec![actor.user_id.as_str().to_owned()],
-            )
-            .await?;
-            return match owned {
-                Some(row) => row.try_get::<String, _>("organization_id").map_err(db_err),
-                None => not_found(),
-            };
-        }
-        Ok(organization_id)
-    }
-
     /// One space's bots (SpaceBot DTOs), groups, sections and member
     /// count — the shared assembly behind list/get/create.
     async fn space_parts(&self, actor: &Actor, space_id: &str) -> PgStoreResult<SpaceParts> {
@@ -4243,22 +4109,6 @@ mod tests {
         assert!(
             SPACE_FOR_MEMBER_SQL.contains("sm.\"userId\" = $2"),
             "{SPACE_FOR_MEMBER_SQL}"
-        );
-        assert!(
-            HOME_MEMBERSHIP_SQL.contains("LEFT JOIN \"member\""),
-            "{HOME_MEMBERSHIP_SQL}"
-        );
-        assert!(
-            OWNED_ORGANIZATION_SQL.contains("'owner'"),
-            "{OWNED_ORGANIZATION_SQL}"
-        );
-        assert!(
-            INSERT_SPACE_SQL.contains("\"createdByUserId\""),
-            "{INSERT_SPACE_SQL}"
-        );
-        assert!(
-            INSERT_SPACE_MEMBER_SQL.contains("'owner'") || INSERT_SPACE_MEMBER_SQL.contains("$5"),
-            "{INSERT_SPACE_MEMBER_SQL}"
         );
         assert!(
             SPACE_MEMBER_COUNT_SQL.contains("COUNT(*)"),

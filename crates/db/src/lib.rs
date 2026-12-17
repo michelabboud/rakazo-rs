@@ -69,6 +69,8 @@ pub mod home_rows;
 pub mod invitation_limits;
 pub mod organization_invitations;
 pub mod own_space;
+pub mod space_members;
+pub mod spaces;
 pub mod organizations;
 pub mod organization_members;
 pub(crate) mod text_limits;
