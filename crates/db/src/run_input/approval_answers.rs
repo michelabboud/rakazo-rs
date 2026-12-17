@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use rakazo_contracts::bots::BOT_INSTRUCTIONS_MAX_LENGTH;
 use rakazo_contracts::ids::is_valid_email;
@@ -19,9 +20,14 @@ use rakazo_core::approval_policy::standing_approval_site;
 use rakazo_core::approvals::tool_allows_standing_approval;
 use rakazo_core::instruction_diff::instruction_update_diff;
 use serde_json::{Map, Value, json};
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
-use super::answer::{AnswerInput, AuditNote, BranchOutcome, CardBranch, WaitingRun};
+use rakazo_auth::content_rows::ContentKeyRing;
+
+use super::answer::{
+    AnswerInput, AuditNote, BranchOutcome, CardBranch, WaitingRun, answer_run_input,
+    open_stored_blocks,
+};
 use super::ask_block::is_approval_ask;
 use super::RunInputError;
 use crate::approval_settings::{MemberScope, save_standing};
@@ -797,4 +803,84 @@ impl CardBranch for ApprovalAnswers {
             })
         })
     }
+}
+
+/// End an approval card an unattended run posted if it
+/// is still unanswered (TS `expireApprovalCard`): the
+/// run resumed told nobody answered in time. Returns
+/// whether the card was answered (the caller wakes
+/// the run). The queue transition inside the answer
+/// arbitrates against a simultaneous human answer.
+pub async fn expire_approval_card(
+    pool: &PgPool,
+    ring: Option<&Arc<ContentKeyRing>>,
+    run_id: &str,
+    effect_id: &str,
+) -> Result<bool, RunInputError> {
+    let run = sqlx::query(
+        r#"SELECT status, "spaceId" AS space_id, "userId" AS user_id
+           FROM runs WHERE id = $1"#,
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(run) = run else {
+        return Ok(false);
+    };
+    if run.get::<String, _>("status") != "waiting_input" {
+        return Ok(false);
+    }
+    let space_id: String = run.get("space_id");
+    let user_id: String = run.get("user_id");
+    let messages = sqlx::query(
+        r#"SELECT id, "threadId" AS thread_id, blocks FROM messages
+           WHERE "runId" = $1 AND role = 'bot'
+           ORDER BY "createdAt" DESC, seq DESC LIMIT 5"#,
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+    let mut card: Option<(String, String)> = None;
+    for message in &messages {
+        let message_id: String = message.get("id");
+        let thread_id: String = message.get("thread_id");
+        let stored: Value = message.get("blocks");
+        let entries = open_stored_blocks(ring, &space_id, &thread_id, &message_id, &stored);
+        let found = entries.iter().any(|block| {
+            block.get("kind").and_then(Value::as_str) == Some("ask")
+                && block.get("approvalEffectId").and_then(Value::as_str) == Some(effect_id)
+                && block.get("status").and_then(Value::as_str) != Some("answered")
+        });
+        if found {
+            card = Some((message_id, thread_id));
+            break;
+        }
+    }
+    let Some((message_id, thread_id)) = card else {
+        return Ok(false);
+    };
+    let branch = ApprovalAnswers;
+    let branches: [&dyn CardBranch; 1] = [&branch];
+    let answered = answer_run_input(
+        pool,
+        ring,
+        &branches,
+        &AnswerInput {
+            answer_message_id: None,
+            space_id: &space_id,
+            thread_id: &thread_id,
+            run_id,
+            message_id: &message_id,
+            answered_by: user_id,
+            answer: "deny".to_owned(),
+            client_nonce: None,
+            login_fields: None,
+            username: None,
+            remember: None,
+            dismiss: false,
+            expired: true,
+        },
+    )
+    .await?;
+    Ok(answered.is_some())
 }

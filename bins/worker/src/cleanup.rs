@@ -326,6 +326,43 @@ pub fn approval_expire_handler(
     })
 }
 
+/// The Postgres `approval.expire` handler (TOOL-5
+/// step 7): ends the still-open card deny-expired in
+/// the database and wakes the run; anything else acks
+/// as a no-op. Registered over the in-memory twin on
+/// the Postgres queue kind.
+pub fn approval_expire_handler_pg(
+    pool: sqlx::PgPool,
+    ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+) -> JobHandler {
+    Arc::new(move |_ctx, job| {
+        let pool = pool.clone();
+        let ring = ring.clone();
+        Box::pin(async move {
+            let payload: ApprovalExpirePayload = match serde_json::from_value(job.payload.clone())
+            {
+                Ok(payload) => payload,
+                Err(error) => {
+                    tracing::warn!(%error, task = %job.name, "approval.expire malformed payload; dropping");
+                    return Ok(HandlerOutcome::Ack);
+                }
+            };
+            let answered = rakazo_db::run_input::approval_answers::expire_approval_card(
+                &pool,
+                ring.as_ref(),
+                &payload.run_id,
+                &payload.effect_id,
+            )
+            .await
+            .map_err(err_string)?;
+            if answered {
+                rakazo_db::chat_blocks::wake_run(&pool, &payload.run_id).await;
+            }
+            Ok(HandlerOutcome::Ack)
+        })
+    })
+}
+
 // -------------------------------------------------------------- job prune
 
 /// Worker-local handler name for the dead-job pruner twin (TS drives

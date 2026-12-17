@@ -155,6 +155,15 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // memory mode, so messaging.send work stays queued for a capable
     // PG worker instead of being claimed and dropped.
     if let Some(pool) = job_queue.pool() {
+        // TOOL-5 step 7: the Postgres expiry handler
+        // replaces the in-memory twin on this queue kind.
+        registry.register(
+            cleanup::APPROVAL_EXPIRE_TASK,
+            cleanup::approval_expire_handler_pg(
+                pool.clone(),
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            ),
+        );
         registry.register(
             device_expire::DEVICE_EXPIRE_TASK,
             device_expire::device_expire_handler(pool.clone()),
