@@ -43,6 +43,7 @@ use rakazo_worker::device_expire;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
+use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_delivery;
 use rakazo_worker::routines;
 use rakazo_worker::run_failure::run_reconciliation_loop;
@@ -157,6 +158,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         registry.register(
             device_expire::DEVICE_EXPIRE_TASK,
             device_expire::device_expire_handler(pool.clone()),
+        );
+        registry.register(
+            member_computer_cleanup::MEMBER_COMPUTER_CLEANUP_TASK,
+            member_computer_cleanup::member_computer_cleanup_handler(pool.clone()),
         );
         let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool),

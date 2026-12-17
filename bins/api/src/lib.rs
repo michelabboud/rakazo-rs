@@ -16,6 +16,7 @@ pub(crate) mod call_events;
 pub mod client_ip;
 mod conversation_scope;
 mod departure_effects;
+mod bot_teardown;
 mod space_deletion;
 pub mod env;
 pub mod health;

@@ -2293,6 +2293,7 @@ dependencies = [
  "rakazo-db",
  "rakazo-logging",
  "rakazo-memory",
+ "rakazo-worker",
  "reqwest",
  "ring",
  "serde",

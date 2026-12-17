@@ -498,12 +498,19 @@ pub const BOT_FOR_REMOVAL_SQL: &str = concat!(
        WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3 FOR UPDATE OF b"#,
 );
 
-/// Group sends lock their group before its thread.
-const LOCK_GROUPS_FOR_BOT_SQL: &str = r#"SELECT g.id FROM chat_groups g
-    WHERE g."spaceId" = $2
-      AND g.id IN (SELECT "groupId" FROM "chat_group_members" WHERE "botId" = $1)
-    ORDER BY g.id FOR UPDATE OF g"#;
+/// The removal access read without the row lock: the
+/// destroy transaction locks the bot itself (ORG-22
+/// D4), so a concurrent second removal loads fine and
+/// answers alreadyRemoved there, while a sequential
+/// repeat finds no bot here (404).
+pub const BOT_FOR_REMOVAL_READ_SQL: &str = concat!(
+    "SELECT b.name, ",
+    bot_manager_sql!("$3"),
+    r#" FROM bots b JOIN space_members sm ON sm."spaceId" = b."spaceId"
+       WHERE b.id = $1 AND b."spaceId" = $2 AND sm."userId" = $3"#,
+);
 
+#[allow(dead_code)]
 const GROUPS_LEFT_TOO_SMALL_SQL: &str = r#"SELECT g.id FROM chat_groups g
     WHERE g.id = ANY($1) AND g."spaceId" = $2
       AND (SELECT count(*) FROM chat_group_members m JOIN bots b ON b.id = m."botId"
@@ -523,9 +530,6 @@ pub const DELETE_BOT_SQL: &str = r#"DELETE FROM "bots" WHERE "id" = $1 AND "spac
 pub const DELETE_GROUP_MEMBER_ROWS_SQL: &str =
     r#"DELETE FROM "chat_group_members" WHERE "groupId" = $1"#;
 
-const LOCK_THREADS_FOR_REMOVAL_SQL: &str = r#"SELECT id FROM threads
-    WHERE "spaceId" = $2 AND ("botId" = $1 OR "memberBotId" = $1 OR "groupId" = ANY($3))
-    ORDER BY id FOR UPDATE"#;
 
 /// `bots.setComputer` switch lock (TS `lockBotForSettings`): the bot
 /// row inside the actor's space, non-archived, held for the switch.
@@ -882,6 +886,9 @@ pub struct PgStore {
     /// The deployment's content key ring. Only an absent key enables plaintext sends.
     content_ring: Option<Arc<ContentKeyRing>>,
     bad_encryption_config: bool,
+    /// The computer supervisor bot teardown runs through
+    /// (ORG-22); env-selected like the app mount's.
+    supervisor: Arc<dyn crate::rpc_computer2::ComputerSupervisor>,
 }
 
 impl PgStore {
@@ -895,7 +902,26 @@ impl PgStore {
             runs_schema: Arc::default(),
             bad_encryption_config: configured.is_err(),
             content_ring: configured.ok().flatten(),
+            supervisor: match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
+                Some(supervisor) => Arc::new(supervisor),
+                None => Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
+            },
         }
+    }
+
+    /// Replace the computer supervisor (ORG-22 teardown;
+    /// tests pass the fake that records its calls).
+    pub fn with_supervisor(
+        mut self,
+        supervisor: Arc<dyn crate::rpc_computer2::ComputerSupervisor>,
+    ) -> Self {
+        self.supervisor = supervisor;
+        self
+    }
+
+    /// The supervisor bot teardown runs through.
+    pub fn supervisor(&self) -> &Arc<dyn crate::rpc_computer2::ComputerSupervisor> {
+        &self.supervisor
     }
 
     // OPS-2 S2: the Rust tables ship in migration 0010 and the
@@ -2130,99 +2156,91 @@ impl PgStore {
         input: &RemoveBotInput,
     ) -> PgStoreResult<RemoveBotOutput> {
         let space_id = actor.space_id.as_str();
-        let mut tx = self.pool.begin().await?;
-        if lock_membership(&mut tx, actor).await?.is_none() {
-            return not_found();
-        }
-        let bot_row = sqlx::query(BOT_FOR_REMOVAL_SQL)
-            .bind(&input.bot_id)
-            .bind(space_id)
-            .bind(actor.user_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await?;
-        let bot_row = bot_row.ok_or(PgStoreError::NotFound)?;
-        if !bot_row.try_get::<bool, _>("may_manage")? {
-            return Err(PgStoreError::Forbidden(SPACE_OWNER_REQUIRED));
-        }
-        let bot_name: String = bot_row.try_get("name")?;
-        let groups: Vec<String> = sqlx::query_scalar(LOCK_GROUPS_FOR_BOT_SQL)
-            .bind(&input.bot_id)
-            .bind(space_id)
-            .fetch_all(&mut *tx)
-            .await?;
-        let removed_group_ids: Vec<String> = sqlx::query_scalar(GROUPS_LEFT_TOO_SMALL_SQL)
-            .bind(&groups)
-            .bind(space_id)
-            .bind(&input.bot_id)
-            .bind(rakazo_contracts::spaces::GROUP_MEMBER_MIN as i64)
-            .fetch_all(&mut *tx)
-            .await?;
-        let threads: Vec<String> = sqlx::query_scalar(LOCK_THREADS_FOR_REMOVAL_SQL)
-            .bind(&input.bot_id)
-            .bind(space_id)
-            .bind(&removed_group_ids)
-            .fetch_all(&mut *tx)
-            .await?;
-        for thread_id in &threads {
-            Self::delete_thread_rows(&mut tx, thread_id).await?;
-        }
-        sqlx::query(DELETE_GROUP_MEMBERSHIPS_SQL)
-            .bind(&input.bot_id)
-            .execute(&mut *tx)
-            .await?;
-        for group_id in &removed_group_ids {
-            sqlx::query(DELETE_GROUP_MEMBER_ROWS_SQL)
-                .bind(group_id)
-                .execute(&mut *tx)
+        let (bot, shared_as_template) = {
+            let mut tx = self.pool.begin().await?;
+            if lock_membership(&mut tx, actor).await?.is_none() {
+                return not_found();
+            }
+            let bot_row = sqlx::query(BOT_FOR_REMOVAL_READ_SQL)
+                .bind(&input.bot_id)
+                .bind(space_id)
+                .bind(actor.user_id.as_str())
+                .fetch_optional(&mut *tx)
                 .await?;
-            sqlx::query(DELETE_GROUP_SQL)
-                .bind(group_id)
-                .execute(&mut *tx)
-                .await?;
+            let bot_row = bot_row.ok_or(PgStoreError::NotFound)?;
+            if !bot_row.try_get::<bool, _>("may_manage")? {
+                return Err(PgStoreError::Forbidden(SPACE_OWNER_REQUIRED));
+            }
+            let bot_name: String = bot_row.try_get("name")?;
+            let fields = sqlx::query(
+                r#"SELECT "userId", "archivedAt", "computerId", "webhookSecretId"
+                   FROM bots WHERE id = $1"#,
+            )
+            .bind(&input.bot_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let bot = rakazo_db::bot_lifecycle::LifecycleBot {
+                id: input.bot_id.clone(),
+                space_id: space_id.to_owned(),
+                user_id: fields.try_get("userId")?,
+                name: bot_name,
+                archived_at: fields.try_get("archivedAt")?,
+                computer_id: fields.try_get("computerId")?,
+                webhook_secret_id: fields.try_get("webhookSecretId")?,
+            };
+            // B5: read before deleting; the bot's shares
+            // go with it.
+            let shared = rakazo_db::groups::any_shared_as_template(
+                &self.pool,
+                std::slice::from_ref(&input.bot_id),
+            )
+            .await
+            .unwrap_or(false);
+            tx.commit().await?;
+            (bot, shared)
+        };
+        let data_dir = crate::bot_teardown::data_dir();
+        let deps = crate::bot_teardown::TeardownDeps {
+            pool: &self.pool,
+            supervisor: self.supervisor.as_ref(),
+            data_dir: Some(&data_dir),
+        };
+        let outcome = crate::bot_teardown::destroy_bot(
+            &deps,
+            &bot,
+            actor.user_id.as_str(),
+            crate::bot_teardown::DestroyOptions {
+                delete_memories: input.delete_memories,
+                strict: false,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            crate::bot_teardown::TeardownError::Database(inner) => {
+                PgStoreError::Db(inner.to_string())
+            }
+            crate::bot_teardown::TeardownError::Lifecycle(
+                rakazo_db::bot_lifecycle::LifecycleError::Database(inner),
+            ) => PgStoreError::Db(inner.to_string()),
+            other => PgStoreError::Db(other.to_string()),
+        })?;
+        if shared_as_template {
+            rakazo_db::space_changes::publish(
+                &self.pool,
+                "deployment:model",
+                rakazo_contracts::spaces::SpaceChangeKind::BotTemplates,
+            )
+            .await;
         }
-        sqlx::query(INSERT_BOT_DELETION_SQL)
-            .bind(&input.bot_id)
-            .bind(space_id)
-            .bind(&bot_name)
-            .bind(actor.user_id.as_str())
-            .bind(!input.delete_memories)
-            .bind(Utc::now())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(DELETE_BOT_SQL)
-            .bind(&input.bot_id)
-            .bind(space_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
         Ok(RemoveBotOutput {
             ok: true,
-            removed_group_ids: Some(removed_group_ids),
-            already_removed: None,
+            removed_group_ids: Some(outcome.removed_group_ids),
+            already_removed: outcome.already_removed.then_some(true),
         })
     }
 
     /// Delete one thread's messages, read rows and thread row inside
     /// an open transaction (removal cascade; no FKs in the base schema).
-    async fn delete_thread_rows(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        thread_id: &str,
-    ) -> PgStoreResult<()> {
-        sqlx::query(DELETE_THREAD_MESSAGES_SQL)
-            .bind(thread_id)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query(DELETE_THREAD_READS_SQL)
-            .bind(thread_id)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query(DELETE_THREAD_SQL)
-            .bind(thread_id)
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
-    }
-
     /// Resolve a thread target inside the actor's space (bot via
     /// `threads."botId"`, group via `threads."groupId"`).
     pub async fn resolve_thread_id(
@@ -4338,10 +4356,6 @@ mod tests {
         assert!(
             BOT_FOR_REMOVAL_SQL.contains("FOR UPDATE"),
             "{BOT_FOR_REMOVAL_SQL}"
-        );
-        assert!(
-            LOCK_GROUPS_FOR_BOT_SQL.contains("\"chat_group_members\""),
-            "{LOCK_GROUPS_FOR_BOT_SQL}"
         );
         assert!(
             INSERT_BOT_DELETION_SQL.contains("\"bot_deletions\""),

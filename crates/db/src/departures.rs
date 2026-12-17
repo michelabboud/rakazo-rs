@@ -32,7 +32,6 @@ use std::collections::HashSet;
 use sqlx::{PgConnection, PgPool, Row};
 
 use crate::lifecycle_mail::is_owner_role;
-use crate::queue::Job;
 use crate::run_cancellation::append_cancellation_event;
 use crate::run_teardown::{RunRef, StoppedWork, cancel_runs};
 use crate::spaces;
@@ -673,59 +672,19 @@ async fn retire_member_computers(
     space_id: &str,
     user_id: &str,
 ) -> DepartureResult<Vec<RetiredComputer>> {
-    let rows = sqlx::query(
-        r#"SELECT id FROM computers
-            WHERE "spaceId" = $1 AND "userId" = $2 AND scope = 'member'"#,
+    let retired = crate::member_computers::retire(
+        tx,
+        &crate::member_computers::MemberComputers::OfMember { space_id, user_id },
     )
-    .bind(space_id)
-    .bind(user_id)
-    .fetch_all(&mut *tx)
     .await?;
-    let mut retired: Vec<RetiredComputer> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let id: String = row.try_get("id")?;
-        sqlx::query(
-            r#"UPDATE computers SET "scopeKey" = 'retired:' || id, "memberBotId" = NULL
-                WHERE id = $1"#,
-        )
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
-        let job = Job {
-            name: "computer.member-cleanup".to_owned(),
-            payload: serde_json::json!({
-                "spaceId": space_id,
-                "userId": user_id,
-                "computerId": id,
-            }),
-            queue_name: None,
-            available_at: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
-            max_attempts: Some(20),
-            replace_key: Some(format!("computer.member-cleanup:{id}")),
-        };
-        enqueue_cleanup_job(tx, &job).await?;
-        retired.push(RetiredComputer {
-            id,
-            space_id: space_id.to_owned(),
-            user_id: user_id.to_owned(),
-        });
-    }
-    Ok(retired)
-}
-
-/// Record one backup cleanup job on the departure
-/// connection, with the queue's own insert statement.
-async fn enqueue_cleanup_job(tx: &mut PgConnection, job: &Job) -> DepartureResult<()> {
-    sqlx::query(crate::queue::ENQUEUE_JOB_SQL)
-        .bind(&job.name)
-        .bind(&job.payload)
-        .bind(&job.queue_name)
-        .bind(job.available_at)
-        .bind(job.max_attempts)
-        .bind(&job.replace_key)
-        .execute(&mut *tx)
-        .await?;
-    Ok(())
+    Ok(retired
+        .into_iter()
+        .map(|computer| RetiredComputer {
+            id: computer.id,
+            space_id: computer.space_id,
+            user_id: computer.user_id,
+        })
+        .collect())
 }
 
 /// P12's repeated shape: the person's rows of one

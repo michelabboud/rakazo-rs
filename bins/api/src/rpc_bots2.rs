@@ -2049,7 +2049,7 @@ pub use pg::SHARE_SELECT;
 mod scope_tests;
 #[cfg(test)]
 use pg::{
-    BOT2_ARCHIVE_SQL, BOT2_DUPLICATE_FIELDS_SQL, BOT2_RESTORE_SQL, BOT2_SELECT, bot2_get_sql,
+    BOT2_DUPLICATE_FIELDS_SQL, BOT2_SELECT, bot2_get_sql,
     bot2_list_archived_sql, share_status_text,
 };
 
@@ -3725,14 +3725,6 @@ mod tests {
             bot2_list_archived_sql().contains("\"archivedAt\" IS NOT NULL"),
             "{}",
             bot2_list_archived_sql()
-        );
-        assert!(
-            BOT2_ARCHIVE_SQL.contains("\"archivedAt\" = $3"),
-            "{BOT2_ARCHIVE_SQL}"
-        );
-        assert!(
-            BOT2_RESTORE_SQL.contains("\"archivedAt\" = NULL"),
-            "{BOT2_RESTORE_SQL}"
         );
         assert!(
             BOT2_DUPLICATE_FIELDS_SQL.contains("\"disabledBuiltinTools\""),

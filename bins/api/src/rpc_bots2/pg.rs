@@ -53,12 +53,6 @@ pub(super) fn bot2_list_archived_sql() -> String {
     )
 }
 
-pub(super) const BOT2_ARCHIVE_SQL: &str = r#"UPDATE "bots"
-  SET "archivedAt" = $3, "updatedAt" = $3
-  WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NULL"#;
-pub(super) const BOT2_RESTORE_SQL: &str = r#"UPDATE "bots"
-  SET "archivedAt" = NULL, "updatedAt" = $3
-  WHERE "id" = $1 AND "spaceId" = $2 AND "archivedAt" IS NOT NULL"#;
 pub(super) const BOT2_DUPLICATE_FIELDS_SQL: &str = r#"UPDATE "bots" SET
   "disabledBuiltinTools" = $3, "replyMode" = $4, "avatarSet" = $5,
   "avatarSetPinned" = $6, "modelProvider" = $7, "modelId" = $8,
@@ -261,31 +255,94 @@ impl PgBots2Store {
         Ok(bots)
     }
 
-    async fn set_archived(
+    /// Load the lifecycle bot under the target lock with
+    /// the change check repeated (ORG-22 Access).
+    async fn lifecycle_bot(
         &self,
         actor: &Actor,
         bot_id: &str,
-        sql: &'static str,
-    ) -> Result<(), Bots2Err> {
+    ) -> Result<rakazo_db::bot_lifecycle::LifecycleBot, Bots2Err> {
         let mut tx = self.member_transaction(actor).await?;
         let target = Self::bot_target(&mut tx, actor, bot_id, true, TargetLock::Update).await?;
         assert_can_change_bot(&target, None)?;
-        sqlx::query(sql)
-            .bind(bot_id)
-            .bind(actor.space_id.as_str())
-            .bind(Utc::now())
-            .execute(&mut *tx)
-            .await?;
+        let fields = sqlx::query(
+            r#"SELECT "userId", name, "archivedAt", "computerId", "webhookSecretId"
+               FROM bots WHERE id = $1"#,
+        )
+        .bind(bot_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let bot = rakazo_db::bot_lifecycle::LifecycleBot {
+            id: bot_id.to_owned(),
+            space_id: actor.space_id.as_str().to_owned(),
+            user_id: fields.try_get("userId")?,
+            name: fields.try_get("name")?,
+            archived_at: fields.try_get("archivedAt")?,
+            computer_id: fields.try_get("computerId")?,
+            webhook_secret_id: fields.try_get("webhookSecretId")?,
+        };
         tx.commit().await?;
-        Ok(())
+        Ok(bot)
+    }
+
+    async fn template_listing_changed(&self, bot_id: &str) {
+        let shared = rakazo_db::groups::any_shared_as_template(
+            &self.pool,
+            std::slice::from_ref(&bot_id.to_owned()),
+        )
+        .await
+        .unwrap_or(false);
+        if shared {
+            rakazo_db::space_changes::publish(
+                &self.pool,
+                "deployment:model",
+                rakazo_contracts::spaces::SpaceChangeKind::BotTemplates,
+            )
+            .await;
+        }
     }
 
     pub async fn archive_bot_pg(&self, actor: &Actor, bot_id: &str) -> Result<(), Bots2Err> {
-        self.set_archived(actor, bot_id, BOT2_ARCHIVE_SQL).await
+        let bot = self.lifecycle_bot(actor, bot_id).await?;
+        let archived = rakazo_db::bot_lifecycle::archive(&self.pool, &bot, None)
+            .await
+            .map_err(|error| match error {
+                rakazo_db::bot_lifecycle::LifecycleError::Database(inner) => {
+                    Bots2Err::Db(inner.to_string())
+                }
+                rakazo_db::bot_lifecycle::LifecycleError::ComputerLimit(limit) => {
+                    Bots2Err::Store(StoreError::BadRequest(format!(
+                        "User computer limit ({limit}) reached"
+                    )))
+                }
+            })?;
+        let data_dir = crate::bot_teardown::data_dir();
+        let deps = crate::bot_teardown::TeardownDeps {
+            pool: &self.pool,
+            supervisor: self.inner.supervisor().as_ref(),
+            data_dir: Some(&data_dir),
+        };
+        crate::bot_teardown::after_archive(&deps, &bot, &archived).await;
+        self.template_listing_changed(bot_id).await;
+        Ok(())
     }
 
     pub async fn restore_bot_pg(&self, actor: &Actor, bot_id: &str) -> Result<(), Bots2Err> {
-        self.set_archived(actor, bot_id, BOT2_RESTORE_SQL).await
+        let bot = self.lifecycle_bot(actor, bot_id).await?;
+        rakazo_db::bot_lifecycle::restore(&self.pool, &bot, actor.user_id.as_str())
+            .await
+            .map_err(|error| match error {
+                rakazo_db::bot_lifecycle::LifecycleError::Database(inner) => {
+                    Bots2Err::Db(inner.to_string())
+                }
+                rakazo_db::bot_lifecycle::LifecycleError::ComputerLimit(limit) => {
+                    Bots2Err::Store(StoreError::BadRequest(format!(
+                        "User computer limit ({limit}) reached"
+                    )))
+                }
+            })?;
+        self.template_listing_changed(bot_id).await;
+        Ok(())
     }
 
     pub async fn duplicate_bot_pg(&self, actor: &Actor, bot_id: &str) -> Result<Bot, Bots2Err> {
