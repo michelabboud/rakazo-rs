@@ -55,7 +55,8 @@ fn billing_disabled() -> RpcError {
 pub fn router(state: BillingPg) -> Router {
     Router::new()
         .route("/rpc/billing/claimReferral", post(claim_referral_h))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(super::grants::router(state))
 }
 
 /// Merge the guarded router (claim) when billing is

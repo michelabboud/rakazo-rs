@@ -7,7 +7,9 @@
 //! `apps/api/src/app.ts`. BIL-10/BIL-11 add the
 //! procedures on this service.
 
+pub mod credit_codes;
 pub mod events;
+pub mod grants;
 pub mod partner_sales;
 pub mod provider;
 pub mod referrals;
@@ -60,6 +62,8 @@ pub struct BillingPg {
     partner: Option<Arc<dyn PartnerProgram>>,
     events: Arc<dyn BillingEvents>,
     actor_resolver: Option<ActorResolver>,
+    credit_codes: Vec<credit_codes::CreditCodeDef>,
+    admin_emails: Vec<String>,
 }
 
 impl BillingPg {
@@ -78,7 +82,29 @@ impl BillingPg {
             partner: None,
             events: Arc::new(events::NoopBillingEvents),
             actor_resolver: None,
+            credit_codes: Vec::new(),
+            admin_emails: Vec::new(),
         }
+    }
+
+    /// Install the parsed `CREDIT_CODES` list (K1).
+    pub fn with_credit_codes(mut self, codes: Vec<credit_codes::CreditCodeDef>) -> Self {
+        self.credit_codes = codes;
+        self
+    }
+
+    /// Install the admin roster (A1), already lowercased.
+    pub fn with_admin_emails(mut self, emails: Vec<String>) -> Self {
+        self.admin_emails = emails;
+        self
+    }
+
+    pub fn credit_codes(&self) -> &[credit_codes::CreditCodeDef] {
+        &self.credit_codes
+    }
+
+    pub fn admin_emails(&self) -> &[String] {
+        &self.admin_emails
     }
 
     /// Install the partner program (P1: only with a

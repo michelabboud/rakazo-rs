@@ -164,6 +164,11 @@ pub fn build_from_process(
     if let Some(resolver) = resolver {
         service = service.with_actor_resolver(resolver);
     }
+    service = service.with_admin_emails(crate::rpc_bots2::pg_admin_emails());
+    let codes_spec = std::env::var("CREDIT_CODES").unwrap_or_default();
+    let codes = super::credit_codes::parse_credit_codes(&codes_spec)
+        .unwrap_or_else(|message| panic!("{message}"));
+    service = service.with_credit_codes(codes);
     if let Some(key) = trimmed(&env.dub_api_key) {
         service = service.with_partner_program(Arc::new(DubPartnerProgram::new(key)));
     }

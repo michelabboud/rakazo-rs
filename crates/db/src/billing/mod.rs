@@ -10,6 +10,7 @@
 //! with checked arithmetic.
 
 pub mod access;
+pub mod access_grants;
 pub mod accounts;
 pub mod checkout_lease;
 pub mod credit_account;
@@ -69,6 +70,12 @@ pub use model_charge::{
 pub use access::{
     active_free_tier, byok_free_until, has_billing_access, has_model_access,
     member_has_model_access, needs_billing_portal, space_has_model_access,
+};
+pub use access_grants::{
+    AccessGrant, access_grants_for_email, apply_access_grants, create_access_grant,
+    credit_code_claims, credit_code_claims_tx, credit_code_row, credit_code_row_tx,
+    insert_credit_code_row, insert_credit_code_row_tx, list_access_grants,
+    revoke_access_grant,
 };
 pub use accounts::{
     BillingAccount, begin_snapshot, create_billing_account, replace_billing_customer,
@@ -152,6 +159,15 @@ pub enum AccountError {
     Message(String),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+impl From<LedgerError> for AccountError {
+    fn from(error: LedgerError) -> Self {
+        match error {
+            LedgerError::Db(inner) => AccountError::Db(inner),
+            other => AccountError::Message(other.to_string()),
+        }
+    }
 }
 
 impl AccountError {
