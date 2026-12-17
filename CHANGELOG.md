@@ -1,5 +1,10 @@
 # Changelog
 
+## checkpoint/0.2.133 — The person gate installed (TOOL-5 step 8, TOOL-5 complete)
+
+- **Installation (`build_pg_executor`):** canonical Postgres runs now execute through `PersonGate` instead of `NoPersonGate`, with no reviewer configured (TOOL-7 plugs the `CallReviewer` in later; Judge asks until then, as TS without a reviewer). The full chain is live for PG runs: plan-stage facts and refusals, recording, the decision, the approval card pause with its expiry job, the answer branch, FIFO replay of approved rows, and expiry of unanswered unattended cards. `NoPersonGate` remains for tests and ungated paths.
+- **Verified:** `pg_gate_decide` 6/6 including the new production-wiring case (the built executor offers `ask_user`, its plan step runs over the real loaders, the question pauses with no effect row); regressions `pg_ask_user` 3/3, `pg_run_tools` 8/8, `pg_gate_card` 4/4; worker units 90; Clippy `-D warnings` clean; ratchet green. TOOL-5 (steps 1–8) is complete; next is TOOL-39 run facts.
+
 ## checkpoint/0.2.132 — The approval expiry job (TOOL-5 step 7)
 
 - **Expiry (`expire_approval_card`, `approval_expire_handler_pg`):** TS `expireApprovalCard` ported — a run still `waiting_input` whose newest five bot messages hold an unanswered ask for this effect is answered deny-expired through the step-5 branch (effect denied carrying `APPROVAL_EXPIRED_RESULT`, run queued), and the Postgres `approval.expire` handler then wakes the run with `run.continue`. The queue transition inside the answer arbitrates against a simultaneous human answer; an answered card, a wrong effect, or a run no longer waiting acks as a no-op. The handler is registered over the in-memory twin on the Postgres queue kind at boot; memory mode keeps the store-based handler.

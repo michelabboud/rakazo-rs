@@ -36,8 +36,9 @@ use super::registry::{Registry, ToolAccess, ToolOrder, ToolSpec, not_offered_tex
 use super::register_areas;
 use super::reply::{Finish, PreparedCall, ToolCall, ToolError, ToolReply};
 
-/// The gate's answer for one prepared call. TOOL-5 replaces
-/// the default `NoPersonGate`.
+/// The gate's answer for one prepared call. Canonical
+/// PG runs use the person gate (TOOL-5); `NoPersonGate`
+/// remains for tests and ungated paths.
 pub enum Decision {
     /// Run it; `reviewed` says a person or reviewer saw it.
     Run { reviewed: bool },
@@ -957,6 +958,9 @@ pub async fn build_pg_executor(
         ctx,
         Arc::new(registry),
         Arc::new(Occurrences::new()),
-        Arc::new(NoPersonGate),
+        // TOOL-5 step 8: the person gate is installed
+        // for canonical PG runs. No reviewer yet
+        // (TOOL-7): Judge asks, as in TS without one.
+        Arc::new(super::gate::decide::PersonGate::new(None)),
     )))
 }

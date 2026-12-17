@@ -9,14 +9,14 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use rakazo_adapters::tools_executor::approval_pause_from_result;
+use rakazo_adapters::tools_executor::{approval_pause_from_result, ask_info_from_result};
 use rakazo_adapters::types::AbortSignal;
 use rakazo_db::approval_settings::{AutoReviewPreference, AutoReviewUpdate, MemberScope, save_preference};
 use rakazo_db::external_effects::EffectRow;
 use rakazo_worker::run_tools::context::{
     RunLease, RunScope, RunSource, RunToolContext, RunToolScope, ToolDeps,
 };
-use rakazo_worker::run_tools::execute::RunToolExecutor;
+use rakazo_worker::run_tools::execute::{RunToolExecutor, build_pg_executor};
 use rakazo_worker::run_tools::gate::decide::{CallReviewer, PersonGate, PersonGateState, ReviewOutcome};
 use rakazo_worker::run_tools::occurrence::Occurrences;
 use rakazo_worker::run_tools::registry::{Registry, ToolRegistrar, ToolSpec};
@@ -404,6 +404,46 @@ async fn pg_gate_already_waiting() {
         let state: Arc<PersonGateState> = ctx.areas.get_or_init();
         assert!(state.take_card(&execution_id).is_none(), "no second card");
         let _row: Option<EffectRow> = None;
+    })
+    .await;
+}
+
+/// TOOL-5 step 8: the production builder installs the
+/// person gate — its plan step (facts over the real
+/// loaders) runs for the registered `ask_user` tool,
+/// which still pauses as a question with no effect row.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_gate_installed_in_pg_executor() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "gateinstall").await;
+        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new())
+            .await
+            .expect("production executor builds");
+        let catalog = executor.catalog();
+        assert!(
+            catalog.iter().any(|tool| tool.name == "ask_user"),
+            "ask_user registered: {catalog:?}"
+        );
+        let ask_call = call(
+            "ask_user",
+            json!({
+                "question": "Which draft should I send?",
+                "options": ["Draft A", "Draft B"],
+            }),
+        );
+        let outcome = executor.execute(ask_call).await.unwrap();
+        let info = ask_info_from_result(&outcome.value).expect("ask pause result");
+        assert_eq!(info.question, "Which draft should I send?");
+        let effects: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM external_effects WHERE "runId" = $1"#,
+        )
+        .bind(&fx.run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(effects, 0, "ask_user writes no effect row");
     })
     .await;
 }
