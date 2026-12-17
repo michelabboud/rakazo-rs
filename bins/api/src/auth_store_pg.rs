@@ -877,7 +877,7 @@ impl PgAuthStore {
             let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
             let refresh_time = || now_unix.saturating_add(started.elapsed().as_secs() as i64);
             user = match self.lock_session_owner(&mut tx, &user.id, &session.id, refresh_time).await {
-                Ok(current) => current,
+                Ok((current, _)) => current,
                 Err(error) if error.code == "UNAUTHORIZED" => return Ok(None),
                 Err(error) => return Err(error),
             };
@@ -1357,10 +1357,13 @@ impl PgAuthStore {
     /// Latest row for a STORED identifier as `(value, expires_at_ms)`;
     /// expired rows still read (callers compare expiry, TS
     /// `findVerificationValue`).
-    async fn find_verification_stored(&self, stored: &str) -> PgAuthResult<Option<(String, i64)>> {
+    async fn find_verification_stored<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        stored: &str,
+    ) -> PgAuthResult<Option<(String, i64)>> {
         let row = sqlx::query(VERIFICATION_BY_IDENTIFIER_SQL)
             .bind(stored)
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await
             .map_err(registration_db_error)?;
         match row {
@@ -1382,13 +1385,33 @@ impl PgAuthStore {
     /// the hashed form misses (pre-transform rows).
     pub async fn find_verification(&self, identifier: &str) -> PgAuthResult<Option<(String, i64)>> {
         let stored = stored_identifier(identifier);
-        if let Some(found) = self.find_verification_stored(&stored).await? {
+        if let Some(found) = Self::find_verification_stored(&self.pool, &stored).await? {
             return Ok(Some(found));
         }
         if stored != identifier {
-            return self.find_verification_stored(identifier).await;
+            return Self::find_verification_stored(&self.pool, identifier).await;
         }
         Ok(None)
+    }
+
+    /// Read both proof types on the connection that holds the session lock.
+    pub(crate) async fn identity_confirmation_expiry_on(
+        conn: &mut sqlx::PgConnection,
+        session_id: &str,
+        user_id: &str,
+    ) -> PgAuthResult<Option<i64>> {
+        let mut expiry = None;
+        for key in [
+            rakazo_auth::identity_confirmation_key(session_id),
+            rakazo_auth::oidc_proof_key(session_id),
+        ] {
+            if let Some((owner, expires_at_ms)) = Self::find_verification_stored(&mut *conn, &key).await?
+                && owner == user_id
+            {
+                expiry = expiry.max(Some(expires_at_ms));
+            }
+        }
+        Ok(expiry)
     }
 
     /// Replace-point create (delete + insert in one transaction), the

@@ -40,6 +40,44 @@ async fn verified_session(store: &AuthStore) -> (UserRecord, String, SessionReco
     store.verify_otp(EMAIL, &code, None, now).await.unwrap()
 }
 
+async fn confirm_identity(auth: &AuthStore, token: &str, proof: Value) {
+    let response = post_json_cookie(
+        &app(auth.clone()),
+        "/api/auth/confirm-identity",
+        proof,
+        &format!("better-auth.session_token={token}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn confirm_with_email_code(
+    auth: &AuthStore,
+    user: &UserRecord,
+    token: &str,
+    session: &SessionRecord,
+) {
+    const CODE: &str = "424242";
+    let now = chrono::Utc::now().timestamp_millis();
+    auth.create_verification(
+        &rakazo_auth::identity_code_key(&session.id),
+        &rakazo_auth::identity_code_value(&user.id, &rakazo_auth::hash_identity_code(CODE), 0),
+        now + rakazo_auth::IDENTITY_CODE_EXPIRES_MS,
+        now,
+    )
+    .await
+    .unwrap();
+    confirm_identity(auth, token, json!({ "code": CODE })).await;
+}
+
+async fn confirm_with_oidc(auth: &AuthStore, user: &UserRecord, session: &SessionRecord) {
+    let now = chrono::Utc::now().timestamp_millis();
+    let expires = now + rakazo_auth::OIDC_FRESH_AGE_SECONDS * 1_000;
+    auth.record_oidc_proof(&session.id, &user.id, expires, now)
+        .await
+        .unwrap();
+}
+
 pub(super) async fn lock_account(
     pool: &sqlx::PgPool,
     user_id: &str,
@@ -90,6 +128,7 @@ async fn postgres_api_key_creation_rechecks_session_after_mailbox_proof() {
     with_registration_schema(async |pool| {
         let auth = postgres_store(&pool).with_signup_policy(true, vec![]).with_secret(None);
         let (user, token, _) = auth.sign_up(EMAIL, PASSWORD, None, now_unix()).await.unwrap();
+        confirm_identity(&auth, &token, json!({ "password": PASSWORD })).await;
         let store = Arc::new(AccountStore::new_seeded().with_api_key_auth(auth.clone()));
         let router = account_router(&auth, store);
         let (mut proof, pid) = lock_account(&pool, &user.id).await;
@@ -118,10 +157,48 @@ async fn postgres_api_key_creation_rechecks_session_after_mailbox_proof() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
+async fn postgres_api_key_creation_checks_confirmation_after_account_lock() {
+    with_registration_schema(async |pool| {
+        let auth = postgres_store(&pool).with_signup_policy(true, vec![]).with_secret(None);
+        let (user, token, session) = verified_session(&auth).await;
+        confirm_with_oidc(&auth, &user, &session).await;
+        let store = Arc::new(AccountStore::new_seeded().with_api_key_auth(auth.clone()));
+        let router = account_router(&auth, store);
+        let (mut lock, pid) = lock_account(&pool, &user.id).await;
+
+        let request = key_request(&router, KEY_CREATE_PATH, &token);
+        tokio::pin!(request);
+        tokio::select! {
+            response = &mut request => panic!("key request completed before the account lock was released: {}", response.status()),
+            () = wait_for_account_lock(&pool, pid, 1) => {}
+        }
+        let changed = sqlx::query(
+            r#"UPDATE "verification" SET "expiresAt" = 'epoch' WHERE "identifier" = $1"#,
+        )
+        .bind(rakazo_auth::oidc_proof_key(&session.id))
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        lock.commit().await.unwrap();
+
+        let response = tokio::time::timeout(KEY_LOCK_TIMEOUT, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(response).await["json"]["code"], "IDENTITY_CONFIRMATION_REQUIRED");
+        let keys = rakazo_db::ApiKeyRepository::new(pool)
+            .list_for_reference(&user.id).await.unwrap();
+        assert!(keys.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
 async fn postgres_api_key_creation_by_verified_account() {
     with_registration_schema(async |pool| {
         let auth = postgres_store(&pool).with_signup_policy(true, vec![]).with_secret(None);
-        let (user, token, _) = verified_session(&auth).await;
+        let (user, token, session) = verified_session(&auth).await;
+        confirm_with_email_code(&auth, &user, &token, &session).await;
         let store = Arc::new(AccountStore::new_seeded().with_api_key_auth(auth.clone()));
         let router = account_router(&auth, store);
 
@@ -142,7 +219,8 @@ async fn postgres_api_key_creation_by_verified_account() {
 async fn postgres_parallel_api_key_creation_respects_account_limit() {
     with_registration_schema(async |pool| {
         let auth = postgres_store(&pool).with_signup_policy(true, vec![]).with_secret(None);
-        let (user, token, _) = verified_session(&auth).await;
+        let (user, token, session) = verified_session(&auth).await;
+        confirm_with_oidc(&auth, &user, &session).await;
         let store = Arc::new(AccountStore::new_seeded().with_api_key_auth(auth.clone()));
         let router = account_router(&auth, store);
         for _ in 1..MAX_API_KEYS_PER_ACCOUNT {
@@ -170,8 +248,39 @@ async fn postgres_parallel_api_key_creation_respects_account_limit() {
         let keys = rakazo_db::ApiKeyRepository::new(pool)
             .list_for_reference(&user.id).await.unwrap();
         assert_eq!(keys.len(), MAX_API_KEYS_PER_ACCOUNT);
+        auth.delete_verification(&rakazo_auth::oidc_proof_key(&session.id))
+            .await
+            .unwrap();
+        let response = key_request(&router, KEY_CREATE_PATH, &token).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     })
     .await;
+}
+
+#[tokio::test]
+async fn postgres_api_key_creation_requires_an_actor_session_id() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/auth_test")
+        .unwrap();
+    pool.close().await;
+    let auth = postgres_store(&pool);
+    let store = Arc::new(AccountStore::new_seeded().with_api_key_auth(auth));
+    let router = rpc_account::router_with_store(store).layer(axum::Extension(ActorContext {
+        actor: Actor {
+            user_id: Id::new("user_test").unwrap(),
+            space_id: Id::new("space_test").unwrap(),
+            email: EMAIL.to_owned(),
+            is_deployment_owner: false,
+        },
+        session_id: None,
+        space_paused: None,
+        user_labs: vec![],
+        browser_session_cookie: None,
+        native_session_id: None,
+    }));
+    let response = key_request(&router, KEY_CREATE_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(response).await["json"]["code"], "IDENTITY_CONFIRMATION_REQUIRED");
 }
 
 #[tokio::test]

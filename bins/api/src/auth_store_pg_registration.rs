@@ -189,7 +189,7 @@ impl PgAuthStore {
         user_id: &str,
         session_id: &str,
         now: impl FnOnce() -> i64,
-    ) -> PgAuthResult<UserRecord> {
+    ) -> PgAuthResult<(UserRecord, DateTime<Utc>)> {
         let user = lock_user(tx, user_id)
             .await?
             .ok_or_else(AuthError::unauthorized)?;
@@ -202,14 +202,15 @@ impl PgAuthStore {
             .fetch_one(&mut **tx)
             .await
             .map_err(registration_db_error)?;
-        let expires = optional_utc_timestamp(&row, "expires").map_err(registration_db_error)?;
+        let expires = optional_utc_timestamp(&row, "expires")
+            .map_err(registration_db_error)?
+            .filter(|expiry| *expiry > unix_to_dt(now()))
+            .ok_or_else(AuthError::unauthorized)?;
         let bypass = row.try_get("bypass").map_err(registration_db_error)?;
-        if expires.is_none_or(|expiry| expiry <= unix_to_dt(now()))
-            || self.signup_policy.check_session(&user, bypass).is_err()
-        {
+        if self.signup_policy.check_session(&user, bypass).is_err() {
             return Err(AuthError::unauthorized());
         }
-        Ok(user)
+        Ok((user, expires))
     }
 
     pub(crate) async fn register_session_passkey(
@@ -221,7 +222,7 @@ impl PgAuthStore {
     ) -> PgAuthResult<Option<(String, SessionRecord)>> {
         self.signup_policy.require_passkey_auth()?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
-        let user = self
+        let (user, _) = self
             .lock_session_owner(&mut tx, &record.user_id, session_id, now_unix)
             .await?;
         if !Self::insert_passkey_on(&mut tx, record).await? {
