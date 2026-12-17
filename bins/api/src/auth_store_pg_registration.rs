@@ -442,7 +442,8 @@ impl PgAuthStore {
             Some(email) => email == user.email,
             // A legacy token has no address. Do not certify a profile changed since issuance.
             None => {
-                let issued = optional_utc_timestamp(&reset, "createdAt").map_err(registration_db_error)?;
+                let issued =
+                    optional_utc_timestamp(&reset, "createdAt").map_err(registration_db_error)?;
                 sqlx::query_scalar(
                     r#"SELECT COALESCE("updatedAt" <= $2, false) FROM "user" WHERE "id" = $1"#,
                 )
@@ -463,18 +464,26 @@ impl PgAuthStore {
             return Err(AuthError::invalid_token().into());
         }
         self.set_registration_system_context(&mut tx).await?;
-        if !user.email_verified {
-            prove_mailbox(&mut tx, &mut user, now).await?;
+        // ACC-13 E6: every sign-in ends here — page apps end in the
+        // transaction (session_end), paired computers are revoked
+        // after the commit.
+        let ended_devices: Vec<rakazo_db::paired_devices::ReleaseDevice> = if !user.email_verified {
+            prove_mailbox(&mut tx, &mut user, now).await?
         } else {
-            for sql in [DELETE_USER_SESSIONS_SQL, DELETE_PAGE_APPS_SQL] {
-                sqlx::query(sql)
-                    .bind(user_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(registration_db_error)?;
-            }
+            let devices = crate::session_end::in_tx(
+                &mut tx,
+                &crate::session_end::SessionChange::AllEnded { user_id },
+            )
+            .await
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+            sqlx::query(DELETE_USER_SESSIONS_SQL)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(registration_db_error)?;
             mark_address_verified(&mut tx, user_id, now).await?;
-        }
+            devices
+        };
         let updated = sqlx::query(UPDATE_ACCOUNT_PASSWORD_SQL)
             .bind(user_id)
             .bind(&password_hash)
@@ -497,6 +506,17 @@ impl PgAuthStore {
         consume_reset_records(&mut tx, &identifier, &legacy, &address).await?;
         limits.clear_postgres_password(&mut tx, &user.email).await?;
         tx.commit().await.map_err(registration_db_error)?;
+        if let Err(error) = crate::session_end::after_commit(
+            &self.pool,
+            &crate::paired_devices::NoLiveDevices,
+            &rakazo_db::security_events::Caller::default(),
+            &crate::session_end::SessionChange::AllEnded { user_id },
+            ended_devices,
+        )
+        .await
+        {
+            tracing::warn!(error = %error, "user device revocation failed");
+        }
         limits.forget_password_refusal(&user.email);
         Ok(())
     }
@@ -622,6 +642,7 @@ impl PgAuthStore {
             return Err(error);
         }
         let existing_account = admitted.is_none();
+        let mut ended_devices: Vec<rakazo_db::paired_devices::ReleaseDevice> = Vec::new();
         let user = if let Some(admitted) = admitted {
             let user = crate::auth_routes::otp_user(admitted, name, now);
             if !insert_registered_user(&mut tx, &user).await? {
@@ -636,12 +657,24 @@ impl PgAuthStore {
             }
             if !user.email_verified {
                 self.set_registration_system_context(&mut tx).await?;
-                prove_mailbox(&mut tx, &mut user, now).await?;
+                ended_devices = prove_mailbox(&mut tx, &mut user, now).await?;
             }
             user
         };
         let (token, session) = self.insert_session_on(&mut tx, &user, None, now).await?;
         tx.commit().await.map_err(registration_db_error)?;
+        if !ended_devices.is_empty()
+            && let Err(error) = crate::session_end::after_commit(
+                &self.pool,
+                &crate::paired_devices::NoLiveDevices,
+                &rakazo_db::security_events::Caller::default(),
+                &crate::session_end::SessionChange::AllEnded { user_id: &user.id },
+                ended_devices,
+            )
+            .await
+        {
+            tracing::warn!(error = %error, "user device revocation failed");
+        }
         Ok((user, token, session, existing_account))
     }
 }
@@ -703,20 +736,26 @@ async fn user_on(conn: &mut sqlx::PgConnection, id: &str) -> PgAuthResult<Option
         .transpose()
 }
 
-const DELETE_PAGE_APPS_SQL: &str = r#"DELETE FROM "page_apps" WHERE "userId" = $1"#;
-
 async fn prove_mailbox(
     conn: &mut sqlx::PgConnection,
     user: &mut UserRecord,
     now: i64,
-) -> PgAuthResult<()> {
+) -> PgAuthResult<Vec<rakazo_db::paired_devices::ReleaseDevice>> {
+    // ACC-13 E6: the mailbox proof ends every sign-in (and the
+    // person's page apps) in this transaction; the caller revokes
+    // the paired computers after its commit.
+    let ended_devices = crate::session_end::in_tx(
+        conn,
+        &crate::session_end::SessionChange::AllEnded { user_id: &user.id },
+    )
+    .await
+    .map_err(|error| AuthError::internal(error.to_string()))?;
     for sql in [
         DELETE_USER_SESSIONS_SQL,
         r#"DELETE FROM "account" WHERE "userId" = $1"#,
         r#"DELETE FROM "passkey" WHERE "userId" = $1"#,
         r#"DELETE FROM "messaging_identities" WHERE "userId" = $1"#,
         r#"DELETE FROM "messaging_link_codes" WHERE "userId" = $1"#,
-        DELETE_PAGE_APPS_SQL,
         r#"DELETE FROM "api_keys" WHERE "referenceId" = $1"#,
     ] {
         sqlx::query(sql)
@@ -725,20 +764,26 @@ async fn prove_mailbox(
             .await
             .map_err(registration_db_error)?;
     }
-    sqlx::query(
-        r#"UPDATE "user_devices" SET "revokedAt" = $2
-        WHERE "userId" = $1 AND "revokedAt" IS NULL"#,
-    )
-    .bind(&user.id)
-    .bind(unix_to_dt(now))
-    .execute(&mut *conn)
-    .await
-    .map_err(registration_db_error)?;
+    // ACC-13 E6: the collected devices revoke by their ended
+    // sign-in here (revokedBy + event, R3); the caller's
+    // after_commit then finds them already revoked.
+    for device in &ended_devices {
+        rakazo_db::paired_devices::revoke_on(
+            conn,
+            &rakazo_db::security_events::Caller::default(),
+            &device.id,
+            &user.id,
+            rakazo_db::paired_devices::RevokeBy::Session,
+            Some(device.session_id.as_deref()),
+        )
+        .await
+        .map_err(|error| AuthError::internal(error.to_string()))?;
+    }
     mark_address_verified(conn, &user.id, now).await?;
     user.email_verified = true;
     user.password_hash = None;
     user.updated_at_unix = now;
-    Ok(())
+    Ok(ended_devices)
 }
 
 #[cfg(test)]
@@ -753,7 +798,8 @@ impl PgAuthStore {
             .await?
             .ok_or_else(AuthError::unauthorized)?;
         self.set_registration_system_context(tx).await?;
-        prove_mailbox(tx, &mut user, now).await
+        prove_mailbox(tx, &mut user, now).await?;
+        Ok(())
     }
 }
 

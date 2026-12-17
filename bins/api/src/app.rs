@@ -173,7 +173,9 @@ pub async fn try_live_router_ready(
     let (client_ip, refresh) = crate::client_ip::ClientIpResolver::from_process()?;
     let router = mail.build_router(|| live_router_with_client_ip(state, client_ip))?;
     if let Some(ready) = refresh.start()? {
-        ready.await.map_err(|_| io::Error::other("trusted proxy refresh stopped during startup"))?;
+        ready
+            .await
+            .map_err(|_| io::Error::other("trusted proxy refresh stopped during startup"))?;
     }
     Ok(router)
 }
@@ -190,7 +192,8 @@ fn live_router_with_client_ip(
         Some(ring) => crate::store::InMemoryStore::with_content_ring(std::sync::Arc::new(ring)),
         None => crate::store::InMemoryStore::new(),
     };
-    let store = std::sync::Arc::new(store.with_webhook_encryption_key(env_nonempty("ENCRYPTION_KEY")));
+    let store =
+        std::sync::Arc::new(store.with_webhook_encryption_key(env_nonempty("ENCRYPTION_KEY")));
     let event_source = std::sync::Arc::new(threads_stream::InMemoryEventSource::new());
     // `RAKAZO_STORE=postgres` + a pool selects the PG twins for auth,
     // the session guard, bots/threads, the bots2 procedures and
@@ -222,30 +225,31 @@ fn live_router_with_client_ip(
     );
     // H8: the subscribe replay source follows the selected store — PG
     // events + LISTEN wakeups in Postgres mode, the in-memory log else.
-    let event_source_dyn: std::sync::Arc<dyn crate::threads_stream::EventSource> =
-        match &pg {
-            Some(_) => {
-                let pool =
-                    state.pool.clone().expect("Postgres selection implies a pool");
-                let realtime_pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(2)
-                    .connect_lazy(
-                        state
-                            .database_url
-                            .as_deref()
-                            .expect("Postgres selection implies a database url"),
-                    )
-                    .expect("realtime pool options parse");
-                let ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
-                    .map(std::sync::Arc::new);
-                std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
-                    pool,
-                    realtime_pool,
-                    ring,
-                ))
-            }
-            None => event_source.clone(),
-        };
+    let event_source_dyn: std::sync::Arc<dyn crate::threads_stream::EventSource> = match &pg {
+        Some(_) => {
+            let pool = state
+                .pool
+                .clone()
+                .expect("Postgres selection implies a pool");
+            let realtime_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_lazy(
+                    state
+                        .database_url
+                        .as_deref()
+                        .expect("Postgres selection implies a database url"),
+                )
+                .expect("realtime pool options parse");
+            let ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+                .map(std::sync::Arc::new);
+            std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
+                pool,
+                realtime_pool,
+                ring,
+            ))
+        }
+        None => event_source.clone(),
+    };
     let mut threads_state = threads_stream::ThreadsStreamState::new(event_source_dyn);
     threads_state.resolve_thread =
         store_thread_resolver(store.clone(), pg.as_ref().map(|(pg, _)| pg.clone()));
@@ -405,7 +409,8 @@ pub(crate) fn development_identity() -> Option<DevelopmentIdentity> {
     let key = env_nonempty("RAKAZO_SEED_API_KEY")?;
     Some(DevelopmentIdentity {
         user_id: env_nonempty("RAKAZO_SEED_USER_ID").unwrap_or_else(|| "user_1".to_owned()),
-        email: env_nonempty("RAKAZO_SEED_USER_EMAIL").unwrap_or_else(|| "owner@example.com".to_owned()),
+        email: env_nonempty("RAKAZO_SEED_USER_EMAIL")
+            .unwrap_or_else(|| "owner@example.com".to_owned()),
         key,
     })
 }
@@ -416,7 +421,12 @@ fn seed_public_api_from_env(
     store: &std::sync::Arc<crate::store::InMemoryStore>,
     pg_mode: bool,
 ) {
-    let Some(DevelopmentIdentity { user_id, email, key }) = development_identity() else {
+    let Some(DevelopmentIdentity {
+        user_id,
+        email,
+        key,
+    }) = development_identity()
+    else {
         return;
     };
     public.seed_api_key_plaintext_sync("key_seed_1", &user_id, "seed", &key);
@@ -516,9 +526,12 @@ pub fn session_actor_resolver_with_pg(
                 .map(str::trim)
                 .filter(|value| !value.is_empty());
             let (space_id, space_paused) = if let Some(pg_auth) = &pg_auth {
-                let Some(space) = pg_auth.session_space(&user.id, &session.id, requested_space)
+                let Some(space) = pg_auth
+                    .session_space(&user.id, &session.id, requested_space)
                     .await
-                    .map_err(|error| auth_lookup_failure("space_membership", database_unavailable(&error)))?
+                    .map_err(|error| {
+                        auth_lookup_failure("space_membership", database_unavailable(&error))
+                    })?
                 else {
                     return Ok(None);
                 };
@@ -630,7 +643,10 @@ fn build_router(
     bts_store: rpc_bts::BtsStore,
     bots2_store: crate::rpc_bots2::Bots2Store,
     guard: Option<ProductSessionGuard>,
-    auth: Option<(crate::auth_routes::AuthStore, crate::auth_rate_limit::AuthRateLimits)>,
+    auth: Option<(
+        crate::auth_routes::AuthStore,
+        crate::auth_rate_limit::AuthRateLimits,
+    )>,
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
     threads_state: threads_stream::ThreadsStreamState,
     public_state: public_api::PublicApiState,
@@ -728,9 +744,9 @@ fn build_router(
             .with_thread_search(std::sync::Arc::new(move |actor, query| {
                 memory.search_thread_messages(actor, query)
             })),
-        rpc_bts::BtsStore::Postgres(pg) => {
-            misc_store.with_pg_thread_search(pg.clone()).with_pg_pool(pg.pool().clone())
-        }
+        rpc_bts::BtsStore::Postgres(pg) => misc_store
+            .with_pg_thread_search(pg.clone())
+            .with_pg_pool(pg.pool().clone()),
     };
     // ACC-1: capture the events pool before `state` moves into the
     // main router; it mounts the call-events layers below.
@@ -749,6 +765,7 @@ fn build_router(
             account_store,
         )))
         .merge(crate::audit_export::mounted(&events_pool, &guard))
+        .merge(crate::paired_devices::mounted(&events_pool, &guard))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
         .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(

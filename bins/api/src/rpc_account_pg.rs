@@ -106,6 +106,9 @@ pub(crate) struct AccountPg {
     /// Whether the person has a picture source (ACC-10 A2); the
     /// models area supplies the real answer.
     pub picture_source: Arc<dyn crate::rpc_bot_sections_pg::PictureSource>,
+    /// The live device sockets (ACC-13); the computers area
+    /// supplies the real hub.
+    pub live_devices: Arc<dyn crate::paired_devices::LiveDevices>,
 }
 
 impl AccountPg {
@@ -136,6 +139,7 @@ impl AccountPg {
             }),
             pending_signins: Arc::new(crate::rpc_onboarding_progress_pg::NoPendingSignIns),
             picture_source: crate::rpc_bot_sections_pg::no_picture_source(),
+            live_devices: Arc::new(crate::paired_devices::NoLiveDevices),
             catalog_timeout: std::time::Duration::from_secs(15),
             model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }

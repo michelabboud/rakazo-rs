@@ -493,6 +493,26 @@ pub const NON_RPC_SESSION_EXEMPTIONS: &[(&[&str], &[&str], &str)] = &[
         &[crate::monitoring::MONITORING_TUNNEL_PATH],
         "Telemetry tunnel validates the destination against its configured collector",
     ),
+    (
+        &["POST"],
+        &["/api/devices/pair"],
+        "Pairing authenticates through the session it records and the origin rules",
+    ),
+    (
+        &["GET", "HEAD"],
+        &["/api/devices", "/api/devices/connect"],
+        "Device list checks its own session; connect is the socket upgrade refusal",
+    ),
+    (
+        &["POST"],
+        &["/api/devices/self/session"],
+        "Tying authenticates the device bearer and the session cookie itself",
+    ),
+    (
+        &["DELETE"],
+        &["/api/devices/self", "/api/devices/{deviceId}"],
+        "Revokes authenticate the device bearer or the owner session themselves",
+    ),
 ];
 
 /// The mounted auth subsystem owns credential and session checks within this namespace.

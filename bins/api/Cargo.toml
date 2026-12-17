@@ -19,6 +19,7 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true }
 sha2 = "0.10"
+hmac = "0.12"
 tower = { workspace = true, features = ["util"] }
 rakazo-contracts = { path = "../../crates/contracts" }
 rakazo-core = { path = "../../crates/core" }

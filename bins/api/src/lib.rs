@@ -23,6 +23,9 @@ pub mod postgres_startup;
 pub mod public_api;
 pub mod release_freshness;
 mod routine_conversations;
+pub(crate) mod http_body;
+pub(crate) mod paired_devices;
+pub(crate) mod session_end;
 pub mod rpc;
 pub mod rpc_account;
 pub(crate) mod account_settings;
@@ -38,6 +41,8 @@ pub(crate) mod rpc_approvals_pg;
 pub(crate) mod rpc_me_pg;
 pub(crate) mod rpc_onboarding_pg;
 pub(crate) mod rpc_onboarding_progress_pg;
+#[cfg(test)]
+pub(crate) mod session_end_pg_tests;
 #[cfg(test)]
 pub(crate) mod rpc_onboarding_progress_pg_tests;
 #[cfg(test)]

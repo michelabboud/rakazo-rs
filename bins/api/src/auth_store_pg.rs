@@ -49,9 +49,9 @@ use chrono::{DateTime, Utc};
 use rakazo_auth::{
     Ceremony, CredentialRecord, DataKey, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
     OTP_ALLOWED_ATTEMPTS, StoredChallenge, StoredOtp, decode_stored_otp, encode_stored_otp,
-    generate_otp, generate_session_token, hash_identifier_b64url,
-    hash_session_token, oauth_token_key_from_env, oauth_token_needs_sealing, oidc_from_env_vars,
-    otp_is_expired, reset_password_identifier, seal_oauth_tokens, sign_in_otp_identifier,
+    generate_otp, generate_session_token, hash_identifier_b64url, hash_session_token,
+    oauth_token_key_from_env, oauth_token_needs_sealing, oidc_from_env_vars, otp_is_expired,
+    reset_password_identifier, seal_oauth_tokens, sign_in_otp_identifier,
 };
 use sqlx::{PgPool, Row};
 use std::sync::{
@@ -490,24 +490,21 @@ pub fn reserve_verification_id(identifier: &str) -> String {
 fn row_to_user(row: &sqlx::postgres::PgRow) -> PgAuthResult<UserRecord> {
     let created = utc_timestamp(row, "created_at").map_err(registration_db_error)?;
     let updated = utc_timestamp(row, "updated_at").map_err(registration_db_error)?;
-    let deactivated = optional_utc_timestamp(row, "deactivated_at").map_err(registration_db_error)?;
+    let deactivated =
+        optional_utc_timestamp(row, "deactivated_at").map_err(registration_db_error)?;
     Ok(UserRecord {
-        id: row
-            .try_get("id")
-            .map_err(registration_db_error)?,
-        email: row
-            .try_get("email")
-            .map_err(registration_db_error)?,
-        name: row
-            .try_get("name")
-            .map_err(registration_db_error)?,
+        id: row.try_get("id").map_err(registration_db_error)?,
+        email: row.try_get("email").map_err(registration_db_error)?,
+        name: row.try_get("name").map_err(registration_db_error)?,
         password_hash: row
             .try_get("password_hash")
             .map_err(registration_db_error)?,
         email_verified: row
             .try_get("email_verified")
             .map_err(registration_db_error)?,
-        image: row.try_get::<Option<String>, _>("image").map_err(registration_db_error)?,
+        image: row
+            .try_get::<Option<String>, _>("image")
+            .map_err(registration_db_error)?,
         deactivated_at_unix: deactivated.map(dt_to_unix),
         created_at_unix: dt_to_unix(created),
         updated_at_unix: dt_to_unix(updated),
@@ -876,7 +873,10 @@ impl PgAuthStore {
         if now_unix >= session.updated_at_unix + SESSION_UPDATE_AGE_SECONDS {
             let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
             let refresh_time = || now_unix.saturating_add(started.elapsed().as_secs() as i64);
-            user = match self.lock_session_owner(&mut tx, &user.id, &session.id, refresh_time).await {
+            user = match self
+                .lock_session_owner(&mut tx, &user.id, &session.id, refresh_time)
+                .await
+            {
                 Ok(current) => current,
                 Err(error) if error.code == "UNAUTHORIZED" => return Ok(None),
                 Err(error) => return Err(error),
@@ -938,12 +938,8 @@ impl PgAuthStore {
         Ok(Some((
             user,
             SessionRecord {
-                id: r
-                    .try_get("session_id")
-                    .map_err(registration_db_error)?,
-                user_id: r
-                    .try_get("user_id")
-                    .map_err(registration_db_error)?,
+                id: r.try_get("session_id").map_err(registration_db_error)?,
+                user_id: r.try_get("user_id").map_err(registration_db_error)?,
                 // Record shape keeps the in-memory meaning (SHA-256 hex
                 // of the token); the column itself holds the raw token.
                 token_hash: hash_session_token(token),
@@ -955,14 +951,57 @@ impl PgAuthStore {
     }
 
     /// Delete the session for a presented token (raw TS form or legacy
-    /// Rust hash form); true when a row went.
+    /// Rust hash form); true when a row went. The paired computers
+    /// of the ended sign-in are revoked after the commit (ACC-13 E1);
+    /// a revocation failure is logged and never fails the sign-out.
     pub async fn delete_session(&self, token: &str) -> PgAuthResult<bool> {
+        let hashed = hash_session_token(token);
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            r#"SELECT id, "userId" FROM "session" WHERE "token" = $1 OR "token" = $2"#,
+        )
+        .bind(token)
+        .bind(&hashed)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(registration_db_error)?;
+        let mut pending = Vec::new();
+        for (session_id, user_id) in &rows {
+            let devices = crate::session_end::in_tx(
+                &mut tx,
+                &crate::session_end::SessionChange::Ended {
+                    user_id,
+                    ids: std::slice::from_ref(session_id),
+                },
+            )
+            .await
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+            pending.push((user_id.clone(), session_id.clone(), devices));
+        }
         let done = sqlx::query(DELETE_SESSION_SQL)
             .bind(token)
-            .bind(hash_session_token(token))
-            .execute(&self.pool)
+            .bind(&hashed)
+            .execute(&mut *tx)
             .await
             .map_err(registration_db_error)?;
+        tx.commit().await.map_err(registration_db_error)?;
+        for (user_id, session_id, devices) in pending {
+            let change = crate::session_end::SessionChange::Ended {
+                user_id: &user_id,
+                ids: std::slice::from_ref(&session_id),
+            };
+            if let Err(error) = crate::session_end::after_commit(
+                &self.pool,
+                &crate::paired_devices::NoLiveDevices,
+                &rakazo_db::security_events::Caller::default(),
+                &change,
+                devices,
+            )
+            .await
+            {
+                tracing::warn!(error = %error, "user device revocation failed");
+            }
+        }
         Ok(done.rows_affected() > 0)
     }
 
@@ -1270,12 +1309,33 @@ impl PgAuthStore {
 
     /// Revoke every session of a user (reset-password shape).
     pub async fn delete_user_sessions(&self, user_id: &str) -> PgAuthResult<u64> {
+        let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
+        let devices = crate::session_end::in_tx(
+            &mut tx,
+            &crate::session_end::SessionChange::AllEnded { user_id },
+        )
+        .await
+        .map_err(|error| AuthError::internal(error.to_string()))?;
         let done = sqlx::query(DELETE_USER_SESSIONS_SQL)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| AuthError::internal(e.to_string()))?;
-        Ok(done.rows_affected())
+        let affected = done.rows_affected();
+        tx.commit().await.map_err(registration_db_error)?;
+        let change = crate::session_end::SessionChange::AllEnded { user_id };
+        if let Err(error) = crate::session_end::after_commit(
+            &self.pool,
+            &crate::paired_devices::NoLiveDevices,
+            &rakazo_db::security_events::Caller::default(),
+            &change,
+            devices,
+        )
+        .await
+        {
+            tracing::warn!(error = %error, "user device revocation failed");
+        }
+        Ok(affected)
     }
 
     // -- verification rows (OTP / reset / passkey challenges) ----------------
@@ -1324,10 +1384,8 @@ impl PgAuthStore {
             Some(r) => {
                 let expires = utc_timestamp(&r, "expires_at").map_err(registration_db_error)?;
                 Ok(Some((
-                    r.try_get("id")
-                        .map_err(registration_db_error)?,
-                    r.try_get("value")
-                        .map_err(registration_db_error)?,
+                    r.try_get("id").map_err(registration_db_error)?,
+                    r.try_get("value").map_err(registration_db_error)?,
                     expires.timestamp_millis(),
                 )))
             }
@@ -1367,8 +1425,7 @@ impl PgAuthStore {
             Some(r) => {
                 let expires = utc_timestamp(&r, "expires_at").map_err(registration_db_error)?;
                 Ok(Some((
-                    r.try_get("value")
-                        .map_err(registration_db_error)?,
+                    r.try_get("value").map_err(registration_db_error)?,
                     expires.timestamp_millis(),
                 )))
             }
@@ -1766,8 +1823,13 @@ impl PgAuthStore {
     ) -> PgAuthResult<Option<CredentialRecord>> {
         self.signup_policy.require_passkey_auth()?;
         let mut tx = self.pool.begin().await.map_err(registration_db_error)?;
-        self.lock_session_owner(&mut tx, &session.user_id, &session.id, crate::auth_routes::now_unix)
-            .await?;
+        self.lock_session_owner(
+            &mut tx,
+            &session.user_id,
+            &session.id,
+            crate::auth_routes::now_unix,
+        )
+        .await?;
         let done = sqlx::query(RENAME_PASSKEY_SQL)
             .bind(id)
             .bind(name)
@@ -1882,45 +1944,29 @@ fn row_to_passkey(row: &sqlx::postgres::PgRow) -> PgAuthResult<CredentialRecord>
     let created = optional_utc_timestamp(row, "created_at")
         .map_err(registration_db_error)?
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-    let public_key_text: String = row
-        .try_get("public_key")
-        .map_err(registration_db_error)?;
+    let public_key_text: String = row.try_get("public_key").map_err(registration_db_error)?;
     let public_key = base64::engine::general_purpose::STANDARD
         .decode(&public_key_text)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&public_key_text))
         .unwrap_or_default();
-    let counter: i32 = row
-        .try_get("counter")
-        .map_err(registration_db_error)?;
+    let counter: i32 = row.try_get("counter").map_err(registration_db_error)?;
     Ok(CredentialRecord {
-        id: row
-            .try_get("id")
-            .map_err(registration_db_error)?,
-        name: row
-            .try_get("name")
-            .map_err(registration_db_error)?,
-        user_id: row
-            .try_get("user_id")
-            .map_err(registration_db_error)?,
+        id: row.try_get("id").map_err(registration_db_error)?,
+        name: row.try_get("name").map_err(registration_db_error)?,
+        user_id: row.try_get("user_id").map_err(registration_db_error)?,
         credential_id: row
             .try_get("credential_id")
             .map_err(registration_db_error)?,
         public_key,
         counter: counter.max(0) as u64,
-        device_type: row
-            .try_get("device_type")
-            .map_err(registration_db_error)?,
-        backed_up: row
-            .try_get("backed_up")
-            .map_err(registration_db_error)?,
+        device_type: row.try_get("device_type").map_err(registration_db_error)?,
+        backed_up: row.try_get("backed_up").map_err(registration_db_error)?,
         transports: normalize_transports(
             row.try_get::<Option<String>, _>("transports")
                 .map_err(registration_db_error)?
                 .as_deref(),
         ),
-        aaguid: row
-            .try_get("aaguid")
-            .map_err(registration_db_error)?,
+        aaguid: row.try_get("aaguid").map_err(registration_db_error)?,
         created_at_unix: dt_to_unix(created),
         updated_at_unix: dt_to_unix(created),
         native: None,
@@ -2151,7 +2197,14 @@ mod pg_tests {
             .expect("personal organization and space with both memberships");
             assert_eq!(
                 home,
-                (format!("space_{}", user.id), "Personal".into(), "Personal".into(), true, "owner".into(), "owner".into())
+                (
+                    format!("space_{}", user.id),
+                    "Personal".into(),
+                    "Personal".into(),
+                    true,
+                    "owner".into(),
+                    "owner".into()
+                )
             );
 
             let dup = store

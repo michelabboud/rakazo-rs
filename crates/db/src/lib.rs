@@ -37,6 +37,7 @@ pub mod onboarding_chat;
 pub mod onboarding_connected;
 pub mod onboarding_progress;
 pub mod own_migrations;
+pub mod paired_devices;
 pub mod pg_row;
 pub mod pg_timestamp;
 pub mod pool;
