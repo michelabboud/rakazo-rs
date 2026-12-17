@@ -9,6 +9,9 @@
 //! and one cent is 10,000 micros; every amount is `i64`
 //! with checked arithmetic.
 
+pub mod access;
+pub mod accounts;
+pub mod checkout_lease;
 pub mod credit_account;
 pub mod credit_cap;
 pub mod credit_grant;
@@ -16,11 +19,13 @@ pub mod credit_lots;
 pub mod credit_purchase;
 pub mod media_charge;
 pub mod model_charge;
+pub mod owners;
+pub mod trials;
 pub mod usage_record;
 
 
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::system_tx::{self, Isolation};
 
@@ -48,6 +53,27 @@ pub use model_charge::{
     CallAttribution, RECONCILED_ESTIMATE_COST_SOURCE, ReceiptUsage, has_final_model_cost,
     record_model_credit_receipt, reserve_model_credits, settle_model_credits,
     settle_model_credits_tx,
+};
+pub use access::{
+    active_free_tier, byok_free_until, has_billing_access, has_model_access,
+    member_has_model_access, needs_billing_portal, space_has_model_access,
+};
+pub use accounts::{
+    BillingAccount, begin_snapshot, create_billing_account, replace_billing_customer,
+    write_snapshot,
+};
+pub use checkout_lease::{
+    CheckoutLeaseOptions, UnderLease, bound_lock_waits, is_lock_timeout, with_checkout_lease,
+};
+pub use owners::{
+    GUEST_ROLE, is_guest_role, is_owner_role, organization_for_member, organization_owner_id,
+    owned_billing_accounts, owned_organization_id, seat_count,
+};
+pub use trials::{
+    ByokTrialCheckoutHold, TrialPlan, extend_byok_free_period, extend_byok_trial_checkout,
+    keep_organization_trial_use, mark_owners_byok_trial_used, mark_owners_trial_used,
+    organization_owner_had_trial, owner_had_trial, release_byok_trial_checkout,
+    release_byok_trial_checkouts, reserve_byok_trial_checkout,
 };
 pub use usage_record::{UsageAttribution, UsageObservation, record_usage};
 
@@ -96,6 +122,57 @@ pub enum LedgerError {
     UsageAttributionMismatch,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+/// The billing-account refusals (BIL-8): the isolation
+/// error, the checkout-lease busy error, and database
+/// failures. Texts are TS's.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountError {
+    /// TS `IsolationError` ("Resource not found").
+    #[error("Resource not found")]
+    NotFound,
+    /// TS `BillingBusyError` (`CONFLICT`).
+    #[error("Billing is busy; try again shortly")]
+    Busy,
+    #[error("{0}")]
+    Message(String),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+impl AccountError {
+    /// The TS error code for the named refusals.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            AccountError::NotFound => Some("NOT_FOUND"),
+            AccountError::Busy => Some("CONFLICT"),
+            _ => None,
+        }
+    }
+}
+
+/// A `timestamp(3)` column read as UTC (the base stores
+/// naive timestamps; BIL-2 reads them the same way).
+pub(super) fn utc_timestamp(
+    row: &sqlx::postgres::PgRow,
+    column: &str,
+) -> Result<chrono::DateTime<chrono::Utc>, AccountError> {
+    let value: chrono::NaiveDateTime = row.try_get(column)?;
+    Ok(value.and_utc())
+}
+
+pub(super) fn optional_utc_timestamp(
+    row: &sqlx::postgres::PgRow,
+    column: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, AccountError> {
+    let value: Option<chrono::NaiveDateTime> = row.try_get(column)?;
+    Ok(value.map(|value| value.and_utc()))
+}
+
+/// Bind a UTC instant into a `timestamp(3)` column.
+pub(super) fn naive(value: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDateTime {
+    value.naive_utc()
 }
 
 pub(crate) fn checked_add(a: i64, b: i64) -> Result<i64, LedgerError> {
