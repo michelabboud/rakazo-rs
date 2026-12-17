@@ -10,9 +10,13 @@
 //! with checked arithmetic.
 
 pub mod credit_account;
+pub mod credit_cap;
 pub mod credit_grant;
 pub mod credit_lots;
 pub mod credit_purchase;
+pub mod media_charge;
+pub mod model_charge;
+pub mod usage_record;
 
 
 
@@ -34,10 +38,18 @@ pub use credit_lots::{
     give_back_credit_lots, prepare_credit_lots, read_allocations, resize_credit_lot,
     set_expired_credits, stored_allocations, sync_lot_balance,
 };
+pub use credit_cap::{ModelCreditCapStatus, model_credit_cap_status, set_model_credit_cap};
 pub use credit_purchase::{
     CreditPurchase, begin_purchase_read, finish_purchase_read, reconcile_credit_purchase,
     sync_credit_purchases,
 };
+pub use media_charge::{charge_media, media_charged_micros};
+pub use model_charge::{
+    CallAttribution, RECONCILED_ESTIMATE_COST_SOURCE, ReceiptUsage, has_final_model_cost,
+    record_model_credit_receipt, reserve_model_credits, settle_model_credits,
+    settle_model_credits_tx,
+};
+pub use usage_record::{UsageAttribution, UsageObservation, record_usage};
 
 /// Ledger failures. The business refusals carry the exact
 /// TS texts; anything else is a database error.
@@ -64,6 +76,24 @@ pub enum LedgerError {
     AccountMissing(String),
     #[error("credit lot row missing for {0}")]
     LotMissing(String),
+    #[error("This model has no reliable price. Connect your own API key to use it.")]
+    Unpriced,
+    #[error("Not enough model credits. Add credits in Billing or connect your own API key.")]
+    CreditsExhausted,
+    #[error("Usage limit reached. Contact support to continue.")]
+    CapReached,
+    #[error("Usage cap must be between $0 and $10,000")]
+    InvalidCap,
+    #[error("Invalid model cost")]
+    InvalidCost,
+    #[error("Model call belongs to another account")]
+    CallBelongsToAnotherAccount,
+    #[error("Model call attribution changed")]
+    AttributionChanged,
+    #[error("Model call funding snapshot changed")]
+    FundingSnapshotChanged,
+    #[error("Usage attribution does not match its credit reservation")]
+    UsageAttributionMismatch,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -110,7 +140,19 @@ pub(crate) async fn transact<T>(
     pool: &PgPool,
     reason: &'static str,
     isolation: Isolation,
+    body: impl AsyncFnMut(&mut PgConnection) -> Result<T, LedgerError> + Send,
+) -> Result<T, LedgerError> {
+    transact_attempts(pool, reason, isolation, body, 4).await
+}
+
+/// The same, with an explicit total attempt budget (U8:
+/// three attempts in all, as TS `withTransactionRetry`).
+pub(crate) async fn transact_attempts<T>(
+    pool: &PgPool,
+    reason: &'static str,
+    isolation: Isolation,
     mut body: impl AsyncFnMut(&mut PgConnection) -> Result<T, LedgerError> + Send,
+    max_attempts: u32,
 ) -> Result<T, LedgerError> {
     let mut attempt = 0;
     loop {
@@ -118,7 +160,7 @@ pub(crate) async fn transact<T>(
         match run_once(pool, reason, isolation, &mut body).await {
             Ok(value) => return Ok(value),
             Err(error) => {
-                if is_retryable(&error) && attempt <= 3 {
+                if is_retryable(&error) && attempt < max_attempts {
                     continue;
                 }
                 return Err(error);
