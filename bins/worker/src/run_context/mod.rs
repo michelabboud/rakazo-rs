@@ -29,6 +29,8 @@ pub(crate) enum ContextError {
     Scope,
     #[error(transparent)]
     Cancelled(#[from] Cancellation),
+    #[error("The originating conversation no longer authorizes this task.")]
+    OriginUnauthorized,
     #[error("stored conversation data could not be read")]
     Row,
     #[error("The saved model settings could not be read. Reconnect the model provider in Settings.")]
@@ -62,6 +64,7 @@ impl ContextError {
             Self::Storage | Self::Content(ContentReadError::Storage) => "conversation_storage",
             Self::Scope => "conversation_scope",
             Self::Cancelled(reason) => reason.class(),
+            Self::OriginUnauthorized => "run_origin_unauthorized",
             Self::Row => "conversation_data",
             Self::ModelSettings => "model_settings_unreadable",
             Self::Content(ContentReadError::MissingKeyRing) => "content_keyring_missing",
@@ -113,6 +116,9 @@ struct Turn {
     model: Option<(String, String)>,
     model_limits: model_settings::Limits,
     bot_id: String,
+    /// The proved origin run for a delegated run
+    /// (TOOL-39); `None` otherwise.
+    origin_run_id: Option<String>,
     trigger: String,
     requester: Option<String>,
     timezone: Option<String>,
@@ -151,6 +157,7 @@ impl Turn {
             model: None,
             model_limits: model_settings::Limits::default(),
             bot_id: String::new(),
+            origin_run_id: None,
             trigger: String::new(),
             requester: None,
             timezone: None,
@@ -287,6 +294,9 @@ pub(crate) struct PreparedRun {
     /// The tool registry scope (TOOL-1); `None` in memory
     /// mode and on prompt-only turns.
     pub(crate) tool_scope: Option<crate::run_tools::context::RunToolScope>,
+    /// The proved origin run for a delegated run
+    /// (TOOL-39); `None` otherwise.
+    pub(crate) origin_run_id: Option<String>,
 }
 
 pub(crate) async fn prepare(
@@ -320,11 +330,13 @@ pub(crate) async fn prepare(
     }
     let saved_thread = turn.saved_thread;
     let tool_scope = turn.tool_scope.clone();
+    let origin_run_id = turn.origin_run_id.clone();
     turn.populate(&mut request, Utc::now());
     Ok(PreparedRun {
         request,
         saved_thread,
         tool_scope,
+        origin_run_id,
     })
 }
 

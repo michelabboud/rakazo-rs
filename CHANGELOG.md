@@ -1,5 +1,11 @@
 # Changelog
 
+## checkpoint/0.2.134 — Run origin and run.started (TOOL-39 step A)
+
+- **Origin resolution (`rakazo_core::run_origin`, `crates/db/src/run_start.rs`):** TS `loadRunOrigin` ported as a pure walk over fetched steps plus the db reads behind it — a delegated run (helper/helper_result) follows its delegating run through at most two steps matched on bot, space, and user; a cancelled origin survives only with a typed-answer reply, a group origin only while the group is live and contains the bot, and a source-less user origin only with an answered question. Unproved delegation fails the run with `RUN_ORIGIN_UNAUTHORIZED_ERROR` (new `ContextError::OriginUnauthorized`, non-retryable) instead of the old one-step scope filter, which is removed from `scope.sql` in favor of the precise check in the turn loader. The proved origin id rides on the turn for the facts step.
+- **`run.started`:** appended once per claim after the turn loads, fenced by the run lease in its own short transaction (`append_run_started` over a new borrowed-ring `append_event_in_ref`), with the TS payload (trigger, userId, routineId, routineName when a routine). A lost lease surfaces as a retryable storage error.
+- **Verified:** `pg_run_start` 6/6 (one-step origin, two-step chain resolving and three-step refusing, cross-space and missing origins refusing, cancelled origin refusing without and resolving with a typed answer, group-without-bot refusing, `run.started` payload stored and a stale lease rejected); core units 194 (including the resolver table), worker units 90; regressions `pg_run_answers` 11/11 and `pg_gate_card` 4/4; Clippy `-D warnings` clean; ratchet green. Run facts land next.
+
 ## checkpoint/0.2.133 — The person gate installed (TOOL-5 step 8, TOOL-5 complete)
 
 - **Installation (`build_pg_executor`):** canonical Postgres runs now execute through `PersonGate` instead of `NoPersonGate`, with no reviewer configured (TOOL-7 plugs the `CallReviewer` in later; Judge asks until then, as TS without a reviewer). The full chain is live for PG runs: plan-stage facts and refusals, recording, the decision, the approval card pause with its expiry job, the answer branch, FIFO replay of approved rows, and expiry of unanswered unattended cards. `NoPersonGate` remains for tests and ungated paths.

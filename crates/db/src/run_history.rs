@@ -250,6 +250,18 @@ pub async fn append_event_in(
     kind: &str,
     payload: &Value,
 ) -> Result<AppendedEvent, HistoryError> {
+    append_event_in_ref(tx, ring.map(Arc::as_ref), write, kind, payload).await
+}
+
+/// [`append_event_in`] over a borrowed ring (callers
+/// that hold `&ContentKeyRing` rather than the `Arc`).
+pub async fn append_event_in_ref(
+    tx: &mut PgConnection,
+    ring: Option<&ContentKeyRing>,
+    write: &RunWrite<'_>,
+    kind: &str,
+    payload: &Value,
+) -> Result<AppendedEvent, HistoryError> {
     let payload = sanitize_json_value(payload);
     let counters = lock_thread_counters(tx, write.thread_id).await?;
     let timing = if kind == "run.cancelled" {

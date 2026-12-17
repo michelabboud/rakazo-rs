@@ -17,6 +17,7 @@ SELECT t.id AS thread_id, b."spaceId" AS space_id, b.id AS bot_id, b."userId" AS
        COALESCE(r.trigger, w.trigger, 'user') AS trigger,
        r.id IS NOT NULL AS canonical_run, r."createdAt" AS canonical_created_at,
        w.created_at AS mirror_created_at, r."sourceMessageId" AS source_id,
+       r."delegatedFromRunId" AS delegated_from_run_id,
        t."memberUserId" IS NOT NULL AS private_chat,
        t."userId" AS thread_owner_id, t."historyCompactionSummary" AS summary, t."historyCompactedUpToSeq" AS cursor,
        g.name AS group_name, t."externalConversationId" AS external_id,
@@ -46,7 +47,6 @@ LEFT JOIN external_conversations e ON e.id = t."externalConversationId"
 LEFT JOIN routines f ON f.id = r."routineId" AND f."spaceId" = b."spaceId" AND f."botId" = b.id
     AND f."userId" = u.id AND (f."memberUserId" IS NULL OR f."memberUserId" = t."memberUserId")
 WHERE w.run_id = $1
-  AND (r.trigger NOT IN ('helper', 'helper_result') OR r."delegatedFromRunId" IS NULL OR origin.id IS NOT NULL)
   AND (r.id IS NULL OR (
       r."spaceId" = b."spaceId" AND r."threadId" = t.id AND r."botId" = b.id
       AND r."userId" = u.id AND (w.trigger IS NULL OR w.trigger = r.trigger)

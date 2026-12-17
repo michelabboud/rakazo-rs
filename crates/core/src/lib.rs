@@ -24,6 +24,7 @@ pub mod secret_values;
 pub mod sites;
 pub mod messages;
 pub mod messaging_commands;
+pub mod run_origin;
 pub mod runs;
 
 #[cfg(test)]

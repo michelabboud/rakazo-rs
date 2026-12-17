@@ -54,6 +54,7 @@ struct Scope {
     canonical_created_at: PgTimestamp,
     mirror_created_at: Option<DateTime<Utc>>,
     source_id: Option<String>,
+    delegated_from_run_id: Option<String>,
     private_chat: bool,
     thread_owner_id: String,
     summary: Option<String>,
@@ -110,6 +111,7 @@ struct Loader<'a> {
     conn: &'a mut PgConnection,
     ring: Option<&'a ContentKeyRing>,
     scope: Scope,
+    origin_run_id: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -228,15 +230,89 @@ pub(super) async fn load(
     if scope.bot_archived {
         return Err(ContextError::Scope);
     }
+    // TOOL-39 step A: a delegated run is authorized
+    // only through a proved origin (at most two steps);
+    // anything else fails the run with the constant.
+    let mut origin_run_id: Option<String> = None;
+    if rakazo_core::run_origin::is_delegated_run(&scope.trigger)
+        && let Some(delegated_from) = &scope.delegated_from_run_id
+    {
+        let steps = rakazo_db::run_start::load_origin_steps(
+            &mut tx,
+            ring,
+            &rakazo_db::run_start::OriginRunRef {
+                bot_id: &scope.bot_id,
+                space_id: &scope.space_id,
+                user_id: &scope.user_id,
+                delegated_from,
+            },
+        )
+        .await?;
+        match rakazo_core::run_origin::resolve_origin(
+            &scope.trigger,
+            scope.delegated_from_run_id.as_deref(),
+            &steps,
+        ) {
+            rakazo_core::run_origin::OriginDecision::Origin(index) => {
+                origin_run_id = Some(steps[index].id.clone());
+            }
+            rakazo_core::run_origin::OriginDecision::Refused => {
+                return Err(ContextError::OriginUnauthorized);
+            }
+            rakazo_core::run_origin::OriginDecision::None => {}
+        }
+    }
+    let started = (
+        scope.space_id.clone(),
+        scope.thread_id.clone(),
+        scope.bot_id.clone(),
+        scope.user_id.clone(),
+        scope.trigger.clone(),
+        scope.routine_id.clone(),
+        scope.routine_name.clone(),
+        scope.lease_owner.clone(),
+        scope.lease_fence,
+    );
     let prompt = mirror_prompt(&mut tx, ring, run, Some(&scope.space_id)).await?;
     let loaded = Loader {
         conn: &mut tx,
         ring,
         scope,
+        origin_run_id,
     }
     .turn(run, prompt, model_secret_key)
     .await?;
     tx.commit().await?;
+    if loaded.saved_thread {
+        let (space_id, thread_id, bot_id, user_id, trigger, routine_id, routine_name, lease_owner, lease_fence) =
+            &started;
+        let mut payload = serde_json::json!({
+            "trigger": trigger,
+            "userId": user_id,
+            "routineId": routine_id,
+        });
+        if let Some(name) = routine_name {
+            payload["routineName"] = serde_json::json!(name);
+        }
+        let lease = lease_owner
+            .as_ref()
+            .zip(lease_fence.as_ref())
+            .map(|(owner, fence)| (owner.as_str(), *fence));
+        rakazo_db::run_start::append_run_started(
+            pool,
+            ring,
+            &rakazo_db::run_history::RunWrite {
+                run_id: &run.run_id,
+                space_id,
+                thread_id,
+                bot_id,
+                lease,
+            },
+            &payload,
+        )
+        .await
+        .map_err(|_error| ContextError::Storage)?;
+    }
     Ok(loaded)
 }
 
@@ -529,6 +605,7 @@ impl Loader<'_> {
             model: model_provider.zip(model_id),
             model_limits,
             bot_id,
+            origin_run_id: self.origin_run_id,
             trigger,
             requester,
             timezone,
