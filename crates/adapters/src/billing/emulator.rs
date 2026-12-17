@@ -311,6 +311,34 @@ impl BillingEmulator {
         state.subscriptions[index].snapshot.paid_at = Some(now);
     }
 
+    /// Test helper: the balance credit granted to a
+    /// customer so far, in cents (TS
+    /// `provider.balanceCredits`).
+    pub fn balance_credit_cents(&self, customer_id: &str) -> i64 {
+        self.state
+            .lock()
+            .unwrap()
+            .balance_credits
+            .get(customer_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Test helper: one stored subscription by id, as
+    /// the provider currently holds it.
+    pub fn subscription_snapshot(
+        &self,
+        subscription_id: &str,
+    ) -> Option<super::BillingSubscriptionSnapshot> {
+        self.state
+            .lock()
+            .unwrap()
+            .subscriptions
+            .iter()
+            .find(|sub| sub.snapshot.subscription_id == subscription_id)
+            .map(|sub| sub.snapshot.clone())
+    }
+
     /// Test helper: deleting the customer cancels its
     /// subscriptions and blocks further calls.
     pub fn delete_customer(&self, customer_id: &str) {

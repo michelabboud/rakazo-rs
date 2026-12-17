@@ -12,6 +12,7 @@
 //! `capabilities()` says which exist.
 
 pub mod emulator;
+pub mod partner_program;
 pub mod stripe_client;
 pub mod stripe_prices;
 pub mod stripe_purchases;

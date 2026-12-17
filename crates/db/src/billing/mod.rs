@@ -17,6 +17,9 @@ pub mod credit_cap;
 pub mod credit_grant;
 pub mod credit_lots;
 pub mod credit_purchase;
+pub mod deployment;
+pub mod partner_sales;
+pub mod referrals;
 pub mod media_charge;
 pub mod model_charge;
 pub mod owners;
@@ -48,7 +51,16 @@ pub use credit_purchase::{
     CreditPurchase, begin_purchase_read, finish_purchase_read, reconcile_credit_purchase,
     sync_credit_purchases,
 };
+pub use deployment::upsert_deployment_settings;
 pub use media_charge::{charge_media, media_charged_micros};
+pub use partner_sales::{
+    OpenSale, claim_sale_report, insert_sale, insert_withdrawn_sales, mark_sale_refunded,
+    open_sales, partner_founder, unclaim_sale_report,
+};
+pub use referrals::{
+    ReferralSettle, decide_referral_outcome, extend_free_period_reward, insert_referral,
+    mark_referral_rewarded, referral_code_for, referral_code_owner, referral_for_settle,
+};
 pub use model_charge::{
     CallAttribution, RECONCILED_ESTIMATE_COST_SOURCE, ReceiptUsage, has_final_model_cost,
     record_model_credit_receipt, reserve_model_credits, settle_model_credits,
@@ -70,7 +82,8 @@ pub use owners::{
     owned_billing_accounts, owned_organization_id, seat_count,
 };
 pub use trials::{
-    ByokTrialCheckoutHold, TrialPlan, extend_byok_free_period, extend_byok_trial_checkout,
+    ByokTrialCheckoutHold, FREE_MONTH_DAYS, TrialPlan, extend_byok_free_period,
+    extend_byok_trial_checkout,
     keep_organization_trial_use, mark_owners_byok_trial_used, mark_owners_trial_used,
     organization_owner_had_trial, owner_had_trial, release_byok_trial_checkout,
     release_byok_trial_checkouts, reserve_byok_trial_checkout,

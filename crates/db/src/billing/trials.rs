@@ -4,7 +4,7 @@
 //! `packages/db/src/billing/billing.ts`.
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{AssertSqlSafe, PgPool, Row};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
 
 use rakazo_contracts::billing::ByokTier;
 
@@ -22,6 +22,10 @@ pub enum TrialPlan {
 /// trial; sessions live about a day.
 const TRIAL_CHECKOUT_HOLD: Duration = Duration::hours(24);
 
+/// TS `FREE_MONTH_DAYS`: the free own-key month a
+/// referral reward or trial grant extends by.
+pub const FREE_MONTH_DAYS: i64 = 30;
+
 /// A hold one checkout attempt took on the owners' one
 /// own-key trial, identifying that attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +42,16 @@ fn round_millis(value: DateTime<Utc>) -> DateTime<Utc> {
 
 async fn mark_trial_used(
     pool: &PgPool,
+    column: &str,
+    organization_id: Option<&str>,
+    customer_id: Option<&str>,
+) -> Result<(), AccountError> {
+    let mut conn = pool.acquire().await?;
+    mark_trial_used_conn(&mut conn, column, organization_id, customer_id).await
+}
+
+async fn mark_trial_used_conn(
+    conn: &mut PgConnection,
     column: &str,
     organization_id: Option<&str>,
     customer_id: Option<&str>,
@@ -62,7 +76,7 @@ async fn mark_trial_used(
         _ => unreachable!("exactly one scope is given"),
     };
     let bind_value = organization_id.or(customer_id).unwrap_or_default();
-    sqlx::query(AssertSqlSafe(sql)).bind(bind_value).execute(pool).await?;
+    sqlx::query(AssertSqlSafe(sql)).bind(bind_value).execute(&mut *conn).await?;
     Ok(())
 }
 
@@ -105,6 +119,18 @@ pub async fn extend_byok_free_period(
     days: i64,
     tier: Option<ByokTier>,
 ) -> Result<(), AccountError> {
+    let mut conn = pool.acquire().await?;
+    extend_byok_free_period_tx(&mut conn, organization_id, days, tier).await
+}
+
+/// The T6 body on one connection, for callers already
+/// inside a transaction (F6 hands it its own).
+pub(super) async fn extend_byok_free_period_tx(
+    conn: &mut PgConnection,
+    organization_id: &str,
+    days: i64,
+    tier: Option<ByokTier>,
+) -> Result<(), AccountError> {
     match tier {
         Some(tier) => {
             sqlx::query(
@@ -123,7 +149,7 @@ pub async fn extend_byok_free_period(
             .bind(organization_id)
             .bind(tier_text(tier))
             .bind(days)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         }
         None => {
@@ -135,11 +161,11 @@ pub async fn extend_byok_free_period(
             )
             .bind(organization_id)
             .bind(days)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         }
     }
-    mark_owners_byok_trial_used(pool, organization_id).await
+    mark_trial_used_conn(conn, "byokTrialUsedAt", Some(organization_id), None).await
 }
 
 fn tier_text(tier: ByokTier) -> &'static str {

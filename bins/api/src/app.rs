@@ -728,6 +728,9 @@ fn build_router(
         rpc_bts::BtsStore::Postgres(_) => mcp_store,
     };
     let product_mail_pool = match &bts_store { rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()), _ => None };
+    // BIL-9: billing built once in the PG branch (U1/U2 stop the start).
+    let billing_pg = product_mail_pool.as_ref().map(|pool| crate::billing_pg::provider::build_from_process(
+        pool.clone(), crate::browser_egress_routes::web_origin_from_env(), guard.as_ref().map(|g| g.resolver())));
     if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store && let Some(secret) = auth_store.secret() {
         crate::referral_mail::start_if_enabled(pg_store.pool().clone(), secret.clone());
         crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret));
@@ -782,6 +785,7 @@ fn build_router(
         .merge(crate::rpc_groups_pg::mount(state.pool.clone(), supervisor.clone()))
         .merge(crate::rpc_voice2::router())
         .merge(artifacts_router)
+        .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))
         .merge(crate::rpc_billing2::router_with_store(billing_store))
         .merge(crate::monitoring::router(
             crate::monitoring::MonitorState::from_env_with_auth(auth_store.clone()),
@@ -806,6 +810,8 @@ fn build_router(
         )),
         None => router,
     };
+    // BIL-9: webhook + return sit outside the guard (U3).
+    let router = crate::billing_pg::merge_public(router, &billing_pg);
     router
         .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
         .layer(middleware::from_fn(request_id_and_tracing))

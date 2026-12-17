@@ -6,6 +6,7 @@ pub mod app;
 pub mod admin;
 pub mod artifact_storage;
 pub mod artifacts_pg;
+pub mod billing_pg;
 pub mod auth_guard;
 mod auth_home_pg;
 mod invitation_mail;
