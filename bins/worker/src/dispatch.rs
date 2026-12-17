@@ -531,17 +531,13 @@ async fn handle_run_continue(
         }
     };
     let mut request = prepared.request;
-    // Tool catalog and execution (TOOL-1): PG canonical runs
-    // use the per-run registry executor; memory mode and
-    // public task runs keep the adapters path.
+    // Tool catalog and execution (TOOL-1): PG canonical runs use the
+    // per-run registry executor; memory/public runs keep the adapters path.
     let pg_executor = match (&prepared.tool_scope, store.as_ref()) {
         (Some(scope), RunStore::Pg(pg_store)) if scope.canonical => {
             Some(
                 crate::run_tools::execute::build_pg_executor(
-                    pg_store.pool().clone(),
-                    scope,
-                    content_ring.clone(),
-                    run_signal.clone(),
+                    pg_store.pool().clone(), scope, content_ring.clone(), run_signal.clone(),
                 )
                 .await?,
             )
@@ -549,6 +545,9 @@ async fn handle_run_continue(
         _ => None,
     };
     if let Some(executor) = &pg_executor {
+        if let Some(facts) = &prepared.facts {
+            executor.set_facts(facts.clone());
+        }
         request.tools = executor.catalog();
         request.unavailable_tool_reasons = executor.unavailable_reasons();
         request.execute_tool = Some(executor.callback());

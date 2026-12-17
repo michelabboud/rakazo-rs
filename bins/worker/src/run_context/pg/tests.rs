@@ -25,6 +25,7 @@ use crate::run_store::RunStore;
 use crate::runtime::WorkerRuntime;
 use crate::telemetry::NoopSpanExporter;
 
+mod facts;
 mod routine;
 mod timestamps;
 

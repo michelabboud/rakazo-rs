@@ -194,6 +194,24 @@ impl RunToolExecutor {
         self.ctx.assert_approved_drained()
     }
 
+    /// Install the run facts (TOOL-39 step B); seeds
+    /// the trigger-based initial taints.
+    pub fn set_facts(&self, facts: super::facts::RunFacts) {
+        self.ctx.set_facts(facts);
+    }
+
+    /// Seed saved-turn/history taints at wiring
+    /// (TOOL-39 step B).
+    pub fn seed_turn_taint(
+        &self,
+        saved_turn_present: bool,
+        saved_turn_unreadable: bool,
+        history_outside: bool,
+    ) {
+        self.ctx
+            .seed_turn_taint(saved_turn_present, saved_turn_unreadable, history_outside);
+    }
+
     /// The approval continuation text; see
     /// `replay::continuation_text`.
     pub fn approval_continuation_text(&self) -> Option<String> {

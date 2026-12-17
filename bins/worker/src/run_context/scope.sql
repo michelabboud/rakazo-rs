@@ -6,6 +6,7 @@ SELECT t.id AS thread_id, b."spaceId" AS space_id, b.id AS bot_id, b."userId" AS
             WHEN actor.id IS NULL THEN 'former_member' END AS cancellation,
        origin.id IS NOT NULL AS has_origin, b."archivedAt" IS NOT NULL AS bot_archived,
        b.name, b.description, b.instructions, b."replyMode" AS reply_mode,
+       b."fleetManagement" AS fleet_management, b."conversationMode" AS conversation_mode,
        CASE WHEN r."modelProvider" IS NOT NULL AND r."modelId" IS NOT NULL
             THEN r."modelProvider" ELSE b."modelProvider" END AS model_provider,
        CASE WHEN r."modelProvider" IS NOT NULL AND r."modelId" IS NOT NULL

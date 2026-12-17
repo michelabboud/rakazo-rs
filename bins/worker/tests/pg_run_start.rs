@@ -65,6 +65,7 @@ async fn seed(pool: &PgPool, tag: &str) -> Fx {
     fx
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_run(
     pool: &PgPool,
     fx: &Fx,

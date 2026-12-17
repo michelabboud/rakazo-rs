@@ -212,6 +212,7 @@ async fn audit_rows(pool: &PgPool, run_id: &str) -> Vec<Value> {
     .collect()
 }
 
+#[allow(dead_code)]
 fn effect_tool(name: &'static str, counter: Arc<AtomicUsize>) -> ToolSpec {
     ToolSpec::effect(
         name,
@@ -461,7 +462,7 @@ async fn pg_tools_lease_refusals_and_schema() {
         let fx = seed(&pool, "lease").await;
         let counter = Arc::new(AtomicUsize::new(0));
         let flip_counter = Arc::clone(&counter);
-        fn register_flip(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {}
+        fn register_flip(_registrar: &mut ToolRegistrar, _deps: &ToolDeps) {}
         let _ = (&register_flip, &flip_counter);
         let flip_gate: Arc<dyn CallGate> = Arc::new(LeaseFlipGate {
             pool: pool.clone(),
@@ -769,7 +770,7 @@ async fn pg_tools_taint_secrets_and_batch_order() {
         let fx3 = seed(&pool, "batch").await;
         let stamps: Arc<Mutex<Vec<(String, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
         let stamps2 = Arc::clone(&stamps);
-        fn register_batch(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {}
+        fn register_batch(_registrar: &mut ToolRegistrar, _deps: &ToolDeps) {}
         let _ = register_batch;
         let mut registrar = ToolRegistrar::default();
         let deps = ToolDeps::from_pool(pool.clone(), None);

@@ -272,7 +272,7 @@ async fn pg_trust_taint_and_connectors() {
         .unwrap();
         let context = ctx(&pool, &fx);
         assert!(!context.is_run_tainted().await.unwrap());
-        assert!(context.trust().received_outside_message().await.unwrap() == false);
+        assert!(!context.trust().received_outside_message().await.unwrap());
     })
     .await;
 }

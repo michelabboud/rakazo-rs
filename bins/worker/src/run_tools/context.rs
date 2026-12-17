@@ -113,6 +113,18 @@ impl RunSource {
         RunSource::OwnerStarted
     }
 
+    /// Classify from the run facts (TOOL-39 step B):
+    /// the `RunSource` queried from facts.
+    pub fn from_facts(facts: &super::facts::RunFacts) -> Self {
+        Self::classify(
+            &facts.trigger,
+            facts.group_id.as_deref(),
+            facts.member_user_id.as_deref(),
+            facts.external,
+            facts.helper_started,
+        )
+    }
+
     /// Whether the run's person started this chat (the
     /// `owner_started` gates of ACC-23 O1/P1 read this).
     pub fn owner_started(self) -> bool {
@@ -261,6 +273,9 @@ pub struct RunToolContext {
     /// 6): loaded at executor build, drained FIFO by
     /// the calls that replay them.
     approved_replays: Mutex<super::replay::ApprovedReplays>,
+    /// Start-of-run facts (TOOL-39 step B), installed
+    /// by dispatch after the turn loads.
+    facts: Mutex<Option<super::facts::RunFacts>>,
 }
 
 impl RunToolContext {
@@ -289,6 +304,43 @@ impl RunToolContext {
             secrets: Mutex::new(SecretValues::new()),
             trust,
             approved_replays: Mutex::new(super::replay::ApprovedReplays::default()),
+            facts: Mutex::new(None),
+        }
+    }
+
+    /// Install the run facts (TOOL-39 step B) and seed
+    /// the trigger-based initial taints (TS
+    /// `initiallyTainted` minus the saved-turn/history
+    /// parts, which `seed_turn_taint` adds at wiring).
+    pub fn set_facts(&self, facts: super::facts::RunFacts) {
+        if facts.tainted_at_start(false, false, false) {
+            self.state.taint();
+            self.state.taint_beyond_own_computer();
+        }
+        if let Ok(mut slot) = self.facts.lock() {
+            *slot = Some(facts);
+        }
+    }
+
+    /// The installed run facts, if any.
+    pub fn facts(&self) -> Option<super::facts::RunFacts> {
+        self.facts.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Seed the saved-turn/history initial taints
+    /// (TOOL-39 step B) at turn wiring, when the saved
+    /// checkpoint load and the replayed history are
+    /// known. A load failure aborts wiring before this
+    /// point in Rust (TS only taints and continues).
+    pub fn seed_turn_taint(
+        &self,
+        saved_turn_present: bool,
+        saved_turn_unreadable: bool,
+        history_outside: bool,
+    ) {
+        if saved_turn_present || saved_turn_unreadable || history_outside {
+            self.state.taint();
+            self.state.taint_beyond_own_computer();
         }
     }
 

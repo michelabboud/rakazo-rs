@@ -114,6 +114,14 @@ impl TurnWiring {
                 })
             }));
         }
+        // TOOL-39 step B: seed saved-turn/history taints.
+        if let Some(executor) = &executor {
+            executor.seed_turn_taint(
+                request.turn_checkpoint.is_some(),
+                false,
+                crate::run_tools::facts::history_replays_outside_content(&request.history),
+            );
+        }
         // TOOL-5 step 6: without a saved turn the model
         // is told in text which approved requests to
         // call (TS `buildApprovalContinuation`); a

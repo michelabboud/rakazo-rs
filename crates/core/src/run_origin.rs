@@ -34,6 +34,8 @@ pub struct OriginStep {
     /// or no longer contains this bot.
     pub group_invalid: bool,
     pub has_source_message: bool,
+    /// The source message was written by a person.
+    pub source_is_user: bool,
     /// A bot reply carries an answered question card
     /// (TS `isAnsweredQuestionBlock`).
     pub has_answered_question: bool,

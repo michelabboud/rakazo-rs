@@ -119,6 +119,8 @@ struct Turn {
     /// The proved origin run for a delegated run
     /// (TOOL-39); `None` otherwise.
     origin_run_id: Option<String>,
+    /// Start-of-run facts (TOOL-39 step B).
+    facts: Option<crate::run_tools::facts::RunFacts>,
     trigger: String,
     requester: Option<String>,
     timezone: Option<String>,
@@ -158,6 +160,7 @@ impl Turn {
             model_limits: model_settings::Limits::default(),
             bot_id: String::new(),
             origin_run_id: None,
+            facts: None,
             trigger: String::new(),
             requester: None,
             timezone: None,
@@ -297,6 +300,9 @@ pub(crate) struct PreparedRun {
     /// The proved origin run for a delegated run
     /// (TOOL-39); `None` otherwise.
     pub(crate) origin_run_id: Option<String>,
+    /// Start-of-run facts (TOOL-39 step B); `None` on
+    /// prompt-only and memory paths.
+    pub(crate) facts: Option<crate::run_tools::facts::RunFacts>,
 }
 
 pub(crate) async fn prepare(
@@ -331,12 +337,14 @@ pub(crate) async fn prepare(
     let saved_thread = turn.saved_thread;
     let tool_scope = turn.tool_scope.clone();
     let origin_run_id = turn.origin_run_id.clone();
+    let facts = turn.facts.clone();
     turn.populate(&mut request, Utc::now());
     Ok(PreparedRun {
         request,
         saved_thread,
         tool_scope,
         origin_run_id,
+        facts,
     })
 }
 

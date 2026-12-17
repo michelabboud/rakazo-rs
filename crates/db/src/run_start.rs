@@ -152,18 +152,19 @@ pub async fn load_origin_steps(
                 valid != Some(true)
             }
         };
-        let has_source = match &origin.source_message_id {
-            None => false,
+        let source_role: Option<String> = match &origin.source_message_id {
+            None => None,
             Some(source_id) => {
                 sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT id FROM messages WHERE id = $1",
+                    "SELECT role FROM messages WHERE id = $1",
                 )
                 .bind(source_id)
                 .fetch_optional(&mut *conn)
                 .await?
-                .is_some()
+                .flatten()
             }
         };
+        let has_source = source_role.is_some();
         let cancelled = origin.status == "cancelled";
         let has_typed_answer = if cancelled {
             origin_reply_matches(conn, ring, run, &origin, is_typed_answer_block).await?
@@ -185,6 +186,7 @@ pub async fn load_origin_steps(
             has_typed_answer,
             group_invalid,
             has_source_message: has_source,
+            source_is_user: source_role.as_deref() == Some("user"),
             has_answered_question,
         });
         if origin.delegated_from.is_none() {

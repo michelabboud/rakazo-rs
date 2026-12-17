@@ -84,9 +84,6 @@ async fn seed(pool: &PgPool, tag: &str) -> Fx {
 
 /// Insert the intended effect and pause the run onto
 /// an approval card carrying `extra` block fields.
-
-/// Insert the intended effect and pause the run onto
-/// an approval card carrying `extra` block fields.
 async fn seed_approval(
     pool: &PgPool,
     fx: &Fx,

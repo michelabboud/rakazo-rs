@@ -43,6 +43,8 @@ struct Scope {
     description: String,
     instructions: String,
     reply_mode: String,
+    fleet_management: bool,
+    conversation_mode: String,
     model_provider: Option<String>,
     model_id: Option<String>,
     bot_model_provider: Option<String>,
@@ -112,6 +114,8 @@ struct Loader<'a> {
     ring: Option<&'a ContentKeyRing>,
     scope: Scope,
     origin_run_id: Option<String>,
+    origin_trigger: Option<String>,
+    origin_source_is_user: bool,
 }
 
 #[derive(FromRow)]
@@ -234,6 +238,8 @@ pub(super) async fn load(
     // only through a proved origin (at most two steps);
     // anything else fails the run with the constant.
     let mut origin_run_id: Option<String> = None;
+    let mut origin_trigger: Option<String> = None;
+    let mut origin_source_is_user = false;
     if rakazo_core::run_origin::is_delegated_run(&scope.trigger)
         && let Some(delegated_from) = &scope.delegated_from_run_id
     {
@@ -255,6 +261,8 @@ pub(super) async fn load(
         ) {
             rakazo_core::run_origin::OriginDecision::Origin(index) => {
                 origin_run_id = Some(steps[index].id.clone());
+                origin_trigger = Some(steps[index].trigger.clone());
+                origin_source_is_user = steps[index].source_is_user;
             }
             rakazo_core::run_origin::OriginDecision::Refused => {
                 return Err(ContextError::OriginUnauthorized);
@@ -279,6 +287,8 @@ pub(super) async fn load(
         ring,
         scope,
         origin_run_id,
+        origin_trigger,
+        origin_source_is_user,
     }
     .turn(run, prompt, model_secret_key)
     .await?;
@@ -513,6 +523,29 @@ impl Loader<'_> {
         } else {
             model_settings::Limits::default()
         };
+        let source_from_person = source.as_ref().is_some_and(|row| row.role == "user")
+            && !source_blocks
+                .iter()
+                .any(|block| matches!(field(block, "kind"), "bot_message_received" | "handoff"));
+        let non_owner_chat = outside
+            || (matches!(
+                self.scope.trigger.as_str(),
+                rakazo_core::runs::run_state::BACKGROUND_HELPER_TRIGGER
+                    | rakazo_core::runs::run_state::HELPER_RESULT_TRIGGER
+            ) && !self.scope.has_origin);
+        let disabled_tools = rakazo_contracts::bots_builtin::disabled_builtin_tool_set(Some(
+            &self.scope.disabled_builtin_tools,
+        ));
+        let facts = facts::build_facts(
+            &mut self,
+            &prompt,
+            source_from_person,
+            non_owner_chat,
+            &disabled_tools,
+            source.as_ref().and_then(|row| row.nonce.clone()),
+            outside,
+        )
+        .await?;
         let tool_scope = {
             let scope = &self.scope;
             let lease = match (&scope.lease_owner, scope.lease_fence) {
@@ -545,17 +578,9 @@ impl Loader<'_> {
                     client_nonce: scope.client_nonce.clone(),
                     timezone: scope.timezone.clone(),
                 },
-                source: crate::run_tools::context::RunSource::classify(
-                    &scope.trigger,
-                    scope.group_id.as_deref(),
-                    scope.member_user_id.as_deref(),
-                    scope.external_id.is_some(),
-                    matches!(scope.trigger.as_str(), "helper" | "helper_result"),
-                ),
+                source: crate::run_tools::context::RunSource::from_facts(&facts),
                 lease,
-                disabled_tools: rakazo_contracts::bots_builtin::disabled_builtin_tool_set(Some(
-                    &scope.disabled_builtin_tools,
-                )),
+                disabled_tools: disabled_tools.clone(),
                 canonical: scope.canonical_run,
             }
         };
@@ -573,22 +598,13 @@ impl Loader<'_> {
             model_id,
             trigger,
             private_chat,
-            has_origin,
             group_name,
             ..
         } = self.scope;
-        let source_from_person = source.as_ref().is_some_and(|row| row.role == "user")
-            && !source_blocks
-                .iter()
-                .any(|block| matches!(field(block, "kind"), "bot_message_received" | "handoff"));
         let owner_turn = matches!(
             trigger.as_str(),
             "user" | "api" | "call_end" | "created" | "routine" | "messaging"
         ) || trigger == "follow_up" && source_from_person;
-        let non_owner_chat = outside || (
-            matches!(trigger.as_str(), rakazo_core::runs::run_state::BACKGROUND_HELPER_TRIGGER
-                | rakazo_core::runs::run_state::HELPER_RESULT_TRIGGER) && !has_origin
-        );
         let named_speakers = !outside && (group_name.is_some() || member_names.len() > 1);
         Ok(Turn {
             prompt,
@@ -606,6 +622,7 @@ impl Loader<'_> {
             model_limits,
             bot_id,
             origin_run_id: self.origin_run_id,
+            facts: Some(facts),
             trigger,
             requester,
             timezone,
@@ -935,6 +952,8 @@ fn history_role(role: &str) -> Result<HistoryRole, ContextError> {
         _ => Err(ContextError::Row),
     }
 }
+
+mod facts;
 
 #[cfg(test)]
 mod tests;
