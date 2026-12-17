@@ -48,6 +48,13 @@ pub enum Decision {
     Refuse { code: &'static str, message: String },
 }
 
+/// What the gate settles before any effect row exists
+/// (TOOL-5 T5-14): proceed, or refuse with no row.
+pub enum GatePlan {
+    Proceed,
+    Refuse { code: &'static str, message: String },
+}
+
 /// Decides whether a prepared call runs, waits, or is
 /// refused. The executor owns recording and claiming; the
 /// gate only decides.
@@ -57,11 +64,31 @@ pub trait CallGate: Send + Sync {
         ctx: Arc<RunToolContext>,
         prepared: &'a PreparedCall,
         row: Option<&'a EffectRow>,
+        execution_id: &'a str,
     ) -> BoxFuture<'a, Decision>;
+
+    /// The pre-record step (TOOL-5): derive facts,
+    /// rewrite the normalized URL into the call, and
+    /// settle refusals that must leave no row.
+    fn plan<'a>(
+        &'a self,
+        _ctx: Arc<RunToolContext>,
+        _spec: &'a ToolSpec,
+        _prepared: &'a mut PreparedCall,
+        _execution_id: &'a str,
+    ) -> BoxFuture<'a, Result<GatePlan, ToolError>> {
+        Box::pin(async { Ok(GatePlan::Proceed) })
+    }
 
     /// Whether this call needs a person's decision at all
     /// (read-only tools without one write no effect row).
-    fn needs_person(&self, ctx: &RunToolContext, prepared: &PreparedCall, spec: &ToolSpec) -> bool;
+    fn needs_person(
+        &self,
+        ctx: &RunToolContext,
+        prepared: &PreparedCall,
+        spec: &ToolSpec,
+        execution_id: &str,
+    ) -> bool;
 }
 
 /// The TOOL-1 default gate: run the call when no approval
@@ -88,6 +115,7 @@ impl CallGate for NoPersonGate {
         ctx: Arc<RunToolContext>,
         prepared: &'a PreparedCall,
         _row: Option<&'a EffectRow>,
+        _execution_id: &'a str,
     ) -> BoxFuture<'a, Decision> {
         Box::pin(async move {
             let name = &prepared.name;
@@ -110,7 +138,13 @@ impl CallGate for NoPersonGate {
         })
     }
 
-    fn needs_person(&self, ctx: &RunToolContext, prepared: &PreparedCall, spec: &ToolSpec) -> bool {
+    fn needs_person(
+        &self,
+        ctx: &RunToolContext,
+        prepared: &PreparedCall,
+        spec: &ToolSpec,
+        _execution_id: &str,
+    ) -> bool {
         default_needs_person(ctx, prepared, spec)
     }
 }
@@ -373,9 +407,26 @@ impl RunToolExecutor {
         if let Some(prepare) = &spec.prepare {
             prepared = prepare(Arc::clone(&ctx), prepared).await?;
         }
+        // TOOL-5 plan step: facts and pre-record refusals
+        // settle before any effect row exists (T5-14).
+        match self
+            .gate
+            .plan(Arc::clone(&ctx), spec, &mut prepared, &call.execution_id)
+            .await?
+        {
+            GatePlan::Proceed => {}
+            GatePlan::Refuse { code, message } => {
+                self.audit(&call.name, AuditOutcome::Denied, None, false, Some(code))
+                    .await;
+                return Ok(ToolOutcome {
+                    value: json!({ "error": message }),
+                    finish: Finish::Continue,
+                });
+            }
+        }
 
         // Read-only calls that need no decision write no row.
-        if spec.access == ToolAccess::ReadOnly && !self.gate.needs_person(&ctx, &prepared, spec) {
+        if spec.access == ToolAccess::ReadOnly && !self.gate.needs_person(&ctx, &prepared, spec, &call.execution_id) {
             return self.run_handler_no_row(spec, call, prepared).await;
         }
         self.execute_with_row(spec, call, prepared).await
@@ -591,17 +642,24 @@ impl RunToolExecutor {
     ) -> Result<ToolOutcome, ToolError> {
         let reviewed = match self
             .gate
-            .decide(Arc::clone(&self.ctx), &prepared, Some(row))
+            .decide(Arc::clone(&self.ctx), &prepared, Some(row), &call.execution_id)
             .await
         {
             Decision::Run { reviewed } => reviewed,
             Decision::Paused => {
                 self.note_finish(Finish::Pause);
-                return Ok(ToolOutcome { value: json!({ "paused": true }), finish: Finish::Pause });
+                let value = rakazo_adapters::tools_executor::approval_paused_result(
+                    &prepared.name,
+                    &call.execution_id,
+                    &row.idempotency_key,
+                );
+                return Ok(ToolOutcome { value, finish: Finish::Pause });
             }
             Decision::Refuse { code, message } => {
                 let refused = if code == "approval_unavailable" {
                     json!({ "refused": "unavailable" })
+                } else if code == "action_denied_repeat" {
+                    json!({ "refused": "repeat" })
                 } else {
                     json!({ "refused": code })
                 };

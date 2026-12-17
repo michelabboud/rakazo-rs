@@ -427,6 +427,7 @@ impl CallGate for LeaseFlipGate {
         _ctx: Arc<RunToolContext>,
         _prepared: &'a PreparedCall,
         _row: Option<&'a EffectRow>,
+        _execution_id: &'a str,
     ) -> BoxFuture<'a, Decision> {
         Box::pin(async move {
             sqlx::query(r#"UPDATE runs SET "leaseOwner" = 'someone-else' WHERE id = $1"#)
@@ -438,7 +439,13 @@ impl CallGate for LeaseFlipGate {
         })
     }
 
-    fn needs_person(&self, _ctx: &RunToolContext, _prepared: &PreparedCall, _spec: &ToolSpec) -> bool {
+    fn needs_person(
+        &self,
+        _ctx: &RunToolContext,
+        _prepared: &PreparedCall,
+        _spec: &ToolSpec,
+        _execution_id: &str,
+    ) -> bool {
         false
     }
 }
