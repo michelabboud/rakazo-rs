@@ -17,6 +17,7 @@ reqwest = { workspace = true }
 futures-util = "0.3"
 getrandom = "0.3"
 sqlx = { workspace = true }
+sha2 = "0.10"
 rakazo-contracts = { path = "../../crates/contracts" }
 rakazo-core = { path = "../../crates/core" }
 rakazo-db = { path = "../../crates/db" }

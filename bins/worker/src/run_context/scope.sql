@@ -24,7 +24,12 @@ SELECT t.id AS thread_id, b."spaceId" AS space_id, b.id AS bot_id, b."userId" AS
        f."computerPromptHash" IS NOT NULL AS isolated_routine,
        (f."endsAt" IS NOT NULL AND f.active AND f."nextRunAt" IS NULL) AS routine_at_end,
        f.crons AS routine_crons, (f.watch IS NOT NULL AND f.watch <> 'null'::jsonb) AS routine_watches,
-       f.timezone AS routine_zone, r."lateSince" AS late_since
+       f.timezone AS routine_zone, r."lateSince" AS late_since,
+       s."organizationId" AS organization_id,
+       b."disabledBuiltinTools" AS disabled_builtin_tools,
+       r."taskId" AS task_id, t."groupId" AS group_id,
+       t."memberUserId" AS member_user_id, r."clientNonce" AS client_nonce,
+       r."leaseFence" AS lease_fence, r."leaseOwner" AS lease_owner
 FROM public.rakazo_runs w
 LEFT JOIN runs r ON r.id = w.run_id
 JOIN bots b ON b.id = w.bot_id AND b."spaceId" = COALESCE(w.space_id, r."spaceId")

@@ -1,0 +1,24 @@
+//! How a bot's run gets its tools (TOOL-1): the per-run
+//! registry, the context each tool receives, and the one
+//! path every call takes. Areas add one `register` fn here
+//! plus one line in `register_areas`, in alphabetical
+//! order between the markers.
+
+pub mod context;
+pub mod occurrence;
+pub mod probe;
+pub mod registry;
+pub mod reply;
+pub mod schema;
+
+pub use context::{RunSource, RunToolContext, RunToolScope, ToolDeps};
+pub use registry::{Registry, ToolRegistrar};
+
+/// Register every area's tools. Empty until the first
+/// tool area lands (ACC-23); the framework itself needs
+/// no lines of its own.
+pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
+    // areas:start
+    // areas:end
+    let _ = registrar;
+}

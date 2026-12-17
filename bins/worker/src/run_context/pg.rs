@@ -69,6 +69,14 @@ struct Scope {
     routine_watches: bool,
     routine_zone: Option<String>,
     late_since: PgTimestamp,
+    organization_id: String,
+    disabled_builtin_tools: Vec<String>,
+    task_id: Option<String>,
+    group_id: Option<String>,
+    member_user_id: Option<String>,
+    client_nonce: Option<String>,
+    lease_fence: Option<i32>,
+    lease_owner: Option<String>,
 }
 
 impl Scope {
@@ -429,6 +437,52 @@ impl Loader<'_> {
         } else {
             model_settings::Limits::default()
         };
+        let tool_scope = {
+            let scope = &self.scope;
+            let lease = match (&scope.lease_owner, scope.lease_fence) {
+                (Some(owner), Some(fence)) if scope.canonical_run => {
+                    Some(crate::run_tools::context::RunLease {
+                        owner: owner.clone(),
+                        fence,
+                        copy_fence: run.fence,
+                    })
+                }
+                _ => None,
+            };
+            crate::run_tools::context::RunToolScope {
+                run: crate::run_tools::context::RunScope {
+                    run_id: run.run_id.clone(),
+                    task_id: scope.task_id.clone(),
+                    attempt_id: None,
+                    space_id: scope.space_id.clone(),
+                    organization_id: scope.organization_id.clone(),
+                    bot_id: scope.bot_id.clone(),
+                    bot_name: scope.name.clone(),
+                    bot_owner_id: scope.owner_id.clone(),
+                    user_id: scope.user_id.clone(),
+                    thread_id: scope.thread_id.clone(),
+                    group_id: scope.group_id.clone(),
+                    private_member_id: scope.member_user_id.clone(),
+                    trigger: scope.trigger.clone(),
+                    routine_id: scope.routine_id.clone(),
+                    source_message_id: scope.source_id.clone(),
+                    client_nonce: scope.client_nonce.clone(),
+                    timezone: scope.timezone.clone(),
+                },
+                source: crate::run_tools::context::RunSource::classify(
+                    &scope.trigger,
+                    scope.group_id.as_deref(),
+                    scope.member_user_id.as_deref(),
+                    scope.external_id.is_some(),
+                    matches!(scope.trigger.as_str(), "helper" | "helper_result"),
+                ),
+                lease,
+                disabled_tools: rakazo_contracts::bots_builtin::disabled_builtin_tool_set(Some(
+                    &scope.disabled_builtin_tools,
+                )),
+                canonical: scope.canonical_run,
+            }
+        };
         let Scope {
             bot_id,
             user_id,
@@ -490,6 +544,7 @@ impl Loader<'_> {
             historical_summary,
             messages,
             steering,
+            tool_scope: Some(tool_scope),
         })
     }
 

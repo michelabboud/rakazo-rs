@@ -128,6 +128,9 @@ struct Turn {
     historical_summary: Option<(String, i32)>,
     messages: Vec<Message>,
     steering: Vec<String>,
+    /// The tool-registry scope (TOOL-1); `None` on the
+    /// prompt-only and memory paths.
+    tool_scope: Option<crate::run_tools::context::RunToolScope>,
 }
 
 struct RoutineTurn {
@@ -163,6 +166,7 @@ impl Turn {
             historical_summary: None,
             messages: Vec::new(),
             steering: Vec::new(),
+            tool_scope: None,
         }
     }
 
@@ -280,6 +284,9 @@ pub(crate) struct PreparedRun {
     pub(crate) request: AgentRunRequest,
     /// The thread row exists, so the reply is saved there.
     pub(crate) saved_thread: bool,
+    /// The tool registry scope (TOOL-1); `None` in memory
+    /// mode and on prompt-only turns.
+    pub(crate) tool_scope: Option<crate::run_tools::context::RunToolScope>,
 }
 
 pub(crate) async fn prepare(
@@ -312,10 +319,12 @@ pub(crate) async fn prepare(
         request.model.id = model_id.clone();
     }
     let saved_thread = turn.saved_thread;
+    let tool_scope = turn.tool_scope.clone();
     turn.populate(&mut request, Utc::now());
     Ok(PreparedRun {
         request,
         saved_thread,
+        tool_scope,
     })
 }
 

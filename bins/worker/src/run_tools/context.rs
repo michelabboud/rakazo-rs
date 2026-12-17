@@ -1,0 +1,394 @@
+//! The context one tool call runs under (TOOL-1): the run's
+//! loaded scope, its source classification, the lease its
+//! writes are checked against, and the transaction helpers
+//! every area shares. All ids come from the loaded scope,
+//! never from tool arguments.
+
+use std::any::{Any, TypeId};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rakazo_adapters::types::AbortSignal;
+use rakazo_auth::content_rows::ContentKeyRing;
+use rakazo_core::secret_values::SecretValues;
+use rakazo_db::queue::PgJobQueue;
+use rakazo_db::tenant::{Tenant, TenantError};
+use sqlx::{PgPool, Postgres, Transaction};
+
+use super::reply::ToolError;
+
+/// Long-lived things an area builds its own clients from,
+/// once, in `register`.
+#[derive(Clone)]
+pub struct ToolDeps {
+    pub pool: PgPool,
+    pub ring: Option<Arc<ContentKeyRing>>,
+    pub queue: Arc<PgJobQueue>,
+    pub env: EnvFn,
+}
+
+/// Read one process environment variable (injected so tests
+/// need no process-env mutation).
+pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+impl ToolDeps {
+    pub fn from_pool(pool: PgPool, ring: Option<Arc<ContentKeyRing>>) -> Self {
+        Self {
+            queue: Arc::new(PgJobQueue::new(pool.clone())),
+            pool,
+            ring,
+            env: Arc::new(|name| std::env::var(name).ok()),
+        }
+    }
+}
+
+/// The run's identity and scope, loaded once at turn start.
+#[derive(Clone, Debug)]
+pub struct RunScope {
+    pub run_id: String,
+    pub task_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub space_id: String,
+    pub organization_id: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_owner_id: String,
+    pub user_id: String,
+    pub thread_id: String,
+    pub group_id: Option<String>,
+    pub private_member_id: Option<String>,
+    pub trigger: String,
+    pub routine_id: Option<String>,
+    pub source_message_id: Option<String>,
+    pub client_nonce: Option<String>,
+    pub timezone: Option<String>,
+}
+
+/// Where a run's trigger came from (TS `run-state.ts` source
+/// classification, TOOL-39 facts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunSource {
+    /// A chat the run's person started, in a direct shared chat.
+    OwnerStarted,
+    /// An outside (messaging) conversation.
+    Outside,
+    /// A group chat.
+    Group,
+    /// The person's private bot chat.
+    PrivateChat,
+    /// A background helper's work.
+    BackgroundHelper,
+}
+
+impl RunSource {
+    /// Classify from loaded scope facts. `member_user_id` is
+    /// the thread's private member, `external` marks an
+    /// outside conversation, `helper` a delegated/helper run.
+    pub fn classify(
+        trigger: &str,
+        group_id: Option<&str>,
+        member_user_id: Option<&str>,
+        external: bool,
+        helper: bool,
+    ) -> RunSource {
+        if helper
+            || matches!(
+                trigger,
+                rakazo_core::runs::run_state::BACKGROUND_HELPER_TRIGGER
+                    | rakazo_core::runs::run_state::HELPER_RESULT_TRIGGER
+            )
+        {
+            return RunSource::BackgroundHelper;
+        }
+        if group_id.is_some() {
+            return RunSource::Group;
+        }
+        if member_user_id.is_some() {
+            return RunSource::PrivateChat;
+        }
+        if external {
+            return RunSource::Outside;
+        }
+        RunSource::OwnerStarted
+    }
+
+    /// Whether the run's person started this chat (the
+    /// `owner_started` gates of ACC-23 O1/P1 read this).
+    pub fn owner_started(self) -> bool {
+        matches!(self, RunSource::OwnerStarted | RunSource::PrivateChat)
+    }
+
+    pub fn is_outside(self) -> bool {
+        matches!(self, RunSource::Outside)
+    }
+}
+
+/// The canonical run lease this attempt holds: `fence` is
+/// `runs."leaseFence"` (int4), `copy_fence` the mirror's
+/// `rakazo_runs.fence` (int8) — never compare one with the
+/// other's column.
+#[derive(Clone, Debug)]
+pub struct RunLease {
+    pub owner: String,
+    pub fence: i32,
+    pub copy_fence: i64,
+}
+
+/// What the turn loader read for the tool registry: the
+/// scope, its source, the lease (absent on a public task run
+/// without a canonical row), and the bot's disabled tools.
+#[derive(Clone, Debug)]
+pub struct RunToolScope {
+    pub run: RunScope,
+    pub source: RunSource,
+    pub lease: Option<RunLease>,
+    pub disabled_tools: HashSet<String>,
+    pub canonical: bool,
+}
+
+/// Per-attempt mutable tool state, shared by every call of
+/// the run through the context's `Arc`.
+#[derive(Default)]
+pub struct RunToolState {
+    tainted: AtomicBool,
+    tainted_beyond_own_computer: AtomicBool,
+    handed_off: AtomicBool,
+    consumed_effects: Mutex<HashSet<String>>,
+    search_result_urls: Mutex<BTreeSet<String>>,
+}
+
+impl RunToolState {
+    pub fn is_tainted(&self) -> bool {
+        self.tainted.load(Ordering::SeqCst)
+    }
+
+    pub fn taint(&self) {
+        self.tainted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_tainted_beyond_own_computer(&self) -> bool {
+        self.tainted_beyond_own_computer.load(Ordering::SeqCst)
+    }
+
+    pub fn taint_beyond_own_computer(&self) {
+        self.tainted_beyond_own_computer.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_handed_off(&self) -> bool {
+        self.handed_off.load(Ordering::SeqCst)
+    }
+
+    pub fn hand_off(&self) {
+        self.handed_off.store(true, Ordering::SeqCst);
+    }
+
+    pub fn mark_effect_consumed(&self, effect_id: &str) {
+        if let Ok(mut consumed) = self.consumed_effects.lock() {
+            consumed.insert(effect_id.to_owned());
+        }
+    }
+
+    pub fn effect_consumed(&self, effect_id: &str) -> bool {
+        self.consumed_effects
+            .lock()
+            .map(|consumed| consumed.contains(effect_id))
+            .unwrap_or(false)
+    }
+
+    pub fn add_search_result_url(&self, url: &str) {
+        if let Ok(mut urls) = self.search_result_urls.lock() {
+            urls.insert(url.to_owned());
+        }
+    }
+
+    pub fn search_result_urls(&self) -> BTreeSet<String> {
+        self.search_result_urls.lock().map(|urls| urls.clone()).unwrap_or_default()
+    }
+}
+
+/// One lazily built value per type per attempt, for what an
+/// area keeps during the run. Never stored.
+#[derive(Default)]
+pub struct AreaState {
+    values: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+}
+
+impl AreaState {
+    pub fn get_or_init<T>(&self) -> Arc<T>
+    where
+        T: Default + Send + Sync + 'static,
+    {
+        let key = TypeId::of::<T>();
+        {
+            let guard = self.values.lock().expect("area state lock");
+            if let Some(existing) = guard.get(&key) {
+                return Arc::clone(existing)
+                    .downcast::<T>()
+                    .map_err(|_| ())
+                    .expect("area state type");
+            }
+        }
+        let mut guard = self.values.lock().expect("area state lock");
+        let entry = guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(T::default()) as Arc<dyn Any + Send + Sync>);
+        Arc::clone(entry)
+            .downcast::<T>()
+            .map_err(|_| ())
+            .expect("area state type")
+    }
+}
+
+/// Everything one call of one run may touch. Valid only for
+/// the run's own user, bot, thread and space.
+pub struct RunToolContext {
+    pub deps: ToolDeps,
+    pub run: RunScope,
+    pub source: RunSource,
+    pub lease: Option<RunLease>,
+    pub signal: AbortSignal,
+    pub state: RunToolState,
+    /// Tool names offered to the model this run.
+    pub offered: BTreeSet<String>,
+    pub areas: AreaState,
+    secrets: Mutex<SecretValues>,
+}
+
+impl RunToolContext {
+    pub fn new(
+        deps: ToolDeps,
+        scope: RunToolScope,
+        signal: AbortSignal,
+        offered: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            deps,
+            run: scope.run,
+            source: scope.source,
+            lease: scope.lease,
+            signal,
+            state: RunToolState::default(),
+            offered,
+            areas: AreaState::default(),
+            secrets: Mutex::new(SecretValues::new()),
+        }
+    }
+
+    pub fn add_secrets(&self, values: impl IntoIterator<Item = String>) {
+        if let Ok(mut secrets) = self.secrets.lock() {
+            secrets.add(values);
+        }
+    }
+
+    pub fn secret_values(&self) -> Vec<String> {
+        self.secrets
+            .lock()
+            .map(|secrets| secrets.list().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        match self.secrets.lock() {
+            Ok(secrets) => secrets.redact(text),
+            Err(_) => text.to_owned(),
+        }
+    }
+
+    fn tenant(&self) -> Tenant<'_> {
+        Tenant {
+            space_id: &self.run.space_id,
+            user_id: &self.run.user_id,
+        }
+    }
+
+    /// Space and membership locked (share), then this run's
+    /// row FOR SHARE with the lease checked. A former member,
+    /// paused or deleting space, or a moved lease answers
+    /// `RunLost` and nothing is written.
+    pub async fn begin_write(&self) -> Result<Transaction<'_, Postgres>, ToolError> {
+        self.begin_write_inner(None).await
+    }
+
+    /// The same, but the named thread row is locked FOR
+    /// UPDATE before the run row (lock order: space and
+    /// membership, thread, run — never a thread after the run).
+    pub async fn begin_thread_write(
+        &self,
+        thread_id: &str,
+    ) -> Result<Transaction<'_, Postgres>, ToolError> {
+        self.begin_write_inner(Some(thread_id)).await
+    }
+
+    /// Space and membership checked; no run lock. For reads.
+    pub async fn begin_read(&self) -> Result<Transaction<'_, Postgres>, ToolError> {
+        let (tx, _membership) = self
+            .tenant()
+            .begin(&self.deps.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
+            .await
+            .map_err(|error| match error {
+                TenantError::Database(error) => {
+                    tracing::warn!(error = %error, "tool read transaction failed");
+                    ToolError::Storage
+                }
+                TenantError::NoMembership | TenantError::Paused | TenantError::Deleting => {
+                    ToolError::RunLost
+                }
+            })?;
+        Ok(tx)
+    }
+
+    async fn begin_write_inner(
+        &self,
+        thread_id: Option<&str>,
+    ) -> Result<Transaction<'_, Postgres>, ToolError> {
+        let lease = self.lease.clone().ok_or(ToolError::RunLost)?;
+        let (mut tx, _membership) = self
+            .tenant()
+            .begin(&self.deps.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
+            .await
+            .map_err(|error| match error {
+                TenantError::Database(error) => {
+                    tracing::warn!(error = %error, "tool write transaction failed");
+                    ToolError::Storage
+                }
+                TenantError::NoMembership | TenantError::Paused | TenantError::Deleting => {
+                    ToolError::RunLost
+                }
+            })?;
+        if let Some(thread_id) = thread_id {
+            let locked: Option<String> = sqlx::query_scalar(
+                r#"SELECT id FROM threads WHERE id = $1 AND "spaceId" = $2 FOR UPDATE"#,
+            )
+            .bind(thread_id)
+            .bind(&self.run.space_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "tool thread lock failed");
+                ToolError::Storage
+            })?;
+            if locked.is_none() {
+                return Err(ToolError::RunLost);
+            }
+        }
+        let held: Option<String> = sqlx::query_scalar(
+            r#"SELECT id FROM runs WHERE id = $1 AND "spaceId" = $2 AND status = 'running'
+               AND "leaseFence" = $3 AND "leaseOwner" = $4 FOR SHARE"#,
+        )
+        .bind(&self.run.run_id)
+        .bind(&self.run.space_id)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "tool run lease check failed");
+            ToolError::Storage
+        })?;
+        if held.is_none() {
+            return Err(ToolError::RunLost);
+        }
+        Ok(tx)
+    }
+}
