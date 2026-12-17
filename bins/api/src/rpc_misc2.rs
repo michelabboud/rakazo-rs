@@ -162,77 +162,10 @@ fn char_len(value: &str) -> usize {
     value.chars().count()
 }
 
-/// TS `urlSite` (core egress): http(s) only; site is the registrable
-/// domain (last two labels, three under common multi-part suffixes),
-/// the host itself for IP literals, lowercased.
+/// TS `urlSite` (core egress, TOOL-36): the matcher lives
+/// in `rakazo_core::sites` with the public suffix list.
 fn url_site(input: &str) -> Option<String> {
-    let (scheme, rest) = input.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    if hostport.is_empty() {
-        return None;
-    }
-    let host = if let Some(end) = hostport.strip_prefix('[').and_then(|h| h.find(']')) {
-        &hostport[1..1 + end]
-    } else {
-        hostport.split(':').next().unwrap_or("")
-    };
-    let host = host.trim().to_lowercase().trim_end_matches('.').to_string();
-    if host.is_empty() || host.len() > 253 {
-        return None;
-    }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return Some(host);
-    }
-    if !host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        || host.starts_with('.')
-        || host.contains("..")
-        || host.ends_with('-')
-    {
-        return None;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.iter().any(|l| l.is_empty() || l.len() > 63) {
-        return None;
-    }
-    // Multi-part ICANN suffixes and shared-host private suffixes
-    // (tldts with private domains allowed, as in TS `hostSite`): the
-    // registrable site is one label past the suffix either way.
-    const MULTI: [&str; 16] = [
-        "co.uk",
-        "org.uk",
-        "com.au",
-        "net.au",
-        "co.jp",
-        "com.br",
-        "co.nz",
-        "com.cn",
-        "github.io",
-        "gitlab.io",
-        "netlify.app",
-        "vercel.app",
-        "pages.dev",
-        "web.app",
-        "firebaseapp.com",
-        "azurewebsites.net",
-    ];
-    let suffix2 = if labels.len() >= 2 {
-        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
-    } else {
-        String::new()
-    };
-    let take = if labels.len() >= 3 && MULTI.contains(&suffix2.as_str()) {
-        3
-    } else {
-        2
-    };
-    let take = take.min(labels.len());
-    Some(labels[labels.len() - take..].join("."))
+    rakazo_core::sites::url_site(input)
 }
 
 /// TS favicon origin check: http(s) origin with a host; port if present
