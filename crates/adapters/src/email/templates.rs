@@ -237,16 +237,10 @@ pub fn model_credit(
             label: button,
             href: format!("{origin}/app"),
         },
-        Block::Text(fill(
-            &connect,
-            &[(
-                "signIn",
-                vec![Inline::Link {
-                    text: "Sign in to Rakazo".to_string(),
-                    href: format!("{origin}/app/sign-in?next=%2Fonboarding%2Fmodel"),
-                }],
-            )],
-        )),
+        Block::Text(vec![Inline::Link {
+            text: connect,
+            href: format!("{origin}/app/sign-in?next=%2Fonboarding%2Fmodel"),
+        }]),
     ];
     Ok(render(
         user_email,
@@ -286,6 +280,47 @@ pub fn agent_import(
             label: button,
             href: format!("{origin}/app/sign-in?next=%2Fapp%3Fimport"),
         },
+    ];
+    Ok(render(
+        user_email,
+        locale,
+        &subject,
+        &blocks,
+        Some(unsubscribe_url),
+        None,
+    ))
+}
+
+/// The referral mail (ACC-22 R7): the invited-trial weeks in
+/// the body, the app link, and the unsubscribe link.
+pub fn referral(
+    copy: &EmailCopy,
+    user_name: &str,
+    user_email: &str,
+    app_url: &str,
+    unsubscribe_url: &str,
+    locale: &str,
+) -> Result<TransactionalEmail, String> {
+    let id = EmailCopyId::Referral;
+    let subject = copy.text(id, locale, "subject", &[])?;
+    let weeks = rakazo_contracts::billing::INVITED_TRIAL_WEEKS.to_string();
+    let body = copy.text(id, locale, "body", &[("weeks", weeks.as_str())])?;
+    let link = copy.text(id, locale, "link", &[])?;
+    let after_link = copy.text(id, locale, "afterLink", &[])?;
+    let signature = copy.text(id, locale, "signature", &[])?;
+    let blocks = vec![
+        text_block(&greeting(locale, user_name)),
+        Block::Text(vec![
+            Inline::Text(body),
+            Inline::Text(" ".to_string()),
+            Inline::Link {
+                text: link,
+                href: app_url.to_string(),
+            },
+            Inline::Text(" ".to_string()),
+            Inline::Text(after_link),
+        ]),
+        text_block(&signature),
     ];
     Ok(render(
         user_email,

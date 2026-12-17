@@ -89,6 +89,7 @@ async fn serve_until_shutdown(
     if let Some(hub) = &device_hub {
         hub.close().await;
     }
+    rakazo_api::referral_mail::stop().await;
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.

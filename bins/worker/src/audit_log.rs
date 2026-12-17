@@ -84,7 +84,10 @@ impl AuditLogConfig {
 fn validate_webhook_url(url: &str) -> Result<(), String> {
     let refused = || "AUDIT_LOG_WEBHOOK_URL must be an https URL".to_owned();
     let parsed = reqwest::Url::parse(url).map_err(|_| refused())?;
-    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    );
     if parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback) {
         Ok(())
     } else {

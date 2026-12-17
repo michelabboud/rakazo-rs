@@ -183,7 +183,7 @@ pub fn routes_from(pool: Option<PgPool>, secret: Option<String>) -> Router {
 }
 
 /// The auth origin (`BETTER_AUTH_URL`, TS `env.authUrl`).
-fn origin_from_env() -> String {
+pub fn origin_from_env() -> String {
     std::env::var("BETTER_AUTH_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())

@@ -6,10 +6,11 @@
 
 pub mod copy;
 pub mod layout;
+pub mod lifecycle;
 pub mod locale;
 pub mod templates;
 
 pub use copy::{EmailCopy, EmailCopyId, deployment_copy};
 pub use layout::{Block, Inline, render};
 pub use locale::{email_locale, greeting, match_ui_locale, translate};
-pub use templates::{agent_import, model_credit, welcome};
+pub use templates::{agent_import, model_credit, referral, welcome};

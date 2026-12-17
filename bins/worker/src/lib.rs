@@ -17,6 +17,7 @@ pub mod config;
 pub mod dispatch;
 pub mod drain;
 pub mod health;
+pub mod lifecycle_mail;
 pub mod messaging_delivery;
 pub mod queue;
 pub mod routines;

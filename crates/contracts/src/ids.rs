@@ -257,7 +257,7 @@ pub struct Actor {
     pub is_deployment_owner: bool,
 }
 
-fn is_valid_email(value: &str) -> bool {
+pub fn is_valid_email(value: &str) -> bool {
     if value.chars().any(char::is_whitespace) {
         return false;
     }

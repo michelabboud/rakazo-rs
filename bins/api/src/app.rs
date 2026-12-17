@@ -736,6 +736,7 @@ fn build_router(
     };
     let product_mail_pool = match &bts_store { rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()), _ => None };
     if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store && let Some(secret) = auth_store.secret() {
+        crate::referral_mail::start_if_enabled(pg_store.pool().clone(), secret.clone());
         crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret));
     }
     let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
