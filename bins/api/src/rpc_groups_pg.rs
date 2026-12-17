@@ -92,7 +92,7 @@ fn build_router(state: GroupsPgState, guard: Option<SignedInGuard>) -> Router {
 }
 
 /// The app mount: Postgres serves vault without its group
-/// routes plus these three procedures; memory mode keeps
+/// routes plus these nine procedures; memory mode keeps
 /// the seeded vault router whole.
 pub fn mount(pool: Option<PgPool>, supervisor: Arc<dyn ComputerSupervisor>) -> Router {
     match pool {

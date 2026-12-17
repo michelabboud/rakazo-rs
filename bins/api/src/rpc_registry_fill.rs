@@ -114,12 +114,12 @@ use crate::{
 
 /// Router over fresh in-memory stores (no auth guard: typed 401s).
 pub fn router() -> Router {
-    build_router(FillState::fresh(), None)
+    build_router(FillState::fresh(), None, true)
 }
 
 /// Router with the `signedIn` guard over fresh in-memory stores.
 pub fn router_with_guard(guard: SignedInGuard) -> Router {
-    build_router(FillState::fresh(), Some(guard))
+    build_router(FillState::fresh(), Some(guard), true)
 }
 
 /// Router over caller-supplied stores (no auth guard: typed 401s).
@@ -128,13 +128,13 @@ pub fn router_with_guard(guard: SignedInGuard) -> Router {
 /// `threads.exportMarkdown` read the same rows `rpc_bts`/`rpc_bots2`
 /// write.
 pub fn router_with_store(bts: Arc<InMemoryStore>, fill: Arc<FillStore>) -> Router {
-    build_router(FillState::fresh().with_stores(bts, fill), None)
+    build_router(FillState::fresh().with_stores(bts, fill), None, true)
 }
 
 /// Router with the `signedIn` guard over a caller-built [`FillState`]
 /// (tests point the updater client at a stub sidecar this way).
 pub fn router_with_guard_state(state: FillState, guard: SignedInGuard) -> Router {
-    build_router(state, Some(guard))
+    build_router(state, Some(guard), true)
 }
 
 /// Router with the `signedIn` guard, caller stores, and the shared
@@ -148,6 +148,7 @@ pub fn router_with_guard_and_store_and_auth(
     build_router(
         FillState::fresh().with_stores(bts, fill).with_auth(auth),
         Some(guard),
+        true,
     )
 }
 
@@ -160,6 +161,23 @@ pub(crate) fn router_with_store_and_auth(
     build_router(
         FillState::fresh().with_stores(bts, fill).with_auth(auth),
         None,
+        true,
+    )
+}
+
+/// The app mount under the app-wide guard, with the
+/// threads export included only in memory mode (ORG-31:
+/// Postgres serves it from the thread-reads mount).
+pub(crate) fn router_with_store_and_auth_pg(
+    bts: Arc<InMemoryStore>,
+    fill: Arc<FillStore>,
+    auth: Arc<crate::auth_routes::AuthStore>,
+    include_export: bool,
+) -> Router {
+    build_router(
+        FillState::fresh().with_stores(bts, fill).with_auth(auth),
+        None,
+        include_export,
     )
 }
 
@@ -169,7 +187,7 @@ pub fn router_with_guard_and_store(
     fill: Arc<FillStore>,
     guard: SignedInGuard,
 ) -> Router {
-    build_router(FillState::fresh().with_stores(bts, fill), Some(guard))
+    build_router(FillState::fresh().with_stores(bts, fill), Some(guard), true)
 }
 
 /// Shared state for every fill procedure: the BTS store (owned by
@@ -262,7 +280,11 @@ impl FillState {
     }
 }
 
-fn build_router(state: FillState, guard: Option<SignedInGuard>) -> Router {
+fn build_router(
+    state: FillState,
+    guard: Option<SignedInGuard>,
+    include_export: bool,
+) -> Router {
     let router = Router::new()
         .route("/rpc/releaseFreshness", post(release_freshness))
         .route("/rpc/security/events", post(security_events))
@@ -342,7 +364,6 @@ fn build_router(state: FillState, guard: Option<SignedInGuard>) -> Router {
         .route("/rpc/skills/appendEvent", post(skills_append_event))
         .route("/rpc/skills/snapshot", post(skills_snapshot))
         .route("/rpc/skills/remove", post(skills_remove))
-        .route("/rpc/threads/exportMarkdown", post(threads_export_markdown))
         .route(
             "/rpc/threads/confirmCallAnswer",
             post(threads_confirm_call_answer),
@@ -355,7 +376,13 @@ fn build_router(state: FillState, guard: Option<SignedInGuard>) -> Router {
         .route("/rpc/updater/status", post(updater_status))
         .route("/rpc/updater/check", post(updater_check))
         .route("/rpc/updater/apply", post(updater_apply))
-        .with_state(state);
+        ;
+    let router = if include_export {
+        router.route("/rpc/threads/exportMarkdown", post(threads_export_markdown))
+    } else {
+        router
+    };
+    let router = router.with_state(state);
     match guard {
         Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
         None => router,

@@ -2827,18 +2827,33 @@ pub struct Threads2State {
 /// Router without the auth guard: handlers see no actor extension and
 /// answer typed 401 (mirroring `rpc_bts`).
 pub fn router(store: Arc<Threads2Store>) -> Router {
-    build_router(Threads2State { store }, None)
+    build_router(Threads2State { store }, None, true)
+}
+
+/// Router without the head/get reads: in Postgres mode
+/// the thread-reads mount serves them over the real
+/// tables (ORG-31), so the seeded reads must not shadow.
+pub fn router_without_reads(store: Arc<Threads2Store>) -> Router {
+    build_router(Threads2State { store }, None, false)
 }
 
 /// Router with the `signedIn` guard layered over these procedures only.
 pub fn router_with_guard(store: Arc<Threads2Store>, guard: SignedInGuard) -> Router {
-    build_router(Threads2State { store }, Some(guard))
+    build_router(Threads2State { store }, Some(guard), true)
 }
 
-fn build_router(state: Threads2State, guard: Option<SignedInGuard>) -> Router {
-    let router = Router::new()
-        .route("/rpc/threads/head", post(threads_head))
-        .route("/rpc/threads/get", post(threads_get))
+fn build_router(
+    state: Threads2State,
+    guard: Option<SignedInGuard>,
+    include_reads: bool,
+) -> Router {
+    let mut router = Router::new();
+    if include_reads {
+        router = router
+            .route("/rpc/threads/head", post(threads_head))
+            .route("/rpc/threads/get", post(threads_get));
+    }
+    let router = router
         .route("/rpc/threads/pins", post(threads_pins))
         .route("/rpc/threads/setPin", post(threads_set_pin))
         .route("/rpc/threads/react", post(threads_react))

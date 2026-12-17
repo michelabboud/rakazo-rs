@@ -9,6 +9,7 @@
 pub mod api_keys;
 pub mod content_crypto;
 pub mod content_rows;
+pub mod chat_export;
 pub mod kdf;
 pub mod mcp_oauth;
 pub mod oauth_tokens;

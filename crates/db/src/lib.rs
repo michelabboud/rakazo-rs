@@ -79,6 +79,7 @@ pub mod organization_members;
 pub mod row_cascade;
 pub mod groups;
 pub mod group_rows;
+pub mod thread_snapshot;
 pub(crate) mod text_limits;
 
 pub use branch_db::{

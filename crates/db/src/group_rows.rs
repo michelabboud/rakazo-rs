@@ -57,7 +57,7 @@ pub enum GroupFilter {
 /// The send keyring from the environment (mirrors the
 /// store's `configured_send_keyring`): sealed previews
 /// open through it; without it plaintext still reads.
-fn send_keyring() -> Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>> {
+pub(crate) fn send_keyring() -> Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>> {
     use rakazo_auth::content_rows::master_keys_from_env;
     let key = std::env::var_os("ENCRYPTION_KEY")?;
     let key = key.into_string().ok()?;

@@ -14,6 +14,7 @@ pub mod routines;
 pub mod threads;
 
 pub mod approvals;
+pub mod messages;
 pub mod messaging_commands;
 pub mod runs;
 

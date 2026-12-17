@@ -671,13 +671,8 @@ fn build_router(
     });
     // meetings.ask reads transcripts from the same store as the meetings router.
     let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
-    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth(
-        store.clone(),
-        std::sync::Arc::new(
-            crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone()),
-        ),
-        std::sync::Arc::new(auth_store.clone()),
-    );
+    let fill_store = crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone());
+    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(store.clone(), std::sync::Arc::new(fill_store), std::sync::Arc::new(auth_store.clone()), state.pool.is_none());
     // Routines use the same actor and bot store as conversations.
     let rrsm_router = match &bts_store {
         rpc_bts::BtsStore::Postgres(pg_store) => {
@@ -768,9 +763,7 @@ fn build_router(
         .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(
             mcp_store,
         )))
-        .merge(crate::rpc_threads2::router(std::sync::Arc::new(
-            threads_store,
-        )))
+        .merge(crate::rpc_thread_reads_pg::mount(state.pool.clone(), std::sync::Arc::new(threads_store)))
         .merge(computer_router)
         .merge(match &product_mail_pool { Some(pool) => crate::rpc_orgs_pg::router(crate::rpc_orgs_pg::OrgsPgState::new(pool.clone(), crate::browser_egress_routes::web_origin_from_env(), crate::auth_routes::AuthMailQueue::current(), auth_store.secret().unwrap_or_default(), auth_store.email_enabled())), None => crate::rpc_orgs::router() })
         .merge(crate::rpc_models2::router())
