@@ -3311,15 +3311,48 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store.
 pub fn router_with_store(store: Arc<Billing2Store>) -> Router {
-    build_router(store, None)
+    build_router(store, None, false)
+}
+
+/// The PG billing service's procedures (BIL-9/BIL-10/
+/// BIL-12): served by `billing_pg` in PG mode, so the
+/// memory twin must not register them again (axum
+/// refuses overlapping routes).
+const PG_BILLING_PROCEDURES: [(&str, &str); 9] = [
+    ("billing", "status"),
+    ("billing", "refresh"),
+    ("billing", "computerUsage"),
+    ("billing", "claimReferral"),
+    ("billing", "redeemCreditCode"),
+    ("accessGrants", "list"),
+    ("accessGrants", "codes"),
+    ("accessGrants", "create"),
+    ("accessGrants", "revoke"),
+];
+
+/// PG-mode router: the procedures `billing_pg` serves
+/// are left to it; the rest stay on the memory twin
+/// until their packages land.
+pub fn router_with_store_pg(store: Arc<Billing2Store>) -> Router {
+    build_router(store, None, true)
+}
+
+/// The store router for the app's mode (PG-mode skips
+/// the procedures `billing_pg` serves).
+pub fn router_for_mode(store: Arc<Billing2Store>, pg_mode: bool) -> Router {
+    build_router(store, None, pg_mode)
 }
 
 /// Router with the `signedIn` guard layered over these procedures.
 pub fn router_with_guard(store: Arc<Billing2Store>, guard: SignedInGuard) -> Router {
-    build_router(store, Some(guard))
+    build_router(store, Some(guard), false)
 }
 
-fn build_router(store: Arc<Billing2Store>, guard: Option<SignedInGuard>) -> Router {
+fn build_router(
+    store: Arc<Billing2Store>,
+    guard: Option<SignedInGuard>,
+    skip_pg: bool,
+) -> Router {
     let mut router = Router::new();
     for (domain, procedure) in [
         ("billing", "status"),
@@ -3351,6 +3384,9 @@ fn build_router(store: Arc<Billing2Store>, guard: Option<SignedInGuard>) -> Rout
         ("paymentWallet", "connect"),
         ("paymentWallet", "disconnect"),
     ] {
+        if skip_pg && PG_BILLING_PROCEDURES.contains(&(domain, procedure)) {
+            continue;
+        }
         let path = format!("/rpc/{domain}/{procedure}");
         router = router.route(&path, procedure_route(domain, procedure));
     }

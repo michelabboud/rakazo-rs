@@ -77,7 +77,8 @@ impl BillingAccount {
     }
 }
 
-async fn billing_account_for_organization(
+/// The stored billing account, when one exists.
+pub async fn billing_account_for_organization(
     pool: &PgPool,
     organization_id: &str,
 ) -> Result<Option<BillingAccount>, AccountError> {

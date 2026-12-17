@@ -3857,14 +3857,6 @@ pub fn router_pg_with_store(store: Arc<PgComputerStore>) -> Router {
             procedure_route_pg("computer", "heartbeat"),
         )
         .route(
-            "/rpc/cloudComputers/size/get",
-            procedure_route_pg("cloudComputers/size", "get"),
-        )
-        .route(
-            "/rpc/cloudComputers/size/set",
-            procedure_route_pg("cloudComputers/size", "set"),
-        )
-        .route(
             "/rpc/computerProvider/get",
             procedure_route_pg("computerProvider", "get"),
         )

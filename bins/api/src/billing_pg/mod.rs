@@ -7,6 +7,8 @@
 //! `apps/api/src/app.ts`. BIL-10/BIL-11 add the
 //! procedures on this service.
 
+pub mod computer_sizes;
+pub mod computer_usage;
 pub mod credit_codes;
 pub mod events;
 pub mod grants;
@@ -14,7 +16,9 @@ pub mod partner_sales;
 pub mod provider;
 pub mod referrals;
 pub mod routes;
+pub mod status;
 pub mod sync;
+pub mod terms;
 
 use std::sync::Arc;
 
@@ -22,6 +26,7 @@ use sqlx::PgPool;
 
 use rakazo_adapters::billing::partner_program::PartnerProgram;
 use rakazo_adapters::billing::{BillingError, BillingProvider};
+use computer_usage::SandboxPricing;
 use rakazo_db::billing::{AccountError, LedgerError};
 
 use crate::auth_guard::ActorResolver;
@@ -64,6 +69,19 @@ pub struct BillingPg {
     actor_resolver: Option<ActorResolver>,
     credit_codes: Vec<credit_codes::CreditCodeDef>,
     admin_emails: Vec<String>,
+    sandbox: Option<Arc<dyn SandboxPricing>>,
+    media: Option<HostedMediaPrices>,
+    seat_price_cache: Arc<std::sync::Mutex<Option<(serde_json::Value, std::time::Instant)>>>,
+}
+
+/// The deployment's hosted-media prices (BIL-10 S11):
+/// what the tools area sells, passed in as an option.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostedMediaPrices {
+    pub images: bool,
+    pub video: bool,
+    pub image_micros: i64,
+    pub video_micros: i64,
 }
 
 impl BillingPg {
@@ -84,7 +102,37 @@ impl BillingPg {
             actor_resolver: None,
             credit_codes: Vec::new(),
             admin_emails: Vec::new(),
+            sandbox: None,
+            media: None,
+            seat_price_cache: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub fn seat_price_cache(
+        &self,
+    ) -> &Arc<std::sync::Mutex<Option<(serde_json::Value, std::time::Instant)>>> {
+        &self.seat_price_cache
+    }
+
+    /// Install the deployment's sandbox pricing
+    /// surface (BIL-10): its kind prices computer hours.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxPricing>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    pub fn sandbox(&self) -> Option<&Arc<dyn SandboxPricing>> {
+        self.sandbox.as_ref()
+    }
+
+    /// Install the hosted-media prices (BIL-10 S11).
+    pub fn with_media(mut self, media: HostedMediaPrices) -> Self {
+        self.media = Some(media);
+        self
+    }
+
+    pub fn media(&self) -> Option<HostedMediaPrices> {
+        self.media
     }
 
     /// Install the parsed `CREDIT_CODES` list (K1).

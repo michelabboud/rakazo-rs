@@ -11,8 +11,11 @@
 
 pub mod access;
 pub mod access_grants;
+pub mod allowance;
+pub mod allowance_period;
 pub mod accounts;
 pub mod checkout_lease;
+pub mod computer_sizes;
 pub mod credit_account;
 pub mod credit_cap;
 pub mod credit_grant;
@@ -21,6 +24,7 @@ pub mod credit_purchase;
 pub mod deployment;
 pub mod partner_sales;
 pub mod referrals;
+pub mod media_balance;
 pub mod media_charge;
 pub mod model_charge;
 pub mod owners;
@@ -52,7 +56,24 @@ pub use credit_purchase::{
     CreditPurchase, begin_purchase_read, finish_purchase_read, reconcile_credit_purchase,
     sync_credit_purchases,
 };
-pub use deployment::upsert_deployment_settings;
+pub use allowance::{
+    SandboxAllowancePlan, SandboxRunHours, SandboxRunHoursByComputer, SpeechAllowancePlan,
+    byok_tier_of, grant_computer_allowance, sandbox_allowance_plan, sandbox_run_hours,
+    sandbox_run_hours_by_computer, speech_allowance_plan,
+};
+pub use allowance_period::{
+    allowance_period, latest_monthly_anniversary, monthly_anniversary, months_between,
+};
+pub use deployment::{model_credits_enabled, upsert_deployment_settings};
+pub use computer_sizes::{
+    SizeSetting, allowed_sizes_for_organization, chosen_computer_size, effective_computer_size,
+    read_account_computer_size, read_space_computer_size, save_account_computer_size,
+    save_space_computer_size, sized_kinds,
+};
+pub use media_balance::{
+    MEDIA_JOB_KIND, MediaAllowancePlan, MediaBalance, media_allowance_plan, media_balance,
+    queued_media_micros,
+};
 pub use media_charge::{charge_media, media_charged_micros};
 pub use partner_sales::{
     OpenSale, claim_sale_report, insert_sale, insert_withdrawn_sales, mark_sale_refunded,
@@ -78,8 +99,8 @@ pub use access_grants::{
     revoke_access_grant,
 };
 pub use accounts::{
-    BillingAccount, begin_snapshot, create_billing_account, replace_billing_customer,
-    write_snapshot,
+    BillingAccount, begin_snapshot, billing_account_for_organization, create_billing_account,
+    replace_billing_customer, write_snapshot,
 };
 pub use checkout_lease::{
     CheckoutLeaseOptions, UnderLease, bound_lock_waits, is_lock_timeout, with_checkout_lease,

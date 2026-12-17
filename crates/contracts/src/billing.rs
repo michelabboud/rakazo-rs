@@ -21,6 +21,12 @@ where
 pub const MODEL_CREDIT_AMOUNTS: [i64; 4] = [2000, 5000, 10000, 20000];
 pub const RETIRED_MODEL_CREDIT_AMOUNTS: [i64; 3] = [1000, 3000, 50000];
 pub const SANDBOX_HOURLY_COST_MICROS: i64 = 200_000;
+
+/// The size/pricing helpers live with `ComputerSize`
+/// (BIL-10); re-exported here with the billing numbers.
+pub use crate::computers::{
+    computer_size_text, computer_sizes_up_to, parse_computer_size, sandbox_size_hourly_cost_micros,
+};
 pub const TRIAL_SANDBOX_ALLOWANCE_CENTS: i64 = 100;
 pub const CREDITS_SANDBOX_ALLOWANCE_PERCENT: i64 = 20;
 pub const SPEECH_ALLOWANCE_PERCENT: i64 = 20;

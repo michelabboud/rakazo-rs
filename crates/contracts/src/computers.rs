@@ -51,6 +51,45 @@ pub fn computer_size_index(size: ComputerSize) -> usize {
     }
 }
 
+/// Hourly price in micros by size (TS
+/// `SANDBOX_SIZE_HOURLY_COST_MICROS`; the flat rate is
+/// the xlarge price).
+pub fn sandbox_size_hourly_cost_micros(size: ComputerSize) -> i64 {
+    match size {
+        ComputerSize::Standard => 50_000,
+        ComputerSize::Large => 100_000,
+        ComputerSize::Xlarge => crate::billing::SANDBOX_HOURLY_COST_MICROS,
+    }
+}
+
+/// Sizes up to `max`, smallest first (TS `computerSizesUpTo`).
+pub fn computer_sizes_up_to(max: ComputerSize) -> Vec<ComputerSize> {
+    [ComputerSize::Standard, ComputerSize::Large, ComputerSize::Xlarge]
+        .into_iter()
+        .take(computer_size_index(max) + 1)
+        .collect()
+}
+
+/// Parse a stored size word; unknown text is `None`
+/// (the TS `ComputerSizeSchema` catch/safeParse pair).
+pub fn parse_computer_size(text: &str) -> Option<ComputerSize> {
+    match text {
+        "standard" => Some(ComputerSize::Standard),
+        "large" => Some(ComputerSize::Large),
+        "xlarge" => Some(ComputerSize::Xlarge),
+        _ => None,
+    }
+}
+
+/// The stored size word for a size.
+pub fn computer_size_text(size: ComputerSize) -> &'static str {
+    match size {
+        ComputerSize::Standard => "standard",
+        ComputerSize::Large => "large",
+        ComputerSize::Xlarge => "xlarge",
+    }
+}
+
 /// vCPUs each size provides (COMPUTER_SIZE_SPECS).
 pub fn computer_size_vcpus(size: ComputerSize) -> i64 {
     match size {

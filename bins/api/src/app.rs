@@ -786,7 +786,7 @@ fn build_router(
         .merge(crate::rpc_voice2::router())
         .merge(artifacts_router)
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))
-        .merge(crate::rpc_billing2::router_with_store(billing_store))
+        .merge(crate::rpc_billing2::router_for_mode(billing_store, billing_pg.is_some()))
         .merge(crate::monitoring::router(
             crate::monitoring::MonitorState::from_env_with_auth(auth_store.clone()),
         ))

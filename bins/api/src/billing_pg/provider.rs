@@ -169,6 +169,20 @@ pub fn build_from_process(
     let codes = super::credit_codes::parse_credit_codes(&codes_spec)
         .unwrap_or_else(|message| panic!("{message}"));
     service = service.with_credit_codes(codes);
+    // BIL-10: the deployment's sandbox provider prices
+    // computer hours; an unportable or unconfigured
+    // kind leaves the allowance unpriced (no sandbox).
+    if let Some(kind) = std::env::var("SANDBOX_PROVIDER")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        && let Ok(provider) =
+            rakazo_adapters::computer_providers::create(&kind, &Default::default())
+    {
+        service = service.with_sandbox(Arc::new(
+            super::computer_usage::CreatedSandboxPricing(provider),
+        ));
+    }
     if let Some(key) = trimmed(&env.dub_api_key) {
         service = service.with_partner_program(Arc::new(DubPartnerProgram::new(key)));
     }
