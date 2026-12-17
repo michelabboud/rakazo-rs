@@ -1,5 +1,12 @@
 # Changelog
 
+## checkpoint/0.2.143 — Credit ledger, lots, and grants (BIL-2, BIL-2 complete)
+
+- **`crates/db/src/billing/` (new):** the credit ledger over the real base schema — accounts (L1 upsert, L2 unexpired-balance read over a repeatable-read snapshot, L3 current-period metering, E3 expiry entry point, C1 close), lots (S1a/S1b/S1c prepare for unreadable and previous-release rows, S2 balance sync with restored-expiry tri-state, S3 dispute-debt cover, R1 resize with the service-period guard, E1/E2 expiry, A1 allocate, B1 give-back, B2 dispute-repayment return), purchases (P1–P9 reconcile with read-number retirement, P10 sync returning "added" only on a first grant), and grants (G1–G5 own-key model credit with holds/first-spend claim, G6 onboarding reward). Every amount is checked `i64` micros (1 cent = 10,000); the journal itself stays trigger-written (BIL-1). One system transaction helper retries only SQLSTATE 40001/40P01.
+- **`crates/db/tests/pg_credit_ledger.rs` (new):** 23 PostgreSQL acceptance tests against throwaway migrated databases, each ending in the ledger invariant (balance = entries sum = journal `credit:%` sum, no negative lots, lots never exceed funded). Reserve/settle are simulators built on the real lots primitives; BIL-3 replaces them with the production reserve/settle.
+- **Seams:** the S1a unreadable-allocation log line is not asserted (no log-capture harness in this suite; the withholding behavior is). Simulator fidelity vs the real BIL-3 settle (usage snapshot, cap) is an approximation BIL-3 must revisit when it swaps them in.
+- **Verified:** `pg_credit_ledger` 23/23; `pg_billing_journal` regression 11/11; Clippy `-D warnings` clean on rakazo-db all-targets; ratchet exit 0. BIL-2 is complete; next in the billing line is BIL-3 (reserve/settle), then BIL-7.
+
 ## checkpoint/0.2.142 — Stripe transport, signed events, and reads (BIL-6, BIL-6 complete)
 
 - **`crates/adapters/src/billing/mod.rs`:** the `BillingProvider` trait (boxed-future methods, optional capabilities defaulting to `Unsupported` until their packages land) with TS's provider-neutral types and error texts, including the four coded errors (`BILLING_CUSTOMER_NOT_FOUND` and friends) and `StripeRequestError` as `Request { message, type, status }`. The held/request amount helpers mirror the contracts lists (`is_held_amount` for reads, offered amounts plus retired $30 for requests).
