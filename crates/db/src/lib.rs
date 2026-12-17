@@ -72,6 +72,8 @@ pub mod own_space;
 pub mod departures;
 pub mod space_members;
 pub mod space_navigation;
+pub mod leases;
+pub mod space_deletion;
 pub mod run_teardown;
 pub mod thread_stop;
 pub mod space_invites;

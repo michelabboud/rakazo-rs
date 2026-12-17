@@ -32,6 +32,7 @@ pub enum PageFilter<'a> {
     Group(&'a str),
     Groups(&'a [String]),
     Space(&'a str),
+    Bot(&'a str),
 }
 
 impl PageFilter<'_> {
@@ -49,6 +50,10 @@ impl PageFilter<'_> {
             PageFilter::Space(space_id) => {
                 builder.push(format!(r#"{alias}."spaceId" = "#));
                 builder.push_bind(space_id.to_owned());
+            }
+            PageFilter::Bot(bot_id) => {
+                builder.push(format!(r#"{alias}."botId" = "#));
+                builder.push_bind(bot_id.to_owned());
             }
         }
     }
@@ -228,4 +233,58 @@ pub async fn delete_worker_rows(
             .await?;
     }
     Ok(())
+}
+
+/// What deleting a space leaves behind for the caller
+/// to remove after commit (ORG-7): the stored artifact
+/// and page-image keys, the computer homes, and the
+/// page-share secrets whose rows went.
+#[derive(Clone, Debug, Default)]
+pub struct SpaceFiles {
+    pub artifact_keys: Vec<String>,
+    pub home_keys: Vec<String>,
+    pub page_share_secrets: Vec<PageShareSecret>,
+}
+
+/// Delete one space row and everything the foreign
+/// keys leave behind (share secrets via R2 above, the
+/// worker's runs and jobs). The database removes the
+/// rest by cascade, and the `shred_space_keys` trigger
+/// the space's keys. Names are read in this transaction
+/// before the row goes: afterwards nothing tells which
+/// files and homes it had. TS `deleteClaimedSpace`'s
+/// reads plus its delete.
+pub async fn delete_space(tx: &mut PgConnection, space_id: &str) -> Result<SpaceFiles, sqlx::Error> {
+    let artifact_rows = sqlx::query(
+        r#"SELECT "storageKey" FROM artifacts WHERE "spaceId" = $1 ORDER BY id"#,
+    )
+    .bind(space_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut artifact_keys: Vec<String> = artifact_rows
+        .iter()
+        .filter_map(|row| row.try_get::<String, _>("storageKey").ok())
+        .collect();
+    let pages = end_page_links(tx, PageFilter::Space(space_id)).await?;
+    artifact_keys.extend(pages.image_keys.iter().cloned());
+    let home_rows = sqlx::query(
+        r#"SELECT "homeKey" FROM computers WHERE "spaceId" = $1 ORDER BY id"#,
+    )
+    .bind(space_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let home_keys: Vec<String> = home_rows
+        .iter()
+        .filter_map(|row| row.try_get::<String, _>("homeKey").ok())
+        .collect();
+    delete_worker_rows(tx, WorkerRows::Space(space_id)).await?;
+    sqlx::query(r#"DELETE FROM spaces WHERE id = $1"#)
+        .bind(space_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(SpaceFiles {
+        artifact_keys,
+        home_keys,
+        page_share_secrets: pages.share_secrets,
+    })
 }

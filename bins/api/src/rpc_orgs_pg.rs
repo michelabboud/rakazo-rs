@@ -6,6 +6,7 @@
 //! The memory router keeps serving memory mode; `app.rs`
 //! chooses by store kind.
 
+mod deletion;
 mod departures;
 mod invitations;
 mod organizations;
@@ -143,7 +144,7 @@ fn build_router(state: OrgsPgState, guard: Option<SignedInGuard>) -> Router {
         )
         .route("/rpc/organizations/vault/signIn", post(not_connected_h))
         .route("/rpc/spaces/rename", post(spaces::rename_h))
-        .route("/rpc/spaces/remove", post(not_connected_h))
+        .route("/rpc/spaces/remove", post(deletion::remove_h))
         .route("/rpc/spaces/members/list", post(spaces::members_list_h))
         .route("/rpc/spaces/members/add", post(spaces::members_add_h))
         .route("/rpc/spaces/members/remove", post(departures::space_remove_h))
