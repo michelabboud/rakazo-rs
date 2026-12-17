@@ -1,9 +1,10 @@
 //! threads/answer over Postgres (TOOL-11 step 5):
 //! target resolution through the shipped conversation
 //! scope, then the db answer commit (`answer_run_input`
-//! with no card branches yet — approval/secret branches
-//! land with TOOL-5/CON), thread notify and run wake
-//! after commit. TS sources:
+//! with the approval branch, TOOL-5; secret branch lands
+//! with CON), thread notify and run wake after commit,
+//! and the `approval.decided` audit after an approval
+//! answer. TS sources:
 //! `apps/api/src/routes/threads.ts` (`answerCard`),
 //! `packages/db/src/threads/thread-ask.ts`.
 
@@ -25,8 +26,11 @@ use rakazo_contracts::threads_rpc::{
     CARD_ANSWER_FIELDS_MAX, CardAnswer, ThreadAnswerInput, card_answer_answers_or_dismisses,
     card_answer_saves_login,
 };
+use rakazo_db::approval_settings::ApprovalSettingsError;
 use rakazo_db::run_input::RunInputError;
 use rakazo_db::run_input::answer::{AnswerInput, answer_run_input};
+use rakazo_db::run_input::approval_answers::ApprovalAnswers;
+use rakazo_db::security_events::{Caller, SecurityEvent};
 
 use crate::auth_guard::{ActorContext, SignedInGuard, signed_in_guard};
 use crate::conversation_scope::resolve_chat;
@@ -176,10 +180,13 @@ async fn answer_with(
         });
     }
     let card = &input.answer;
+    let approval_branch = ApprovalAnswers;
+    let approval_branches: [&dyn rakazo_db::run_input::answer::CardBranch; 1] =
+        [&approval_branch];
     let answered = answer_run_input(
         &state.pool,
         state.ring.as_ref(),
-        &[],
+        &approval_branches,
         &AnswerInput {
             answer_message_id: None,
             space_id: actor.space_id.as_str(),
@@ -199,6 +206,40 @@ async fn answer_with(
     .await
     .map_err(|error| match error {
         RunInputError::AnswerTooLong => RpcError::bad_request(error.to_string()),
+        RunInputError::Conflict(message) => RpcError {
+            code: "CONFLICT",
+            message,
+            status: 409,
+        },
+        RunInputError::ApprovalSettings(ApprovalSettingsError::Changed) => RpcError {
+            code: "CONFLICT",
+            message: "Approval rules changed. Try again.".to_string(),
+            status: 409,
+        },
+        RunInputError::ApprovalSettings(ApprovalSettingsError::AsksEveryTime) => {
+            RpcError::bad_request("This tool requires approval each time".to_string())
+        }
+        RunInputError::ApprovalSettings(ApprovalSettingsError::AsksAboutEverySite) => RpcError {
+            code: "CONFLICT",
+            message: "Approval settings ask about every site".to_string(),
+            status: 409,
+        },
+        RunInputError::ApprovalSettings(ApprovalSettingsError::Storage(
+            rakazo_db::error::DbError::Sqlx(sql_error),
+        )) => db_error(sql_error),
+        RunInputError::ApprovalSettings(ApprovalSettingsError::Storage(other)) => {
+            tracing::error!(error = %other, "thread answer failed");
+            RpcError {
+                code: "INTERNAL",
+                message: "Internal server error".to_string(),
+                status: 500,
+            }
+        }
+        RunInputError::ApprovalSettings(ApprovalSettingsError::NotMember) => RpcError {
+            code: "UNAUTHORIZED",
+            message: "Space membership not found".to_string(),
+            status: 401,
+        },
         RunInputError::Storage(sql_error) => db_error(sql_error),
         other => {
             tracing::error!(error = %other, "thread answer failed");
@@ -212,6 +253,29 @@ async fn answer_with(
     let Some(answered) = answered else {
         return Err(conflict());
     };
+    if let Some(audit) = &answered.audit {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "decision".to_owned(),
+            Value::String(audit.decision.clone()),
+        );
+        metadata.insert(
+            "effectKind".to_owned(),
+            Value::String(audit.effect_kind.clone()),
+        );
+        metadata.insert(
+            "effectId".to_owned(),
+            Value::String(audit.effect_id.clone()),
+        );
+        metadata.insert("runId".to_owned(), Value::String(answered.run_id.clone()));
+        let caller = Caller {
+            ip: None,
+            user_agent: None,
+        };
+        let event = SecurityEvent::new("approval.decided", &caller, &metadata)
+            .with_user_space(Some(actor.user_id.as_str()), Some(actor.space_id.as_str()));
+        rakazo_db::security_events::record(&state.pool, &event).await;
+    }
     rakazo_db::chat_blocks::notify_thread(
         &state.pool,
         &answered.thread_id,

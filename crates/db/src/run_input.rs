@@ -16,6 +16,7 @@
 //! while it waits (plan trap).
 
 pub mod answer;
+pub mod approval_answers;
 pub mod ask_block;
 pub mod text_answer;
 
@@ -58,6 +59,12 @@ pub enum RunInputError {
     AttemptLost,
     /// A secret answer longer than a saved value may be.
     AnswerTooLong,
+    /// A conflict the answerer is told about (TS
+    /// `ClientError` CONFLICT): already answered, or the
+    /// approval rules changed under the answer.
+    Conflict(String),
+    /// Saving a standing approval failed (ACC-5 rules).
+    ApprovalSettings(crate::approval_settings::ApprovalSettingsError),
     /// Sealed text that cannot be opened here.
     Unreadable,
     History(HistoryError),
@@ -73,6 +80,8 @@ impl std::fmt::Display for RunInputError {
                 write!(formatter, "Active run attempt was not available to pause")
             }
             RunInputError::AnswerTooLong => write!(formatter, "This answer is too long."),
+            RunInputError::Conflict(message) => write!(formatter, "{message}"),
+            RunInputError::ApprovalSettings(error) => write!(formatter, "{error}"),
             RunInputError::Unreadable => write!(formatter, "stored text cannot be opened"),
             RunInputError::History(error) => write!(formatter, "{error}"),
             RunInputError::Steering(error) => write!(formatter, "{error}"),
@@ -107,6 +116,12 @@ impl From<crate::run_turns::TurnError> for RunInputError {
 impl From<SteeringError> for RunInputError {
     fn from(error: SteeringError) -> Self {
         RunInputError::Steering(error)
+    }
+}
+
+impl From<crate::approval_settings::ApprovalSettingsError> for RunInputError {
+    fn from(error: crate::approval_settings::ApprovalSettingsError) -> Self {
+        RunInputError::ApprovalSettings(error)
     }
 }
 

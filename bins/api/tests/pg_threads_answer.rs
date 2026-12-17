@@ -359,11 +359,12 @@ async fn pg_threads_answer_cases() {
     .await;
 }
 
-/// A card kind without a branch (approval): CONFLICT and
-/// nothing changed (plan case 13; TOOL-5 plugs the branch).
+/// An approval card whose effect row is gone: CONFLICT
+/// and nothing changed (TOOL-5 step 5; the branch
+/// requires the intended effect).
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL"]
-async fn pg_threads_answer_branchless_card() {
+async fn pg_threads_answer_approval_without_effect() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "ansbranch").await;
@@ -394,6 +395,75 @@ async fn pg_threads_answer_branchless_card() {
         .await
         .unwrap();
         assert_eq!(blocks[0]["status"], "pending");
+    })
+    .await;
+}
+
+/// An approval answer over RPC (TOOL-5 step 5): the
+/// effect is decided and the `approval.decided` audit
+/// lands after commit.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_threads_answer_approval_allow_audits() {
+    let _url = test_url();
+    pg_test_schema::with_schema(async |pool| {
+        let fx = seed(&pool, "ansappr").await;
+        let effect_id = format!("eff_{}", nonce());
+        sqlx::query(
+            r#"INSERT INTO external_effects
+                 (id, "spaceId", "runId", kind, "idempotencyKey", status, request, "updatedAt")
+               VALUES ($1, $2, $3, 'send_email', $4, 'intended', $5, now())"#,
+        )
+        .bind(&effect_id)
+        .bind(&fx.space)
+        .bind(&fx.run_id)
+        .bind(format!("{effect_id}-key"))
+        .bind(json!({"to": "a@example.test"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let message_id = pause_card(
+            &pool,
+            &fx,
+            vec![json!({"kind": "ask", "text": "Approve?", "status": "pending", "approvalEffectId": effect_id, "actions": [
+                {"id": "allow", "label": "Allow"},
+                {"id": "always", "label": "Always"},
+                {"id": "deny", "label": "Deny"},
+            ]})],
+        )
+        .await;
+        let app = mount(&pool, vec![("owner-token", actor(&fx.user, &fx.space))]);
+        let (status, _) = post(
+            &app,
+            Some("owner-token"),
+            &fx.space,
+            answer_body(&fx, &message_id, "allow"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(run_status(&pool, &fx).await, "queued");
+        let effect_status: String = sqlx::query_scalar(
+            r#"SELECT status FROM external_effects WHERE id = $1"#,
+        )
+        .bind(&effect_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(effect_status, "approved");
+        let audit: Option<Value> = sqlx::query_scalar(
+            r#"SELECT metadata FROM security_events
+               WHERE type = 'approval.decided' AND "userId" = $1 AND "spaceId" = $2"#,
+        )
+        .bind(&fx.user)
+        .bind(&fx.space)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let audit = audit.expect("approval.decided audit row");
+        assert_eq!(audit["decision"], "allow");
+        assert_eq!(audit["effectKind"], "send_email");
+        assert_eq!(audit["effectId"], effect_id);
+        assert_eq!(audit["runId"], fx.run_id);
     })
     .await;
 }

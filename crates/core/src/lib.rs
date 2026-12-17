@@ -17,6 +17,8 @@ pub mod approvals;
 pub mod approval_policy;
 pub mod effect_uncertain;
 pub mod approval_rules;
+pub mod approval_effect_key;
+pub mod instruction_diff;
 pub mod review_predicates;
 pub mod secret_values;
 pub mod sites;

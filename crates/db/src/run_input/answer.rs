@@ -82,12 +82,26 @@ pub struct WaitingRun {
 }
 
 /// What a branch body decided (recorded answer text,
-/// extra stored block fields, audit note).
-#[derive(Clone, Debug, Default)]
+/// extra stored block fields, audit note). `state`
+/// carries a branch's validate-computed facts to its
+/// commit (same transaction, after the queue claim).
+#[derive(Default)]
 pub struct BranchOutcome {
     pub recorded_answer: String,
     pub block_fields: Vec<(String, Value)>,
     pub audit: Option<AuditNote>,
+    pub state: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for BranchOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BranchOutcome")
+            .field("recorded_answer", &self.recorded_answer)
+            .field("block_fields", &self.block_fields)
+            .field("audit", &self.audit)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A card branch (approval in TOOL-5, secret in CON).
@@ -430,6 +444,7 @@ pub async fn answer_in(
                 .unwrap_or_else(|| input.answer.clone()),
             block_fields: Vec::new(),
             audit: None,
+            state: None,
         }
     };
 
