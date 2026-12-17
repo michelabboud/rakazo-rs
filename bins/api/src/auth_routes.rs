@@ -3327,7 +3327,10 @@ async fn require_session_user(store: &AuthStore, headers: &HeaderMap) -> AuthRes
         .ok_or_else(AuthError::unauthorized)
 }
 
-async fn optional_session_user(store: &AuthStore, headers: &HeaderMap) -> Option<UserRecord> {
+pub(crate) async fn optional_session_user(
+    store: &AuthStore,
+    headers: &HeaderMap,
+) -> Option<UserRecord> {
     let token = presented_token(headers, store)?;
     store
         .resolve_session_token(&token, now_unix())

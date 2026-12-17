@@ -85,7 +85,7 @@ pub(crate) fn send_keyring() -> Option<std::sync::Arc<rakazo_auth::content_rows:
 /// Markdown flattening uses the shipped
 /// `visible_text_from_markdown` collapsed to one line;
 /// TS `plainTextFromMarkdown` has no Rust port yet.
-fn preview_from_blocks(blocks: &[serde_json::Value]) -> String {
+pub(crate) fn preview_from_blocks(blocks: &[serde_json::Value]) -> String {
     if blocks
         .iter()
         .any(|block| block.get("kind").and_then(serde_json::Value::as_str) == Some("delivery"))

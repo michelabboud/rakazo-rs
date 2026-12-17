@@ -750,6 +750,7 @@ fn build_router(
     let router = main
         .merge(subscribe_router)
         .merge(public_api::public_api_router(public_state))
+        .merge(crate::bot_avatar_files::mount(state.pool.clone(), std::sync::Arc::new(auth_store.clone())))
         .merge(Router::new().nest("/api/auth", auth_router))
         .merge(crate::rpc_account::router_with_store(std::sync::Arc::new(
             account_store,

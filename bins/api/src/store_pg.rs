@@ -351,7 +351,7 @@ macro_rules! bot_select {
     r#"
   LEFT JOIN "thread_reads" tr ON tr."threadId" = t."id" AND tr."spaceId" = t."spaceId" AND tr."userId" = $2
   LEFT JOIN LATERAL (
-    SELECT m."blocks", m."id" FROM "messages" m WHERE m."threadId" = t."id"
+    SELECT m."blocks", m."id", m."createdAt" FROM "messages" m WHERE m."threadId" = t."id"
     ORDER BY m."seq" DESC LIMIT 1
   ) lm ON TRUE"#
         )
@@ -369,6 +369,19 @@ pub fn list_bots_sql() -> String {
          ORDER BY b.\"pinned\" DESC, b.\"position\" ASC, b.\"createdAt\" ASC, b.\"id\" ASC",
         bot_select!("", "NULL::text"),
         space_member_sql!("$1", "$2"),
+    )
+}
+
+/// `spaces.list` bot read across the listed spaces (ORG-8):
+/// non-archived bots of every listed space in roster order,
+/// with the newest message time for `rosterUpdatedAt`. The
+/// caller binds only membership-derived ids ($1) and its
+/// own user id ($2); there is no per-space tenant wall.
+pub fn list_space_bots_sql() -> String {
+    format!(
+        "{} WHERE b.\"spaceId\" = ANY($1) AND b.\"archivedAt\" IS NULL \
+         ORDER BY b.\"pinned\" DESC, b.\"position\" ASC, b.\"createdAt\" ASC, b.\"id\" ASC",
+        bot_select!("lm.\"createdAt\" AS latest_created_at,")
     )
 }
 
@@ -3482,46 +3495,308 @@ impl PgStore {
     /// space as `current`. Not a member of the current space reads
     /// `NotFound` (TS `IsolationError`); there is no auto-provisioned
     /// actor row on PG.
-    pub async fn list_spaces(&self, actor: &Actor) -> PgStoreResult<SpaceNavigation> {
-        let rows = sqlx::query(SPACE_MEMBERSHIPS_SQL)
-            .bind(actor.user_id.as_str())
-            .fetch_all(&self.pool)
-            .await?;
-        let mut spaces: Vec<Space> = Vec::with_capacity(rows.len());
-        let mut current_draft: Option<SpaceParts> = None;
-        let mut current_name = String::new();
-        for row in &rows {
-            let space_id: String = row.try_get("space_id").map_err(db_err)?;
-            let name: String = row.try_get("name").map_err(db_err)?;
-            let is_default: bool = row.try_get("is_default").map_err(db_err)?;
-            let parts = self.space_parts(actor, &space_id).await?;
-            if space_id == actor.space_id.as_str() {
-                current_name = name.clone();
-                current_draft = Some(parts.clone_parts());
-            }
-            spaces.push(Self::space_from_parts(&space_id, name, is_default, parts));
-        }
-        let Some(current) = current_draft else {
-            return not_found();
+    /// `spaces.list` over Postgres (ORG-8): the caller's
+    /// home-organization memberships plus guest memberships
+    /// elsewhere, every query bound to those ids, one
+    /// repeatable-read transaction for the whole list.
+    pub async fn list_spaces(
+        &self,
+        actor: &Actor,
+        avatar_files: bool,
+    ) -> PgStoreResult<SpaceNavigation> {
+        use rakazo_db::system_tx::{Isolation, begin};
+        let user_id = actor.user_id.as_str();
+        let actor_space = actor.space_id.as_str();
+        // Phase A: home organization and the listed
+        // memberships (system transaction, ids by caller).
+        let memberships = {
+            let mut tx = begin(&self.pool, "list a member's spaces", Isolation::ReadCommitted)
+                .await
+                .map_err(db_err)?;
+            let organization_id = rakazo_db::organizations::home_organization_id(
+                &mut tx,
+                user_id,
+                actor_space,
+            )
+            .await
+            .map_err(|error| match error {
+                rakazo_db::organization_members::OrgError::NotFound => PgStoreError::NotFound,
+                rakazo_db::organization_members::OrgError::Database(error) => db_err(error),
+                _ => PgStoreError::Db("home organization lookup failed".into()),
+            })?;
+            let rows = rakazo_db::space_navigation::memberships(&mut tx, user_id, &organization_id)
+                .await
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            rows
         };
-        let current_bots: Vec<serde_json::Value> = current
-            .bots
+        let space_ids: Vec<String> = memberships.iter().map(|m| m.space_id.clone()).collect();
+        let current_membership = memberships
             .iter()
-            .map(|bot| serde_json::to_value(bot).expect("SpaceBot serializes"))
-            .collect();
-        let first_bot_due = current_bots.is_empty();
-        Ok(SpaceNavigation {
+            .find(|m| m.space_id == actor_space)
+            .ok_or(PgStoreError::NotFound)?;
+        let current_name = current_membership.name.clone();
+        // Viewer threads are ensured before the read-only
+        // snapshot (it writes).
+        for space_id in &space_ids {
+            ensure_member_threads(&self.pool, space_id, user_id, None, false).await?;
+        }
+        // Phase B: one repeatable-read, read-only system
+        // transaction for every fact of the answer.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(db_err)?;
+        {
+            use sqlx::ConnectOptions;
+            rakazo_db::system_tx::apply_system_context(
+                &mut tx,
+                self.pool.connect_options().to_url_lossy().as_str(),
+                "list a member's spaces",
+            )
+            .await
+            .map_err(db_err)?;
+        }
+        let facts = rakazo_db::space_navigation::facts(&mut tx, &space_ids)
+            .await
+            .map_err(db_err)?;
+        let sections = rakazo_db::space_navigation::sections(&mut tx, &space_ids)
+            .await
+            .map_err(db_err)?;
+        let channels =
+            rakazo_db::space_navigation::channels(&mut tx, &space_ids, user_id)
+                .await
+                .map_err(db_err)?;
+        let group_rows = rakazo_db::group_rows::group_rows(
+            &mut tx,
+            &space_ids,
+            user_id,
+            rakazo_db::group_rows::GroupFilter::Open,
+        )
+        .await
+        .map_err(|error| match error {
+            rakazo_db::groups::GroupError::Database(inner) => db_err(inner),
+            other => PgStoreError::Db(other.to_string()),
+        })?;
+        // Bots of every listed space in one query: full
+        // rows for the current space, short form elsewhere
+        // (and for the current space inside `spaces[]`).
+        let bot_rows = sqlx::query(sqlx::AssertSqlSafe(list_space_bots_sql()))
+            .bind(&space_ids)
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut full_bots: Vec<Bot> = Vec::new();
+        let mut short_bots: Vec<SpaceBot> = Vec::new();
+        for row in &bot_rows {
+            if !Self::bot_row_has_chat(row)? {
+                continue;
+            }
+            let bot = self
+                .row_to_bot_with_source(
+                    row,
+                    rakazo_db::content_read::ContentSource::Transaction(&mut tx),
+                )
+                .await?;
+            let mut short = Self::space_bot_dto(&bot);
+            // TS `rosterUpdatedAt`: newest message wins.
+            if let Some(latest) = optional_utc_timestamp(row, "latest_created_at").map_err(db_err)? {
+                short.updated_at = iso_of(latest);
+            }
+            if bot.space_id == actor_space {
+                full_bots.push(bot);
+            }
+            short_bots.push(short);
+        }
+        let listed_have_content = space_ids
+            .iter()
+            .any(|id| facts.get(id).is_some_and(|f| f.has_content()));
+        let first_bot_due = if listed_have_content {
+            false
+        } else {
+            !rakazo_db::space_navigation::person_has_chats(&mut tx, user_id, actor_space)
+                .await
+                .map_err(db_err)?
+        };
+        tx.commit().await.map_err(db_err)?;
+
+        let stale_claim_before = Utc::now() - chrono::Duration::minutes(5);
+        let mut spaces: Vec<Space> = Vec::with_capacity(memberships.len());
+        let mut paused_spaces: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for membership in &memberships {
+            let space_facts = facts.get(&membership.space_id).copied().unwrap_or_default();
+            let owner = rakazo_db::lifecycle_mail::is_owner_role(&membership.role);
+            if membership.paused_at.is_some() {
+                paused_spaces.insert(membership.space_id.clone());
+            }
+            spaces.push(Space {
+                id: pg_id(&membership.space_id),
+                name: membership.name.clone(),
+                is_default: membership.is_default && owner,
+                has_content: space_facts.has_content(),
+                can_rename: Some(owner && membership.deleting_at.is_none()),
+                can_delete: Some(
+                    owner
+                        && !membership.is_default
+                        && memberships.len() > 1
+                        && membership
+                            .deleting_at
+                            .is_none_or(|deleting| deleting < stale_claim_before),
+                ),
+                shared: Some(space_facts.member_count > 1),
+                has_guests: Some(space_facts.has_guests),
+                bot_count: Some(space_facts.bot_count),
+                bots: short_bots
+                    .iter()
+                    .filter(|bot| bot.space_id.as_str() == membership.space_id)
+                    .cloned()
+                    .collect(),
+                groups: group_rows
+                    .iter()
+                    .filter(|group| group.space_id == membership.space_id)
+                    .map(Self::nav_space_group)
+                    .collect(),
+                external_conversations: channels
+                    .iter()
+                    .filter(|c| c.space_id.as_str() == membership.space_id)
+                    .cloned()
+                    .collect(),
+                bot_sections: sections
+                    .get(&membership.space_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            });
+        }
+        let mut navigation = SpaceNavigation {
             current: SpaceNavigationCurrent {
-                id: pg_id(actor.space_id.as_str()),
+                id: pg_id(actor_space),
                 name: current_name,
-                bots: current_bots,
-                groups: current.groups.iter().map(GroupDraft::to_group).collect(),
-                external_conversations: Vec::new(),
-                bot_sections: current.sections,
+                bots: full_bots
+                    .iter()
+                    .map(|bot| serde_json::to_value(bot).expect("Bot serializes"))
+                    .collect(),
+                groups: group_rows
+                    .iter()
+                    .filter(|group| group.space_id == actor_space)
+                    .map(Self::nav_group)
+                    .collect(),
+                external_conversations: channels
+                    .iter()
+                    .filter(|c| c.space_id.as_str() == actor_space)
+                    .cloned()
+                    .collect(),
+                bot_sections: sections.get(actor_space).cloned().unwrap_or_default(),
             },
             spaces,
             first_bot_due,
-        })
+        };
+        if avatar_files {
+            Self::with_avatar_files(&mut navigation, &paused_spaces);
+        }
+        Ok(navigation)
+    }
+
+    /// One group row in the full `Group` form (N4).
+    fn nav_group(row: &rakazo_db::group_rows::GroupRow) -> Group {
+        Group {
+            id: pg_id(&row.id),
+            space_id: pg_id(&row.space_id),
+            name: row.name.clone(),
+            pinned: row.pinned,
+            section_id: row.section_id.as_deref().map(pg_id),
+            archived_at: row.archived_at.map(iso_of),
+            members: row.members.iter().map(Self::nav_member).collect(),
+            thread_id: pg_id(&row.thread_id),
+            preview: row.preview.clone(),
+            unread: row.unread,
+            snoozed_until: Some(row.snoozed_until.map(iso_of)),
+            updated_at: iso_of(row.updated_at),
+            created_at: iso_of(row.created_at),
+        }
+    }
+
+    /// One group row in the short `SpaceGroup` form (N5).
+    fn nav_space_group(row: &rakazo_db::group_rows::GroupRow) -> SpaceGroup {
+        SpaceGroup {
+            id: pg_id(&row.id),
+            space_id: pg_id(&row.space_id),
+            name: row.name.clone(),
+            pinned: row.pinned,
+            section_id: row.section_id.as_deref().map(pg_id),
+            members: row.members.iter().map(Self::nav_member).collect(),
+            preview: row.preview.clone(),
+            unread: row.unread,
+            snoozed_until: Some(row.snoozed_until.map(iso_of)),
+            updated_at: iso_of(row.updated_at),
+        }
+    }
+
+    fn nav_member(member: &rakazo_db::group_rows::GroupMemberRow) -> GroupMember {
+        GroupMember {
+            bot_id: pg_id(&member.bot_id),
+            name: member.name.clone(),
+            color: member.color.clone(),
+            avatar_set: member.avatar_set.clone(),
+            status: Some(member.status.clone()),
+        }
+    }
+
+    /// TS `withAvatarFiles` (N9/N10): picture colors become
+    /// file URLs, except in paused spaces.
+    fn with_avatar_files(
+        navigation: &mut SpaceNavigation,
+        paused_spaces: &std::collections::HashSet<String>,
+    ) {
+        fn roster(space_id: &str, bot_id: &str, color: &str) -> String {
+            if !color.starts_with("data:image/")
+                || !rakazo_contracts::bots_avatar::is_bot_avatar_value(color)
+            {
+                return color.to_owned();
+            }
+            let version = sha256_hex32(color);
+            rakazo_contracts::bots_avatar::bot_avatar_file_url(space_id, bot_id, &version)
+                .unwrap_or_else(|| color.to_owned())
+        }
+        fn group_members(space_id: &str, group: &mut Group) {
+            for member in &mut group.members {
+                member.color = roster(space_id, member.bot_id.as_str(), &member.color.clone());
+            }
+        }
+        let current_id = navigation.current.id.as_str().to_owned();
+        if !paused_spaces.contains(&current_id) {
+            for bot in &mut navigation.current.bots {
+                if let Some(object) = bot.as_object_mut() {
+                    let bot_id = object
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if let Some(color) = object.get("color").and_then(serde_json::Value::as_str) {
+                        let replaced = roster(&current_id, &bot_id, color);
+                        object.insert("color".into(), serde_json::Value::String(replaced));
+                    }
+                }
+            }
+            for group in &mut navigation.current.groups {
+                group_members(&current_id.clone(), group);
+            }
+        }
+        for space in &mut navigation.spaces {
+            let space_id = space.id.as_str().to_owned();
+            if paused_spaces.contains(&space_id) {
+                continue;
+            }
+            for bot in &mut space.bots {
+                bot.color = roster(&space_id, bot.id.as_str(), &bot.color.clone());
+            }
+            for group in &mut space.groups {
+                for member in &mut group.members {
+                    member.color =
+                        roster(&space_id, member.bot_id.as_str(), &member.color.clone());
+                }
+            }
+        }
     }
 
     /// `spaces.get` store lookup (no TS procedure by this name; same
@@ -3774,12 +4049,6 @@ struct SpaceParts {
     groups: Vec<GroupDraft>,
     sections: Vec<rakazo_contracts::spaces::BotSection>,
     member_count: i64,
-}
-
-impl SpaceParts {
-    fn clone_parts(&self) -> Self {
-        self.clone()
-    }
 }
 
 /// One group row folded into both DTO flavors (`SpaceGroup` inside

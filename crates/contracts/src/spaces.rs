@@ -59,16 +59,12 @@ pub struct SpaceBot {
     pub pinned: bool,
     pub section_id: Option<Id>,
     pub unread: bool,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_nullable",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "de_opt_nullable")]
     pub snoozed_until: Option<Option<String>>,
     pub parent_bot_id: Option<Id>,
     pub preview: String,
     pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub thread_status: Option<String>,
     #[serde(default)]
     pub run_error_id: Option<Id>,

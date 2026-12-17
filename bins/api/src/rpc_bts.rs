@@ -644,10 +644,13 @@ async fn threads_mark_unread(
 async fn spaces_list(
     State(state): State<BtsState>,
     actor: Option<Extension<ActorContext>>,
-    _body: Bytes,
+    body: Bytes,
 ) -> Response {
     run_rpc(async {
         let ctx = require_actor(&actor)?;
+        let input: Option<rakazo_contracts::spaces::SpacesListInput> =
+            parse(&body, "spaces.list")?;
+        let avatar_files = input.is_some_and(|input| input.avatar_files == Some(true));
         let output: SpaceNavigation = match &state.store {
             BtsStore::Memory(store) => {
                 if store.space_membership(ctx.actor.space_id.as_str(), ctx.actor.user_id.as_str())
@@ -657,7 +660,10 @@ async fn spaces_list(
                 }
                 store.list_spaces(&ctx.actor)
             }
-            BtsStore::Postgres(store) => store.list_spaces(&ctx.actor).await.map_err(pg_error)?,
+            BtsStore::Postgres(store) => store
+                .list_spaces(&ctx.actor, avatar_files)
+                .await
+                .map_err(pg_error)?,
         };
         respond(output)
     })
