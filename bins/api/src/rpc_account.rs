@@ -942,37 +942,43 @@ fn consent_scope(user_id: &str, space_id: &str, page_id: Option<&str>) -> String
 }
 
 /// TS `FOCUS_OPTIONS` (account/onboarding.ts): id/letter/label/summary/apps.
-struct FocusOption {
-    id: &'static str,
-    letter: &'static str,
-    label: &'static str,
-    summary: &'static str,
+/// Shared with the Postgres onboarding handlers (ACC-8 C1-C6).
+pub(crate) struct FocusOption {
+    pub(crate) id: &'static str,
+    pub(crate) letter: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) summary: &'static str,
+    pub(crate) apps: &'static [&'static str],
 }
 
-const FOCUS_OPTIONS: [FocusOption; 4] = [
+pub(crate) const FOCUS_OPTIONS: [FocusOption; 4] = [
     FocusOption {
         id: "day",
         letter: "A",
         label: "Day-to-day work",
         summary: "Slack, calendar, and email",
+        apps: &["slack", "gmail", "googlecalendar"],
     },
     FocusOption {
         id: "inbox",
         letter: "B",
         label: "Inbox & email",
         summary: "email and calendar",
+        apps: &["gmail", "googlecalendar", "slack"],
     },
     FocusOption {
         id: "research",
         letter: "C",
         label: "Research & writing",
         summary: "the web, notes, and docs",
+        apps: &["hackernews", "notion", "googledocs"],
     },
     FocusOption {
         id: "everything",
         letter: "D",
         label: "A bit of everything",
         summary: "Slack, calendar, and email",
+        apps: &["slack", "gmail", "googlecalendar"],
     },
 ];
 

@@ -34,6 +34,10 @@ pub(crate) mod rpc_audit_pg;
 pub(crate) mod rpc_api_keys_pg;
 pub(crate) mod rpc_approvals_pg;
 pub(crate) mod rpc_me_pg;
+pub(crate) mod rpc_onboarding_pg;
+#[cfg(test)]
+pub(crate) mod rpc_onboarding_pg_tests;
+pub(crate) mod first_bot;
 pub(crate) mod rpc_space_settings_pg;
 pub mod rpc_artifacts2;
 pub mod rpc_billing2;

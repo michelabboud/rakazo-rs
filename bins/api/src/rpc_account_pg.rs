@@ -52,6 +52,12 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "aiConsent/allow",
     "aiConsent/decline",
     "aiConsent/revoke",
+    "onboarding/firstBot",
+    "onboarding/start",
+    "onboarding/promptFocus",
+    "onboarding/choose",
+    "onboarding/dismissFocus",
+    "onboarding/appConnected",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -73,6 +79,14 @@ pub(crate) struct AccountPg {
     /// Deployment env settings for the account area (ACC-3),
     /// read once here; a bad value refuses startup.
     pub account: Arc<crate::account_settings::AccountSettings>,
+    /// Connected-app catalogs for onboarding (ACC-8 C4/A4); the
+    /// empty implementation until a connections package replaces it.
+    pub catalogs: Arc<dyn crate::rpc_onboarding_pg::AppCatalogs>,
+    /// The catalog ask budget (ACC-8 C4/A4: 15 s in all).
+    pub catalog_timeout: std::time::Duration,
+    /// Whether a model is set up (ACC-8 G1), env-only until the
+    /// models area replaces it.
+    pub model: Arc<dyn crate::rpc_me_pg::ModelSummary + Send + Sync>,
 }
 
 impl AccountPg {
@@ -97,6 +111,9 @@ impl AccountPg {
             api_key_limit,
             reviewer: crate::rpc_approvals_pg::env_reviewer(),
             account,
+            catalogs: Arc::new(crate::rpc_onboarding_pg::EmptyAppCatalogs),
+            catalog_timeout: std::time::Duration::from_secs(15),
+            model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }
     }
 }
@@ -190,6 +207,12 @@ pub(crate) async fn dispatch(
         "aiConsent/allow" => Some(crate::rpc_ai_consent_pg::allow(pg, call).await),
         "aiConsent/decline" => Some(crate::rpc_ai_consent_pg::decline(pg, call).await),
         "aiConsent/revoke" => Some(crate::rpc_ai_consent_pg::revoke(pg, call).await),
+        "onboarding/firstBot" => Some(crate::first_bot::first_bot(pg, call).await),
+        "onboarding/start" => Some(crate::rpc_onboarding_pg::start(pg, call).await),
+        "onboarding/promptFocus" => Some(crate::rpc_onboarding_pg::prompt_focus(pg, call).await),
+        "onboarding/choose" => Some(crate::rpc_onboarding_pg::choose(pg, call).await),
+        "onboarding/dismissFocus" => Some(crate::rpc_onboarding_pg::dismiss_focus(pg, call).await),
+        "onboarding/appConnected" => Some(crate::rpc_onboarding_pg::app_connected(pg, call).await),
         _ => None,
     }
 }

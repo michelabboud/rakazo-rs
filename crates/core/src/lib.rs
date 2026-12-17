@@ -4,6 +4,8 @@
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/core/src/index.ts";
 
+pub mod app_connect;
+pub mod bot_intro;
 pub mod primitives;
 pub mod routines;
 pub mod threads;
