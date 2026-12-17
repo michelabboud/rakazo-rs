@@ -1226,6 +1226,7 @@ async fn run_pi(
     }
     let mut tool_messages: Vec<Value> = Vec::new();
     let mut pause_info: Option<(String, String, String, Value)> = None;
+    let mut ask_info: Option<crate::tools_executor::AskInfo> = None;
     let mut batch_executed = 0usize;
     let mut finished_pi: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut tool_errors: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -1306,6 +1307,11 @@ async fn run_pi(
                             {
                                 pause_info = Some((tool, exec_id, effect_key, pause_args));
                             }
+                            if let Some(ask) =
+                                crate::tools_executor::ask_info_from_result(&value)
+                            {
+                                ask_info = Some(ask);
+                            }
                             let text = match &value {
                                 Value::String(text) => text.clone(),
                                 Value::Null => String::new(),
@@ -1329,13 +1335,13 @@ async fn run_pi(
                 duration_ms: started.elapsed().as_millis() as u64,
                 result: result_value,
                 error: error_value,
-                paused: pause_info.is_some(),
+                paused: pause_info.is_some() || ask_info.is_some(),
             })
             .await;
         }
         tool_errors.insert(call_id.clone(), is_error);
         if crate::pi_loop::resume::should_record_finished_tool_call(
-            pause_info.is_some(),
+            pause_info.is_some() || ask_info.is_some(),
             is_error,
             Some(started.elapsed().as_millis() as f64),
             aborted(),
@@ -1357,6 +1363,21 @@ async fn run_pi(
                 tool,
                 args: pause_args,
                 effect_key,
+            }));
+            cleanup(&running, &request.run_id, &controller);
+            return;
+        }
+        if let Some(ask) = ask_info.take() {
+            let _ = sender.unbounded_send(Ok(AgentRuntimeEvent::Ask {
+                execution_id: Some(ask.execution_id),
+                text: ask.question,
+                detail: ask.detail,
+                actions: Some(
+                    ask.actions
+                        .into_iter()
+                        .map(|(id, label)| crate::agent_runtime::ScriptedAskAction { id, label })
+                        .collect(),
+                ),
             }));
             cleanup(&running, &request.run_id, &controller);
             return;

@@ -850,6 +850,88 @@ pub fn approval_pause_from_result(value: &Value) -> Option<(String, String, Stri
     ))
 }
 
+/// An ask_user pause the loop must surface (TS `ask` pending outcome).
+pub struct AskInfo {
+    pub execution_id: String,
+    pub question: String,
+    pub detail: Option<String>,
+    pub actions: Vec<(String, String)>,
+}
+
+/// TS ask_user's terminating result (`details.ask = "paused"`): carries
+/// the question, optional detail, and `choice-{n}` actions to the loop.
+pub fn ask_paused_result(
+    execution_id: &str,
+    question: &str,
+    detail: Option<&str>,
+    actions: &[(String, String)],
+) -> Value {
+    let mut details = serde_json::json!({
+        "ask": "paused",
+        "executionId": execution_id,
+        "text": question,
+        "actions": actions
+            .iter()
+            .map(|(id, label)| serde_json::json!({ "id": id, "label": label }))
+            .collect::<Vec<_>>(),
+    });
+    if let (Some(text), Some(map)) = (detail, details.as_object_mut()) {
+        map.insert("detail".to_owned(), Value::String(text.to_owned()));
+    }
+    serde_json::json!({
+        "kind": "agent_tool_result",
+        "content": [{ "type": "text", "text": "Waiting for the user's choice." }],
+        "details": details,
+        "terminate": true,
+    })
+}
+
+/// Reads an ask_user pause back out of an [`ask_paused_result`].
+pub fn ask_info_from_result(value: &Value) -> Option<AskInfo> {
+    let record = value.as_object()?;
+    if record.get("kind")?.as_str()? != "agent_tool_result" {
+        return None;
+    }
+    if record.get("terminate").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let details = record.get("details")?.as_object()?;
+    if details.get("ask")?.as_str()? != "paused" {
+        return None;
+    }
+    Some(AskInfo {
+        execution_id: details
+            .get("executionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        question: details
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        detail: details
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        actions: details
+            .get("actions")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some((
+                            item.get("id")?.as_str()?.to_owned(),
+                            item.get("label")?.as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
 /// Loop-guard state carried across calls of one run (TS `ctx.state`):
 /// the streak, the over-limit counter, and each finished call's result
 /// fingerprint by execution id.

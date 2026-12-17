@@ -682,18 +682,25 @@ async fn handle_run_continue(
                     _ => {}
                 }
                 match &event {
-                    AgentRuntimeEvent::Ask { .. } => {
-                        match store
-                            .transition_fenced(&run_id, RunStatus::WaitingInput, fence)
-                            .await
-                            .map_err(err_string)?
-                        {
-                            true => {
-                                fence += 1;
-                                fence_shared.store(fence, Ordering::SeqCst);
-                            }
-                            false => lease_lost.store(true, Ordering::SeqCst),
-                        }
+                    AgentRuntimeEvent::Ask { execution_id, text, detail, actions } => {
+                        // TS `pauseForAnswer` (TOOL-11): canonical PG
+                        // runs pause onto a real card; memory mode
+                        // keeps the mirror-only transition.
+                        let paused = crate::run_turn::pause::handle_dispatch_ask(
+                            pg_executor.as_deref(),
+                            prepared.tool_scope.as_ref(),
+                            content_ring.as_ref(),
+                            &turn_wiring,
+                            store.as_ref(),
+                            &run_id,
+                            fence,
+                            execution_id.as_deref(),
+                            text,
+                            detail.as_deref(),
+                            actions.as_deref(),
+                        )
+                        .await;
+                        crate::run_turn::pause::apply_pause_outcome(paused, &mut fence, &fence_shared, &lease_lost, &run_id);
                         break;
                     }
                     AgentRuntimeEvent::ApprovalPause {

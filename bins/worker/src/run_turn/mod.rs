@@ -7,6 +7,7 @@
 //! (`saveTurnCheckpoint`/`persistTurnCheckpoint`), and
 //! `run-lifecycle.ts` (`requeueInterruptedRun`).
 
+pub mod pause;
 pub mod saved;
 pub mod steering;
 

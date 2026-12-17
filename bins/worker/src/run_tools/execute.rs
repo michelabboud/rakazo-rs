@@ -144,6 +144,11 @@ pub struct RunToolExecutor {
 }
 
 impl RunToolExecutor {
+    /// The run's secret values, for redacting pause text.
+    pub fn secret_values(&self) -> Vec<String> {
+        self.ctx.secret_values()
+    }
+
     /// Saved-turn occurrence assignments for this run.
     pub fn occurrences_snapshot(&self, run_id: &str) -> Vec<Value> {
         self.occurrences.snapshot(run_id)

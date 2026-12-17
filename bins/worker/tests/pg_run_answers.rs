@@ -410,7 +410,7 @@ async fn pg_answer_choice_forms() {
             .await
             .unwrap()
             .expect("choice lands");
-            assert_eq!(answered.seq > 0, true);
+            assert!(answered.seq > 0);
             let blocks = stored_card(&pool, &card_id).await;
             assert_eq!(blocks[0]["answer"], json!(recorded), "given {given}");
             assert_eq!(task_prompt(&pool, &fx).await, prompt, "given {given}");

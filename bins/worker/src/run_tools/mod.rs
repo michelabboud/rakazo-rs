@@ -4,6 +4,7 @@
 //! plus one line in `register_areas`, in alphabetical
 //! order between the markers.
 
+pub mod ask_user;
 pub mod context;
 pub mod execute;
 pub mod occurrence;
@@ -22,6 +23,7 @@ pub use registry::{Registry, ToolRegistrar};
 /// no lines of its own.
 pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     // areas:start
+    ask_user::register(registrar, _deps);
     // areas:end
     let _ = registrar;
 }
