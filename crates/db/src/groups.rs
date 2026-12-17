@@ -16,6 +16,9 @@ use crate::run_teardown::{
 use crate::space_changes;
 use crate::system_tx::{self, Isolation};
 
+pub use crate::group_rows::{GroupFilter, GroupMemberRow, GroupRow, group_rows};
+pub(crate) use crate::group_rows::read_one_group;
+
 /// The refusals of the group procedures. The handler maps
 /// each variant to its TS code and text.
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +30,16 @@ pub enum GroupError {
     /// computer over its owner's limit.
     #[error("User computer limit ({0}) reached")]
     ComputerLimit(i64),
+    /// TS `IsolationError` with a message of its own (the
+    /// distinct-bots refusal, the members-changed refusal).
+    #[error("{0}")]
+    NotFoundMessage(String),
+    /// TS `SpaceDeletionInProgressError` (create G3).
+    #[error("Space deletion is already in progress")]
+    BeingDeleted,
+    /// TS `SpacePausedError` (create G3).
+    #[error("This space is paused")]
+    Paused,
     #[error("{0}")]
     Message(String),
     #[error(transparent)]
@@ -587,4 +600,297 @@ pub async fn any_shared_as_template(
     .fetch_one(pool)
     .await?;
     Ok(shared)
+}
+
+/// The update input after route validation (G12).
+#[derive(Clone, Debug)]
+pub struct GroupUpdate {
+    pub name: Option<String>,
+    pub bot_ids: Option<Vec<String>>,
+    pub expected_bot_ids: Option<Vec<String>>,
+    pub pinned: Option<bool>,
+    /// Outer `None` leaves the section; `Some(None)` removes it.
+    pub section_id: Option<Option<String>>,
+}
+
+/// What an update commits: the new group and the stopped
+/// work of the removed members' runs (G18).
+#[derive(Clone, Debug)]
+pub struct UpdatedGroup {
+    pub group: GroupRow,
+    pub work: StoppedWork,
+}
+
+fn new_row_id() -> GroupResult<String> {
+    rakazo_auth::generate_session_token()
+        .map_err(|_| GroupError::Database(sqlx::Error::Configuration("could not generate a group row id".into())))
+}
+
+/// Serialize content creation in a space (G3, TS
+/// `lockSpaceForContentCreation`): the space advisory
+/// lock (seed 0), then membership, deletion and pause.
+async fn lock_space_for_content_creation(
+    tx: &mut PgConnection,
+    space_id: &str,
+    user_id: &str,
+) -> GroupResult<()> {
+    crate::spaces::lock_space(tx, space_id).await.map_err(|error| match error {
+        crate::spaces::SpaceError::Database(inner) => GroupError::Database(inner),
+        other => GroupError::Message(other.to_string()),
+    })?;
+    let row = sqlx::query(
+        r#"SELECT s."deletingAt", s."pausedAt"
+           FROM space_members sm
+           JOIN spaces s ON s.id = sm."spaceId"
+           WHERE sm."spaceId" = $1 AND sm."userId" = $2"#,
+    )
+    .bind(space_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(GroupError::NotFound);
+    };
+    if row.try_get::<Option<NaiveDateTime>, _>("deletingAt")?.is_some() {
+        return Err(GroupError::BeingDeleted);
+    }
+    if row.try_get::<Option<NaiveDateTime>, _>("pausedAt")?.is_some() {
+        return Err(GroupError::Paused);
+    }
+    Ok(())
+}
+
+/// Every bot must belong to the actor's space and be
+/// live (G2, TS `assertSpaceBots`): answers the distinct
+/// ids in input order.
+async fn assert_space_bots(
+    conn: &mut PgConnection,
+    space_id: &str,
+    bot_ids: &[String],
+) -> GroupResult<Vec<String>> {
+    let mut unique: Vec<String> = Vec::new();
+    for bot_id in bot_ids {
+        if !unique.contains(bot_id) {
+            unique.push(bot_id.clone());
+        }
+    }
+    if unique.len() < rakazo_contracts::spaces::GROUP_MEMBER_MIN
+        || unique.len() > rakazo_contracts::spaces::GROUP_MEMBER_MAX
+    {
+        return Err(GroupError::NotFoundMessage(format!(
+            "Groups require {} to {} distinct bots",
+            rakazo_contracts::spaces::GROUP_MEMBER_MIN,
+            rakazo_contracts::spaces::GROUP_MEMBER_MAX
+        )));
+    }
+    let found: Vec<String> = sqlx::query_scalar(
+        r#"SELECT id FROM bots
+           WHERE id = ANY($1) AND "spaceId" = $2 AND "archivedAt" IS NULL"#,
+    )
+    .bind(&unique)
+    .bind(space_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if found.len() != unique.len() {
+        return Err(GroupError::NotFound);
+    }
+    Ok(unique)
+}
+
+/// Insert member rows one millisecond apart so the
+/// caller's order is authoritative (G4).
+async fn insert_members(
+    tx: &mut PgConnection,
+    group_id: &str,
+    bot_ids: &[String],
+) -> GroupResult<()> {
+    let base = Utc::now().naive_utc();
+    for (index, bot_id) in bot_ids.iter().enumerate() {
+        let created_at = base + chrono::Duration::milliseconds(index as i64);
+        sqlx::query(
+            r#"INSERT INTO chat_group_members (id, "groupId", "botId", "createdAt")
+               VALUES ($1, $2, $3, $4)"#,
+        )
+        .bind(new_row_id()?)
+        .bind(group_id)
+        .bind(bot_id)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Create a group (G2-G5): bots checked first (TS reads
+/// them before the transaction), then under the space
+/// lock the group, its members in order and its thread,
+/// read back in the answer shape.
+pub async fn create(
+    pool: &PgPool,
+    space_id: &str,
+    user_id: &str,
+    name: &str,
+    bot_ids: &[String],
+) -> GroupResult<GroupRow> {
+    let members = {
+        let mut conn = pool.acquire().await?;
+        assert_space_bots(&mut conn, space_id, bot_ids).await?
+    };
+    let mut tx = system_tx::begin(pool, "create a group", Isolation::ReadCommitted).await?;
+    lock_space_for_content_creation(&mut tx, space_id, user_id).await?;
+    let group_id = new_row_id()?;
+    let stored_name = rakazo_core::search_text::display_name(name, "");
+    sqlx::query(
+        r#"INSERT INTO chat_groups (id, "spaceId", "userId", name, "updatedAt")
+           VALUES ($1, $2, $3, $4, now())"#,
+    )
+    .bind(&group_id)
+    .bind(space_id)
+    .bind(user_id)
+    .bind(&stored_name)
+    .execute(&mut *tx)
+    .await?;
+    insert_members(&mut tx, &group_id, &members).await?;
+    sqlx::query(
+        r#"INSERT INTO threads (id, "spaceId", "userId", "groupId")
+           VALUES ($1, $2, $3, $4)"#,
+    )
+    .bind(new_row_id()?)
+    .bind(space_id)
+    .bind(user_id)
+    .bind(&group_id)
+    .execute(&mut *tx)
+    .await?;
+    let group = read_one_group(&mut tx, space_id, user_id, &group_id).await?;
+    tx.commit().await?;
+    Ok(group)
+}
+
+/// Change a group (G12-G18): group lock, thread lock,
+/// the expected-members and minimum checks, cancel the
+/// removed bots' active runs in this conversation,
+/// rename, replace members, stamp the update, read back.
+/// The caller stops the cancelled runs after commit.
+pub async fn update(
+    pool: &PgPool,
+    space_id: &str,
+    user_id: &str,
+    group_id: &str,
+    input: GroupUpdate,
+) -> GroupResult<UpdatedGroup> {
+    let members = match &input.bot_ids {
+        Some(ids) => {
+            let mut conn = pool.acquire().await?;
+            Some(assert_space_bots(&mut conn, space_id, ids).await?)
+        }
+        None => None,
+    };
+    let mut tx = system_tx::begin(pool, "update a group", Isolation::ReadCommitted).await?;
+    lock_group(&mut tx, space_id, group_id, false).await?;
+    let current = sqlx::query(
+        r#"SELECT t.id AS thread_id
+           FROM chat_groups g
+           LEFT JOIN threads t ON t."groupId" = g.id
+           WHERE g.id = $1 AND g."spaceId" = $2 AND g."archivedAt" IS NULL"#,
+    )
+    .bind(group_id)
+    .bind(space_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let thread_id: Option<String> = match &current {
+        Some(row) => row.try_get("thread_id")?,
+        None => None,
+    };
+    let Some(thread_id) = thread_id else {
+        return Err(GroupError::NotFound);
+    };
+    sqlx::query(r#"SELECT id FROM threads WHERE id = $1 FOR UPDATE"#)
+        .bind(&thread_id)
+        .execute(&mut *tx)
+        .await?;
+    let member_rows = sqlx::query(
+        r#"SELECT m."botId", b."archivedAt" IS NOT NULL AS bot_archived
+           FROM chat_group_members m
+           JOIN bots b ON b.id = m."botId"
+           WHERE m."groupId" = $1
+           ORDER BY m."createdAt" ASC, m."botId" ASC"#,
+    )
+    .bind(group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut all_ids: Vec<String> = Vec::new();
+    let mut active_ids: Vec<String> = Vec::new();
+    for row in &member_rows {
+        let bot_id: String = row.try_get("botId")?;
+        let archived: bool = row.try_get("bot_archived")?;
+        all_ids.push(bot_id.clone());
+        if !archived {
+            active_ids.push(bot_id);
+        }
+    }
+    if let Some(expected) = &input.expected_bot_ids {
+        let mut expected_set: Vec<&String> = Vec::new();
+        for bot_id in expected {
+            if !expected_set.contains(&bot_id) {
+                expected_set.push(bot_id);
+            }
+        }
+        if expected_set.len() != active_ids.len()
+            || active_ids.iter().any(|bot| !expected_set.contains(&bot))
+        {
+            return Err(GroupError::NotFoundMessage(
+                "Group members changed. Refresh and try again.".to_owned(),
+            ));
+        }
+    }
+    if members.is_none()
+        && active_ids.len() < rakazo_contracts::spaces::GROUP_MEMBER_MIN
+    {
+        return Err(GroupError::NotFound);
+    }
+    let next_ids = members.clone().unwrap_or_else(|| all_ids.clone());
+    let removed: Vec<String> = all_ids
+        .iter()
+        .filter(|bot| !next_ids.contains(bot))
+        .cloned()
+        .collect();
+    let runs = if removed.is_empty() {
+        Vec::new()
+    } else {
+        active_conversation_runs(&mut tx, &thread_id, Some(&removed)).await?
+    };
+    let work = cancel_runs(&mut tx, &runs, None).await?;
+    if let Some(name) = &input.name {
+        sqlx::query(
+            r#"UPDATE chat_groups SET name = $2, "updatedAt" = now() WHERE id = $1"#,
+        )
+        .bind(group_id)
+        .bind(rakazo_core::search_text::display_name(name, ""))
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(ids) = &members {
+        sqlx::query(r#"DELETE FROM chat_group_members WHERE "groupId" = $1"#)
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await?;
+        insert_members(&mut tx, group_id, ids).await?;
+    }
+    let section_value: Option<String> = input.section_id.clone().flatten();
+    sqlx::query(
+        r#"UPDATE chat_groups
+           SET "updatedAt" = now(),
+               pinned = COALESCE($2, pinned),
+               "sectionId" = CASE WHEN $3 THEN $4 ELSE "sectionId" END
+           WHERE id = $1"#,
+    )
+    .bind(group_id)
+    .bind(input.pinned)
+    .bind(input.section_id.is_some())
+    .bind(section_value)
+    .execute(&mut *tx)
+    .await?;
+    let group = read_one_group(&mut tx, space_id, user_id, group_id).await?;
+    tx.commit().await?;
+    Ok(UpdatedGroup { group, work })
 }
