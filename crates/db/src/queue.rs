@@ -233,7 +233,9 @@ impl PgJobQueue {
 
     /// Publish a wake in the transaction that makes its run visible.
     pub(crate) async fn enqueue_in(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
-        enqueue_query(ENQUEUE_JOB_SQL, job).execute(&mut **tx).await?;
+        enqueue_query(ENQUEUE_JOB_SQL, job)
+            .execute(&mut **tx)
+            .await?;
         Ok(())
     }
 
@@ -397,6 +399,16 @@ impl PgJobQueue {
         let done = sqlx::query(CANCEL_JOB_SQL)
             .bind(replace_key)
             .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Cancel a queued job inside the caller's transaction
+    /// (TS `cancelIn`): the cancel commits or rolls back with it.
+    pub async fn cancel_in(tx: &mut Transaction<'_, Postgres>, replace_key: &str) -> Result<bool> {
+        let done = sqlx::query(CANCEL_JOB_SQL)
+            .bind(replace_key)
+            .execute(&mut **tx)
             .await?;
         Ok(done.rows_affected() > 0)
     }

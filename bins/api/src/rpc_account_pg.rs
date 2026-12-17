@@ -62,6 +62,10 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "onboarding/signupSurvey",
     "analytics/screen",
     "analytics/modelSignInStep",
+    "devices/phone",
+    "devices/grant",
+    "devices/claim",
+    "devices/result",
     "bots/browserEgress",
     "bots/clearBrowserEgress",
     "botSections/list",
@@ -266,6 +270,10 @@ pub(crate) async fn dispatch(
         "analytics/modelSignInStep" => {
             Some(crate::rpc_onboarding_progress_pg::model_sign_in_step(pg, call).await)
         }
+        "devices/phone" => Some(crate::rpc_devices_pg::phone_procedure(pg, call).await),
+        "devices/grant" => Some(crate::rpc_devices_pg::grant_procedure(pg, call).await),
+        "devices/claim" => Some(crate::rpc_devices_pg::claim_procedure(pg, call).await),
+        "devices/result" => Some(crate::rpc_devices_pg::result_procedure(pg, call).await),
         "bots/browserEgress" => {
             Some(crate::browser_egress_routes::browser_egress_procedure(pg, call).await)
         }

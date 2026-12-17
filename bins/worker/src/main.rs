@@ -39,6 +39,7 @@
 use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
 use rakazo_worker::config;
+use rakazo_worker::device_expire;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
@@ -153,6 +154,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // memory mode, so messaging.send work stays queued for a capable
     // PG worker instead of being claimed and dropped.
     if let Some(pool) = job_queue.pool() {
+        registry.register(
+            device_expire::DEVICE_EXPIRE_TASK,
+            device_expire::device_expire_handler(pool.clone()),
+        );
         let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool),
             Arc::new(messaging_delivery::HttpMessagingTransport::new()),

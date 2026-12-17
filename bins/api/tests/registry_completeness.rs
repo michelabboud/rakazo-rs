@@ -696,6 +696,27 @@ fn non_rpc_session_exemptions_match_the_inventory() {
         ("GET", "/api/monitoring/config"),
         ("HEAD", "/api/monitoring/config"),
         ("POST", "/api/monitoring/tunnel"),
+        // Device routes (ACC-13 pair/list/revoke, ACC-14 connect
+        // and internal forwarding, ACC-15 consent and tunnels):
+        // each authenticates its own credential or ticket.
+        ("DELETE", "/api/devices/browser-egress/bots/{botId}"),
+        ("DELETE", "/api/devices/self"),
+        ("DELETE", "/api/devices/{deviceId}"),
+        ("GET", "/api/audit-events/export"),
+        ("HEAD", "/api/audit-events/export"),
+        ("GET", "/api/devices"),
+        ("HEAD", "/api/devices"),
+        ("GET", "/api/devices/browser-egress"),
+        ("GET", "/api/devices/browser-egress/bots/{botId}"),
+        ("GET", "/api/devices/browser-egress/join"),
+        ("GET", "/api/devices/connect"),
+        ("HEAD", "/api/devices/connect"),
+        ("GET", "/internal/user-devices/browser-egress"),
+        ("POST", "/api/devices/browser-egress/bots/{botId}"),
+        ("POST", "/api/devices/pair"),
+        ("POST", "/api/devices/self/session"),
+        ("POST", "/internal/user-devices/disconnect"),
+        ("POST", "/internal/user-devices/request"),
     ];
     observed.sort_unstable();
     expected.sort_unstable();

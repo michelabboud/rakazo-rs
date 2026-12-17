@@ -31,6 +31,7 @@ pub mod account;
 pub mod artifacts;
 pub mod billing;
 pub mod computers;
+pub mod device_actions;
 pub mod devices;
 pub mod events;
 pub mod ids;
