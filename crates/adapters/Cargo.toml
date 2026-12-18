@@ -33,3 +33,6 @@ jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-
 rakazo-core = { path = "../core" }
 rakazo-auth = { path = "../auth" }
 rakazo-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
