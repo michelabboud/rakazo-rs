@@ -16,6 +16,7 @@ pub mod cleanup;
 pub mod cloud_agent_connections;
 pub mod cloud_agent_grants;
 pub mod cloud_agent_poll;
+pub mod phone_calls;
 pub mod connection_cleanup;
 pub mod secret_cleanup_pg;
 pub mod messaging_credential_cleanup;

@@ -1745,12 +1745,12 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store.
 pub fn router_with_store(store: Arc<Voice2Store>) -> Router {
-    build_router(store, None)
+    build_router(store, None, true)
 }
 
 /// Router with the `signedIn` guard layered over these procedures.
 pub fn router_with_guard(store: Arc<Voice2Store>, guard: SignedInGuard) -> Router {
-    build_router(store, Some(guard))
+    build_router(store, Some(guard), true)
 }
 
 #[derive(Clone)]
@@ -1758,7 +1758,13 @@ struct Voice2State {
     store: Arc<Voice2Store>,
 }
 
-fn build_router(store: Arc<Voice2Store>, guard: Option<SignedInGuard>) -> Router {
+/// Router whose phoneCalls paths are answered by `phone`
+/// (the Postgres twin, MTG-16); the memory store keeps voice.
+pub fn router_with_phone_pg(phone: Router) -> Router {
+    build_router(Arc::new(Voice2Store::new()), None, false).merge(phone)
+}
+
+fn build_router(store: Arc<Voice2Store>, guard: Option<SignedInGuard>, include_phone: bool) -> Router {
     let mut router = Router::new();
     for (domain, procedures) in [
         (
@@ -1779,6 +1785,9 @@ fn build_router(store: Arc<Voice2Store>, guard: Option<SignedInGuard>) -> Router
         ("phoneCalls", &["transcript", "end", "say"][..]),
     ] {
         for &procedure in procedures {
+            if domain == "phoneCalls" && !include_phone {
+                continue;
+            }
             let path = format!("/rpc/{domain}/{procedure}");
             router = router.route(&path, procedure_route(domain, procedure));
         }

@@ -742,7 +742,7 @@ fn build_router(
         rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg.clone()).with_pg_pool(pg.pool().clone()),
     };
     // ACC-1: capture the events pool before `state` moves into the main router; it mounts the call-events layers below.
-    let events_pool = state.pool.clone();
+    let events_pool = state.pool.clone(); let phone_state = crate::phone_call_http::PhoneCallPgState::from_pool(events_pool.clone());
     let live_devices = crate::device_connect::live_devices(state.paired_computers.clone());
     let (device_hub, paired_computers) = (state.device_hub.clone(), state.paired_computers.clone());
     let main = Router::new()
@@ -782,7 +782,7 @@ fn build_router(
         .merge(crate::rpc_mail2::router())
         .merge(crate::rpc_routines2::router())
         .merge(crate::rpc_groups_pg::mount(state.pool.clone(), supervisor.clone(), std::sync::Arc::new(rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new()))), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new)))
-        .merge(crate::rpc_voice2::router())
+        .merge(match &product_mail_pool { Some(_) => crate::rpc_voice2::router_with_phone_pg(crate::rpc_phone_calls_pg::router(phone_state.clone())), None => crate::rpc_voice2::router() })
         .merge(artifacts_router)
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))
         .merge(crate::rpc_billing2::router_for_mode(billing_store, billing_pg.is_some()))
@@ -810,7 +810,7 @@ fn build_router(
         None => router,
     };
     // BIL-9: webhook + return sit outside the guard (U3).
-    let router = crate::billing_pg::merge_public(router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)), &billing_pg).merge(match &product_mail_pool { Some(pool) => crate::pages_pg::app_routes::router(crate::pages_pg::PagesPgState::new(pool.clone(), page_app_secret, crate::browser_egress_routes::web_origin_from_env())), None => Router::new() });
+    let router = crate::billing_pg::merge_public(router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)), &billing_pg).merge(match &product_mail_pool { Some(pool) => crate::pages_pg::app_routes::router(crate::pages_pg::PagesPgState::new(pool.clone(), page_app_secret, crate::browser_egress_routes::web_origin_from_env())), None => Router::new() }).merge(crate::phone_call_http::mounted(phone_state));
     router
         .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
         .layer(middleware::from_fn(request_id_and_tracing))

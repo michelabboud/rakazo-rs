@@ -149,6 +149,8 @@ fn scope(fx: &Fx, trigger: &str, uc: &UcScope, routine_id: Option<String>) -> Ru
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 
@@ -476,6 +478,7 @@ async fn pg_uc_first_call_asks_second_runs_on_consent() {
             None,
             AbortSignal::new(),
             Some(gateway.clone()),
+            None,
             None,
         )
         .await

@@ -484,7 +484,7 @@ async fn handle_run_continue(
         store, ctx, job, &run_id, &fence_shared, &lease_lost, &run_signal, renew_interval,
     );
 
-    let user_cloud_agents = crate::bot_outcomes::pg_pool_of(store).and_then(crate::cloud_agent_connections::seam_for_pool); let prepared = match crate::run_context::prepare(store, &record, content_ring.as_deref(), computers.as_ref().map(|c| c.as_ref()), user_cloud_agents.as_ref().map(|c| c.as_ref()))
+    let user_cloud_agents = crate::bot_outcomes::pg_pool_of(store).and_then(crate::cloud_agent_connections::seam_for_pool); let phone_calls = crate::bot_outcomes::pg_pool_of(store).and_then(|pool| crate::phone_calls::service_for_pool(pool.clone(), content_ring.clone())); let prepared = match crate::run_context::prepare(store, &record, content_ring.as_deref(), computers.as_ref().map(|c| c.as_ref()), user_cloud_agents.as_ref().map(|c| c.as_ref()))
     .await
     {
         Ok(prepared) => prepared,
@@ -519,7 +519,7 @@ async fn handle_run_continue(
                     scope,
                     content_ring.clone(),
                     run_signal.clone(),
-                    computers.clone(), user_cloud_agents.clone(),
+                    computers.clone(), user_cloud_agents.clone(), phone_calls.clone(),
                 )
                 .await?,
             )

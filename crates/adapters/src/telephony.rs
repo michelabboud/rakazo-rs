@@ -722,6 +722,7 @@ impl TwilioTelephonyProvider {
         path: &str,
         method: &str,
         form: Option<&[(String, String)]>,
+        deadline: std::time::Duration,
     ) -> Result<(u16, Vec<u8>), String> {
         let url = twilio_account_url(&self.config.account_id, path);
         let mut builder = self
@@ -730,7 +731,7 @@ impl TwilioTelephonyProvider {
                 reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?,
                 &url,
             )
-            .timeout(std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS))
+            .timeout(deadline)
             .header(
                 "Authorization",
                 twilio_basic_auth_header(&self.config.api_key, &self.config.api_secret),
@@ -741,11 +742,20 @@ impl TwilioTelephonyProvider {
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .body(form_encode(form));
         }
-        let response = builder.send().await.map_err(|e| e.to_string())?;
+        let response = builder
+            .send()
+            .await
+            .map_err(|_| "Telephony provider request failed".to_string())?;
         let status = response.status().as_u16();
-        let bytes = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
-        if bytes.len() > TELEPHONY_MAX_RESPONSE_BYTES {
-            return Err("Telephony provider returned an unexpected response".into());
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            if bytes.len() + chunk.as_ref().map_or(0, |c| c.len()) > TELEPHONY_MAX_RESPONSE_BYTES {
+                return Err("Telephony provider returned an unexpected response".into());
+            }
+            bytes.extend_from_slice(
+                &chunk.map_err(|_| "Telephony provider request failed".to_string())?,
+            );
         }
         Ok((status, bytes))
     }
@@ -777,7 +787,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
     }
     async fn buy_number(&self, voice_url: &str) -> Result<(String, String), String> {
         let (status, bytes) = self
-            .call(&twilio_available_numbers_path(), "GET", None)
+            .call(&twilio_available_numbers_path(), "GET", None, std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS))
             .await?;
         let body = self.read_json(status, &bytes).await?;
         let candidate = body
@@ -790,7 +800,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
             .to_string();
         let form = twilio_buy_number_form(&candidate, voice_url);
         let (status, bytes) = self
-            .call("IncomingPhoneNumbers.json", "POST", Some(&form))
+            .call("IncomingPhoneNumbers.json", "POST", Some(&form), std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS))
             .await?;
         let bought = self.read_json(status, &bytes).await?;
         let sid = bought
@@ -807,7 +817,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
     async fn release_number(&self, external_id: &str) -> Result<(), String> {
         let sid = checked_sid(external_id, valid_number_sid)?;
         let (status, bytes) = self
-            .call(&format!("IncomingPhoneNumbers/{sid}.json"), "DELETE", None)
+            .call(&format!("IncomingPhoneNumbers/{sid}.json"), "DELETE", None, std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS))
             .await?;
         if status == 200 || status == 204 || status == 404 {
             return Ok(());
@@ -816,7 +826,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
     }
     async fn place_call(&self, request: &PlacePhoneCallRequest) -> Result<String, String> {
         let form = twilio_place_call_form(request)?;
-        let (status, bytes) = self.call("Calls.json", "POST", Some(&form)).await?;
+        let (status, bytes) = self.call("Calls.json", "POST", Some(&form), std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS)).await?;
         let call = self.read_json(status, &bytes).await?;
         call.get("sid")
             .and_then(Value::as_str)
@@ -832,7 +842,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
         let sid = checked_sid(external_id, valid_call_sid)?;
         let form = vec![("Twiml".into(), stream_twiml(stream)?)];
         let (status, bytes) = self
-            .call(&format!("Calls/{sid}.json"), "POST", Some(&form))
+            .call(&format!("Calls/{sid}.json"), "POST", Some(&form), std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS))
             .await?;
         self.read_json(status, &bytes).await.map(|_| ())
     }
@@ -840,7 +850,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
         let sid = checked_sid(external_id, valid_call_sid)?;
         let form = vec![("Status".into(), "completed".into())];
         let (status, bytes) = self
-            .call(&format!("Calls/{sid}.json"), "POST", Some(&form))
+            .call(&format!("Calls/{sid}.json"), "POST", Some(&form), std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS))
             .await?;
         if status == 404 {
             return Ok(());
@@ -857,7 +867,7 @@ impl TelephonyProvider for TwilioTelephonyProvider {
     }
     async fn get_call(&self, external_id: &str) -> Result<Option<PhoneCallObservation>, String> {
         let sid = checked_sid(external_id, valid_call_sid)?;
-        let (status, bytes) = self.call(&format!("Calls/{sid}.json"), "GET", None).await?;
+        let (status, bytes) = self.call(&format!("Calls/{sid}.json"), "GET", None, std::time::Duration::from_millis(TELEPHONY_TIMEOUT_MS)).await?;
         if status == 404 {
             return Ok(None);
         }

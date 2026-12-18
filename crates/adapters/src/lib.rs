@@ -38,6 +38,7 @@ pub mod media;
 pub mod safe_http;
 pub mod scripted_runtime;
 pub mod telephony;
+pub mod telephony_core;
 pub mod tools_executor;
 pub mod types;
 pub mod voice_providers;

@@ -32,6 +32,8 @@ pub mod messaging_commands;
 pub mod run_origin;
 pub mod computers;
 pub mod runs;
+pub mod phone_numbers;
+pub mod telephony;
 
 #[cfg(test)]
 mod tests {

@@ -575,8 +575,7 @@ impl Loader<'_> {
             outside,
             computers,
         )
-        .await?;
-        let tool_scope = {
+        .await?; let (phone_read_enabled, phone_place_enabled) = crate::run_tools::phone_calls::offer_flags(self.conn, &crate::run_tools::phone_calls::OfferInput { user_id: &self.scope.user_id, space_id: &self.scope.space_id, bot_owner_id: &self.scope.owner_id, group_id: self.scope.group_id.as_deref(), outside, non_owner_chat, trigger: &self.scope.trigger, owner_started: facts.owner_started, voice_call: facts.voice_call() }).await.map_err(|_| ContextError::Storage)?; let tool_scope = {
             let scope = &self.scope;
             let lease = match (&scope.lease_owner, scope.lease_fence) {
                 (Some(owner), Some(fence)) if scope.canonical_run => {
@@ -621,7 +620,7 @@ impl Loader<'_> {
                 user_computer_screen: facts.user_computer_screen,
                 media_images_enabled,
                 media_video_enabled,
-                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup,
+                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup, phone_read_enabled, phone_place_enabled,
             }
         };
         let Scope {

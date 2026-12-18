@@ -257,6 +257,8 @@ fn make_scope(
         group_reply_optional: false,
         cloud_agent_configured: configured,
         cloud_agent_cleanup: cleanup,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 

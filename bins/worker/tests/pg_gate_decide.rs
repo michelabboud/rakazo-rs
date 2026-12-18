@@ -134,6 +134,8 @@ fn scope(fx: &Fx) -> RunToolScope {
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 
@@ -432,7 +434,7 @@ async fn pg_gate_installed_in_pg_executor() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "gateinstall").await;
-        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new(), None, None)
+        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new(), None, None, None)
             .await
             .expect("production executor builds");
         let catalog = executor.catalog();

@@ -132,6 +132,8 @@ fn scope(fx: &Fx, trigger: &str) -> RunToolScope {
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 
@@ -235,6 +237,8 @@ fn ctx_lease_scope(ctx: &RunToolContext) -> RunToolScope {
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 

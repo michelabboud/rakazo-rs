@@ -50,6 +50,10 @@ pub struct ToolDeps {
     /// (TOOL-26 seam, defined by TOOL-24); absent
     /// until that package wires an implementation.
     pub user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>,
+    /// The deployment's phone-call service (MTG-16),
+    /// shared by the tools and the recover job; absent
+    /// without telephony configured.
+    pub phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -82,6 +86,7 @@ impl ToolDeps {
             render,
             cloud_agent,
             user_cloud_agents: None,
+            phone_calls: None,
         }
     }
 }
@@ -94,6 +99,16 @@ impl ToolDeps {
         user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>,
     ) -> Self {
         self.user_cloud_agents = user_cloud_agents;
+        self
+    }
+
+    /// Attach the deployment's phone-call service
+    /// (MTG-16), shared with the recover job.
+    pub fn with_phone_calls(
+        mut self,
+        phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
+    ) -> Self {
+        self.phone_calls = phone_calls;
         self
     }
 
@@ -263,6 +278,12 @@ pub struct RunToolScope {
     /// still has agents: only status and cancel are
     /// offered (TOOL-24 T24-3).
     pub cloud_agent_cleanup: bool,
+    /// Whether this run is offered `read_phone_call`
+    /// (MTG-16 H4), computed at turn load.
+    pub phone_read_enabled: bool,
+    /// Whether this run is offered `place_call`
+    /// (MTG-16 H5), computed at turn load.
+    pub phone_place_enabled: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -417,6 +438,10 @@ pub struct RunToolContext {
     pub cloud_agent_configured: bool,
     /// Only status and cancel are offered (TOOL-24).
     pub cloud_agent_cleanup: bool,
+    /// Whether `read_phone_call` is offered (MTG-16 H4).
+    pub phone_read_enabled: bool,
+    /// Whether `place_call` is offered (MTG-16 H5).
+    pub phone_place_enabled: bool,
 }
 
 impl RunToolContext {
@@ -460,6 +485,8 @@ impl RunToolContext {
             group_reply_optional: scope.group_reply_optional,
             cloud_agent_configured: scope.cloud_agent_configured,
             cloud_agent_cleanup: scope.cloud_agent_cleanup,
+            phone_read_enabled: scope.phone_read_enabled,
+            phone_place_enabled: scope.phone_place_enabled,
         }
     }
 

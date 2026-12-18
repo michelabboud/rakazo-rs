@@ -546,6 +546,8 @@ async fn pg_turn_wiring_capture_save_requeue() {
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
         };
 
         let mut request = AgentRunRequest {

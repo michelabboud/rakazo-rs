@@ -16,6 +16,7 @@ pub mod gate;
 pub mod media;
 pub mod occurrence;
 pub mod owner_device;
+pub mod phone_calls;
 pub mod post;
 pub mod preferences;
 pub mod probe;
@@ -41,6 +42,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     cloud_agents::register(registrar, _deps);
     feedback::register(registrar, _deps);
     media::register(registrar, _deps);
+    phone_calls::register(registrar, _deps);
     preferences::register(registrar, _deps);
     user_computer::register(registrar, _deps);
     // areas:end

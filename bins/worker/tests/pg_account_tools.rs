@@ -139,6 +139,8 @@ fn scope(fx: &Fx, trigger: &str, source: RunSource, fence: i32) -> RunToolScope 
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 
@@ -573,6 +575,7 @@ async fn replay_executor(
         &scope(fx, trigger, source, 7),
         None,
         AbortSignal::new(),
+        None,
         None,
         None,
     )

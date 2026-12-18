@@ -963,9 +963,9 @@ pub async fn build_pg_executor(
     ring: Option<Arc<ContentKeyRing>>,
     signal: rakazo_adapters::types::AbortSignal,
     computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
-    user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>,
+    user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>, phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
 ) -> Result<Arc<RunToolExecutor>, String> {
-    let deps = ToolDeps::from_pool(pool, ring).with_computers(computers).with_user_cloud_agents(user_cloud_agents);
+    let deps = ToolDeps::from_pool(pool, ring).with_computers(computers).with_user_cloud_agents(user_cloud_agents).with_phone_calls(phone_calls);
     let mut registrar = ToolRegistrar::default();
     register_areas(&mut registrar, &deps);
     let ctx = Arc::new(RunToolContext::new(deps, scope.clone(), signal, BTreeSet::new()));

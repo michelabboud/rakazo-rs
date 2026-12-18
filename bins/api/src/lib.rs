@@ -116,6 +116,8 @@ pub mod rpc_threads2;
 pub mod rpc_vault2;
 pub mod rpc_vault_pg;
 pub mod rpc_providers_pg;
+pub mod phone_call_http;
+pub mod rpc_phone_calls_pg;
 pub mod rpc_voice2;
 pub mod skill_directory;
 pub mod store;

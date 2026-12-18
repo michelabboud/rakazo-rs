@@ -40,6 +40,7 @@ use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
 use rakazo_worker::cloud_agent_connections;
 use rakazo_worker::cloud_agent_poll;
+use rakazo_worker::phone_calls;
 use rakazo_worker::connection_cleanup;
 use rakazo_worker::config;
 use rakazo_worker::device_expire;
@@ -258,6 +259,22 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         registry.register(
             cloud_agent_poll::TASK,
             cloud_agent_poll::cloud_agent_poll_handler(cloud_agent_deps),
+        );
+        // MTG-16: the phone-call recover job. A bad telephony
+        // configuration refuses the start, as configuredPhoneCalls
+        // throws; without a provider the handler fails so the
+        // job is retried, never dropped.
+        {
+            let phone_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+            rakazo_adapters::telephony_core::configured_telephony(&|name| phone_env.get(name).cloned())
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+        }
+        registry.register(
+            phone_calls::TASK,
+            phone_calls::recover_handler(phone_calls::service_for_pool(
+                pool.clone(),
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            )),
         );
         let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool.clone()),

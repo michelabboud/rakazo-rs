@@ -519,6 +519,8 @@ fn make_scope(fx: &Fx, bot: &str) -> RunToolScope {
         group_reply_optional: false,
         cloud_agent_configured: true,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 

@@ -249,6 +249,8 @@ fn scope(fx: &Fx, trigger: &str, images_enabled: bool, video_enabled: bool) -> R
         group_reply_optional: false,
         cloud_agent_configured: false,
         cloud_agent_cleanup: false,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 

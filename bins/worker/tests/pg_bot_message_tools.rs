@@ -196,6 +196,8 @@ fn scope(fx: &Fx, k: &ScopeKnobs) -> RunToolScope {
         group_reply_optional: k.group_reply_optional,
         cloud_agent_configured: k.cloud_agent_configured,
         cloud_agent_cleanup: k.cloud_agent_cleanup,
+        phone_read_enabled: false,
+        phone_place_enabled: false,
     }
 }
 
