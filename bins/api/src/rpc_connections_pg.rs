@@ -27,6 +27,12 @@ use rakazo_db::connections::begin::{BeginOutcome, BeginRequest, begin_connection
 use rakazo_db::connections::complete::{
     complete_connection, reconnect_organization_connection,
 };
+use rakazo_adapters::apps::directory::load_connector_catalog;
+use rakazo_adapters::apps::health::OrganizationHealth;
+use rakazo_adapters::apps::provider::AppContext;
+use rakazo_db::connections::lists::{
+    list_app_tools, list_connections, reconcile_connections, rename_connection,
+};
 use rakazo_db::connections::{
     ConnectionDeps, ConnectionError, connection_dto, managed_organization_id,
     revoke::revoke_connection,
@@ -42,6 +48,9 @@ use crate::rpc_orgs::{envelope_input, require_actor};
 pub struct ConnectionsPgState {
     pub deps: Arc<ConnectionDeps>,
     pub web_origin: String,
+    /// The shared-account health cache (H1), one per
+    /// mount; entries live 30 seconds.
+    pub health: Arc<OrganizationHealth>,
 }
 
 impl ConnectionsPgState {
@@ -49,6 +58,7 @@ impl ConnectionsPgState {
         Self {
             deps: Arc::new(ConnectionDeps::new(pool, secret_key)),
             web_origin,
+            health: Arc::new(OrganizationHealth::new()),
         }
     }
 }
@@ -65,8 +75,8 @@ pub fn router_with_guard(state: ConnectionsPgState, guard: SignedInGuard) -> Rou
 
 fn build_router(state: ConnectionsPgState, guard: Option<SignedInGuard>) -> Router {
     let router = Router::new()
-        .route("/rpc/connections/catalog", post(not_connected_h))
-        .route("/rpc/connections/list", post(not_connected_h))
+        .route("/rpc/connections/catalog", post(catalog_h))
+        .route("/rpc/connections/list", post(list_h))
         .route("/rpc/connections/begin", post(begin_h))
         .route(
             "/rpc/connections/beginForOrganization",
@@ -77,9 +87,9 @@ fn build_router(state: ConnectionsPgState, guard: Option<SignedInGuard>) -> Rout
             "/rpc/connections/reconnectOrganization",
             post(reconnect_organization_h),
         )
-        .route("/rpc/connections/rename", post(not_connected_h))
+        .route("/rpc/connections/rename", post(rename_h))
         .route("/rpc/connections/revoke", post(revoke_h))
-        .route("/rpc/connections/tools", post(not_connected_h))
+        .route("/rpc/connections/tools", post(tools_h))
         .with_state(state);
     match guard {
         Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
@@ -121,17 +131,246 @@ where
     }
 }
 
-async fn not_connected_h(
+
+#[derive(Deserialize, Default)]
+struct CatalogInput {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(rename = "connectorId", default)]
+    connector_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenameInput {
+    #[serde(rename = "connectionId")]
+    connection_id: String,
+    #[serde(rename = "displayName")]
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+struct ToolsInput {
+    #[serde(rename = "connectorId")]
+    connector_id: String,
+    provider: String,
+}
+
+async fn list_h(
     State(state): State<ConnectionsPgState>,
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    run_connections(&state, &actor, &body, |_state, _actor, _input| async {
-        Err(RpcError {
-            code: "SERVICE_UNAVAILABLE",
-            message: "This procedure is not connected yet".to_string(),
-            status: 503,
-        })
+    run_connections(&state, &actor, &body, |state, actor, _input| async move {
+        let rows = list_connections(&state.deps, actor.space_id.as_str(), actor.user_id.as_str())
+            .await
+            .map_err(|error| map_connection_error(error, "connections.list"))?;
+        let managed = if rows.iter().any(|row| row.organization_id.is_some()) {
+            let mut conn = state.deps.pool.acquire().await.map_err(|error| RpcError {
+                code: "INTERNAL_SERVER_ERROR",
+                message: error.to_string(),
+                status: 500,
+            })?;
+            managed_organization_id(&mut conn, actor.space_id.as_str(), actor.user_id.as_str())
+                .await
+                .map_err(|error| map_connection_error(error, "connections.list"))?
+        } else {
+            None
+        };
+        // L3/H1: shared connected rows with own refs are
+        // health-checked per connector, shared and cached.
+        let mut checks: std::collections::HashMap<String, rakazo_adapters::apps::health::ReconnectCheck> =
+            std::collections::HashMap::new();
+        let mut connector_ids: Vec<String> = Vec::new();
+        for row in &rows {
+            if row.organization_id.is_some()
+                && row.status == "connected"
+                && row
+                    .provider_ref
+                    .as_deref()
+                    .is_some_and(|reference| reference != row.provider)
+                && !connector_ids.contains(&row.connector_id)
+            {
+                connector_ids.push(row.connector_id.clone());
+            }
+        }
+        for connector_id in &connector_ids {
+            let owned: Vec<&rakazo_db::connections::ConnectionRow> = rows
+                .iter()
+                .filter(|row| {
+                    row.organization_id.is_some()
+                        && row.status == "connected"
+                        && row.connector_id == *connector_id
+                })
+                .collect();
+            let Some(organization_id) = owned.first().and_then(|row| row.organization_id.clone()) else {
+                continue;
+            };
+            let Some(connector) = state.deps.registry.managed(connector_id) else {
+                continue;
+            };
+            let mut context = AppContext::new(actor.space_id.as_str(), actor.user_id.as_str(), Vec::new());
+            context.operation_id = "connections.list".to_string();
+            context.organization_id = Some(organization_id.clone());
+            let stamps: Vec<(String, i64)> = owned
+                .iter()
+                .map(|row| {
+                    (
+                        row.id.clone(),
+                        rakazo_adapters::apps::cleanup::naive_to_unix_ms(row.updated_at),
+                    )
+                })
+                .collect();
+            if let Some(check) = state
+                .health
+                .check(connector, context, &organization_id, connector_id, &stamps)
+                .await
+            {
+                checks.insert(connector_id.clone(), check);
+            }
+        }
+        Ok(Value::Array(
+            rows.iter()
+                .map(|row| {
+                    let unhealthy = row.organization_id.is_some()
+                        && row.status == "connected"
+                        && checks.get(&row.connector_id).is_some_and(|check| {
+                            check(&row.provider, row.provider_ref.as_deref())
+                        });
+                    if unhealthy {
+                        let mut shown = row.clone();
+                        shown.status = "error".to_string();
+                        connection_dto(&shown, managed.as_deref())
+                    } else {
+                        connection_dto(row, managed.as_deref())
+                    }
+                })
+                .collect(),
+        ))
+    })
+    .await
+}
+
+async fn catalog_h(
+    State(state): State<ConnectionsPgState>,
+    actor: Option<Extension<ActorContext>>,
+    body: Bytes,
+) -> Response {
+    run_connections(&state, &actor, &body, |state, actor, input| async move {
+        let parsed: CatalogInput = serde_json::from_value(input).unwrap_or_default();
+        let is_search = parsed.query.as_deref().is_some_and(|text| !text.trim().is_empty());
+        let providers = match &parsed.connector_id {
+            Some(connector_id) => state
+                .deps
+                .registry
+                .managed(connector_id)
+                .into_iter()
+                .collect(),
+            None => state.deps.registry.managed_providers(),
+        };
+        let mut context = AppContext::new(actor.space_id.as_str(), actor.user_id.as_str(), Vec::new());
+        context.operation_id = "connections.catalog".to_string();
+        let legs = providers.iter().map(|connector| {
+            let context = context.clone();
+            let query = parsed.query.clone();
+            async move {
+                let loaded = load_connector_catalog(connector.as_ref(), &context, query.as_deref()).await;
+                (connector.clone(), loaded)
+            }
+        });
+        let mut all_items = Vec::new();
+        for (connector, loaded) in futures_util::future::join_all(legs).await {
+            match loaded {
+                Ok(directory) => {
+                    if !is_search
+                        && (!directory.connected_slugs.is_empty()
+                            || !directory.reconnect_refs.is_empty())
+                        && let Err(error) = reconcile_connections(
+                            &state.deps,
+                            actor.space_id.as_str(),
+                            actor.user_id.as_str(),
+                            &connector,
+                            &context,
+                            &directory.connected_slugs,
+                            &directory.reconnect_refs,
+                        )
+                        .await
+                    {
+                        tracing::error!(
+                            connector_id = %connector.connector_id(),
+                            error = %error,
+                            "connection reconciliation failed"
+                        );
+                    }
+                    for item in directory.items {
+                        all_items.push(
+                            serde_json::to_value(&item).unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        connector_id = %connector.connector_id(),
+                        error = %sanitize_catalog_error(&error),
+                        "catalog could not be loaded"
+                    );
+                }
+            }
+        }
+        Ok(Value::Array(all_items))
+    })
+    .await
+}
+
+fn sanitize_catalog_error(error: &rakazo_adapters::apps::provider::AppError) -> String {
+    // Catalog failures never carry credentials by
+    // construction; keep the log to the connector's words.
+    error.to_string()
+}
+
+async fn rename_h(
+    State(state): State<ConnectionsPgState>,
+    actor: Option<Extension<ActorContext>>,
+    body: Bytes,
+) -> Response {
+    run_connections(&state, &actor, &body, |state, actor, input| async move {
+        let parsed: RenameInput =
+            serde_json::from_value(input).map_err(|_| RpcError::validation_failed())?;
+        let name_units = parsed.display_name.trim().encode_utf16().count();
+        if parsed.connection_id.is_empty() || name_units == 0 || name_units > 80 {
+            return Err(RpcError::validation_failed());
+        }
+        let row = rename_connection(
+            &state.deps,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+            &parsed.connection_id,
+            parsed.display_name.trim(),
+        )
+        .await
+        .map_err(|error| map_connection_error(error, "connections.rename"))?;
+        Ok(connection_dto(&row, row.organization_id.as_deref()))
+    })
+    .await
+}
+
+async fn tools_h(
+    State(state): State<ConnectionsPgState>,
+    actor: Option<Extension<ActorContext>>,
+    body: Bytes,
+) -> Response {
+    run_connections(&state, &actor, &body, |state, actor, input| async move {
+        let parsed: ToolsInput =
+            serde_json::from_value(input).map_err(|_| RpcError::validation_failed())?;
+        let tools = list_app_tools(
+            &state.deps,
+            actor.space_id.as_str(),
+            actor.user_id.as_str(),
+            &parsed.connector_id,
+            &parsed.provider,
+        )
+        .await
+        .map_err(|error| map_connection_error(error, "connections.tools"))?;
+        Ok(serde_json::to_value(&tools).unwrap_or(Value::Array(Vec::new())))
     })
     .await
 }

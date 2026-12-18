@@ -7,6 +7,9 @@
 
 pub mod accounts;
 pub mod cleanup;
+pub mod reconcile;
+pub mod health;
+pub mod directory;
 pub mod scope;
 pub mod fake;
 pub mod identity;
