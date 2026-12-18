@@ -781,7 +781,7 @@ fn build_router(
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))
         .merge(crate::rpc_mail2::router())
         .merge(crate::rpc_routines2::router())
-        .merge(crate::rpc_groups_pg::mount(state.pool.clone(), supervisor.clone()))
+        .merge(crate::rpc_groups_pg::mount(state.pool.clone(), supervisor.clone(), std::sync::Arc::new(rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new()))), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new)))
         .merge(crate::rpc_voice2::router())
         .merge(artifacts_router)
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))

@@ -171,6 +171,12 @@ impl SecretStore {
         self
     }
 
+    /// Whether a remote store is configured (the local
+    /// store seals everything itself).
+    pub fn remote_configured(&self) -> bool {
+        self.remote.is_some()
+    }
+
     /// The queue write-ahead backups are recorded on.
     pub fn queue(&self) -> Option<Arc<PgJobQueue>> {
         self.queue.clone()

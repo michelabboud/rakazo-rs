@@ -23,7 +23,9 @@ use rakazo_contracts::spaces::{
 };
 use rakazo_contracts::threads::ThreadTarget;
 use rakazo_contracts::threads_rpc::ThreadMessagesInput;
+use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_db::groups::{self, GroupError, GroupFilter, GroupRow, GroupUpdate};
+use rakazo_db::secrets::SecretStore;
 use rakazo_db::run_teardown;
 use rakazo_db::space_changes;
 use serde_json::{Value, json};
@@ -91,12 +93,21 @@ fn build_router(state: GroupsPgState, guard: Option<SignedInGuard>) -> Router {
     }
 }
 
-/// The app mount: Postgres serves vault without its group
-/// routes plus these nine procedures; memory mode keeps
-/// the seeded vault router whole.
-pub fn mount(pool: Option<PgPool>, supervisor: Arc<dyn ComputerSupervisor>) -> Router {
+/// The app mount: Postgres serves vault without its
+/// group routes and its four core procedures (the PG
+/// vault mount serves those), plus these nine group
+/// procedures; memory mode keeps the seeded vault
+/// router whole.
+pub fn mount(
+    pool: Option<PgPool>,
+    supervisor: Arc<dyn ComputerSupervisor>,
+    store: Arc<SecretStore>,
+    ring: Option<Arc<ContentKeyRing>>,
+) -> Router {
     match pool {
-        Some(pool) => crate::rpc_vault2::router_without_groups().merge(router(pool, supervisor)),
+        Some(pool) => crate::rpc_vault2::router_without_groups_and_core_vault()
+            .merge(crate::rpc_vault_pg::router(pool.clone(), store, ring))
+            .merge(router(pool, supervisor)),
         None => crate::rpc_vault2::router(),
     }
 }

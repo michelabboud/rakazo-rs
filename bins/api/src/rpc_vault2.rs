@@ -1710,12 +1710,12 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store.
 pub fn router_with_store(store: Arc<Vault2Store>) -> Router {
-    build_router(store, None, true)
+    build_router(store, None, true, true)
 }
 
 /// Router with the `signedIn` guard layered over these procedures.
 pub fn router_with_guard(store: Arc<Vault2Store>, guard: SignedInGuard) -> Router {
-    build_router(store, Some(guard), true)
+    build_router(store, Some(guard), true, true)
 }
 
 /// Router without the group routes: in Postgres mode the
@@ -1723,18 +1723,30 @@ pub fn router_with_guard(store: Arc<Vault2Store>, guard: SignedInGuard) -> Route
 /// tables (ORG-10), so the seeded group routes must not
 /// shadow them.
 pub fn router_without_groups() -> Router {
-    build_router(Arc::new(Vault2Store::new_seeded()), None, false)
+    build_router(Arc::new(Vault2Store::new_seeded()), None, false, true)
+}
+
+/// Router without the group routes and without the
+/// four core vault procedures: in Postgres mode the
+/// vault mount serves those over the real tables
+/// (ORG-16), so the seeded routes must not shadow them.
+pub fn router_without_groups_and_core_vault() -> Router {
+    build_router(Arc::new(Vault2Store::new_seeded()), None, false, false)
 }
 
 fn build_router(
     store: Arc<Vault2Store>,
     guard: Option<SignedInGuard>,
     include_groups: bool,
+    include_core_vault: bool,
 ) -> Router {
     let mut router = Router::new();
-    for procedure in [
-        "list", "bots", "put", "reveal", "import", "activity", "remove",
-    ] {
+    let procedures: &[&str] = if include_core_vault {
+        &["list", "bots", "put", "reveal", "import", "activity", "remove"]
+    } else {
+        &["reveal", "import", "activity"]
+    };
+    for procedure in procedures {
         let path = format!("/rpc/vault/{procedure}");
         router = router.route(&path, procedure_route("vault", procedure));
     }
