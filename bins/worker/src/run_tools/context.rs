@@ -32,6 +32,16 @@ pub struct ToolDeps {
     /// The paired-computer gateway (ACC-24); absent on
     /// memory and test paths without one.
     pub computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
+    /// The deployment's hosted media provider (PAG-15
+    /// factory over the shared env; a bad configuration
+    /// refuses the worker start in main, so an error here
+    /// reads as none).
+    pub hosted_media: Option<Arc<dyn rakazo_adapters::media::MediaProvider>>,
+    /// How connection media providers reach the network.
+    pub media_transport: Arc<dyn rakazo_adapters::media::MediaTransport>,
+    /// The render helper client (PAG-5): picture edits run
+    /// through it; unconfigured, every call is unavailable.
+    pub render: Arc<dyn rakazo_page_kit::Render>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -40,6 +50,14 @@ pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl ToolDeps {
     pub fn from_pool(pool: PgPool, ring: Option<Arc<ContentKeyRing>>) -> Self {
+        let media_env: HashMap<String, String> = std::env::vars().collect();
+        let hosted_media = rakazo_adapters::media::factory::create_media_generation_provider(
+            &media_env,
+        )
+        .ok()
+        .flatten();
+        let render: Arc<dyn rakazo_page_kit::Render> =
+            rakazo_page_kit::HelperClient::from_env();
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
             pool,
@@ -47,6 +65,9 @@ impl ToolDeps {
             ring,
             env: Arc::new(|name| std::env::var(name).ok()),
             computers: None,
+            hosted_media,
+            media_transport: Arc::new(rakazo_adapters::media::SafeMediaTransport::new()),
+            render,
         }
     }
 }
@@ -196,6 +217,12 @@ pub struct RunToolScope {
     /// Whether any paired computer can control its
     /// screen (F2).
     pub user_computer_screen: bool,
+    /// Whether this run is offered `generate_image`
+    /// (PAG-16 O1/O4): a source makes images within the
+    /// deployment allowance. Computed at turn load.
+    pub media_images_enabled: bool,
+    /// Whether this run is offered `generate_video`.
+    pub media_video_enabled: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -335,6 +362,10 @@ pub struct RunToolContext {
     /// Whether any paired computer can control its
     /// screen (F2).
     pub user_computer_screen: bool,
+    /// Whether this run is offered `generate_image` (PAG-16).
+    pub media_images_enabled: bool,
+    /// Whether this run is offered `generate_video`.
+    pub media_video_enabled: bool,
 }
 
 impl RunToolContext {
@@ -371,6 +402,8 @@ impl RunToolContext {
             owner_computer_routine: scope.owner_computer_routine,
             user_computer_shell: scope.user_computer_shell,
             user_computer_screen: scope.user_computer_screen,
+            media_images_enabled: scope.media_images_enabled,
+            media_video_enabled: scope.media_video_enabled,
         }
     }
 

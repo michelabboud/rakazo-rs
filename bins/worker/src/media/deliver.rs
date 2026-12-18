@@ -208,8 +208,7 @@ impl Delivery {
         .await
         .map_err(|error| match error {
             rakazo_db::run_artifacts::AttachError::Db(db) => {
-                let _ = db;
-                DeliverError::Other("media attachment failed".to_owned())
+                DeliverError::Other(format!("media attachment failed: {db}"))
             }
             other => DeliverError::Other(other.to_string()),
         })?;

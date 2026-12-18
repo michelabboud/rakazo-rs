@@ -125,6 +125,8 @@ fn scope(fx: &Fx, trigger: &str) -> RunToolScope {
         owner_computer_routine: false,
         user_computer_shell: false,
         user_computer_screen: false,
+        media_images_enabled: false,
+        media_video_enabled: false,
     }
 }
 
@@ -221,6 +223,8 @@ fn ctx_lease_scope(ctx: &RunToolContext) -> RunToolScope {
         owner_computer_routine: false,
         user_computer_shell: false,
         user_computer_screen: false,
+        media_images_enabled: false,
+        media_video_enabled: false,
     }
 }
 

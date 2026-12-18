@@ -9,6 +9,7 @@
 
 pub mod deliver;
 pub mod generate;
+pub mod pictures;
 pub mod poll;
 pub mod source;
 

@@ -11,6 +11,7 @@ pub mod execute;
 pub mod facts;
 pub mod feedback;
 pub mod gate;
+pub mod media;
 pub mod occurrence;
 pub mod owner_device;
 pub mod post;
@@ -35,6 +36,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     approval_rules::register(registrar, _deps);
     ask_user::register(registrar, _deps);
     feedback::register(registrar, _deps);
+    media::register(registrar, _deps);
     preferences::register(registrar, _deps);
     user_computer::register(registrar, _deps);
     // areas:end

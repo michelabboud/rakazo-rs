@@ -539,6 +539,8 @@ async fn pg_turn_wiring_capture_save_requeue() {
         owner_computer_routine: false,
         user_computer_shell: false,
         user_computer_screen: false,
+        media_images_enabled: false,
+        media_video_enabled: false,
         };
 
         let mut request = AgentRunRequest {

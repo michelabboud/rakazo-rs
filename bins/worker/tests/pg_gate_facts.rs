@@ -130,6 +130,8 @@ fn ctx(pool: &PgPool, fx: &Fx) -> Arc<RunToolContext> {
         owner_computer_routine: false,
         user_computer_shell: false,
         user_computer_screen: false,
+        media_images_enabled: false,
+        media_video_enabled: false,
         },
         AbortSignal::new(),
         Default::default(),

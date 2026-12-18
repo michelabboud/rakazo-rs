@@ -115,7 +115,18 @@ pub struct MediaConnection {
 
 /// The owner's media-making connections, newest first (updated,
 /// then created, then id — TS `newestModelCredentialOrder`).
-pub async fn media_connections(pool: &PgPool, user_id: &str) -> SourceResult<Vec<MediaConnection>> {
+pub async fn media_connections(
+    pool: &PgPool,
+    user_id: &str,
+) -> SourceResult<Vec<MediaConnection>> {
+    let mut conn = pool.acquire().await.map_err(other)?;
+    media_connections_on(&mut conn, user_id).await
+}
+
+pub async fn media_connections_on(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+) -> SourceResult<Vec<MediaConnection>> {
     let providers: Vec<&str> = ["openai", "openrouter"]
         .into_iter()
         .filter(|provider| connection_media(provider).is_some())
@@ -130,7 +141,7 @@ pub async fn media_connections(pool: &PgPool, user_id: &str) -> SourceResult<Vec
     )
     .bind(user_id)
     .bind(&providers)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(other)?;
     let mut connections = Vec::new();
@@ -204,7 +215,18 @@ pub async fn applied_model_role(
     )
     .await
     .map_err(other)?;
-    let target = settings_target(&mut tx, space_id, user_id, SpaceSetting::Models, None)
+    let choice = applied_model_role_on(&mut tx, space_id, user_id, role).await;
+    tx.rollback().await.map_err(other)?;
+    choice
+}
+
+pub async fn applied_model_role_on(
+    conn: &mut sqlx::PgConnection,
+    space_id: &str,
+    user_id: &str,
+    role: MediaRole,
+) -> SourceResult<Option<RoleChoice>> {
+    let target = settings_target(conn, space_id, user_id, SpaceSetting::Models, None)
         .await
         .map_err(other)?;
     let row = match target {
@@ -216,7 +238,7 @@ pub async fn applied_model_role(
         .bind(space_id)
         .bind(user_id)
         .bind(role.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await,
         SettingsScope::Account => sqlx::query(
             r#"SELECT "modelId" AS model_id, "credentialId" AS credential_id
@@ -225,11 +247,10 @@ pub async fn applied_model_role(
         )
         .bind(user_id)
         .bind(role.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await,
     }
     .map_err(other)?;
-    tx.rollback().await.map_err(other)?;
     row.map(|row| {
         Ok(RoleChoice {
             credential_id: row.try_get("credential_id").map_err(other)?,
@@ -561,4 +582,74 @@ pub async fn resolve_run_media_sources(
         image: build(MediaRole::Image, image_role),
         video: build(MediaRole::Video, video_role),
     })
+}
+
+/// Whether each media kind is offered to this run (TS selection:
+/// the source exists, and a hosted kind is within the deployment
+/// allowance when billing meters): a chosen or newest connection
+/// making the kind, or a hosted provider offering it. Reads no
+/// secret — existence only, like the TS assembly (O1/O4).
+pub async fn media_kinds_enabled_on(
+    conn: &mut sqlx::PgConnection,
+    hosted: Option<&Arc<dyn MediaProvider>>,
+    user_id: &str,
+    space_id: &str,
+) -> SourceResult<(bool, bool)> {
+    let (mut images, mut video) = (false, false);
+    if let Some(hosted) = hosted {
+        let capabilities = hosted.capabilities();
+        let prices = hosted.prices();
+        let fitted = rakazo_db::billing::media_within_allowance(
+            &rakazo_db::billing::MediaPrices {
+                image_micros: prices.image_micros,
+                video_micros: prices.video_micros,
+            },
+            capabilities.images,
+            capabilities.video,
+        );
+        let any_over = (capabilities.images && !fitted.0) || (capabilities.video && !fitted.1);
+        let credits: Option<bool> = sqlx::query_scalar(
+            r#"SELECT "modelCreditsEnabled" FROM deployment_settings WHERE id = 'default'"#,
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(other)?
+        .flatten();
+        if any_over && credits == Some(true) {
+            (images, video) = fitted;
+        } else {
+            (images, video) = (capabilities.images, capabilities.video);
+        }
+    }
+    if images && video {
+        return Ok((images, video));
+    }
+    let connections = media_connections_on(conn, user_id).await?;
+    if connections.is_empty() {
+        return Ok((images, video));
+    }
+    if !images {
+        let chosen = applied_model_role_on(conn, space_id, user_id, MediaRole::Image).await?;
+        images = media_choice(MediaRole::Image, &connections, chosen.as_ref()).is_some();
+    }
+    if !video {
+        let chosen = applied_model_role_on(conn, space_id, user_id, MediaRole::Video).await?;
+        video = media_choice(MediaRole::Video, &connections, chosen.as_ref()).is_some();
+    }
+    Ok((images, video))
+}
+
+/// [`media_kinds_enabled_on`] with the deployment's hosted
+/// provider from the shared env names (the turn loader's form).
+pub async fn media_kinds_enabled_env(
+    conn: &mut sqlx::PgConnection,
+    user_id: &str,
+    space_id: &str,
+) -> SourceResult<(bool, bool)> {
+    let hosted = rakazo_adapters::media::factory::create_media_generation_provider(
+        &std::collections::HashMap::from_iter(std::env::vars()),
+    )
+    .ok()
+    .flatten();
+    media_kinds_enabled_on(conn, hosted.as_ref(), user_id, space_id).await
 }

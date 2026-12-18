@@ -553,6 +553,16 @@ impl Loader<'_> {
         let disabled_tools = rakazo_contracts::bots_builtin::disabled_builtin_tool_set(Some(
             &self.scope.disabled_builtin_tools,
         ));
+        // PAG-16 O1/O4: media tools offered only when a source
+        // makes the kind within the allowance (existence at load).
+        let (media_images_enabled, media_video_enabled) =
+            crate::media::source::media_kinds_enabled_env(
+                self.conn,
+                &self.scope.user_id,
+                &self.scope.space_id,
+            )
+            .await
+            .map_err(|_| ContextError::Storage)?;
         let computers = self.computers;
         let facts = facts::build_facts(
             &mut self,
@@ -608,6 +618,8 @@ impl Loader<'_> {
                 owner_computer_routine: facts.owner_computer_routine,
                 user_computer_shell: facts.user_computer_shell,
                 user_computer_screen: facts.user_computer_screen,
+                media_images_enabled,
+                media_video_enabled,
             }
         };
         let Scope {

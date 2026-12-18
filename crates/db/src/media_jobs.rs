@@ -376,7 +376,8 @@ impl MediaJobs {
                  (id, "spaceId", "runId", kind, "idempotencyKey", status, request, result,
                   "createdAt", "updatedAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
-               RETURNING id, "spaceId", "runId", status, request, result, "createdAt", "updatedAt""#,
+               RETURNING id, "spaceId" AS space_id, "runId" AS run_id, status, request, result,
+                         "createdAt" AS created_at, "updatedAt" AS updated_at"#,
         )
         .bind(&id)
         .bind(space_id)

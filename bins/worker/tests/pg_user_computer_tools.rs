@@ -142,6 +142,8 @@ fn scope(fx: &Fx, trigger: &str, uc: &UcScope, routine_id: Option<String>) -> Ru
         owner_computer_routine: uc.routine,
         user_computer_shell: uc.shell,
         user_computer_screen: uc.screen,
+        media_images_enabled: false,
+        media_video_enabled: false,
     }
 }
 
