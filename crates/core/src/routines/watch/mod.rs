@@ -7,10 +7,15 @@
 
 pub mod mcp;
 pub mod notes;
+pub mod paths;
 pub mod reading;
 pub mod schema;
 
 pub use mcp::{McpBatch, McpPoll, McpPollEvent, mcp_watch_outcome};
+pub use paths::{
+    WATCH_PATH_REFUSAL, WatchComputerMode, parse_watch_computer_mode, resolve_watch_path,
+    watch_folder, watch_paths_refusal,
+};
 pub use notes::{
     ROUTINE_APP_DATA_NOTE, ROUTINE_MCP_EVENT_NOTE_START, ROUTINE_RESTOCK_NOTE_START,
     ROUTINE_WATCH_NOTE_START, describe_routine_watch, routine_mcp_event_note, routine_restock_note,

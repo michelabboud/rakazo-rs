@@ -136,7 +136,8 @@ pub use queue::{
 };
 pub use routines::{
     DueFire, EndOutcome, FireOutcome, RoutineClaimOutcome, RoutinePatch, RoutineRecord,
-    RoutineRepository, RoutineRunRecord, WatchDue, WatchSlotLock, next_run_at_ms, test_run_nonce,
+    RoutineRepository, RoutineRunRecord, WatchComputerRow, WatchDue, WatchSlotLock,
+    next_run_at_ms, test_run_nonce,
     timer_nonce, zone_offset_ms,
 };
 pub use row_security::{

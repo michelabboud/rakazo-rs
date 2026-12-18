@@ -7,7 +7,12 @@
 //! `workspace-save-policy.ts` under
 //! `/home/michel/projects/rakazo`.
 
+pub mod desktop_guard;
 pub mod home;
+
+pub use desktop_guard::{
+    desktop_guard_applies, desktop_guard_refusal_message, protected_computer_lifecycle_refusal,
+};
 
 pub use home::{
     ExportOptions, HomeError, HomeStore, HomeStoreDescription, LocalHomeStore, PortableFile,

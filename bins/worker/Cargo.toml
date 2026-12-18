@@ -9,6 +9,7 @@ license.workspace = true
 tokio = { workspace = true }
 async-trait = "0.1"
 axum = { workspace = true }
+jiff = "=1.1.1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }

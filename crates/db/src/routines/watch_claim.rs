@@ -31,6 +31,19 @@ pub struct WatchDue {
     pub shared_computer_off: bool,
 }
 
+/// One computer row as a files/command check sees it (MEM-26 C1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchComputerRow {
+    pub bot_id: String,
+    pub computer_id: String,
+    pub kind: String,
+    pub scope: String,
+    pub provider_ref: Option<String>,
+    pub home_key: Option<String>,
+    pub state: String,
+    pub conversation_mode: String,
+}
+
 /// The outcome of ending a watch past its end (F1): deleted when no
 /// run of it is active, else only its next date cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +88,7 @@ const DUE_WATCH_SQL: &str = r#"
 SELECT r.*,
        own.eligible AS member_home,
        home.id AS thread_id,
-       COALESCE(home."memberUserId" IS NOT NULL, false) AS member_chat,
+       COALESCE(b."conversationMode" <> 'private' AND home."memberUserId" IS NOT NULL, false) AS member_chat,
        COALESCE(b."conversationMode" = 'private' AND r."memberUserId" IS NULL, false) AS private_no_member
 FROM routines r
 JOIN bots b ON b.id = r."botId" AND b."spaceId" = r."spaceId" AND b."archivedAt" IS NULL
@@ -166,6 +179,9 @@ impl RoutineRepository {
                 .await?;
             }
             due.push(WatchDue {
+                // TS run-routines: a private bot's shared computer is
+                // off exactly when the routine has no member; a
+                // shared bot's is off in member chats.
                 shared_computer_off: private_no_member || member_chat,
                 routine,
                 scheduled_at_ms,
@@ -174,6 +190,50 @@ impl RoutineRepository {
         }
         tx.commit().await?;
         Ok(due)
+    }
+
+    /// The bot's own computer row with the bot's conversation mode
+    /// (MEM-26 C1's shared side).
+    pub async fn watch_bot_computer(
+        &self,
+        bot_id: &str,
+    ) -> Result<Option<WatchComputerRow>> {
+        let row = sqlx::query(
+            r#"SELECT b."conversationMode" AS mode, c.id AS computer_id, c.kind, c.scope,
+                      c."providerRef" AS provider_ref, c."homeKey" AS home_key, c.state
+               FROM bots b JOIN computers c ON c.id = b."computerId"
+               WHERE b.id = $1"#,
+        )
+        .bind(bot_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(watch_computer_row(&row, bot_id)?),
+            None => None,
+        })
+    }
+
+    /// The member's own computer for a private bot (scope key
+    /// `member:<bot>:<user>`), when one was made. Creation on first
+    /// use is TOOL-20's ensure path; until it lands a routine whose
+    /// member has none reads as no computer (recorded seam).
+    pub async fn watch_member_computer(
+        &self,
+        bot_id: &str,
+        user_id: &str,
+    ) -> Result<Option<WatchComputerRow>> {
+        let row = sqlx::query(
+            r#"SELECT 'private' AS mode, id AS computer_id, kind, scope,
+                      "providerRef" AS provider_ref, "homeKey" AS home_key, state
+               FROM computers WHERE "scopeKey" = $1"#,
+        )
+        .bind(format!("member:{bot_id}:{user_id}"))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(watch_computer_row(&row, bot_id)?),
+            None => None,
+        })
     }
 
     /// T5 retry write: move the next check, and record the failure
@@ -532,6 +592,19 @@ impl RoutineRepository {
         crate::chat_blocks::notify_thread(&self.pool, thread_id, event_seq).await;
         Ok(())
     }
+}
+
+fn watch_computer_row(row: &sqlx::postgres::PgRow, bot_id: &str) -> Result<WatchComputerRow> {
+    Ok(WatchComputerRow {
+        bot_id: bot_id.to_owned(),
+        computer_id: column(row, "computer_id")?,
+        kind: column(row, "kind")?,
+        scope: column(row, "scope")?,
+        provider_ref: column(row, "provider_ref")?,
+        home_key: column(row, "home_key")?,
+        state: column(row, "state")?,
+        conversation_mode: column(row, "mode")?,
+    })
 }
 
 const ACTIVE_RUN_STATUS_TEXTS: &[&str] = &[

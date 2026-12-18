@@ -280,3 +280,128 @@ async fn pg_routines_crud_next_run_and_test_run_nonce() {
     pool.close().await;
     }).await;
 }
+
+/// MEM-26 V1: saving a files watch whose path leaves the bot's
+/// folder on its team computer is refused as BAD_REQUEST with
+/// the check-time text; a path inside the folder saves.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn pg_routines_files_watch_path_outside_team_folder_refused_at_save() {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
+    unsafe {
+        std::env::set_var("RAKAZO_STORE", "postgres");
+        std::env::set_var("NODE_ENV", "test");
+    }
+    pg_test_schema::with_schema(async move |pool| {
+        let base = serve(&url, &pool).await;
+        let client = reqwest::Client::new();
+        let run = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let email = format!("pgwatchv1-{run}@example.com");
+        let signup = client
+            .post(format!("{base}/api/auth/sign-up/email"))
+            .json(&json!({"email": email, "password": "correct horse battery", "name": "Pg Watch V1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(signup.status(), 200, "sign-up over PG");
+        let token = signup.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cookie = format!("better-auth.session_token={token}");
+        let created = client
+            .post(format!("{base}/rpc/bots/create"))
+            .header("cookie", &cookie)
+            .json(&json!({"json": {"name": "PgWatchV1Bot"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 200, "bots.create over PG");
+        let bot = created.json::<Value>().await.unwrap()["json"].clone();
+        let bot_id = bot["id"].as_str().unwrap().to_owned();
+        let space_id = bot["spaceId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("space_{bot_id}"));
+        // Give the bot a team computer, as production provisioning would.
+        let computer_id = format!("computer_v1_{run}");
+        sqlx::query(
+            r#"INSERT INTO computers (id,"spaceId","userId",kind,scope,"scopeKey","homeKey","providerRef",state,"updatedAt")
+               VALUES ($1,$2,$3,'docker','team',$4,$5,$6,'stopped',now())"#,
+        )
+        .bind(&computer_id)
+        .bind(&space_id)
+        .bind(bot["userId"].as_str().unwrap_or(""))
+        .bind(format!("bot:{bot_id}"))
+        .bind(format!("home_{computer_id}"))
+        .bind(format!("ref-{computer_id}"))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("seed team computer: {e}"));
+        sqlx::query(r#"UPDATE bots SET "computerId" = $1 WHERE id = $2"#)
+            .bind(&computer_id)
+            .bind(&bot_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let escaping = client
+            .post(format!("{base}/rpc/routines/create"))
+            .header("cookie", &cookie)
+            .json(&json!({"json": {"botId": bot_id, "name": "Escape", "prompt": "x", "active": true,
+                "watch": {"kind": "files", "paths": ["../other"], "everyMinutes": 15}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(escaping.status(), 400, "path outside the folder refused at save");
+        let escaping_body = escaping.json::<Value>().await.unwrap();
+        let message = escaping_body["message"]
+            .as_str()
+            .or_else(|| escaping_body["json"]["message"].as_str())
+            .unwrap_or_default();
+        assert!(
+            message.contains("must stay inside the bot's folder"),
+            "refusal text: {escaping_body}"
+        );
+
+        let inside = client
+            .post(format!("{base}/rpc/routines/create"))
+            .header("cookie", &cookie)
+            .json(&json!({"json": {"botId": bot_id, "name": "Inside", "prompt": "x", "active": true,
+                "watch": {"kind": "files", "paths": ["notes/today.md"], "everyMinutes": 15}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inside.status(), 200, "path inside the folder saves");
+
+        let _ = sqlx::query(r#"DELETE FROM routines WHERE "spaceId" = $1"#)
+            .bind(&space_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query(r#"UPDATE bots SET "computerId" = NULL WHERE id = $1"#)
+            .bind(&bot_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM computers WHERE id = $1")
+            .bind(&computer_id)
+            .execute(&pool)
+            .await;
+        unsafe {
+            std::env::remove_var("RAKAZO_STORE");
+            std::env::remove_var("NODE_ENV");
+        }
+        pool.close().await;
+    })
+    .await;
+}

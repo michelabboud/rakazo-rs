@@ -21,7 +21,9 @@ use crate::pg_timestamp::{from_epoch_millis, optional_utc_timestamp, utc_timesta
 mod claim;
 mod watch_claim;
 
-pub use watch_claim::{EndOutcome, FireOutcome, WatchDue, WatchSlotLock};
+pub use watch_claim::{
+    EndOutcome, FireOutcome, WatchComputerRow, WatchDue, WatchSlotLock,
+};
 
 fn dt_to_ts(dt: DateTime<Utc>) -> i64 {
     dt.timestamp_millis()

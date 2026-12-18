@@ -9,9 +9,12 @@
 //! (`checkRoutineWatch`, `tickRoutineWatch`) and
 //! `routine-watch-errors.ts` (the error classes, here variants).
 
+pub mod args;
+pub mod computer;
 pub mod http;
 pub mod mcp;
 pub mod tick;
+pub mod tool;
 
 use std::sync::Arc;
 

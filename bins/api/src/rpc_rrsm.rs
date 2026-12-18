@@ -46,8 +46,8 @@ use rakazo_contracts::{
     routines::{
         RoutineEmailSenders, CreateRoutineInput, ListForMentionsInput, ListForMentionsOutput, OkOutput,
         ROUTINE_MENTION_BATCH_MAX, ROUTINE_TRIGGER_REQUIRED, Routine, RoutineHistory,
-        RoutineHistoryInput, RoutineRun, RoutineRunCursor, RoutinesListInput, StopRunInput,
-        TestRunInput, TestRunOutput, UpdateRoutineInput,
+        RoutineHistoryInput, RoutineRun, RoutineRunCursor, RoutineWatch, RoutineWatchKind,
+        RoutinesListInput, StopRunInput, TestRunInput, TestRunOutput, UpdateRoutineInput,
     },
     runs::{
         ROUTINE_HISTORY_PAGE_SIZE, Run, RunActivityRow, RunTrigger, RunsListFilter, RunsListInput,
@@ -59,6 +59,7 @@ use rakazo_contracts::{
         TeachRecording,
     },
 };
+use rakazo_core::routines::watch::watch_paths_refusal;
 use rakazo_core::routines::{is_one_shot_routine_cron, next_cron_date_with_offset};
 use rakazo_db::{
     RoutinePatch, RoutineRecord, RoutineRepository, next_run_at_ms, test_run_nonce, zone_offset_ms,
@@ -1415,6 +1416,38 @@ fn storage_error(procedure: &str, err: &rakazo_db::DbError) -> RpcError {
     routine_storage_error(procedure, class)
 }
 
+/// MEM-26 V1 (files half): TS `validateRoutineWatch` refuses a
+/// saved path outside the bot's folder on its team computer,
+/// as `BAD_REQUEST` with the check-time text. The tool half
+/// waits for the API connector port; without it the first
+/// check decides, as in TS without `deps.connector`.
+async fn validate_watch_paths_at_save(
+    repo: &RoutineRepository,
+    procedure: &str,
+    bot_id: &str,
+    watch: &Option<RoutineWatch>,
+) -> Result<(), RpcError> {
+    let Some(watch) = watch else { return Ok(()) };
+    if watch.kind != RoutineWatchKind::Files {
+        return Ok(());
+    }
+    let Some(paths) = watch.paths.as_ref().filter(|paths| !paths.is_empty()) else {
+        return Ok(());
+    };
+    let Some(computer) = repo
+        .watch_bot_computer(bot_id)
+        .await
+        .map_err(|e| storage_error(procedure, &e))?
+    else {
+        return Ok(());
+    };
+    match watch_paths_refusal(&computer.scope, bot_id, paths) {
+        Ok(Some(refusal)) => Err(RpcError::bad_request(refusal)),
+        Ok(None) => Ok(()),
+        Err(_) => Err(routine_storage_error(procedure, "storage")),
+    }
+}
+
 fn routine_storage_error(procedure: &str, class: &str) -> RpcError {
     tracing::warn!(rpc_procedure = procedure, class, "routine storage failed");
     RpcError {
@@ -1825,6 +1858,8 @@ impl RrsmStore {
                 "routines.create: Pick a model for this routine first",
             ));
         }
+        validate_watch_paths_at_save(repo, "routines.create", parsed.bot_id.as_str(), &parsed.watch)
+            .await?;
         let now = now_ms();
         // TS validates every recurring cron even when inactive.
         let computed = strict_next(&parsed.crons, &parsed.timezone, now, None)?;
@@ -1968,6 +2003,9 @@ impl RrsmStore {
             return Err(RpcError::bad_request(
                 "routines.update: A change trigger checks on its own interval; remove the schedule",
             ));
+        }
+        if parsed.watch.is_some() {
+            validate_watch_paths_at_save(repo, PROCEDURE, &current_rec.bot_id, &eff_watch).await?;
         }
         let now = now_ms();
         let eff_active = parsed.active.unwrap_or(current_rec.active);
