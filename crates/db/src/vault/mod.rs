@@ -115,6 +115,12 @@ impl From<sqlx::Error> for VaultError {
     }
 }
 
+impl From<crate::leases::LeaseError> for VaultError {
+    fn from(error: crate::leases::LeaseError) -> Self {
+        VaultError::Database(error.to_string())
+    }
+}
+
 impl From<crate::error::DbError> for VaultError {
     fn from(error: crate::error::DbError) -> Self {
         Self::Database(format!("vault database: {error}"))

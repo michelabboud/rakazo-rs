@@ -505,7 +505,7 @@ pub async fn prepare_bot_secret(
     match destination.auth.type_str() {
         "login" | "card" | "contact" => {
             plaintext = if credential_provider {
-                canonical_provider_login_value(&plaintext)
+                canonical_provider_login_value(&plaintext)?
             } else {
                 canonical_secret_value(&destination, &plaintext).map_err(VaultError::Refused)?
             };
@@ -642,10 +642,12 @@ async fn refuse_provider_login_overwrite(
     Ok(())
 }
 
-fn canonical_provider_login_value(plaintext: &str) -> String {
-    // The provider route only saves a reference; its
-    // canonical form is the encoded reference itself.
-    plaintext.to_string()
+fn canonical_provider_login_value(plaintext: &str) -> Result<String> {
+    // V1: the provider route only saves a reference;
+    // anything else is refused as an invalid login.
+    let reference = rakazo_contracts::bots_credentials::parse_external_login_reference(plaintext)
+        .ok_or_else(|| VaultError::Refused("Invalid login".to_string()))?;
+    Ok(rakazo_contracts::bots_credentials::encode_external_login_reference(&reference))
 }
 
 impl PreparedBotSecret {

@@ -69,18 +69,19 @@ pub async fn forget_connection_logins(
         if reference.connection != connection_id || reference.auto != Some(true) {
             continue;
         }
-        if forget_mirrored_login(pool, store, scope, &row).await? {
+        if forget_mirrored_login(pool, store, scope, &row, None).await? {
             removed_any = true;
         }
     }
     Ok(removed_any)
 }
 
-async fn forget_mirrored_login(
+pub(crate) async fn forget_mirrored_login(
     pool: &PgPool,
     store: &Arc<SecretStore>,
     scope: &BotSecretScope,
     login: &VaultRow,
+    lease: Option<&crate::leases::HeldLease>,
 ) -> Result<bool> {
     let mut tx = begin(
         pool,
@@ -88,6 +89,11 @@ async fn forget_mirrored_login(
         Isolation::ReadCommitted,
     )
     .await?;
+    if let Some(lease) = lease {
+        crate::leases::assert_held(&mut tx, lease)
+            .await
+            .map_err(|error| crate::vault::VaultError::Database(error.to_string()))?;
+    }
     lock_vault(&mut tx, scope).await?;
     let deleted = sqlx::query(
         r#"DELETE FROM vault_credentials

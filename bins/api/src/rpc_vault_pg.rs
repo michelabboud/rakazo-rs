@@ -46,6 +46,8 @@ pub struct VaultPgState {
     pub pool: PgPool,
     pub store: Arc<SecretStore>,
     pub ring: Option<Arc<ContentKeyRing>>,
+    pub transport: Arc<dyn rakazo_core::provider_transport::ProviderTransport>,
+    pub origins_setting: String,
 }
 
 impl VaultPgState {
@@ -54,7 +56,25 @@ impl VaultPgState {
         store: Arc<SecretStore>,
         ring: Option<Arc<ContentKeyRing>>,
     ) -> Self {
-        Self { pool, store, ring }
+        Self {
+            pool,
+            store,
+            ring,
+            transport: Arc::new(
+                rakazo_adapters::provider_transport::ReqwestProviderTransport::new(),
+            ),
+            origins_setting: rakazo_db::vault::providers::origins_setting_from_env(),
+        }
+    }
+
+    fn provider_deps(&self) -> rakazo_db::vault::providers::ProviderDeps {
+        rakazo_db::vault::providers::ProviderDeps {
+            pool: self.pool.clone(),
+            store: Arc::clone(&self.store),
+            ring: self.ring.clone(),
+            transport: Arc::clone(&self.transport),
+            origins_setting: self.origins_setting.clone(),
+        }
     }
 
     fn deps(&self) -> SaveDeps {
@@ -254,8 +274,14 @@ async fn list_h(
                 .map_err(|error| bad_request(format!("vault.list input is invalid: {error}")))?
         };
         let scope = scope_of(&actor, parsed.scope.scope, parsed.every_space);
-        // ORG-29 mirrors provider logins before the
-        // vault is shown; until then the list is direct.
+        // M10: the vault is mirrored before it is shown;
+        // a failed refresh is logged and the list answered.
+        if let Err(error) =
+            rakazo_db::vault::providers::refresh_provider_logins(&state.provider_deps(), &scope)
+                .await
+        {
+            tracing::warn!(error = %error.message(), "refresh provider logins failed");
+        }
         let rows = list_vault_items(
             &state.pool,
             &state.store,

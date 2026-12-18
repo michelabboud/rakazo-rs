@@ -20,8 +20,9 @@ use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_auth::provider_protocol::{canonical_provider_origin, pairable_user_id};
 use rakazo_contracts::bots_credentials::{
     ConnectCredentialProviderInput, CredentialProviderConnection, CredentialProviderConnectionInput,
-    CredentialProvidersStatus, CREDENTIAL_PROVIDER_LIMIT,
+    CredentialProvidersStatus, ProviderLoginInput, PROVIDER_UNREACHABLE, CREDENTIAL_PROVIDER_LIMIT,
 };
+use rakazo_contracts::bots_credentials::ProviderLogin;
 use rakazo_contracts::ids::Actor;
 use rakazo_db::secrets::SecretStore;
 use rakazo_db::security_events::{Caller, SecurityEvent};
@@ -31,7 +32,15 @@ use rakazo_db::vault::providers::store::{
     create_connection, delete_provider_rows, list_connections, load_catalog, load_connection,
     save_connection,
 };
-use rakazo_db::vault::providers::{forget_connection_logins, origins_for, origins_setting_from_env};
+use rakazo_adapters::provider_transport::ReqwestProviderTransport;
+use rakazo_core::provider_transport::ProviderTransport;
+use rakazo_db::vault::providers::catalog::CatalogError;
+use rakazo_db::vault::providers::logins::{ProviderLoginError, ProviderLoginRow, find_provider_login, save_provider_login};
+use rakazo_db::vault::providers::mirror::{mirror_provider_logins, refresh_provider_logins};
+use rakazo_db::vault::providers::{
+    ProviderDeps, fetch_provider_catalog, forget_connection_logins, origins_for,
+    origins_setting_from_env,
+};
 use rakazo_db::vault::BotSecretScope;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
@@ -52,6 +61,7 @@ pub struct ProvidersPgState {
     pub ring: Option<Arc<ContentKeyRing>>,
     pub auth: Arc<AuthStore>,
     pub origins_setting: String,
+    pub transport: Arc<dyn ProviderTransport>,
 }
 
 impl ProvidersPgState {
@@ -68,6 +78,17 @@ impl ProvidersPgState {
             ring,
             auth,
             origins_setting,
+            transport: Arc::new(ReqwestProviderTransport::new()),
+        }
+    }
+
+    fn deps(&self) -> ProviderDeps {
+        ProviderDeps {
+            pool: self.pool.clone(),
+            store: Arc::clone(&self.store),
+            ring: self.ring.clone(),
+            transport: Arc::clone(&self.transport),
+            origins_setting: self.origins_setting.clone(),
         }
     }
 
@@ -116,10 +137,10 @@ pub fn router_with_guard(state: ProvidersPgState, guard: Option<SignedInGuard>) 
             "/rpc/credentialProviders/createPairing",
             post(create_pairing_h),
         )
-        .route("/rpc/credentialProviders/sync", post(not_connected_h))
+        .route("/rpc/credentialProviders/sync", post(sync_h))
         .route("/rpc/credentialProviders/disconnect", post(disconnect_h))
-        .route("/rpc/credentialProviders/logins", post(not_connected_h))
-        .route("/rpc/credentialProviders/saveLogin", post(not_connected_h))
+        .route("/rpc/credentialProviders/logins", post(logins_h))
+        .route("/rpc/credentialProviders/saveLogin", post(save_login_h))
         .with_state(state);
     match guard {
         Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
@@ -127,19 +148,212 @@ pub fn router_with_guard(state: ProvidersPgState, guard: Option<SignedInGuard>) 
     }
 }
 
-async fn not_connected_h(
-    State(_state): State<ProvidersPgState>,
+fn login_view(row: &ProviderLoginRow) -> ProviderLogin {
+    ProviderLogin {
+        name: row.name.clone(),
+        title: row.title.clone(),
+        note: row.note.clone(),
+        site: row.origin.clone(),
+        connection_id: row.reference.connection.clone(),
+        item_id: row.reference.item.clone(),
+        fields: row.reference.fields.clone(),
+        updated_at: row.updated_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+    }
+}
+
+fn unreachable(error: &CatalogError) -> RpcError {
+    let _ = error.reason();
+    RpcError {
+        code: PROVIDER_UNREACHABLE,
+        message: "The provider didn't answer. Check that it is running and paired.".to_string(),
+        status: 503,
+    }
+}
+
+fn login_error(error: ProviderLoginError) -> RpcError {
+    let status = error.status();
+    let message = if status >= 500 {
+        tracing::error!(error = %error.message(), "provider login save failed");
+        "Internal server error".to_string()
+    } else {
+        error.message()
+    };
+    RpcError {
+        code: error.code(),
+        message,
+        status,
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ScopeInput {
+    #[serde(default)]
+    scope: Option<rakazo_contracts::bots_secrets::SettingsScope>,
+}
+
+async fn sync_h(
+    State(state): State<ProvidersPgState>,
     actor: Option<Extension<ActorContext>>,
     body: Bytes,
 ) -> Response {
-    let _ = &body;
     let result = async {
-        let _actor = require_actor(&actor)?;
-        Err(RpcError {
-            code: "SERVICE_UNAVAILABLE",
-            message: "This procedure is not connected yet".to_string(),
-            status: 503,
-        })
+        let actor = require_actor(&actor)?;
+        let input: CredentialProviderConnectionInput =
+            parse_input(envelope_input(&body)?, "credentialProviders.sync")?;
+        rakazo_contracts::bots_credentials::validate_provider_connection_id(&input.connection_id)
+            .map_err(|_| bad_request("credentialProviders.sync input is invalid"))?;
+        let origins = available(&state, &actor)?;
+        let connection = own_connection(&state, &actor, &input.connection_id).await?;
+        if connection_key(&connection).is_none() || !origins.contains(&connection.origin) {
+            return Err(bad_request("Pair this provider first."));
+        }
+        let deps = state.deps();
+        fetch_provider_catalog(
+            &deps,
+            actor.user_id.as_str(),
+            actor.space_id.as_str(),
+            connection.clone(),
+        )
+        .await
+        .map_err(|error| unreachable(&error))?;
+        let scope = BotSecretScope {
+            user_id: actor.user_id.as_str().to_string(),
+            space_id: actor.space_id.as_str().to_string(),
+            vault: None,
+            bot_id: None,
+            every_space: false,
+        };
+        mirror_provider_logins(&deps, &scope)
+            .await
+            .map_err(vault_error)?;
+        Ok(json!(connection_view(&state, &actor, &connection).await?))
+    }
+    .await;
+    respond(result)
+}
+
+async fn logins_h(
+    State(state): State<ProvidersPgState>,
+    actor: Option<Extension<ActorContext>>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let actor = require_actor(&actor)?;
+        if state.origins_for(actor.user_id.as_str()).is_empty() {
+            return Ok(json!([]));
+        }
+        let parsed: ScopeInput = if body.is_empty() {
+            ScopeInput::default()
+        } else {
+            envelope_input(&body).ok().and_then(|value| {
+                if value.is_null() {
+                    Some(ScopeInput::default())
+                } else {
+                    serde_json::from_value(value).ok()
+                }
+            }).unwrap_or_default()
+        };
+        let scope = BotSecretScope {
+            user_id: actor.user_id.as_str().to_string(),
+            space_id: actor.space_id.as_str().to_string(),
+            vault: parsed.scope.map(|scope| match scope {
+                rakazo_contracts::bots_secrets::SettingsScope::Account => {
+                    rakazo_contracts::spaces::SettingsScope::Account
+                }
+                rakazo_contracts::bots_secrets::SettingsScope::Space => {
+                    rakazo_contracts::spaces::SettingsScope::Space
+                }
+            }),
+            bot_id: None,
+            every_space: false,
+        };
+        let deps = state.deps();
+        if let Err(error) = refresh_provider_logins(&deps, &scope).await {
+            tracing::warn!(error = %error.message(), "refresh provider logins failed");
+        }
+        let items = rakazo_db::vault::items::list_vault_items(
+            &state.pool,
+            &state.store,
+            state.ring.as_ref(),
+            &scope,
+            None,
+            false,
+        )
+        .await
+        .map_err(vault_error)?;
+        let mut views = Vec::new();
+        let mut logins = Vec::new();
+        for item in &items {
+            if rakazo_db::vault::access::auth_type(&item.auth)
+                .is_none_or(|auth| auth.type_str() != "login")
+            {
+                continue;
+            }
+            match find_provider_login(
+                &state.pool,
+                &state.store,
+                state.ring.as_ref(),
+                &scope,
+                &item.name,
+            )
+            .await
+            {
+                Ok(Some(login)) => logins.push(login),
+                Ok(None) => {}
+                Err(error) => return Err(vault_error(error)),
+            }
+        }
+        logins.sort_by(|a, b| a.name.cmp(&b.name));
+        for login in &logins {
+            views.push(json!(login_view(login)));
+        }
+        Ok(json!(views))
+    }
+    .await;
+    respond(result)
+}
+
+async fn save_login_h(
+    State(state): State<ProvidersPgState>,
+    actor: Option<Extension<ActorContext>>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let actor = require_actor(&actor)?;
+        let input: ProviderLoginInput =
+            parse_input(envelope_input(&body)?, "credentialProviders.saveLogin")?;
+        if let Some(name) = &input.name {
+            rakazo_contracts::bots_secrets::validate_bot_secret_name(name)
+                .map_err(|_| bad_request("credentialProviders.saveLogin input is invalid"))?;
+        }
+        if let Some(id) = &input.connection_id {
+            rakazo_contracts::bots_credentials::validate_provider_connection_id(id)
+                .map_err(|_| bad_request("credentialProviders.saveLogin input is invalid"))?;
+        }
+        if let Some(id) = &input.item_id {
+            rakazo_contracts::bots_credentials::validate_provider_item_id(id)
+                .map_err(|_| bad_request("credentialProviders.saveLogin input is invalid"))?;
+        }
+        let origins = available(&state, &actor)?;
+        let scope = BotSecretScope {
+            user_id: actor.user_id.as_str().to_string(),
+            space_id: actor.space_id.as_str().to_string(),
+            vault: input.scope.scope.map(|scope| match scope {
+                rakazo_contracts::bots_secrets::SettingsScope::Account => {
+                    rakazo_contracts::spaces::SettingsScope::Account
+                }
+                rakazo_contracts::bots_secrets::SettingsScope::Space => {
+                    rakazo_contracts::spaces::SettingsScope::Space
+                }
+            }),
+            bot_id: None,
+            every_space: false,
+        };
+        let deps = state.deps();
+        let saved = save_provider_login(&deps, &scope, &input, &origins)
+            .await
+            .map_err(login_error)?;
+        Ok(json!(login_view(&saved)))
     }
     .await;
     respond(result)
@@ -268,6 +482,18 @@ async fn status_h(
     let result = async {
         let actor = require_actor(&actor)?;
         let origins = state.origins_for(actor.user_id.as_str());
+        if !origins.is_empty() {
+            let scope = BotSecretScope {
+                user_id: actor.user_id.as_str().to_string(),
+                space_id: actor.space_id.as_str().to_string(),
+                vault: None,
+                bot_id: None,
+                every_space: false,
+            };
+            if let Err(error) = refresh_provider_logins(&state.deps(), &scope).await {
+                tracing::warn!(error = %error.message(), "refresh provider logins failed");
+            }
+        }
         let connections = list_connections(&state.pool, &state.store, actor.user_id.as_str())
             .await
             .map_err(store_error)?;
