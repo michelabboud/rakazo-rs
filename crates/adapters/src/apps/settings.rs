@@ -83,16 +83,29 @@ pub struct IntegrationProviderSettings {
 
 impl IntegrationProviderSettings {
     pub fn new(pool: PgPool, secret_key: Option<String>) -> Self {
+        let mut fallbacks: HashMap<String, Arc<dyn AppConnector>> = HashMap::new();
+        // TS assembly builds the composio connector from
+        // the deployment key when the environment carries
+        // one (the env fallback under saved rows).
+        if let Ok(key) = std::env::var("COMPOSIO_API_KEY")
+            && !key.trim().is_empty()
+        {
+            fallbacks.insert("composio".to_string(), super::composio::env_connector(key));
+        }
         Self {
             inner: Arc::new(Inner {
                 pool,
                 secret_key,
                 cache: Mutex::new(HashMap::new()),
-                fallbacks: HashMap::new(),
-                factory: Arc::new(|id, _credentials| {
-                    Ok(Arc::new(StubConnector {
-                        id: id.to_string(),
-                    }) as Arc<dyn AppConnector>)
+                fallbacks,
+                factory: Arc::new(|id, credentials| {
+                    if id == "composio" {
+                        super::composio::build_connector(credentials)
+                    } else {
+                        Ok(Arc::new(StubConnector {
+                            id: id.to_string(),
+                        }) as Arc<dyn AppConnector>)
+                    }
                 }),
             }),
         }

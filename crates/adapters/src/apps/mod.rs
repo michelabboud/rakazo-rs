@@ -14,6 +14,7 @@ pub mod scope;
 pub mod fake;
 pub mod identity;
 pub mod provider;
+pub mod composio;
 pub mod registry;
 pub mod settings;
 

@@ -1,0 +1,7 @@
+{
+  "message": "invalid connected accounts: ca_gone1",
+  "details": {
+    "slug": "ToolRouterV2_InvalidConnectedAccountIds",
+    "message": "unknown ca_gone1"
+  }
+}

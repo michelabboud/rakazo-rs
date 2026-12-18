@@ -1,0 +1,16 @@
+{
+  "session_id": "sess_1",
+  "mcp": {
+    "type": "http",
+    "url": "https://mcp.example.test/sess_1"
+  },
+  "tool_router_tools": [
+    "COMPOSIO_SEARCH_TOOLS"
+  ],
+  "config": {
+    "user_id": "user1",
+    "manage_connections": {
+      "enabled": false
+    }
+  }
+}

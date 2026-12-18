@@ -1,0 +1,5 @@
+{
+  "link_token": "link_1",
+  "redirect_url": "https://provider.example.test/authorize",
+  "connected_account_id": "ca_req1"
+}

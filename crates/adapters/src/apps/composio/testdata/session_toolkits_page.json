@@ -1,0 +1,26 @@
+{
+  "items": [
+    {
+      "slug": "gmail",
+      "name": "Gmail",
+      "is_no_auth": false,
+      "meta": {
+        "logo": "https://cdn.example.test/gmail.png",
+        "description": "Email"
+      },
+      "connected_account": {
+        "id": "ca_gmail1",
+        "status": "ACTIVE",
+        "auth_config": {
+          "id": "ac_1",
+          "auth_scheme": "oauth2",
+          "is_composio_managed": true
+        }
+      }
+    }
+  ],
+  "next_cursor": null,
+  "total_pages": 1,
+  "current_page": 1,
+  "total_items": 1
+}
