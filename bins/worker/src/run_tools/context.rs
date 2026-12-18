@@ -25,6 +25,9 @@ pub struct ToolDeps {
     pub pool: PgPool,
     pub ring: Option<Arc<ContentKeyRing>>,
     pub queue: Arc<PgJobQueue>,
+    /// The shared artifact file store (PAG-19): run-made files
+    /// land in the same layout the API reads.
+    pub files: rakazo_db::artifact_files::ArtifactFiles,
     pub env: EnvFn,
     /// The paired-computer gateway (ACC-24); absent on
     /// memory and test paths without one.
@@ -40,6 +43,7 @@ impl ToolDeps {
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
             pool,
+            files: rakazo_db::artifact_files::ArtifactFiles::from_env(),
             ring,
             env: Arc::new(|name| std::env::var(name).ok()),
             computers: None,

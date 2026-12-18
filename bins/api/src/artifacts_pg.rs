@@ -334,17 +334,17 @@ impl PgArtifactsStore {
                 return Err(chat_moved());
             }
 
-            let target_key = group_id
-                .map(Id::as_str)
-                .or_else(|| bot_id.map(Id::as_str))
-                .unwrap_or("");
-            let lock_key = format!(
-                "art:{space_id}:{target_key}:{}:{name}",
-                member_user_id.unwrap_or("")
-            );
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(&lock_key)
-                .execute(&mut *tx)
+            // PAG-19: the shared family lock and lookup (PAG-4
+            // S6/S7) live in rakazo-db, so API uploads and worker
+            // run files serialize on the one TS lock text.
+            let version_key = rakazo_db::run_artifacts::VersionKey {
+                space_id,
+                bot_id: bot_id.map(Id::as_str),
+                group_id: group_id.map(Id::as_str),
+                member_user_id,
+                name: &name,
+            };
+            rakazo_db::run_artifacts::lock_version_family(&mut tx, &version_key)
                 .await
                 .map_err(|err| db_err("artifact version lock", err))?;
 
@@ -368,40 +368,9 @@ impl PgArtifactsStore {
             let (root_artifact_id, version): (Option<String>, i32) = if standalone {
                 (None, 1)
             } else {
-                let prev = sqlx::query(
-                    r#"SELECT "id", "rootArtifactId", "version" FROM "artifacts"
-                       WHERE "spaceId" = $1
-                         AND "botId" IS NOT DISTINCT FROM $2
-                         AND "groupId" IS NOT DISTINCT FROM $3
-                         AND "memberUserId" IS NOT DISTINCT FROM $4
-                         AND "name" = $5
-                         AND "standalone" = FALSE
-                       ORDER BY "version" DESC
-                       LIMIT 1"#,
-                )
-                .bind(space_id)
-                .bind(bot_id.map(Id::as_str))
-                .bind(group_id.map(Id::as_str))
-                .bind(member_user_id)
-                .bind(&name)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| db_err("resolve artifact version", err))?;
-                match prev {
-                    Some(row) => {
-                        let prev_id: String = row
-                            .try_get("id")
-                            .map_err(|err| db_err("decode prev id", err))?;
-                        let prev_root: Option<String> = row
-                            .try_get("rootArtifactId")
-                            .map_err(|err| db_err("decode prev root", err))?;
-                        let prev_ver: i32 = row
-                            .try_get("version")
-                            .map_err(|err| db_err("decode prev ver", err))?;
-                        (Some(prev_root.unwrap_or(prev_id)), prev_ver + 1)
-                    }
-                    None => (None, 1),
-                }
+                rakazo_db::run_artifacts::resolve_version_in_tx(&mut tx, &version_key)
+                    .await
+                    .map_err(|err| db_err("resolve artifact version", err))?
             };
 
             let insert_sql = format!(

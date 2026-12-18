@@ -14,6 +14,8 @@
 
 pub mod billing;
 pub mod adopt;
+pub mod artifact_files;
+pub mod run_artifacts;
 pub mod approval_settings;
 pub mod account_preferences;
 pub mod account_timezone;
