@@ -135,6 +135,8 @@ fn ctx(pool: &PgPool, fx: &Fx) -> Arc<RunToolContext> {
         has_teammates: false,
         has_groups: false,
         group_reply_optional: false,
+        cloud_agent_configured: false,
+        cloud_agent_cleanup: false,
         },
         AbortSignal::new(),
         Default::default(),

@@ -7,6 +7,7 @@
 pub mod approval_rules;
 pub mod ask_user;
 pub mod bot_messages;
+pub mod cloud_agents;
 pub mod context;
 pub mod execute;
 pub mod facts;
@@ -37,6 +38,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     approval_rules::register(registrar, _deps);
     ask_user::register(registrar, _deps);
     bot_messages::register(registrar, _deps);
+    cloud_agents::register(registrar, _deps);
     feedback::register(registrar, _deps);
     media::register(registrar, _deps);
     preferences::register(registrar, _deps);

@@ -127,6 +127,8 @@ struct ScopeKnobs {
     has_teammates: bool,
     has_groups: bool,
     group_reply_optional: bool,
+    cloud_agent_configured: bool,
+    cloud_agent_cleanup: bool,
 }
 
 fn knobs(fx: &Fx) -> ScopeKnobs {
@@ -140,6 +142,8 @@ fn knobs(fx: &Fx) -> ScopeKnobs {
         has_teammates: true,
         has_groups: true,
         group_reply_optional: false,
+        cloud_agent_configured: false,
+        cloud_agent_cleanup: false,
     }
 }
 
@@ -190,6 +194,8 @@ fn scope(fx: &Fx, k: &ScopeKnobs) -> RunToolScope {
         has_teammates: k.has_teammates,
         has_groups: k.has_groups,
         group_reply_optional: k.group_reply_optional,
+        cloud_agent_configured: k.cloud_agent_configured,
+        cloud_agent_cleanup: k.cloud_agent_cleanup,
     }
 }
 

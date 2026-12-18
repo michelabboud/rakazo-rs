@@ -11,6 +11,7 @@ pub mod apps;
 pub mod billing;
 pub mod ai_recipient;
 pub mod computer_providers;
+pub mod cloud_agents;
 pub mod computers;
 pub mod connectors;
 pub mod context;

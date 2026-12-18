@@ -27,6 +27,7 @@ pub mod branch_db;
 pub mod bot_sections;
 pub mod change_signals;
 pub mod chat_blocks;
+pub mod cloud_agents;
 pub mod content_migration;
 pub mod content_read;
 mod conversation_scope;

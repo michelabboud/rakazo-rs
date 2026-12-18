@@ -544,6 +544,8 @@ async fn pg_turn_wiring_capture_save_requeue() {
         has_teammates: false,
         has_groups: false,
         group_reply_optional: false,
+        cloud_agent_configured: false,
+        cloud_agent_cleanup: false,
         };
 
         let mut request = AgentRunRequest {

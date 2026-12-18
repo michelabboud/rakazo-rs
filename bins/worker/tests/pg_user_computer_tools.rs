@@ -147,6 +147,8 @@ fn scope(fx: &Fx, trigger: &str, uc: &UcScope, routine_id: Option<String>) -> Ru
         has_teammates: false,
         has_groups: false,
         group_reply_optional: false,
+        cloud_agent_configured: false,
+        cloud_agent_cleanup: false,
     }
 }
 

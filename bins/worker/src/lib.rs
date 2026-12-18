@@ -13,6 +13,7 @@ pub mod audit_log;
 pub mod bot_message;
 pub mod bot_outcomes;
 pub mod cleanup;
+pub mod cloud_agent_poll;
 pub mod connection_cleanup;
 pub mod secret_cleanup_pg;
 pub mod messaging_credential_cleanup;

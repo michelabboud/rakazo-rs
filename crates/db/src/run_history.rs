@@ -546,7 +546,7 @@ fn is_stored_block(block: &Value) -> bool {
     serde_json::from_value::<MessageBlock>(block.clone()).is_ok()
 }
 
-fn open_blocks(
+pub(crate) fn open_blocks(
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,
     thread_id: &str,

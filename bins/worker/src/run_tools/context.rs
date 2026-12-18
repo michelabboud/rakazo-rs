@@ -42,6 +42,14 @@ pub struct ToolDeps {
     /// The render helper client (PAG-5): picture edits run
     /// through it; unconfigured, every call is unavailable.
     pub render: Arc<dyn rakazo_page_kit::Render>,
+    /// The deployment's cloud-agent connection
+    /// (TOOL-24, from the environment; rotated keys
+    /// fail closed for existing agents).
+    pub cloud_agent: Option<Arc<rakazo_adapters::cloud_agents::CloudAgentConnection>>,
+    /// A person's own cloud-agent environments
+    /// (TOOL-26 seam, defined by TOOL-24); absent
+    /// until that package wires an implementation.
+    pub user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -58,6 +66,10 @@ impl ToolDeps {
         .flatten();
         let render: Arc<dyn rakazo_page_kit::Render> =
             rakazo_page_kit::HelperClient::from_env();
+        let cloud_agent = rakazo_adapters::cloud_agents::env::create_cloud_agent_connection(
+            &media_env,
+        )
+        .map(Arc::new);
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
             pool,
@@ -68,11 +80,23 @@ impl ToolDeps {
             hosted_media,
             media_transport: Arc::new(rakazo_adapters::media::SafeMediaTransport::new()),
             render,
+            cloud_agent,
+            user_cloud_agents: None,
         }
     }
 }
 
 impl ToolDeps {
+    /// Attach a person's own cloud-agent environments
+    /// (TOOL-26).
+    pub fn with_user_cloud_agents(
+        mut self,
+        user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>,
+    ) -> Self {
+        self.user_cloud_agents = user_cloud_agents;
+        self
+    }
+
     /// Attach the paired-computer gateway (ACC-24).
     pub fn with_computers(
         mut self,
@@ -232,6 +256,13 @@ pub struct RunToolScope {
     /// The group send named nobody, so this member may
     /// skip replying (MSG-27 B2: handoff hidden).
     pub group_reply_optional: bool,
+    /// A cloud-agent connection may start work for
+    /// this run (TOOL-24 T24-3), computed at turn load.
+    pub cloud_agent_configured: bool,
+    /// No connection may start work, but the person
+    /// still has agents: only status and cancel are
+    /// offered (TOOL-24 T24-3).
+    pub cloud_agent_cleanup: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -381,6 +412,11 @@ pub struct RunToolContext {
     pub has_groups: bool,
     /// The group send named nobody (MSG-27 B2).
     pub group_reply_optional: bool,
+    /// A cloud-agent connection may start work
+    /// (TOOL-24 T24-3), from the turn scope.
+    pub cloud_agent_configured: bool,
+    /// Only status and cancel are offered (TOOL-24).
+    pub cloud_agent_cleanup: bool,
 }
 
 impl RunToolContext {
@@ -422,6 +458,8 @@ impl RunToolContext {
             has_teammates: scope.has_teammates,
             has_groups: scope.has_groups,
             group_reply_optional: scope.group_reply_optional,
+            cloud_agent_configured: scope.cloud_agent_configured,
+            cloud_agent_cleanup: scope.cloud_agent_cleanup,
         }
     }
 

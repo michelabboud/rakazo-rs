@@ -38,6 +38,7 @@
 // double-counting tests and splitting warning surfaces (review L1).
 use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
+use rakazo_worker::cloud_agent_poll;
 use rakazo_worker::connection_cleanup;
 use rakazo_worker::config;
 use rakazo_worker::device_expire;
@@ -178,6 +179,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // PAG-17: the media deps are built in the PG block below and
     // the recovery pass spawns once the stop signal exists.
     let mut media_deps: Option<Arc<media::MediaDeps>> = None;
+    let mut cloud_agent_poll_deps: Option<Arc<cloud_agent_poll::CloudAgentPollDeps>> = None;
     // H11: durable messaging delivery runs only against Postgres
     // (the outbound rows and lane locks live there). Unregistered in
     // memory mode, so messaging.send work stays queued for a capable
@@ -240,6 +242,18 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         registry.register(
             member_computer_cleanup::MEMBER_COMPUTER_CLEANUP_TASK,
             member_computer_cleanup::member_computer_cleanup_handler(pool.clone()),
+        );
+        // TOOL-24: the cloud-agent poll job over
+        // Postgres; the run tools write intents, this
+        // job reconciles them against the provider.
+        let cloud_agent_deps = Arc::new(cloud_agent_poll::CloudAgentPollDeps::new(
+            pool.clone(),
+            Arc::new(rakazo_db::queue::PgJobQueue::new(pool.clone())),
+        ));
+        cloud_agent_poll_deps = Some(Arc::clone(&cloud_agent_deps));
+        registry.register(
+            cloud_agent_poll::TASK,
+            cloud_agent_poll::cloud_agent_poll_handler(cloud_agent_deps),
         );
         let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool.clone()),
@@ -326,6 +340,12 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         media::poll::spawn_reconcile_loop(deps, stopping.clone())
     });
 
+    // TOOL-24: the cloud-agent reconcile pass queues
+    // every due poll whose job never landed.
+    let cloud_agent_reconcile_task = cloud_agent_poll_deps.map(|deps| {
+        cloud_agent_poll::spawn_reconcile_loop(deps, stopping.clone())
+    });
+
     // The PG scan commits each occurrence with its run wake. In-memory
     // routines use the local scan and wakeup handler.
     {
@@ -410,6 +430,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("media recovery task panicked");
+        }
+    }
+    if let Some(cloud_agent_reconcile_task) = cloud_agent_reconcile_task {
+        cloud_agent_reconcile_task.abort();
+        if let Err(error) = cloud_agent_reconcile_task.await
+            && !error.is_cancelled()
+        {
+            error!("cloud agent reconcile task panicked");
         }
     }
     worker_health.stop().await;

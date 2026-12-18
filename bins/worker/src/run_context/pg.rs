@@ -562,7 +562,7 @@ impl Loader<'_> {
                 &self.scope.space_id,
             )
             .await
-            .map_err(|_| ContextError::Storage)?;
+            .map_err(|_| ContextError::Storage)?; let (cloud_agent_configured, cloud_agent_cleanup) = crate::run_tools::cloud_agents::offer_flags(self.conn, &self.scope.user_id, &self.scope.space_id).await.map_err(|_| ContextError::Storage)?;
         let (has_groups, group_reply_optional) = facts::bot_offer_facts(&mut self, &run.run_id).await?;
         let computers = self.computers;
         let facts = facts::build_facts(
@@ -621,7 +621,7 @@ impl Loader<'_> {
                 user_computer_screen: facts.user_computer_screen,
                 media_images_enabled,
                 media_video_enabled,
-                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional,
+                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup,
             }
         };
         let Scope {
