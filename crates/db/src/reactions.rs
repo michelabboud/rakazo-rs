@@ -50,7 +50,7 @@ const ACTIVE_RUN_STATUSES: &[&str] = &[
 ];
 /// Queue-holding statuses: active minus `waiting_input`
 /// (TS `QUEUE_HOLDING_RUN_STATUSES`).
-pub(super) const QUEUE_HOLDING_RUN_STATUSES: &[&str] = &[
+pub(crate) const QUEUE_HOLDING_RUN_STATUSES: &[&str] = &[
     "queued",
     "leased",
     "running",
@@ -128,7 +128,7 @@ impl ResolvedTarget {
 }
 
 /// The space content key for sealing, when configured.
-pub(super) fn space_key(
+pub(crate) fn space_key(
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,
 ) -> Option<DataKey> {
@@ -167,7 +167,7 @@ pub(super) async fn touch_group(tx: &mut PgConnection, group_id: &str) -> Reacti
 
 /// The event payload author (TS `loadMessageAuthor`): the user
 /// row's id and name, when the row exists.
-pub(super) async fn load_author(
+pub(crate) async fn load_author(
     tx: &mut PgConnection,
     user_id: &str,
 ) -> ReactionResult<Option<Value>> {
@@ -230,7 +230,7 @@ pub struct PostedUser {
 /// the seq, seals the blocks, advances the author's read row.
 /// The caller holds the thread lock.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn post_user_message_in(
+pub(crate) async fn post_user_message_in(
     tx: &mut PgConnection,
     key: Option<&DataKey>,
     thread_id: &str,
@@ -368,7 +368,7 @@ fn is_reaction_message(
 /// Create the queued task, canonical run and mirror run for one
 /// turn (the `steering.rs` create shape). Returns the run id.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn create_task_run(
+pub(crate) async fn create_task_run(
     tx: &mut PgConnection,
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,
@@ -379,7 +379,15 @@ pub(super) async fn create_task_run(
     trigger: &str,
     source_message_id: &str,
     client_nonce: Option<&str>,
+    model_pin: Option<(&str, &str, Option<&str>)>,
 ) -> ReactionResult<String> {
+    let (pin_provider, pin_model, pin_thinking) = match model_pin {
+        Some((provider, model, thinking)) => {
+            (Some(provider), Some(model), thinking.map(str::to_owned))
+        }
+        None => (None, None, None),
+    };
+    let pin_thinking = pin_thinking.as_deref();
     let task_id = new_id("task");
     let sealed_prompt = match space_key(ring, space_id) {
         Some(key) => rakazo_auth::content_crypto::seal_text(
@@ -411,7 +419,7 @@ pub(super) async fn create_task_run(
         r#"INSERT INTO runs (id, "spaceId", "botId", "threadId", "taskId", "userId",
                status, trigger, "clientNonce", "sourceMessageId", "modelProvider", "modelId",
                "thinkingLevel", "modelPinned", "createdAt", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $9, NULL, NULL, NULL, false, now(), now())"#,
+           VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $9, $10, $11, $12, $13, now(), now())"#,
     )
     .bind(&run_id)
     .bind(space_id)
@@ -422,13 +430,17 @@ pub(super) async fn create_task_run(
     .bind(trigger)
     .bind(client_nonce)
     .bind(source_message_id)
+    .bind(pin_provider)
+    .bind(pin_model)
+    .bind(pin_thinking)
+    .bind(model_pin.is_some())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
         r#"INSERT INTO rakazo_runs
              (run_id, bot_id, thread_id, prompt, model_provider, model_id, status,
               status_history, task_id, space_id, user_id, created_at, updated_at, trigger)
-           VALUES ($1, $2, $3, $4, NULL, NULL, 'queued', '["queued"]'::jsonb, $5, $6, $7, now(), now(), $8)"#,
+           VALUES ($1, $2, $3, $4, $9, $10, 'queued', '["queued"]'::jsonb, $5, $6, $7, now(), now(), $8)"#,
     )
     .bind(&run_id)
     .bind(bot_id)
@@ -438,6 +450,8 @@ pub(super) async fn create_task_run(
     .bind(space_id)
     .bind(user_id)
     .bind(trigger)
+    .bind(pin_provider)
+    .bind(pin_model)
     .execute(&mut *tx)
     .await?;
     Ok(run_id)
@@ -738,6 +752,7 @@ async fn start_reaction_turn(
         "reaction",
         &message.id,
         Some(&run_nonce),
+        None,
     )
     .await?;
     sqlx::query(r#"UPDATE messages SET "runId" = $1 WHERE id = $2"#)

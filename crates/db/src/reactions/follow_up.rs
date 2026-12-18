@@ -123,6 +123,7 @@ pub async fn follow_up_group(
                 "follow_up",
                 &message.id,
                 None,
+                None,
             )
             .await?;
             sqlx::query(r#"UPDATE messages SET "runId" = $1 WHERE id = $2"#)
