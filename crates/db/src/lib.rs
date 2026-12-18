@@ -34,6 +34,7 @@ pub mod error;
 pub mod feedback_reports;
 pub mod memory_queue;
 pub mod messaging_outbound;
+pub mod messaging_installations;
 pub mod migrate;
 pub mod onboarding_chat;
 pub mod onboarding_connected;

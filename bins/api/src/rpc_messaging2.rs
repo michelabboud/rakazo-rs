@@ -1282,30 +1282,22 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store (tests, future Postgres swap).
 pub fn router_with_store(store: Arc<MessagingStore>) -> Router {
-    Router::new()
+    router_inner(store, true)
+}
+
+/// The memory router without the five installation
+/// procedures, which Postgres mode answers from
+/// `messaging_installations_pg` instead (MSG-2 identical
+/// paths cannot register twice).
+pub fn router_without_installations() -> Router {
+    router_inner(Arc::new(MessagingStore::new_seeded()), false)
+}
+
+fn router_inner(store: Arc<MessagingStore>, include_installations: bool) -> Router {
+    let mut router = Router::new()
         .route(
             "/rpc/messaging/status",
             procedure_route(&["messaging", "status"]),
-        )
-        .route(
-            "/rpc/messaging/installations/list",
-            procedure_route(&["messaging", "installations", "list"]),
-        )
-        .route(
-            "/rpc/messaging/installations/start",
-            procedure_route(&["messaging", "installations", "start"]),
-        )
-        .route(
-            "/rpc/messaging/installations/complete",
-            procedure_route(&["messaging", "installations", "complete"]),
-        )
-        .route(
-            "/rpc/messaging/installations/remove",
-            procedure_route(&["messaging", "installations", "remove"]),
-        )
-        .route(
-            "/rpc/messaging/installations/setBot",
-            procedure_route(&["messaging", "installations", "setBot"]),
         )
         .route(
             "/rpc/messaging/link/start",
@@ -1342,8 +1334,31 @@ pub fn router_with_store(store: Arc<MessagingStore>) -> Router {
         .route(
             "/rpc/messaging/connections/revoke",
             procedure_route(&["messaging", "connections", "revoke"]),
-        )
-        .with_state(store)
+        );
+    if include_installations {
+        router = router
+            .route(
+                "/rpc/messaging/installations/list",
+                procedure_route(&["messaging", "installations", "list"]),
+            )
+            .route(
+                "/rpc/messaging/installations/start",
+                procedure_route(&["messaging", "installations", "start"]),
+            )
+            .route(
+                "/rpc/messaging/installations/complete",
+                procedure_route(&["messaging", "installations", "complete"]),
+            )
+            .route(
+                "/rpc/messaging/installations/remove",
+                procedure_route(&["messaging", "installations", "remove"]),
+            )
+            .route(
+                "/rpc/messaging/installations/setBot",
+                procedure_route(&["messaging", "installations", "setBot"]),
+            );
+    }
+    router.with_state(store)
 }
 
 #[cfg(test)]

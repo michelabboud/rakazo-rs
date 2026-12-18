@@ -12,6 +12,7 @@
 pub mod audit_log;
 pub mod bot_message;
 pub mod cleanup;
+pub mod messaging_credential_cleanup;
 pub mod device_expire;
 pub mod config;
 pub mod dispatch;

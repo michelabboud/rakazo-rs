@@ -19,6 +19,7 @@ pub mod mailer;
 pub mod email;
 pub mod memory_providers;
 pub mod messaging_rest;
+pub mod slack_install;
 pub mod messaging_twa;
 mod pi_history;
 pub mod pi_loop;

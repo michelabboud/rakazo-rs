@@ -56,6 +56,7 @@ pub(crate) mod rpc_bot_sections_pg;
 pub(crate) mod rpc_devices_pg;
 pub mod account_export_routes;
 pub mod home_store_adapters;
+pub mod messaging_installations_pg;
 pub mod account_import_routes;
 pub mod bot_export_pg;
 pub(crate) mod window_counter;

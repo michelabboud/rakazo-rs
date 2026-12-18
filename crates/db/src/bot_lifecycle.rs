@@ -395,6 +395,22 @@ async fn destroy_bot_rows_once(
     let webhook_secret_id: Option<String> = locked.try_get("webhookSecretId")?;
     let webhook_secret_id = webhook_secret_id.or_else(|| bot.webhook_secret_id.clone());
 
+    // MSG-2 (I23): free the deleted bot's workspaces in
+    // this transaction, before the bot row goes — the
+    // ones it answers are removed, the rest move their
+    // channels to the installation's current bot.
+    crate::messaging_installations::remove_for_bot(
+        &mut *tx,
+        &bot.id,
+        &bot.space_id,
+        &bot.user_id,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::error::DbError::Sqlx(sqlx_error) => LifecycleError::Database(sqlx_error),
+        other => LifecycleError::Database(sqlx::Error::Io(std::io::Error::other(other))),
+    })?;
+
     let mut out = DestroyedBot::default();
     // The bot's active runs go first, settled inside
     // this transaction so a failed write leaves them
