@@ -2521,10 +2521,13 @@ version = "0.1.0"
 name = "rakazo-page-kit"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "rakazo-contracts",
  "rakazo-core",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

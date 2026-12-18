@@ -985,6 +985,7 @@ pub enum PageAskEvent {
 }
 
 pub const PAGE_LIVE_SOURCES_MAX: usize = 8;
+pub const PAGE_SOURCE_ID_MAX_LENGTH: usize = 64;
 pub const PAGE_LIVE_ARGS_MAX_BYTES: usize = 8_192;
 pub const PAGE_LIVE_RESULT_MAX_BYTES: usize = 256 * 1024;
 

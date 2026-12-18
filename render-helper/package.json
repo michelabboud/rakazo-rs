@@ -1,0 +1,31 @@
+{
+  "name": "rakazo-render-helper",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "golden": "node make-golden.mjs"
+  },
+  "dependencies": {
+    "@mozilla/readability": "0.6.0",
+    "@orpc/contract": "1.16.2",
+    "@observablehq/plot": "0.6.19",
+    "d3-dsv": "3.0.2",
+    "jsdom": "30.1.3",
+    "lucide-react": "1.70.0",
+    "mermaid": "11.17.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sharp": "0.35.5",
+    "sucrase": "3.35.1",
+    "tldts": "7.4.19",
+    "undici": "8.12.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

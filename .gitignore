@@ -1,3 +1,5 @@
 /target
+/render-helper/node_modules/
 /generated_images/
 /docs/security/backlog.local.md
+/render-helper/dist/.golden-entry.mjs

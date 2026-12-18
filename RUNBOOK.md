@@ -41,6 +41,30 @@ the binary uses `tracing_subscriber`'s env filter
 (`rakazo-api`, `rakazo-worker`); logs are structured and secret-shaped
 values are redacted by `crates/logging`.
 
+### Render helper (PAG-5)
+
+Page compilation, picture encoding, chart rendering and article
+text extraction run in a Node 24 child process
+(`render-helper/dist/main.mjs`, ADR-0003) spawned by the API and
+worker. The service starts and stays ready without it; its calls
+then fail as unavailable. Two variables point at it:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RAKAZO_RENDER_HELPER_DIR` | unset (helper off) | Directory holding `dist/main.mjs` and `node_modules` (the `render-helper/` tree). Ship both together in the image |
+| `RAKAZO_RENDER_NODE` | `node` on PATH | Node 24 program; any other major version is refused |
+
+The child gets an empty environment, Node's permission model
+scoped to its own folder plus native addons for sharp, and a
+512 MiB heap cap; a hung or crashed call kills and respawns it.
+Rebuilding the bundle is a reviewed act:
+`cd render-helper && npm install && npm run build` (installs the
+exact pins in `package.json`, rebuilds `dist/main.mjs` and the
+page-kit assets from the vendored TS sources — see
+`render-helper/src/vendor/SOURCE.md`), then `npm run golden` to
+refresh `crates/page-kit/tests/golden/golden.json`. The image
+needs Node 24 beside the Rust binaries; a pure-Rust build does not.
+
 ### `rakazo-api` — port 3100
 
 ```bash
