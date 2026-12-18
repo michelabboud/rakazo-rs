@@ -13,6 +13,7 @@ mod invitation_mail;
 pub mod run_stop;
 mod auth_rate_limit;
 pub mod auth_routes;
+pub mod mcp_oauth;
 pub mod auth_store_pg;
 pub(crate) mod call_events;
 pub mod client_ip;

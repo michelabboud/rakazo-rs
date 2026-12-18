@@ -661,7 +661,7 @@ fn build_router(
     // BIL-9: billing built once in the PG branch (U1/U2 stop the start).
     let billing_pg = product_mail_pool.as_ref().map(|pool| crate::billing_pg::provider::build_from_process(
         pool.clone(), crate::browser_egress_routes::web_origin_from_env(), guard.as_ref().map(|g| g.resolver())));
-    let account_auth = auth.as_ref().map(|(store, _)| store.clone());
+    let account_auth = auth.as_ref().map(|(store, _)| store.clone()); let mcp_limits = auth.as_ref().map(|(_, limits)| limits.clone());
     let (auth_store, auth_router) = match auth {
         Some((store, limits)) => {
             let router = crate::auth_routes::auth_router_with_limits_and_production_deletion(store.clone(), limits, state.pool.clone(), supervisor.clone(), &billing_pg);
@@ -672,7 +672,7 @@ fn build_router(
             let router = crate::auth_routes::auth_router(store.clone());
             (store, router)
         }
-    };
+    }; let mcp_oauth = product_mail_pool.clone().and_then(|pool| crate::mcp_oauth::McpOAuth::from_process(pool, &auth_store.base_url())); let mcp_limits = mcp_limits.unwrap_or_else(|| crate::auth_rate_limit::AuthRateLimits::from_process(&auth_store).expect("sign-in rate limits"));
     let bots2_router = crate::rpc_bots2::router_with_auth(bots2_store, auth_store.clone());
     let bts_router = rpc_bts::router_with_state(rpc_bts::BtsState {
         store: bts_store.clone(),
@@ -754,7 +754,7 @@ fn build_router(
         .merge(subscribe_router)
         .merge(public_api::public_api_router(public_state))
         .merge(crate::bot_avatar_files::mount(state.pool.clone(), std::sync::Arc::new(auth_store.clone())))
-        .merge(Router::new().nest("/api/auth", auth_router))
+        .merge(Router::new().nest("/api/auth", auth_router.merge(crate::mcp_oauth::auth_router(mcp_oauth.clone(), auth_store.clone(), mcp_limits))))
         .merge(crate::rpc_account::router_with_store(std::sync::Arc::new(
             account_store,
         )))
@@ -812,7 +812,7 @@ fn build_router(
         None => router,
     };
     // BIL-9: webhook + return sit outside the guard (U3).
-    let router = crate::billing_pg::merge_public(router, &billing_pg);
+    let router = crate::billing_pg::merge_public(router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)), &billing_pg);
     router
         .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
         .layer(middleware::from_fn(request_id_and_tracing))

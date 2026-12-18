@@ -2843,6 +2843,19 @@ impl AuthState {
     }
 }
 
+/// The state an auxiliary `/api/auth` router (CON-29 MCP OAuth) layers
+/// the shared sign-in counters with: the same store, limits and
+/// origin rules as the main auth router, no mail or deletion duties.
+pub(crate) fn mcp_oauth_auth_state(store: AuthStore, limits: AuthRateLimits) -> AuthState {
+    AuthState {
+        redirects: AuthRedirects::from_process(&store.base_url()),
+        mail: AuthMailQueue::new(default_dev_mailer()),
+        store,
+        limits,
+        account_deletion: None,
+    }
+}
+
 /// The default mailer for `auth_router`: the env-configured provider
 /// (`EMAIL_PROVIDER` / `SMTP_URL` / `EMAIL_*`) when one is set, else the
 /// local emulator under the TS guards, else the dev console sink.

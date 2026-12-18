@@ -66,6 +66,10 @@ const CHALLENGE_LIMIT: Rule = Rule {
     window_ms: CHALLENGE_WINDOW_MS,
     max: 30,
 };
+const REGISTER_LIMIT: Rule = Rule {
+    window_ms: 15 * 60 * MS_PER_SECOND,
+    max: 15,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Rule {
@@ -92,6 +96,7 @@ pub(super) fn route_rule<'a>(method: &Method, path: &'a str) -> Option<(&'a str,
         "/sign-in/passkey" => return Some(("/passkey/verify-authentication", CREDENTIAL_LIMIT)),
         "/request-identity-code" | "/request-account-deletion" => IDENTITY_CODE_LIMIT,
         "/passkey/generate-authenticate-options" | "/mobile-passkey/start" => CHALLENGE_LIMIT,
+        "/oauth2/register" => REGISTER_LIMIT,
         _ => return None,
     };
     Some((path, rule))
