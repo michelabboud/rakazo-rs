@@ -231,18 +231,31 @@ async fn get(state: &PagesPgState, actor: &Actor, input: &Value) -> Result<Value
     if parsed.version.is_some() && version.is_none() {
         return Err(super::isolation_not_found());
     }
+    let link = parsed.link.unwrap_or(false);
+    let dto = detail_dto(state, actor, parsed.page_id.as_str(), version, link).await?;
+    Ok(to_value(dto))
+}
+
+/// The get answer for one owned page (TS `getPage`): the
+/// app view route reads the same shape for its owner.
+pub(crate) async fn detail_dto(
+    state: &PagesPgState,
+    actor: &Actor,
+    page_id: &str,
+    version: Option<i32>,
+    link: bool,
+) -> Result<PageDetailDto, RpcError> {
     let detail = page_detail(
         &state.pool,
         actor.space_id.as_str(),
         actor.user_id.as_str(),
-        parsed.page_id.as_str(),
+        page_id,
         version,
     )
     .await
     .map_err(|_| storage_error())?
     .ok_or_else(super::isolation_not_found)?;
     let stored = detail.stored.as_ref().ok_or_else(super::isolation_not_found)?;
-    let link = parsed.link.unwrap_or(false);
     let (share_url, print_url, app_url) = if link {
         let space = uri_component(actor.space_id.as_str());
         let page = uri_component(detail.summary.id.as_str());
@@ -254,7 +267,7 @@ async fn get(state: &PagesPgState, actor: &Actor, input: &Value) -> Result<Value
     } else {
         (None, None, None)
     };
-    Ok(to_value(PageDetailDto {
+    Ok(PageDetailDto {
         summary: summary_dto(&detail.summary)?,
         version: i64::from(detail.version),
         code: stored.code.clone(),
@@ -268,5 +281,5 @@ async fn get(state: &PagesPgState, actor: &Actor, input: &Value) -> Result<Value
         print_url,
         app_url,
         reader_state: None,
-    }))
+    })
 }

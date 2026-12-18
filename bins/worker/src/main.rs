@@ -40,6 +40,7 @@ use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
 use rakazo_worker::config;
 use rakazo_worker::device_expire;
+use rakazo_worker::page_app_unused;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
@@ -192,6 +193,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         registry.register(
             device_expire::DEVICE_EXPIRE_TASK,
             device_expire::device_expire_handler(pool.clone()),
+        );
+        registry.register(
+            page_app_unused::TASK,
+            page_app_unused::page_app_unused_handler(pool.clone()),
         );
         // MSG-2 step 5: replaced installation credentials
         // drain through the legacy cleanup job (PG rows).

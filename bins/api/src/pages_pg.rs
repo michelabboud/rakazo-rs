@@ -6,6 +6,9 @@
 //! TS source: `apps/api/src/routes/pages.ts` over
 //! `apps/api/src/content/pages.ts`.
 
+pub(crate) mod app_changes;
+pub mod app_routes;
+pub(crate) mod apps;
 pub(crate) mod listing;
 pub(crate) mod mutations;
 
@@ -28,20 +31,36 @@ use crate::rpc_orgs::{envelope_input, require_actor};
 
 /// One PG pages mount: the pool, the artifact storage the
 /// removed pages' pictures leave, the auth secret behind
-/// the share seals, and the web origin links are built on.
+/// the share seals, the web origin links are built on, the
+/// content keyring picture reads open with, the per-minute
+/// request counters the app routes throttle on (TS
+/// `windowCounter` pair), and the change-stream heartbeat.
 #[derive(Clone)]
 pub struct PagesPgState {
     pub pool: PgPool,
     pub artifacts: LocalArtifactStorage,
     pub auth_secret: Option<String>,
     pub web_origin: String,
+    pub keyring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    pub app_requests: std::sync::Arc<crate::window_counter::WindowCounter>,
+    pub addr_requests: std::sync::Arc<crate::window_counter::WindowCounter>,
+    pub heartbeat: std::time::Duration,
 }
 
 impl PagesPgState {
     pub fn new(pool: PgPool, auth_secret: Option<String>, web_origin: String) -> Self {
         Self {
-            pool,
             artifacts: LocalArtifactStorage::from_env(),
+            keyring: rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+                .map(std::sync::Arc::new),
+            app_requests: std::sync::Arc::new(crate::window_counter::WindowCounter::new(
+                std::time::Duration::from_secs(60),
+            )),
+            addr_requests: std::sync::Arc::new(crate::window_counter::WindowCounter::new(
+                std::time::Duration::from_secs(60),
+            )),
+            heartbeat: std::time::Duration::from_secs(25),
+            pool,
             auth_secret,
             web_origin,
         }

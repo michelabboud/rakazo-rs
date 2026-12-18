@@ -14,7 +14,7 @@ use axum::{Router, middleware};
 use sqlx::PgPool;
 
 use crate::auth_guard::{ActorContext, SignedInGuard, signed_in_guard};
-use crate::pages_pg::{PagesPgState, listing, mutations, run_pg};
+use crate::pages_pg::{PagesPgState, apps, listing, mutations, run_pg};
 use crate::rpc::RpcError;
 
 /// The unguarded mount (the app's own guard layer applies).
@@ -48,7 +48,8 @@ fn build_router(state: PagesPgState, guard: Option<SignedInGuard>) -> Router {
         .route("/rpc/pageReviews/publish", post(not_connected_h))
         .route("/rpc/pageReviews/saveState", post(not_connected_h))
         .route("/rpc/pageReviews/image", post(not_connected_h))
-        .route("/rpc/pageApps/install", post(not_connected_h))
+        .route("/rpc/pageApps/install", post(apps::install_h))
+        .route("/rpc/pageApps/remove", post(apps::remove_h))
         .with_state(state);
     match guard {
         Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),

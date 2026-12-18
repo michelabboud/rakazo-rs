@@ -69,7 +69,7 @@ impl Table {
 }
 
 /// A fixed-window counter per key (ACC-20 C1/PAG-2 K4).
-pub(crate) struct WindowCounter {
+pub struct WindowCounter {
     window: Duration,
     now: fn() -> Instant,
     tables: Mutex<(Table, Table)>,

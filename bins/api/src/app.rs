@@ -796,13 +796,13 @@ fn build_router(
             crate::app_association::AppAssociation::from_env(),
         ))
         .merge(crate::dev_emails::mounted_from_env())
-        .merge(crate::product_mail::routes_from(product_mail_pool, auth_store.secret()))
+        .merge(crate::product_mail::routes_from(product_mail_pool.clone(), auth_store.secret()))
         .merge(bts_router)
         .merge(bots2_router)
         .merge(fill_router);
     // ACC-1: call-events layers (after_call + account area), still
     // inside the session guard layered just below.
-    let router = crate::call_events::mount_events(router, &events_pool, auth_store, live_devices);
+    let page_app_secret = auth_store.secret(); let router = crate::call_events::mount_events(router, &events_pool, auth_store, live_devices);
     // Layer once after all mounts so new routes require an actor by default.
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(
@@ -812,7 +812,7 @@ fn build_router(
         None => router,
     };
     // BIL-9: webhook + return sit outside the guard (U3).
-    let router = crate::billing_pg::merge_public(router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)), &billing_pg);
+    let router = crate::billing_pg::merge_public(router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)), &billing_pg).merge(match &product_mail_pool { Some(pool) => crate::pages_pg::app_routes::router(crate::pages_pg::PagesPgState::new(pool.clone(), page_app_secret, crate::browser_egress_routes::web_origin_from_env())), None => Router::new() });
     router
         .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
         .layer(middleware::from_fn(request_id_and_tracing))
