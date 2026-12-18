@@ -14,7 +14,7 @@ use axum::{Router, middleware};
 use sqlx::PgPool;
 
 use crate::auth_guard::{ActorContext, SignedInGuard, signed_in_guard};
-use crate::pages_pg::{PagesPgState, apps, listing, mutations, run_pg};
+use crate::pages_pg::{PagesPgState, apps, ask, listing, mutations, run_pg};
 use crate::rpc::RpcError;
 
 /// The unguarded mount (the app's own guard layer applies).
@@ -37,7 +37,7 @@ fn build_router(state: PagesPgState, guard: Option<SignedInGuard>) -> Router {
         .route("/rpc/pages/remove", post(mutations::remove_h))
         .route("/rpc/pages/readSource", post(not_connected_h))
         .route("/rpc/pages/followSource", post(not_connected_h))
-        .route("/rpc/pages/ask", post(not_connected_h))
+        .route("/rpc/pages/ask", post(ask::ask_rpc_h))
         .route("/rpc/pageReviews/get", post(not_connected_h))
         .route("/rpc/pageReviews/grants", post(not_connected_h))
         .route("/rpc/pageReviews/grant", post(not_connected_h))

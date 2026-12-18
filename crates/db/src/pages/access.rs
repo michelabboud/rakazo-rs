@@ -11,7 +11,8 @@ use crate::error::Result;
 
 /// The columns `summarySelect` reads, in row order.
 pub(crate) const SUMMARY_COLUMNS: &str = r#"id, title, "botId", "groupId", visibility,
-    "currentVersion", "pinnedAt", icon, "iconColor", "createdAt", "updatedAt", "shareSecretId""#;
+    "currentVersion", "pinnedAt", icon, "iconColor", "createdAt", "updatedAt", "shareSecretId",
+    "memberUserId""#;
 
 /// One owned page as the summary procedures render it
 /// (TS `PageSummary` before its JSON shaping).
@@ -33,6 +34,10 @@ pub struct PageSummary {
     /// The sealed share-token row, for the get's link URL
     /// (TS `requirePage` selects it beside the summary).
     pub share_secret_id: Option<String>,
+    /// The private-chat member the page was made in, when
+    /// it was (TS `memberUserId`; the ask route pins its
+    /// chat to that conversation).
+    pub member_user_id: Option<String>,
 }
 
 /// The stored version a get reads back.
@@ -75,6 +80,7 @@ pub(crate) fn summary_from_row(row: &sqlx::postgres::PgRow) -> PageSummary {
             .try_get("updatedAt")
             .unwrap_or_else(|_| NaiveDateTime::default()),
         share_secret_id: row.try_get("shareSecretId").ok().flatten(),
+        member_user_id: row.try_get("memberUserId").ok().flatten(),
     }
 }
 

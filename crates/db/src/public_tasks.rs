@@ -343,6 +343,78 @@ pub async fn poll_public_task<'e>(
     })
 }
 
+/// The owner-scoped task read (TS `readPublicTask` with
+/// its `{taskId, userId, spaceId}` owner): the caller's
+/// own task in their space, whichever chat holds it —
+/// group threads included, unlike the public-API grants.
+/// None when the task is not theirs.
+pub async fn read_owned_task<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    task_id: &str,
+    user_id: &str,
+    space_id: &str,
+) -> Result<Option<TaskSnapshot>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT run_id, bot_id, thread_id, space_id, status, events,
+                  COALESCE(created_at, updated_at) AS created_at, updated_at
+           FROM public.rakazo_runs
+           WHERE task_id = $1 AND user_id = $2 AND space_id = $3
+           ORDER BY COALESCE(created_at, updated_at), run_id"#,
+    )
+    .bind(task_id)
+    .bind(user_id)
+    .bind(space_id)
+    .fetch_all(executor)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let settled = [
+        "waiting_input",
+        "waiting_takeover",
+        "completed",
+        "failed",
+        "cancelled",
+    ];
+    let mut unsettled: Option<PublicTaskStatus> = None;
+    let mut last: Option<PublicTaskStatus> = None;
+    let mut output: Vec<String> = Vec::with_capacity(rows.len());
+    let mut question = None;
+    let mut updated_at = utc_timestamp(&rows[0], "updated_at")?;
+    for row in &rows {
+        let run_status: String = column(row, "status")?;
+        let parsed = PublicTaskStatus::from_run_status(&run_status)?;
+        if !settled.contains(&run_status.as_str()) {
+            unsettled = Some(parsed);
+        }
+        last = Some(parsed);
+        let events: Value = column(row, "events")?;
+        let events = events
+            .as_array()
+            .ok_or_else(|| sqlx::Error::Protocol("invalid public task event list".to_owned()))?;
+        let (text, pending_question) = project_events(events, parsed)?;
+        if !text.is_empty() {
+            output.push(text);
+        }
+        question = pending_question;
+        updated_at = std::cmp::max(updated_at, utc_timestamp(row, "updated_at")?);
+    }
+    let latest = &rows[rows.len() - 1];
+    let status = unsettled.or(last).expect("at least one run");
+    Ok(Some(TaskSnapshot {
+        id: task_id.to_owned(),
+        bot_id: column(latest, "bot_id")?,
+        space_id: column::<Option<String>>(latest, "space_id")?.unwrap_or_else(|| space_id.to_owned()),
+        thread_id: column(latest, "thread_id")?,
+        latest_run_id: column(latest, "run_id")?,
+        status,
+        output: output.join("\n\n"),
+        question: question.filter(|_| status == PublicTaskStatus::NeedsInput),
+        created_at: utc_timestamp(&rows[0], "created_at")?,
+        updated_at,
+    }))
+}
+
 pub async fn read_public_task<'e>(
     executor: impl Executor<'e, Database = Postgres>,
     task_id: &str,

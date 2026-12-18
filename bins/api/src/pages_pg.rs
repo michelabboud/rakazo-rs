@@ -6,6 +6,7 @@
 //! TS source: `apps/api/src/routes/pages.ts` over
 //! `apps/api/src/content/pages.ts`.
 
+pub(crate) mod ask;
 pub(crate) mod app_changes;
 pub mod app_routes;
 pub(crate) mod apps;
@@ -45,6 +46,18 @@ pub struct PagesPgState {
     pub app_requests: std::sync::Arc<crate::window_counter::WindowCounter>,
     pub addr_requests: std::sync::Arc<crate::window_counter::WindowCounter>,
     pub heartbeat: std::time::Duration,
+    /// The PG thread store the ask route sends through.
+    pub store: std::sync::Arc<crate::store_pg::PgStore>,
+    /// The conversation event source the ask route follows.
+    pub events: std::sync::Arc<dyn crate::threads_stream::EventSource>,
+    /// How long an ask waits for its answer (TS
+    /// `PAGE_ASK_WAIT_MS`); tests shorten it.
+    pub ask_wait: std::time::Duration,
+    /// Silence before another `working` (TS `HEARTBEAT_MS`).
+    pub ask_heartbeat: std::time::Duration,
+    /// How often a waiting stream re-checks its caller
+    /// (TS `SESSION_RECHECK_MS`).
+    pub ask_recheck: std::time::Duration,
 }
 
 impl PagesPgState {
@@ -60,6 +73,16 @@ impl PagesPgState {
                 std::time::Duration::from_secs(60),
             )),
             heartbeat: std::time::Duration::from_secs(25),
+            store: std::sync::Arc::new(crate::store_pg::PgStore::new(pool.clone())),
+            events: std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
+                pool.clone(),
+                pool.clone(),
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+                    .map(std::sync::Arc::new),
+            )),
+            ask_wait: std::time::Duration::from_secs(600),
+            ask_heartbeat: std::time::Duration::from_secs(20),
+            ask_recheck: std::time::Duration::from_secs(10),
             pool,
             auth_secret,
             web_origin,

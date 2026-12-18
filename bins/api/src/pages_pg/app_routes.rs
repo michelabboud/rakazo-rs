@@ -12,7 +12,7 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use base64::Engine;
 use chrono::Utc;
@@ -29,6 +29,7 @@ use serde_json::{Map, Value, json};
 use sqlx::Row;
 
 use super::PagesPgState;
+use super::ask::{ask_events, ask_text, authorized_from};
 use super::listing::detail_dto;
 use crate::client_ip::ClientIp;
 use crate::window_counter::throttle_key;
@@ -441,6 +442,85 @@ pub(crate) async fn delete_h(
     .await
 }
 
+/// `POST /api/v1/page-app/ask` (TS the ask route, PAG-10
+/// R1-R4): the first event is waited for before the
+/// response starts, so setup refusals stay HTTP errors.
+pub(crate) async fn ask_h(
+    State(state): State<PagesPgState>,
+    headers: HeaderMap,
+    ip: Option<Extension<ClientIp>>,
+    body: Bytes,
+) -> Response {
+    let inner = state.clone();
+    with_app(&state, &headers, ip.map(|Extension(ip)| ip), |access| async move {
+        let parsed = json_body(&body, 16 * 1024)
+            .and_then(|value| value.as_object().cloned());
+        let fields = parsed.as_ref().and_then(|object| {
+            if object.len() == 2 {
+                Some((
+                    object.get("text")?.as_str()?,
+                    object.get("clientNonce")?.as_str()?,
+                ))
+            } else {
+                None
+            }
+        });
+        let Some((raw_text, nonce)) = fields else {
+            return Ok(error_json(StatusCode::BAD_REQUEST, "Invalid question"));
+        };
+        let Some(text) = ask_text(raw_text, nonce) else {
+            return Ok(error_json(StatusCode::BAD_REQUEST, "Invalid question"));
+        };
+        if !access.abilities.contains(&PageAbility::Ask) {
+            return Ok(error_json(
+                StatusCode::FORBIDDEN,
+                "Asking is not allowed for this app",
+            ));
+        }
+        let probe_state = inner.clone();
+        let authorization = access.authorization.clone();
+        let app_id = access.app_id.clone();
+        let authorized = authorized_from(move || {
+            let probe_state = probe_state.clone();
+            let authorization = authorization.clone();
+            let app_id = app_id.clone();
+            async move { still_authorized(&probe_state, &authorization, &app_id).await }
+        });
+        let actor = access.actor();
+        let mut receiver = ask_events(&inner, &actor, &access.page_id, &text, nonce, authorized)
+            .await
+            .map_err(|refusal| refusal.into_app())?;
+        let first = match receiver.recv().await {
+            Some(Ok(event)) => event,
+            _ => return Err(AppError::Internal),
+        };
+
+        let stream = futures_util::stream::unfold(
+            (receiver, Some(first)),
+            |(mut receiver, first)| async move {
+                if let Some(event) = first {
+                    let text = format!("{}\n", serde_json::to_string(&event).expect("event serializes"));
+                    return Some((Ok::<String, std::io::Error>(text), (receiver, None)));
+                }
+                match receiver.recv().await {
+                    Some(Ok(event)) => {
+                        let text = format!("{}\n", serde_json::to_string(&event).expect("event serializes"));
+                        Some((Ok::<String, std::io::Error>(text), (receiver, None)))
+                    }
+                    _ => None,
+                }
+            },
+        );
+        let mut response = axum::body::Body::from_stream(stream).into_response();
+        response.headers_mut().insert(
+            "content-type",
+            axum::http::HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+        );
+        Ok(response)
+    })
+    .await
+}
+
 /// The app routes under their one mount (TS
 /// `mountPageAppRoutes` minus ask/source, which are
 /// PAG-10/PAG-11).
@@ -451,5 +531,6 @@ pub fn router(state: PagesPgState) -> Router {
         .route("/api/v1/page-app/state", put(state_h))
         .route("/api/v1/page-app/abilities", put(abilities_h))
         .route("/api/v1/page-app/changes", get(super::app_changes::changes_h))
+        .route("/api/v1/page-app/ask", post(ask_h))
         .with_state(state)
 }
