@@ -244,6 +244,9 @@ fn scope(fx: &Fx, trigger: &str, images_enabled: bool, video_enabled: bool) -> R
         user_computer_screen: false,
         media_images_enabled: images_enabled,
         media_video_enabled: video_enabled,
+        has_teammates: false,
+        has_groups: false,
+        group_reply_optional: false,
     }
 }
 

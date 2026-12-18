@@ -144,6 +144,9 @@ fn scope(fx: &Fx, trigger: &str, uc: &UcScope, routine_id: Option<String>) -> Ru
         user_computer_screen: uc.screen,
         media_images_enabled: false,
         media_video_enabled: false,
+        has_teammates: false,
+        has_groups: false,
+        group_reply_optional: false,
     }
 }
 

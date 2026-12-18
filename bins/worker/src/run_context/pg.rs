@@ -563,6 +563,7 @@ impl Loader<'_> {
             )
             .await
             .map_err(|_| ContextError::Storage)?;
+        let (has_groups, group_reply_optional) = facts::bot_offer_facts(&mut self, &run.run_id).await?;
         let computers = self.computers;
         let facts = facts::build_facts(
             &mut self,
@@ -620,6 +621,7 @@ impl Loader<'_> {
                 user_computer_screen: facts.user_computer_screen,
                 media_images_enabled,
                 media_video_enabled,
+                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional,
             }
         };
         let Scope {

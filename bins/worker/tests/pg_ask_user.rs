@@ -133,6 +133,9 @@ fn scope(fx: &Fx) -> RunToolScope {
         user_computer_screen: false,
         media_images_enabled: false,
         media_video_enabled: false,
+        has_teammates: false,
+        has_groups: false,
+        group_reply_optional: false,
     }
 }
 

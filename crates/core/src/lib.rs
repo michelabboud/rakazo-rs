@@ -12,6 +12,7 @@ pub mod zip_read;
 pub mod account_archive;
 pub mod bot_export;
 pub mod bot_intro;
+pub mod bot_messages;
 pub mod primitives;
 pub mod routines;
 pub mod threads;

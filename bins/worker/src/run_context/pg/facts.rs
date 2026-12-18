@@ -201,3 +201,43 @@ let facts = {
 };
     Ok(facts)
 }
+
+/// MSG-27 B2 offer facts: whether the bot belongs to
+/// another threaded group, and whether this group's send
+/// named nobody (`groupReplyOptional`, user turns only).
+pub(super) async fn bot_offer_facts(
+    loader: &mut Loader<'_>,
+    run_id: &str,
+) -> Result<(bool, bool), ContextError> {
+    let has_groups: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM chat_groups g
+           WHERE g."spaceId" = $1 AND g."archivedAt" IS NULL
+             AND EXISTS (SELECT 1 FROM threads t WHERE t."groupId" = g.id)
+             AND EXISTS (SELECT 1 FROM chat_group_members gm
+                         JOIN bots b ON b.id = gm."botId"
+                         WHERE gm."groupId" = g.id AND gm."botId" = $2
+                           AND b."archivedAt" IS NULL)
+             AND ($3::text IS NULL OR g.id <> $3))"#,
+    )
+    .bind(&loader.scope.space_id)
+    .bind(&loader.scope.bot_id)
+    .bind(loader.scope.group_id.as_deref())
+    .fetch_one(&mut *loader.conn)
+    .await
+    .map_err(|_| ContextError::Storage)?;
+    let group_reply_optional = if loader.scope.group_id.is_some()
+        && loader.scope.trigger == "user"
+    {
+        sqlx::query_scalar::<_, bool>(
+            r#"SELECT COALESCE("groupReplyOptional", false) FROM runs WHERE id = $1"#,
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *loader.conn)
+        .await
+        .map_err(|_| ContextError::Storage)?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    Ok((has_groups, group_reply_optional))
+}

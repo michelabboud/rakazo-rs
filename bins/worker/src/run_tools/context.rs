@@ -223,6 +223,15 @@ pub struct RunToolScope {
     pub media_images_enabled: bool,
     /// Whether this run is offered `generate_video`.
     pub media_video_enabled: bool,
+    /// Another bot the run may message exists (MSG-27 B2):
+    /// the teammates fact is non-empty.
+    pub has_teammates: bool,
+    /// The bot belongs to another threaded group (MSG-27
+    /// B2: `post_to_group` needs one).
+    pub has_groups: bool,
+    /// The group send named nobody, so this member may
+    /// skip replying (MSG-27 B2: handoff hidden).
+    pub group_reply_optional: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -366,6 +375,12 @@ pub struct RunToolContext {
     pub media_images_enabled: bool,
     /// Whether this run is offered `generate_video`.
     pub media_video_enabled: bool,
+    /// Another bot the run may message exists (MSG-27 B2).
+    pub has_teammates: bool,
+    /// The bot belongs to another threaded group (MSG-27 B2).
+    pub has_groups: bool,
+    /// The group send named nobody (MSG-27 B2).
+    pub group_reply_optional: bool,
 }
 
 impl RunToolContext {
@@ -404,6 +419,9 @@ impl RunToolContext {
             user_computer_screen: scope.user_computer_screen,
             media_images_enabled: scope.media_images_enabled,
             media_video_enabled: scope.media_video_enabled,
+            has_teammates: scope.has_teammates,
+            has_groups: scope.has_groups,
+            group_reply_optional: scope.group_reply_optional,
         }
     }
 

@@ -55,7 +55,7 @@ fn text_boundary(units: &[u16], offset: usize) -> usize {
 }
 
 /// TS `truncatePlainText`: shorten without splitting a surrogate pair.
-fn truncate_plain_text(text: &str, max_chars: usize) -> String {
+pub fn truncate_plain_text(text: &str, max_chars: usize) -> String {
     let units = utf16_units(text);
     if units.len() <= max_chars {
         return text.to_string();

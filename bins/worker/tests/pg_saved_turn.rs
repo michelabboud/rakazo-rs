@@ -541,6 +541,9 @@ async fn pg_turn_wiring_capture_save_requeue() {
         user_computer_screen: false,
         media_images_enabled: false,
         media_video_enabled: false,
+        has_teammates: false,
+        has_groups: false,
+        group_reply_optional: false,
         };
 
         let mut request = AgentRunRequest {
