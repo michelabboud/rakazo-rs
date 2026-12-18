@@ -574,6 +574,7 @@ async fn replay_executor(
         None,
         AbortSignal::new(),
         None,
+        None,
     )
     .await
     .unwrap()

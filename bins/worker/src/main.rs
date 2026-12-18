@@ -38,6 +38,7 @@
 // double-counting tests and splitting warning surfaces (review L1).
 use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
+use rakazo_worker::cloud_agent_connections;
 use rakazo_worker::cloud_agent_poll;
 use rakazo_worker::connection_cleanup;
 use rakazo_worker::config;
@@ -246,10 +247,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         // TOOL-24: the cloud-agent poll job over
         // Postgres; the run tools write intents, this
         // job reconciles them against the provider.
-        let cloud_agent_deps = Arc::new(cloud_agent_poll::CloudAgentPollDeps::new(
-            pool.clone(),
-            Arc::new(rakazo_db::queue::PgJobQueue::new(pool.clone())),
-        ));
+        let cloud_agent_deps = Arc::new(
+            cloud_agent_poll::CloudAgentPollDeps::new(
+                pool.clone(),
+                Arc::new(rakazo_db::queue::PgJobQueue::new(pool.clone())),
+            )
+            .with_user_cloud_agents(cloud_agent_connections::seam_for_pool(pool.clone())),
+        );
         cloud_agent_poll_deps = Some(Arc::clone(&cloud_agent_deps));
         registry.register(
             cloud_agent_poll::TASK,

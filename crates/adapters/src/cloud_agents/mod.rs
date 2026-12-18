@@ -9,6 +9,9 @@
 pub mod cursor;
 pub mod emulator;
 pub mod env;
+pub mod mcp_transport;
+pub mod t3code;
+pub mod t3code_protocol;
 
 use std::sync::Arc;
 use std::time::Duration;

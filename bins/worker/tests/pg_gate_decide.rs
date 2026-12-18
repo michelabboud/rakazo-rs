@@ -432,7 +432,7 @@ async fn pg_gate_installed_in_pg_executor() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "gateinstall").await;
-        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new(), None)
+        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new(), None, None)
             .await
             .expect("production executor builds");
         let catalog = executor.catalog();

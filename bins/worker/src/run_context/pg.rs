@@ -116,7 +116,7 @@ struct Loader<'a> {
     origin_run_id: Option<String>,
     origin_trigger: Option<String>,
     origin_source_is_user: bool,
-    computers: Option<&'a dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
+    computers: Option<&'a dyn rakazo_adapters::paired_computer::UserDeviceGateway>, cloud_seam_configured: bool,
 }
 
 #[derive(FromRow)]
@@ -152,7 +152,7 @@ pub(super) async fn load(
     run: &RunRecord,
     ring: Option<&ContentKeyRing>,
     model_secret_key: Option<&str>,
-    computers: Option<&dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
+    computers: Option<&dyn rakazo_adapters::paired_computer::UserDeviceGateway>, cloud_seam_configured: bool,
 ) -> Result<Turn, ContextError> {
     // A repeatable-read snapshot across the run's space; the system
     // context makes it readable as the runtime login (S5 audit, T5).
@@ -291,7 +291,7 @@ pub(super) async fn load(
         origin_run_id,
         origin_trigger,
         origin_source_is_user,
-        computers,
+        computers, cloud_seam_configured,
     }
     .turn(run, prompt, model_secret_key)
     .await?;
@@ -562,7 +562,7 @@ impl Loader<'_> {
                 &self.scope.space_id,
             )
             .await
-            .map_err(|_| ContextError::Storage)?; let (cloud_agent_configured, cloud_agent_cleanup) = crate::run_tools::cloud_agents::offer_flags(self.conn, &self.scope.user_id, &self.scope.space_id).await.map_err(|_| ContextError::Storage)?;
+            .map_err(|_| ContextError::Storage)?; let (cloud_agent_configured, cloud_agent_cleanup) = crate::run_tools::cloud_agents::offer_flags(self.conn, &self.scope.user_id, &self.scope.space_id).await.map_err(|_| ContextError::Storage)?; let cloud_agent_configured = cloud_agent_configured || self.cloud_seam_configured; let cloud_agent_cleanup = cloud_agent_cleanup && !cloud_agent_configured;
         let (has_groups, group_reply_optional) = facts::bot_offer_facts(&mut self, &run.run_id).await?;
         let computers = self.computers;
         let facts = facts::build_facts(

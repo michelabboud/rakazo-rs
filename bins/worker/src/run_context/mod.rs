@@ -318,11 +318,39 @@ pub(crate) async fn prepare(
     record: &RunRecord,
     ring: Option<&ContentKeyRing>,
     computers: Option<&dyn rakazo_adapters::paired_computer::UserDeviceGateway>,
+    user_cloud_agents: Option<&dyn rakazo_adapters::cloud_agents::UserCloudAgents>,
 ) -> Result<PreparedRun, ContextError> {
     let turn = match store {
         RunStore::Pg(store) => {
             let key = std::env::var("ENCRYPTION_KEY").ok();
-            pg::load(store.pool(), record, ring, key.as_deref(), computers).await?
+            // TOOL-26: the user's own cloud-agent
+            // connection may start work for this run.
+            // Probed before the load transaction
+            // opens; the loader only reads the flag.
+            let seam_configured = match user_cloud_agents {
+                Some(seam) => {
+                    let ids = sqlx::query(
+                        "SELECT space_id, user_id FROM rakazo_runs WHERE run_id = $1",
+                    )
+                    .bind(&record.run_id)
+                    .fetch_optional(store.pool())
+                    .await;
+                    match ids {
+                        Ok(Some(row)) => {
+                            use sqlx::Row as _;
+                            let actor = rakazo_adapters::cloud_agents::CloudAgentActor {
+                                space_id: row.get("space_id"),
+                                user_id: row.get("user_id"),
+                                bot_ids: None,
+                            };
+                            seam.for_actor(&actor).await.is_some()
+                        }
+                        _ => false,
+                    }
+                }
+                None => false,
+            };
+            pg::load(store.pool(), record, ring, key.as_deref(), computers, seam_configured).await?
         }
         RunStore::Memory(_) => {
             if record.prompt.starts_with(CIPHERTEXT_PREFIX) {

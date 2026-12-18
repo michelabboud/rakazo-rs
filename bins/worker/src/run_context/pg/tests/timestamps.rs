@@ -142,7 +142,7 @@ async fn check_context(fixture: &Fixture, options: PgConnectOptions) {
     assert_eq!(scope.late_since.0, Some(baseline(i64::from(EARLIER))));
     raw.close().await;
 
-    let turn = load(db, &run, None, None, None).await.unwrap();
+    let turn = load(db, &run, None, None, None, false).await.unwrap();
     assert_eq!(turn.messages.len(), 1);
     assert_eq!(turn.messages[0].id, earlier);
     assert_eq!(turn.messages[0].at, baseline(i64::from(EARLIER)));
@@ -172,7 +172,7 @@ async fn check_context(fixture: &Fixture, options: PgConnectOptions) {
         .await
         .unwrap();
     assert!(matches!(
-        load(db, &run, None, None, None).await,
+        load(db, &run, None, None, None, false).await,
         Err(ContextError::Row)
     ));
 
@@ -188,7 +188,7 @@ async fn check_context(fixture: &Fixture, options: PgConnectOptions) {
         .await
         .unwrap();
     assert!(matches!(
-        load(db, &run, None, None, None).await,
+        load(db, &run, None, None, None, false).await,
         Err(ContextError::Row)
     ));
 
@@ -205,7 +205,7 @@ async fn check_context(fixture: &Fixture, options: PgConnectOptions) {
     .await
     .unwrap();
     assert!(matches!(
-        load(db, &run, None, None, None).await,
+        load(db, &run, None, None, None, false).await,
         Err(ContextError::Row)
     ));
 }

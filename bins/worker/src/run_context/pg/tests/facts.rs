@@ -18,7 +18,7 @@ async fn pg_facts_owner_started_user_run() {
             nonce: Some("call:xyz:1"),
         })
         .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -44,7 +44,7 @@ async fn pg_facts_follow_up_without_user_source_is_not_owner_started() {
             .run("factsfollow", &db.thread, &db.owner, "follow_up", 0, "continue")
             .await;
         db.canonical_run(&run, &db.owner, "follow_up", None).await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -65,7 +65,7 @@ async fn pg_facts_routine_watch_note_taints_the_prompt() {
         db.canonical_run(&run, &db.owner, "routine", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "start")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -98,7 +98,7 @@ async fn pg_facts_helper_origin_gates_and_refuses_missing_origin() {
             .await;
         db.canonical_run(&run, &db.owner, "helper_result", Some(&origin.run_id))
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -111,7 +111,7 @@ async fn pg_facts_helper_origin_gates_and_refuses_missing_origin() {
             .await;
         db.canonical_run(&refused, &db.owner, "helper_result", Some("missing-origin"))
             .await;
-        let err = prepare(&RunStore::pg(db.pool.clone()), &refused, None, None)
+        let err = prepare(&RunStore::pg(db.pool.clone()), &refused, None, None, None)
             .await
             .err()
             .expect("missing origin is refused");
@@ -163,7 +163,7 @@ async fn pg_facts_teammates_and_labs_come_from_the_space() {
         db.canonical_run(&run, &db.owner, "user", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -192,7 +192,7 @@ async fn pg_model_lock_overrides_the_bot_choice() {
         db.canonical_run(&run, &db.owner, "user", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         assert_eq!(prepared.request.model.provider, "lockprov");
@@ -265,7 +265,7 @@ async fn pg_teammates_capped_at_40_oldest_first_without_archived() {
         db.canonical_run(&run, &db.owner, "user", None).await;
         db.user_text(&db.thread, 1, &db.owner, Some(&run.run_id), "hi")
             .await;
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");
@@ -393,6 +393,7 @@ async fn pg_facts_user_computer_fill_reads_the_paired_list() {
             &run,
             None,
             Some(&gateway),
+            None,
         )
         .await
         .unwrap();
@@ -416,6 +417,7 @@ async fn pg_facts_user_computer_fill_reads_the_paired_list() {
             &run,
             None,
             Some(&gateway),
+            None,
         )
         .await
         .unwrap();
@@ -439,6 +441,7 @@ async fn pg_facts_user_computer_fill_reads_the_paired_list() {
             &run,
             None,
             Some(&gateway),
+            None,
         )
         .await
         .unwrap();
@@ -451,7 +454,7 @@ async fn pg_facts_user_computer_fill_reads_the_paired_list() {
         assert!(!facts.user_computer_screen);
 
         // Without a gateway nothing is paired.
-        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None)
+        let prepared = prepare(&RunStore::pg(db.pool.clone()), &run, None, None, None)
             .await
             .unwrap();
         let facts = prepared.facts.as_ref().expect("PG load fills facts");

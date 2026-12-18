@@ -476,6 +476,7 @@ async fn pg_uc_first_call_asks_second_runs_on_consent() {
             None,
             AbortSignal::new(),
             Some(gateway.clone()),
+            None,
         )
         .await
         .unwrap();
