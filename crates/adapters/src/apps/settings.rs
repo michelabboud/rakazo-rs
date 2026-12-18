@@ -222,11 +222,17 @@ impl IntegrationProviderSettings {
         &self,
         id: &str,
     ) -> Result<Arc<dyn AppConnector>, String> {
-        Ok(Arc::new(ConfiguredConnector {
+        Ok(self.wrap(id))
+    }
+
+    /// The same wrapper, synchronously, for registry
+    /// wiring at process start.
+    pub fn wrap(&self, id: &str) -> Arc<dyn AppConnector> {
+        Arc::new(ConfiguredConnector {
             id: id.to_string(),
             settings: self.clone(),
             prepared: None,
-        }))
+        })
     }
 }
 
@@ -490,6 +496,106 @@ impl AppConnector for ConfiguredConnector {
         match &self.prepared {
             Some(connector) => connector.revoke_unreferenced(context).await,
             None => Ok(()),
+        }
+    }
+
+    fn legacy_sign_in_lifetime_ms(&self) -> Option<u64> {
+        match &self.prepared {
+            Some(connector) => connector.legacy_sign_in_lifetime_ms(),
+            None => None,
+        }
+    }
+
+    async fn revoke_ref(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: &str,
+    ) -> Result<(), AppError> {
+        match &self.prepared {
+            Some(connector) => connector.revoke_ref(context, provider, reference).await,
+            None => self
+                .required()
+                .await?
+                .revoke_ref(context, provider, reference)
+                .await,
+        }
+    }
+
+    async fn cancel_authorization_ref(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: &str,
+    ) -> Result<(), AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector
+                    .cancel_authorization_ref(context, provider, reference)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn resolve_account_id_for_ref(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: &str,
+    ) -> Result<Option<String>, AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector
+                    .resolve_account_id_for_ref(context, provider, reference)
+                    .await
+            }
+            None => match self.resolve().await? {
+                Some(connector) => {
+                    connector
+                        .resolve_account_id_for_ref(context, provider, reference)
+                        .await
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn revoke_unreferenced_for(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        keep_ids: &[String],
+    ) -> Result<(), AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector
+                    .revoke_unreferenced_for(context, provider, keep_ids)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn list_account_ids_before_sign_in(
+        &self,
+        context: &AppContext,
+        provider: &str,
+    ) -> Result<Option<Vec<String>>, AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector
+                    .list_account_ids_before_sign_in(context, provider)
+                    .await
+            }
+            None => match self.resolve().await? {
+                Some(connector) => {
+                    connector
+                        .list_account_ids_before_sign_in(context, provider)
+                        .await
+                }
+                None => Ok(None),
+            },
         }
     }
 

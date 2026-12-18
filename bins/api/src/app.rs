@@ -765,9 +765,7 @@ fn build_router(
         .merge(crate::browser_egress_routes::mounted(&events_pool, &guard, &paired_computers))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
-        .merge(crate::rpc_mcp2::router_with_store(std::sync::Arc::new(
-            mcp_store,
-        )))
+        .merge(match &product_mail_pool { Some(pool) => crate::rpc_mcp2::router_with_store_without_connections(std::sync::Arc::new(mcp_store)).merge(crate::rpc_connections_pg::router(pool.clone(), auth_store.secret())), None => crate::rpc_mcp2::router_with_store(std::sync::Arc::new(mcp_store)) })
         .merge(crate::rpc_thread_reads_pg::mount(state.pool.clone(), std::sync::Arc::new(threads_store)))
         .merge(crate::rpc_thread_runs_pg::mount(state.pool.clone(), supervisor.clone()))
         .merge(crate::rpc_thread_answers_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::rpc_reactions_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::bot_webhooks::router(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::rpc_updater_pg::mount(state.pool.clone())).merge(crate::local_computer_host::mount(state.pool.clone()))

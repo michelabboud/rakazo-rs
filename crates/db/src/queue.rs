@@ -257,7 +257,7 @@ impl PgJobQueue {
     }
 
     /// Publish a wake in the transaction that makes its run visible.
-    pub(crate) async fn enqueue_in(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
+    pub async fn enqueue_in(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
         enqueue_query(ENQUEUE_JOB_SQL, job)
             .execute(&mut **tx)
             .await?;

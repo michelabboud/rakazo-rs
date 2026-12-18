@@ -149,6 +149,13 @@ pub enum AppError {
     DirectoryUnavailable(String),
     /// The connector is not signed in to this account.
     NotSignedIn,
+    /// The provider call timed out, was cancelled, or the
+    /// transport failed: whether a remote delete already
+    /// ran is unknown (CON-12 R9's unclear ending).
+    Uncertain(String),
+    /// The connector failed before issuing any remote
+    /// delete (TS `remoteRevokePreDelete`).
+    BeforeDelete(String),
 }
 
 impl std::fmt::Display for AppError {
@@ -163,11 +170,41 @@ impl std::fmt::Display for AppError {
             AppError::Unavailable(message) => f.write_str(message),
             AppError::DirectoryUnavailable(message) => f.write_str(message),
             AppError::NotSignedIn => f.write_str("not signed in"),
+            AppError::Uncertain(message) => f.write_str(message),
+            AppError::BeforeDelete(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for AppError {}
+
+/// Whether a failed removal's ending is unclear: the
+/// remote delete may have run (TS
+/// `isAmbiguousRemoteRevokeFailure`, decided by kind here
+/// per the CON-12 trap, with the TS message test kept for
+/// unstructured unavailable failures).
+pub fn revoke_failure_is_ambiguous(error: &AppError) -> bool {
+    match error {
+        AppError::Uncertain(_) => true,
+        AppError::Unavailable(message) => is_ambiguous_message(message),
+        _ => false,
+    }
+}
+
+/// Whether the local row must be restored after a failed
+/// remote revoke (TS `shouldRestoreLocalAfterRemoteRevokeFailure`):
+/// a pre-delete failure, or any clear failure.
+pub fn revoke_failure_restores(error: &AppError) -> bool {
+    matches!(error, AppError::BeforeDelete(_)) || !revoke_failure_is_ambiguous(error)
+}
+
+/// The TS text test for an unclear ending.
+fn is_ambiguous_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    ["timeout", "timed out", "aborted", "network", "econnreset", "econnrefused", "fetch failed"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
 
 /// Writing arguments a tool drafts itself (TS
 /// `OutgoingDraftDescriptor`).
@@ -250,6 +287,13 @@ pub struct ConnectorTraits {
     pub revoke: bool,
     pub resolve_account: bool,
     pub account_refs: bool,
+    /// The connector can cancel an authorization request
+    /// by id (TS `cancelAuthorizationRequest`).
+    pub cancel_authorization: bool,
+    /// The connector can delete an app's accounts that
+    /// no local row references (TS
+    /// `revokeUnreferencedAccounts`).
+    pub revoke_unreferenced: bool,
 }
 
 /// One recorded app-side account (TS `ConnectedAccount`
@@ -332,6 +376,25 @@ pub struct ConnectorCallSpec {
     pub route: Option<ConnectorRoute>,
     pub with_app: bool,
     pub with_catalog_schemas: bool,
+}
+
+/// The account a ref-shaped removal call rides when a
+/// connector implements only the account-shaped surface.
+pub fn synthetic_account(
+    connector_id: &str,
+    context: &AppContext,
+    provider: &str,
+    reference: &str,
+) -> ConnectedAccount {
+    ConnectedAccount {
+        connection_id: String::new(),
+        connector_id: connector_id.to_string(),
+        external_id: provider.to_string(),
+        subject: reference.to_string(),
+        display_name: provider.to_string(),
+        provider_ref: Some(reference.to_string()),
+        organization_id: context.organization_id.clone(),
+    }
 }
 
 /// The one connector surface (CON-10 contract): required
@@ -476,6 +539,72 @@ pub trait AppConnector: Send + Sync {
 
     async fn revoke_unreferenced(&self, _context: &AppContext) -> Result<(), AppError> {
         Ok(())
+    }
+
+    /// The longest lifetime of hosted sign-in links
+    /// issued before expiration was recorded locally (TS
+    /// `legacySignInLifetimeMs`).
+    fn legacy_sign_in_lifetime_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// Remove one authorization by its provider reference
+    /// (TS `revoke(ref, context)`): a request id or an
+    /// account id, or the app slug for every account.
+    /// The default rides the account-shaped revoke.
+    async fn revoke_ref(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: &str,
+    ) -> Result<(), AppError> {
+        let account = synthetic_account(self.connector_id(), context, provider, reference);
+        self.revoke(context, &account).await
+    }
+
+    /// Cancel an unfinished authorization by request id
+    /// (TS `cancelAuthorizationRequest`).
+    async fn cancel_authorization_ref(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: &str,
+    ) -> Result<(), AppError> {
+        let account = synthetic_account(self.connector_id(), context, provider, reference);
+        self.cancel_authorization(context, &account).await
+    }
+
+    /// Map a request id or stored ref to the concrete
+    /// remote account id (TS `resolveConnectedAccountId`).
+    async fn resolve_account_id_for_ref(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+        _reference: &str,
+    ) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+
+    /// Delete the app's remote accounts that no local row
+    /// references, keeping `keep_ids` (TS
+    /// `revokeUnreferencedAccounts`).
+    async fn revoke_unreferenced_for(
+        &self,
+        context: &AppContext,
+        _provider: &str,
+        _keep_ids: &[String],
+    ) -> Result<(), AppError> {
+        self.revoke_unreferenced(context).await
+    }
+
+    /// The app's remote account ids before a sign-in
+    /// link goes out (TS `listAccountsBeforeSignIn`).
+    async fn list_account_ids_before_sign_in(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+    ) -> Result<Option<Vec<String>>, AppError> {
+        Ok(None)
     }
 
     async fn warm_directory(&self, _context: &AppContext) -> Result<(), AppError> {

@@ -38,6 +38,7 @@
 // double-counting tests and splitting warning surfaces (review L1).
 use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
+use rakazo_worker::connection_cleanup;
 use rakazo_worker::config;
 use rakazo_worker::device_expire;
 use rakazo_worker::page_app_unused;
@@ -198,6 +199,23 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             page_app_unused::TASK,
             page_app_unused::page_app_unused_handler(pool.clone()),
         );
+        // CON-12: the three connection cleanup jobs. The
+        // saved-credentials secret comes from the same env
+        // the API seals provider configs with.
+        let connection_deps = Arc::new(rakazo_db::connections::ConnectionDeps::new(
+            pool.clone(),
+            std::env::var("BETTER_AUTH_SECRET").ok(),
+        ));
+        for task in [
+            connection_cleanup::TASK_CLEANUP,
+            connection_cleanup::TASK_ORGANIZATION_CLEANUP,
+            connection_cleanup::TASK_HOSTED_SIGN_IN_CLEANUP,
+        ] {
+            registry.register(
+                task,
+                connection_cleanup::connection_cleanup_handler(Arc::clone(&connection_deps)),
+            );
+        }
         // MSG-2 step 5: replaced installation credentials
         // drain through the legacy cleanup job (PG rows).
         registry.register(

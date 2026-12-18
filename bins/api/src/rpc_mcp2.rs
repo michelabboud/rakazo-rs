@@ -2467,7 +2467,18 @@ pub fn router() -> Router {
 
 /// Router over a caller-supplied store (tests, future Postgres swap).
 pub fn router_with_store(store: Arc<McpStore>) -> Router {
-    Router::new()
+    build_router(store, true)
+}
+
+/// Router without the connection routes: in Postgres mode
+/// the connections mount serves `revoke` over the real
+/// tables (CON-12), so the seeded routes must not shadow it.
+pub fn router_with_store_without_connections(store: Arc<McpStore>) -> Router {
+    build_router(store, false)
+}
+
+fn build_router(store: Arc<McpStore>, include_connections: bool) -> Router {
+    let router = Router::new()
         .route(
             "/rpc/mcp/servers/list",
             procedure_route("mcp", "servers/list"),
@@ -2557,38 +2568,6 @@ pub fn router_with_store(store: Arc<McpStore>) -> Router {
             procedure_route("mcp", "oauth/disconnect"),
         )
         .route(
-            "/rpc/connections/catalog",
-            procedure_route("connections", "catalog"),
-        )
-        .route(
-            "/rpc/connections/list",
-            procedure_route("connections", "list"),
-        )
-        .route(
-            "/rpc/connections/begin",
-            procedure_route("connections", "begin"),
-        )
-        .route(
-            "/rpc/connections/complete",
-            procedure_route("connections", "complete"),
-        )
-        .route(
-            "/rpc/connections/reconnectOrganization",
-            procedure_route("connections", "reconnectOrganization"),
-        )
-        .route(
-            "/rpc/connections/rename",
-            procedure_route("connections", "rename"),
-        )
-        .route(
-            "/rpc/connections/revoke",
-            procedure_route("connections", "revoke"),
-        )
-        .route(
-            "/rpc/connections/tools",
-            procedure_route("connections", "tools"),
-        )
-        .route(
             "/rpc/mcpClients/list",
             procedure_route("mcpClients", "list"),
         )
@@ -2596,8 +2575,21 @@ pub fn router_with_store(store: Arc<McpStore>) -> Router {
             "/rpc/mcpClients/disconnect",
             procedure_route("mcpClients", "disconnect"),
         )
-        .route("/rpc/mcpConsent", procedure_route("mcpConsent", ""))
-        .with_state(store)
+        .route("/rpc/mcpConsent", procedure_route("mcpConsent", ""));
+    let router = if include_connections {
+        router
+            .route("/rpc/connections/catalog", procedure_route("connections", "catalog"))
+            .route("/rpc/connections/list", procedure_route("connections", "list"))
+            .route("/rpc/connections/begin", procedure_route("connections", "begin"))
+            .route("/rpc/connections/complete", procedure_route("connections", "complete"))
+            .route("/rpc/connections/reconnectOrganization", procedure_route("connections", "reconnectOrganization"))
+            .route("/rpc/connections/rename", procedure_route("connections", "rename"))
+            .route("/rpc/connections/revoke", procedure_route("connections", "revoke"))
+            .route("/rpc/connections/tools", procedure_route("connections", "tools"))
+    } else {
+        router
+    };
+    router.with_state(store)
 }
 
 #[cfg(test)]

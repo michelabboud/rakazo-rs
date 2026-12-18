@@ -106,6 +106,7 @@ pub mod rpc_groups_pg;
 mod names;
 pub mod pages_pg;
 pub mod rpc_pages2;
+pub mod rpc_connections_pg;
 pub mod rpc_pages_pg;
 pub mod rpc_registry_fill;
 pub mod rpc_routines2;

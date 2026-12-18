@@ -61,6 +61,7 @@ pub mod queue_pg;
 pub mod reactions;
 pub mod inbound_routines;
 pub mod integration_provider_configs;
+pub mod connections;
 pub mod provider_gate;
 pub mod routines;
 pub mod run_cancellation;

@@ -6,6 +6,8 @@
 //! surface, `packages/adapters/src/integrations/`.
 
 pub mod accounts;
+pub mod cleanup;
+pub mod scope;
 pub mod fake;
 pub mod provider;
 pub mod registry;
