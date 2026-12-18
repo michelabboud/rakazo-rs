@@ -28,6 +28,7 @@ use crate::auth_guard::ActorContext;
 use crate::rpc::RpcError;
 
 /// Everything one handler needs from the signed-in guard.
+#[derive(Clone)]
 pub struct ActorIds {
     pub user_id: String,
     pub space_id: String,

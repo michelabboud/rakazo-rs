@@ -2300,14 +2300,26 @@ pub fn router_with_guard(store: Arc<RrsmStore>, guard: crate::auth_guard::Signed
 /// `rpc_models_pg` mount serves it over the real tables (MOD-4), so
 /// the seeded list must not shadow it.
 pub fn router_with_store_without_credentials(store: Arc<RrsmStore>) -> Router {
-    build_router_with_store(store, false)
+    build_router_with_store(store, false, true)
+}
+
+/// Router without the saved-model procedures at all (`list`,
+/// `forRole`, `credentials`): in Postgres mode the `rpc_models_pg`
+/// mount serves them over the real tables (MOD-4, MOD-5), so the
+/// seeded fixtures must not shadow them.
+pub fn router_with_store_without_saved_models(store: Arc<RrsmStore>) -> Router {
+    build_router_with_store(store, false, false)
 }
 
 pub fn router_with_store(store: Arc<RrsmStore>) -> Router {
-    build_router_with_store(store, true)
+    build_router_with_store(store, true, true)
 }
 
-fn build_router_with_store(store: Arc<RrsmStore>, include_credentials: bool) -> Router {
+fn build_router_with_store(
+    store: Arc<RrsmStore>,
+    include_credentials: bool,
+    include_models: bool,
+) -> Router {
     let router = Router::new()
         .route("/rpc/runs/list", procedure_route("runs", "list"))
         .route("/rpc/runs/get", procedure_route("runs", "get"))
@@ -2356,14 +2368,19 @@ fn build_router_with_store(store: Arc<RrsmStore>, include_credentials: bool) -> 
         .route(
             "/rpc/agentSkills/get",
             procedure_route("agentSkills", "get"),
-        )
-        .route("/rpc/models/list", procedure_route("models", "list"))
-        .route("/rpc/models/forRole", procedure_route("models", "forRole"));
+        );
     let router = if include_credentials {
         router.route(
             "/rpc/models/credentials",
             procedure_route("models", "credentials"),
         )
+    } else {
+        router
+    };
+    let router = if include_models {
+        router
+            .route("/rpc/models/list", procedure_route("models", "list"))
+            .route("/rpc/models/forRole", procedure_route("models", "forRole"))
     } else {
         router
     };

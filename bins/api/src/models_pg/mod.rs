@@ -7,11 +7,16 @@
 pub mod connect_saved;
 pub mod connect_verify;
 pub mod credential_handlers;
+pub mod funding;
+pub mod live_lists;
+pub mod space_auth;
+pub mod space_catalog;
 
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use rakazo_adapters::models::catalog::Catalog;
+use rakazo_adapters::models::codex_catalog::CodexCatalogCache;
 use rakazo_adapters::models::endpoint::EndpointPolicy;
 use rakazo_adapters::models::endpoint_transport::ModelHttp;
 use rakazo_adapters::models::live_catalog::ProviderCatalogCache;
@@ -35,6 +40,8 @@ pub struct ModelsPgState {
     pub policy: EndpointPolicy,
     pub http: Arc<ModelHttp<SystemResolver>>,
     pub provider_catalog: Arc<ProviderCatalogCache>,
+    pub provider_live: Arc<dyn live_lists::ProviderLiveLists>,
+    pub codex_live: Arc<dyn live_lists::CodexLiveLists>,
 }
 
 impl ModelsPgState {
@@ -53,12 +60,19 @@ impl ModelsPgState {
                 loopback_host: None,
                 preset_hosts: Default::default(),
             });
+        let provider_catalog = Arc::new(ProviderCatalogCache::new(None));
         ModelsPgState {
             pool,
             catalog: Arc::new(catalog),
             policy,
             http: Arc::new(ModelHttp::new(SystemResolver)),
-            provider_catalog: Arc::new(ProviderCatalogCache::new(None)),
+            provider_live: Arc::new(live_lists::ProviderCacheLive {
+                cache: provider_catalog.clone(),
+            }),
+            codex_live: Arc::new(live_lists::CodexCacheLive {
+                cache: Arc::new(CodexCatalogCache::new(None)),
+            }),
+            provider_catalog,
         }
     }
 

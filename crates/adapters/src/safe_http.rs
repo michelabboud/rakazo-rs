@@ -43,6 +43,7 @@ pub trait ResolveHostname: Send + Sync {
     fn resolve(&self, hostname: &str) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send;
 }
 
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SystemResolver;
 
 impl ResolveHostname for SystemResolver {

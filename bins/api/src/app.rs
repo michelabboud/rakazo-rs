@@ -693,7 +693,7 @@ fn build_router(
             let store = std::sync::Arc::new(
                 crate::rpc_rrsm::RrsmStore::new_seeded().with_pg(routine_repo, pg_store.clone()),
             );
-            crate::rpc_rrsm::router_with_store_without_credentials(store)
+            crate::rpc_rrsm::router_with_store_without_saved_models(store)
         }
         rpc_bts::BtsStore::Memory(memory) => {
             crate::rpc_rrsm::router_with_store(std::sync::Arc::new(
