@@ -298,12 +298,29 @@ pub async fn append_event_in(
     event_type: &str,
     payload: Value,
 ) -> Result<i32> {
+    append_event_with_run_in(conn, key, space_id, thread_id, bot_id, None, event_type, payload)
+        .await
+}
+
+/// Append one event carrying a run id inside the caller's
+/// transaction (TS `appendEventInTransaction` with `runId`).
+#[allow(clippy::too_many_arguments)]
+pub async fn append_event_with_run_in(
+    conn: &mut PgConnection,
+    key: Option<&DataKey>,
+    space_id: &str,
+    thread_id: &str,
+    bot_id: &str,
+    run_id: Option<&str>,
+    event_type: &str,
+    payload: Value,
+) -> Result<i32> {
     let seq = alloc_seq(conn, thread_id, "nextEventSeq").await?;
     let event_id = new_id("evt");
     let sealed = seal_for(key, "events", "payload", &event_id, thread_id, &payload);
     sqlx::query(
         r#"INSERT INTO events (id, "spaceId", "threadId", "botId", seq, type, payload, "runId", "createdAt")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, now())"#,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())"#,
     )
     .bind(&event_id)
     .bind(space_id)
@@ -312,6 +329,7 @@ pub async fn append_event_in(
     .bind(seq)
     .bind(event_type)
     .bind(&sealed)
+    .bind(run_id)
     .execute(&mut *conn)
     .await?;
     Ok(seq)

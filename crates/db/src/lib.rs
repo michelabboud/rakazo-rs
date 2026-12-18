@@ -52,6 +52,7 @@ pub mod pool;
 pub mod public_tasks;
 pub mod queue;
 pub mod queue_pg;
+pub mod reactions;
 pub mod routines;
 pub mod run_cancellation;
 pub mod row_security;

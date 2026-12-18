@@ -74,7 +74,7 @@ fn build_router(state: ThreadReadsPgState, guard: Option<SignedInGuard>) -> Rout
 /// (ORG-15); memory mode keeps the seeded router whole.
 pub fn mount(pool: Option<PgPool>, store: Arc<crate::rpc_threads2::Threads2Store>) -> Router {
     match pool {
-        Some(pool) => crate::rpc_threads2::router_without_reads_runs(store).merge(router(pool)),
+        Some(pool) => crate::rpc_threads2::router_without_reads_runs_reactions(store).merge(router(pool)),
         None => crate::rpc_threads2::router(store),
     }
 }

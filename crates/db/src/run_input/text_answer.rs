@@ -185,7 +185,7 @@ async fn waits_on_another_member(
 /// TS `eligibleWaitingTextAnswer` (send path: no strict
 /// message target). Returns the card's message id.
 #[allow(clippy::too_many_arguments)]
-async fn eligible_text_answer(
+pub(crate) async fn eligible_text_answer(
     tx: &mut PgConnection,
     ring: Option<&Arc<ContentKeyRing>>,
     space_id: &str,

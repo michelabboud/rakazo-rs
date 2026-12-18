@@ -2737,7 +2737,7 @@ impl PgStore {
         input: &ThreadSendInput,
     ) -> PgStoreResult<(ThreadSendOutput, Option<ThreadMessage>)> {
         let sent = self
-            .send_message(actor, input, None)
+            .send_message(actor, input, None, "user")
             .await
             .map_err(|error| match error {
                 SendFailure::Store(error) => error,
@@ -2752,7 +2752,7 @@ impl PgStore {
         input: &ThreadSendInput,
         dispatch: PublicDispatch<'_>,
     ) -> Result<TaskSnapshot, PublicFailure> {
-        match self.send_message(actor, input, Some(dispatch)).await {
+        match self.send_message(actor, input, Some(dispatch), "user").await {
             Ok(sent) => sent
                 .task
                 .ok_or_else(|| public_storage_failure("dispatch", "missing_snapshot")),
@@ -2773,11 +2773,29 @@ impl PgStore {
         }
     }
 
+    /// Send one follow-up to a bot chat (TS `threads.followUp`
+    /// bot path): the normal send with trigger `follow_up`.
+    pub(crate) async fn send_follow_up_message(
+        &self,
+        actor: &Actor,
+        input: &ThreadSendInput,
+    ) -> PgStoreResult<ThreadSendOutput> {
+        let sent = self
+            .send_message(actor, input, None, "follow_up")
+            .await
+            .map_err(|error| match error {
+                SendFailure::Store(error) => error,
+                SendFailure::Denied(failure) => PgStoreError::BadRequest(failure.message),
+            })?;
+        Ok(sent.receipt)
+    }
+
     async fn send_message(
         &self,
         actor: &Actor,
         input: &ThreadSendInput,
         public: Option<PublicDispatch<'_>>,
+        user_trigger: &str,
     ) -> Result<SentMessage, SendFailure> {
         if self.bad_encryption_config && public.is_none() {
             return Err(PgStoreError::Db("Message encryption is unavailable".into()).into());
@@ -3302,7 +3320,7 @@ impl PgStore {
                 .bind(actor.space_id.as_str())
                 .bind(actor.user_id.as_str())
                 .bind(now)
-                .bind(if public.is_some() { "api" } else { "user" })
+                .bind(if public.is_some() { "api" } else { user_trigger })
                 .execute(&mut *tx)
                 .await?;
                 if public.is_none() {

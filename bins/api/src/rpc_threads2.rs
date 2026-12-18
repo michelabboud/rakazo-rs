@@ -2827,14 +2827,14 @@ pub struct Threads2State {
 /// Router without the auth guard: handlers see no actor extension and
 /// answer typed 401 (mirroring `rpc_bts`).
 pub fn router(store: Arc<Threads2Store>) -> Router {
-    build_router(Threads2State { store }, None, true, true, true)
+    build_router(Threads2State { store }, None, true, true, true, true)
 }
 
 /// Router without the head/get reads: in Postgres mode
 /// the thread-reads mount serves them over the real
 /// tables (ORG-31), so the seeded reads must not shadow.
 pub fn router_without_reads(store: Arc<Threads2Store>) -> Router {
-    build_router(Threads2State { store }, None, false, true, true)
+    build_router(Threads2State { store }, None, false, true, true, true)
 }
 
 /// Router without the reads, without stop/stopHelper/
@@ -2843,12 +2843,19 @@ pub fn router_without_reads(store: Arc<Threads2Store>) -> Router {
 /// (ORG-15) and the thread-answers mount serves answer
 /// (TOOL-11).
 pub fn router_without_reads_runs(store: Arc<Threads2Store>) -> Router {
-    build_router(Threads2State { store }, None, false, false, false)
+    build_router(Threads2State { store }, None, false, false, false, true)
+}
+
+/// Router without the reads, the runs, the answer, and
+/// react/skipImage/followUp: in Postgres mode the reactions
+/// mount serves those three over the real tables (TOOL-35).
+pub fn router_without_reads_runs_reactions(store: Arc<Threads2Store>) -> Router {
+    build_router(Threads2State { store }, None, false, false, false, false)
 }
 
 /// Router with the `signedIn` guard layered over these procedures only.
 pub fn router_with_guard(store: Arc<Threads2Store>, guard: SignedInGuard) -> Router {
-    build_router(Threads2State { store }, Some(guard), true, true, true)
+    build_router(Threads2State { store }, Some(guard), true, true, true, true)
 }
 
 fn build_router(
@@ -2857,6 +2864,7 @@ fn build_router(
     include_reads: bool,
     include_runs: bool,
     include_answers: bool,
+    include_reactions: bool,
 ) -> Router {
     let mut router = Router::new();
     if include_reads {
@@ -2873,12 +2881,15 @@ fn build_router(
     if include_answers {
         router = router.route("/rpc/threads/answer", post(threads_answer));
     }
+    if include_reactions {
+        router = router
+            .route("/rpc/threads/react", post(threads_react))
+            .route("/rpc/threads/skipImage", post(threads_skip_image))
+            .route("/rpc/threads/followUp", post(threads_follow_up));
+    }
     let router = router
         .route("/rpc/threads/pins", post(threads_pins))
         .route("/rpc/threads/setPin", post(threads_set_pin))
-        .route("/rpc/threads/react", post(threads_react))
-        .route("/rpc/threads/skipImage", post(threads_skip_image))
-        .route("/rpc/threads/followUp", post(threads_follow_up))
         .route("/rpc/threads/endCall", post(threads_end_call))
         .route("/rpc/threads/answerCall", post(threads_answer_call))
         .route("/rpc/threads/clear", post(threads_clear))

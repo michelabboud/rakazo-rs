@@ -95,6 +95,7 @@ pub mod rpc_orgs_pg;
 pub mod rpc_thread_answers_pg;
 pub mod rpc_thread_reads_pg;
 pub mod rpc_thread_runs_pg;
+pub mod rpc_reactions_pg;
 pub mod rpc_groups_pg;
 mod names;
 pub mod rpc_pages2;
