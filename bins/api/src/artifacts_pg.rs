@@ -4,7 +4,7 @@
 //! `collections.*` and `pins.*` delegate to `Artifacts2Store` until
 //! their dedicated Postgres repositories land.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
@@ -18,9 +18,8 @@ use chrono::{DateTime, Utc};
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::{
     artifacts::{
-        Artifact, ArtifactIdInput, ArtifactVersion, ArtifactWithContent, ArtifactWithVersionCount,
-        CreateArtifactInput, GetArtifactInput, ListSpaceArtifactsInput, ListSpaceArtifactsOutput,
-        ListVersionsInput, MarkUpArtifactInput, OkOutput,
+        Artifact, ArtifactIdInput, ArtifactVersion, ArtifactWithContent, CreateArtifactInput,
+        GetArtifactInput, ListVersionsInput, MarkUpArtifactInput, OkOutput,
     },
     ids::Id,
     threads_attachments::is_attachment_image_mime_type,
@@ -31,22 +30,21 @@ use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Row};
 
 use crate::{
     artifact_storage::LocalArtifactStorage,
-    auth_guard::{ActorContext, SignedInGuard, signed_in_guard},
-    conversation_scope::{
-        Chat, conversation_visible_sql, lock_chat, lock_membership, resolve_chat, space_member_sql,
-    },
+    auth_guard::{ActorContext, SignedInGuard, TrustedOrigins, signed_in_guard},
+    conversation_scope::{Chat, conversation_visible_sql, resolve_chat, space_member_sql},
     pg_timestamp::utc_timestamp,
     rpc::RpcError,
     rpc_artifacts2::{
-        ARTIFACT_DESCRIPTION_MAX_LENGTH, ARTIFACT_NAME_MAX_LENGTH, ATTACHMENT_MAX_BYTES,
-        ArtifactBotListInput, ArtifactListCursor, Artifacts2Store, bad_request, chat_moved,
-        decode_artifact_cursor, decode_base64, encode_artifact_cursor, encode_base64,
-        error_response, image_extension_for_mime, is_hidden_mime, is_step_screenshot,
-        isolation_not_found, parse, sid, target_of, to_value, validate_marks, validate_nonce,
+        ARTIFACT_DESCRIPTION_MAX_LENGTH, ARTIFACT_NAME_MAX_LENGTH, ArtifactBotListInput,
+        Artifacts2Store, bad_request, chat_moved, encode_base64, error_response,
+        image_extension_for_mime, is_hidden_mime, is_step_screenshot, isolation_not_found, parse,
+        sid, target_of, to_value, validate_marks, validate_nonce,
     },
 };
 
-const ARTIFACT_COLS: &str = r#""id", "botId", "groupId", "runId", "name", "description", "mimeType", "size", "version", "createdAt", "rootArtifactId", "storageKey", "memberUserId""#;
+mod ops;
+
+const ARTIFACT_COLS: &str = r#""id", "botId", "groupId", "runId", "name", "description", "mimeType", "size", "version", "createdAt", "rootArtifactId", "storageKey", "memberUserId", "hash""#;
 
 fn internal_error(message: &str) -> RpcError {
     RpcError {
@@ -112,6 +110,7 @@ struct PgArtifactRow {
     root_artifact_id: Option<String>,
     storage_key: String,
     member_user_id: Option<String>,
+    hash: Option<String>,
 }
 
 impl PgArtifactRow {
@@ -130,6 +129,7 @@ impl PgArtifactRow {
             root_artifact_id: row.try_get("rootArtifactId")?,
             storage_key: row.try_get("storageKey")?,
             member_user_id: row.try_get("memberUserId")?,
+            hash: row.try_get("hash")?,
         })
     }
 
@@ -161,6 +161,7 @@ pub struct PgArtifactsStore {
     storage: LocalArtifactStorage,
     keyring: Option<Arc<ContentKeyRing>>,
     fallback: Arc<Artifacts2Store>,
+    upload_limit: usize,
 }
 
 impl PgArtifactsStore {
@@ -177,12 +178,36 @@ impl PgArtifactsStore {
         storage: LocalArtifactStorage,
         keyring: Option<Arc<ContentKeyRing>>,
     ) -> Self {
+        // TS reads the upload limit from the deployment env at
+        // router mount and refuses to start on an invalid value.
+        let upload_limit = match rakazo_core::attachments::upload_limit_from_env(
+            std::env::var("MAX_UPLOAD_SIZE_MB").ok().as_deref(),
+        ) {
+            Ok(limit) => limit,
+            Err(message) => panic!("{message}"),
+        };
         Self {
             pool,
             storage,
             keyring,
             fallback: Arc::new(Artifacts2Store::new_seeded()),
+            upload_limit,
         }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// The per-file upload limit in bytes (env-derived, M6).
+    pub fn upload_limit(&self) -> usize {
+        self.upload_limit
+    }
+
+    /// Override the env-derived upload limit (tests).
+    pub fn with_upload_limit(mut self, upload_limit: usize) -> Self {
+        self.upload_limit = upload_limit;
+        self
     }
 
     pub async fn dispatch_as(
@@ -276,7 +301,8 @@ impl PgArtifactsStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let found = PgArtifactRow::from_row(&row).map_err(|err| db_err("decode replay row", err))?;
+        let found =
+            PgArtifactRow::from_row(&row).map_err(|err| db_err("decode replay row", err))?;
         Self::verify_replay(found, bot_id, group_id, chat.member_user_id.as_deref()).map(Some)
     }
 
@@ -297,10 +323,8 @@ impl PgArtifactsStore {
         let size = i32::try_from(bytes.len())
             .map_err(|_| bad_request("Attachment exceeds the size limit"))?;
         let hash = sha256_hex(bytes);
-        let artifact_id = format!("art_{}", unique_hex(12)?);
         let storage_key = unique_hex(16)?;
         let space_id = actor.actor.space_id.as_str();
-        let user_id = actor.actor.user_id.as_str();
 
         self.storage
             .write_bytes(
@@ -312,117 +336,21 @@ impl PgArtifactsStore {
             )
             .await?;
 
-        let member_user_id = chat.member_user_id.as_deref();
-        let tx_res: Result<(Artifact, bool), RpcError> = async {
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .map_err(|err| db_err("begin artifact tx", err))?;
-
-            if lock_membership(&mut tx, &actor.actor)
-                .await
-                .map_err(|err| db_err("lock artifact space membership", err))?
-                .is_none()
-            {
-                return Err(isolation_not_found());
-            }
-            if !lock_chat(&mut tx, &actor.actor, &chat.thread_id, false)
-                .await
-                .map_err(|err| db_err("lock artifact chat", err))?
-            {
-                return Err(chat_moved());
-            }
-
-            // PAG-19: the shared family lock and lookup (PAG-4
-            // S6/S7) live in rakazo-db, so API uploads and worker
-            // run files serialize on the one TS lock text.
-            let version_key = rakazo_db::run_artifacts::VersionKey {
-                space_id,
-                bot_id: bot_id.map(Id::as_str),
-                group_id: group_id.map(Id::as_str),
-                member_user_id,
-                name: &name,
-            };
-            rakazo_db::run_artifacts::lock_version_family(&mut tx, &version_key)
-                .await
-                .map_err(|err| db_err("artifact version lock", err))?;
-
-            if let Some(nonce) = client_nonce
-                && let Some(existing) = Self::find_replayed_with(
-                    &mut *tx,
-                    actor,
-                    bot_id,
-                    group_id,
-                    chat,
-                    nonce,
-                )
-                .await?
-            {
-                tx.commit()
-                    .await
-                    .map_err(|err| db_err("commit replay tx", err))?;
-                return Ok((existing.to_artifact(), true));
-            }
-
-            let (root_artifact_id, version): (Option<String>, i32) = if standalone {
-                (None, 1)
-            } else {
-                rakazo_db::run_artifacts::resolve_version_in_tx(&mut tx, &version_key)
-                    .await
-                    .map_err(|err| db_err("resolve artifact version", err))?
-            };
-
-            let insert_sql = format!(
-                r#"INSERT INTO "artifacts"
-                   ("id", "spaceId", "botId", "groupId", "userId", "name", "description",
-                    "mimeType", "size", "hash", "storageKey", "rootArtifactId", "version",
-                    "standalone", "clientNonce", "memberUserId")
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-                   RETURNING {ARTIFACT_COLS}"#
-            );
-            let inserted = sqlx::query(AssertSqlSafe(insert_sql))
-                .bind(&artifact_id)
-                .bind(space_id)
-                .bind(bot_id.map(Id::as_str))
-                .bind(group_id.map(Id::as_str))
-                .bind(user_id)
-                .bind(&name)
-                .bind(description.as_deref())
-                .bind(&mime_type)
-                .bind(size)
-                .bind(&hash)
-                .bind(&storage_key)
-                .bind(root_artifact_id.as_deref())
-                .bind(version)
-                .bind(standalone)
-                .bind(client_nonce)
-                .bind(member_user_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|err| db_err("insert artifact", err))?;
-
-            let row =
-                PgArtifactRow::from_row(&inserted).map_err(|err| db_err("decode artifact", err))?;
-            tx.commit()
-                .await
-                .map_err(|err| db_err("commit artifact", err))?;
-            Ok((row.to_artifact(), false))
-        }
-        .await;
-
-        match tx_res {
-            Ok((artifact, replayed)) => {
-                if replayed {
-                    self.storage.remove_bytes(space_id, &storage_key).await;
-                }
-                Ok(artifact)
-            }
-            Err(err) => {
-                self.storage.remove_bytes(space_id, &storage_key).await;
-                Err(err)
-            }
-        }
+        self.insert_stored(
+            actor,
+            bot_id,
+            group_id,
+            chat,
+            &name,
+            description.as_deref(),
+            &mime_type,
+            &storage_key,
+            size,
+            &hash,
+            client_nonce,
+            standalone,
+        )
+        .await
     }
 
     async fn create(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
@@ -475,14 +403,13 @@ impl PgArtifactsStore {
         {
             return Ok(to_value(existing.to_artifact()));
         }
-        let bytes = decode_base64(&parsed.content_base64)
-            .ok_or_else(|| bad_request("Attachment content is not valid base64"))?;
-        if bytes.is_empty() {
-            return Err(bad_request("Attachment content is empty"));
-        }
-        if bytes.len() > ATTACHMENT_MAX_BYTES {
-            return Err(bad_request("Attachment exceeds the size limit"));
-        }
+        // M1-M4: the stored type is the upload-resolved one; M6/M7:
+        // decoding enforces the env-derived limit with the TS texts.
+        let mime_type = rakazo_core::attachments::upload_mime(&parsed.name, &parsed.mime_type)
+            .map_err(|message| bad_request(&message))?;
+        let bytes =
+            rakazo_core::attachments::decode_base64(&parsed.content_base64, self.upload_limit)
+                .map_err(|message| bad_request(&message))?;
         let description = parsed
             .description
             .as_deref()
@@ -497,7 +424,7 @@ impl PgArtifactsStore {
                 &chat,
                 parsed.name,
                 description,
-                parsed.mime_type,
+                mime_type,
                 &bytes,
                 parsed.client_nonce.as_deref(),
                 false,
@@ -545,6 +472,15 @@ impl PgArtifactsStore {
         actor: &ActorContext,
         row: PgArtifactRow,
     ) -> Result<Value, RpcError> {
+        // L7: a row whose file is gone reads as not found, never a
+        // storage failure (object: keys land here too).
+        if !self
+            .storage
+            .object_exists(actor.actor.space_id.as_str(), &row.storage_key)
+            .await
+        {
+            return Err(isolation_not_found());
+        }
         let bytes = self
             .storage
             .read_bytes(
@@ -611,121 +547,6 @@ impl PgArtifactsStore {
             }
         }
         Ok(to_value(out))
-    }
-
-    async fn list_space(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
-        let parsed: ListSpaceArtifactsInput = parse(input, "artifacts.listSpace")?;
-        if parsed.limit.is_some_and(|limit| !(1..=60).contains(&limit)) {
-            return Err(bad_request(
-                "artifacts.listSpace input is invalid: limit out of range",
-            ));
-        }
-        let take = parsed.limit.unwrap_or(30).clamp(1, 60) as usize;
-        let made_by_bots = parsed.made_by_bots.unwrap_or(false);
-        let scope_bot = parsed.bot_id.clone();
-        if let Some(bot_id) = scope_bot.as_ref() {
-            self.artifact_chat(actor, Some(bot_id), None, None).await?;
-        }
-        // The first page has no upper bound: a row can carry a time just ahead
-        // of this clock. Later pages keep the bound of the first one.
-        let mut as_of_dt: Option<DateTime<Utc>> = None;
-        let mut cursor_pos: Option<(String, String)> = None;
-        if let Some(cursor) = &parsed.cursor {
-            let decoded = decode_artifact_cursor(cursor)?;
-            let cursor_bot = decoded.bot_id.as_deref().map(sid);
-            if cursor_bot != scope_bot || decoded.made_by_bots != made_by_bots {
-                return Err(bad_request("Invalid artifact cursor"));
-            }
-            as_of_dt = Some(
-                DateTime::parse_from_rfc3339(&decoded.as_of)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .map_err(|_| bad_request("Invalid artifact cursor"))?,
-            );
-            cursor_pos = Some((decoded.created_at, decoded.id));
-        }
-
-        let sql = format!(
-            r#"SELECT {ARTIFACT_COLS} FROM "artifacts"
-               WHERE "spaceId" = $1
-                 AND ("memberUserId" IS NULL OR "memberUserId" = $2)
-                 AND ($3::timestamptz IS NULL OR "createdAt" <= $3)
-                 AND ($4::text IS NULL OR "botId" = $4) AND {membership}"#,
-            membership = space_member_sql!("$1", "$2"),
-        );
-        let raw_rows = sqlx::query(AssertSqlSafe(sql))
-            .bind(actor.actor.space_id.as_str())
-            .bind(actor.actor.user_id.as_str())
-            .bind(as_of_dt)
-            .bind(scope_bot.as_ref().map(Id::as_str))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|err| db_err("artifacts.listSpace", err))?;
-
-        let mut scoped = Vec::new();
-        for row in raw_rows {
-            let r = PgArtifactRow::from_row(&row).map_err(|err| db_err("decode artifact", err))?;
-            if !is_hidden_mime(&r.mime_type) {
-                scoped.push(r);
-            }
-        }
-        let as_of = iso_of(as_of_dt.unwrap_or_else(|| {
-            let newest = scoped.iter().map(|row| row.created_at).max();
-            newest.map_or_else(Utc::now, |newest| newest.max(Utc::now()))
-        }));
-        let mut families: BTreeMap<String, (usize, i64)> = BTreeMap::new();
-        for (idx, row) in scoped.iter().enumerate() {
-            let entry = families
-                .entry(row.family_id().to_owned())
-                .or_insert((idx, 0));
-            entry.1 += 1;
-            if row.version > scoped[entry.0].version {
-                entry.0 = idx;
-            }
-        }
-        let mut latest: Vec<(&PgArtifactRow, i64)> = families
-            .into_values()
-            .map(|(idx, count)| (&scoped[idx], count))
-            .collect();
-        if made_by_bots {
-            latest.retain(|(row, _)| row.run_id.is_some());
-        }
-        if let Some((created_at, id)) = &cursor_pos {
-            latest.retain(|(row, _)| {
-                let row_created = iso_of(row.created_at);
-                (row_created.as_str(), row.id.as_str()) < (created_at.as_str(), id.as_str())
-            });
-        }
-        latest.sort_by(|a, b| {
-            b.0.created_at
-                .cmp(&a.0.created_at)
-                .then_with(|| b.0.id.cmp(&a.0.id))
-        });
-        let has_more = latest.len() > take;
-        let page: Vec<(&PgArtifactRow, i64)> = latest.into_iter().take(take).collect();
-        let next_cursor = if has_more {
-            page.last().map(|(row, _)| {
-                encode_artifact_cursor(&ArtifactListCursor {
-                    created_at: iso_of(row.created_at),
-                    id: row.id.clone(),
-                    bot_id: scope_bot.as_ref().map(|b| b.as_str().to_owned()),
-                    made_by_bots,
-                    as_of: as_of.clone(),
-                })
-            })
-        } else {
-            None
-        };
-        let items: Vec<ArtifactWithVersionCount> = page
-            .into_iter()
-            .map(|(row, version_count)| ArtifactWithVersionCount {
-                artifact: Artifact {
-                    id: sid(row.family_id()),
-                    ..row.to_artifact()
-                },
-                version_count,
-            })
-            .collect();
-        Ok(to_value(ListSpaceArtifactsOutput { items, next_cursor }))
     }
 
     async fn list_versions(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
@@ -799,8 +620,7 @@ impl PgArtifactsStore {
         if original.member_user_id.is_some() && original.member_user_id != chat.member_user_id {
             return Err(chat_moved());
         }
-        if !is_attachment_image_mime_type(&original.mime_type)
-            || original.mime_type == "image/gif"
+        if !is_attachment_image_mime_type(&original.mime_type) || original.mime_type == "image/gif"
         {
             return Err(bad_request("Only a picture can be marked up."));
         }
@@ -838,43 +658,96 @@ impl PgArtifactsStore {
         Ok(to_value(artifact))
     }
 
+    /// L5/L6: each blob goes before its row and children before
+    /// the root, which is deleted only under its own lock while
+    /// childless. A storage failure leaves every row in place, so
+    /// a repeat finishes the job; an upload racing the removal
+    /// waits on the family lock and lands as version 1 of a new
+    /// family once the root is gone. Never a bulk delete: the
+    /// root's cascade would orphan its versions' files.
     async fn remove(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: ArtifactIdInput = parse(input, "artifacts.remove")?;
-        let mut tx = self
-            .pool
-            .begin()
+        let anchor = Self::find_visible(&self.pool, actor, &parsed.artifact_id, None, None).await?;
+        let root_id = anchor.family_id().to_owned();
+        let space_id = actor.actor.space_id.as_str();
+        let user_id = actor.actor.user_id.as_str();
+        loop {
+            let members: Vec<(String, String)> = sqlx::query_as(
+                r#"SELECT "id", "storageKey" FROM "artifacts"
+                   WHERE "spaceId" = $1
+                     AND ("id" = $2 OR "rootArtifactId" = $2)
+                     AND ("memberUserId" IS NULL OR "memberUserId" = $3)"#,
+            )
+            .bind(space_id)
+            .bind(&root_id)
+            .bind(user_id)
+            .fetch_all(&self.pool)
             .await
-            .map_err(|err| db_err("begin artifact removal", err))?;
-        if lock_membership(&mut tx, &actor.actor)
+            .map_err(|err| db_err("artifacts.remove members", err))?;
+            if members.is_empty() {
+                return Ok(to_value(OkOutput { ok: true }));
+            }
+            if let Some((child_id, child_key)) = members.iter().find(|(id, _)| id != &root_id) {
+                self.storage
+                    .try_remove_bytes(space_id, child_key)
+                    .await
+                    .map_err(|_| db_err("artifacts.remove blob", "storage removal failed"))?;
+                sqlx::query(r#"DELETE FROM "artifacts" WHERE "id" = $1 AND "spaceId" = $2"#)
+                    .bind(child_id)
+                    .bind(space_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|err| db_err("artifacts.remove child", err))?;
+                continue;
+            }
+            let Some((_, root_key)) = members.iter().find(|(id, _)| id == &root_id) else {
+                return Err(isolation_not_found());
+            };
+            let root_key = root_key.clone();
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|err| db_err("begin artifact root removal", err))?;
+            let locked: Option<String> =
+                sqlx::query_scalar(r#"SELECT id FROM "artifacts" WHERE id = $1 FOR UPDATE"#)
+                    .bind(&root_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|err| db_err("artifacts.remove lock root", err))?;
+            if locked.is_none() {
+                tx.rollback()
+                    .await
+                    .map_err(|err| db_err("rollback artifact root removal", err))?;
+                return Ok(to_value(OkOutput { ok: true }));
+            }
+            let has_child: bool = sqlx::query_scalar(
+                r#"SELECT EXISTS(SELECT 1 FROM "artifacts" WHERE "rootArtifactId" = $1)"#,
+            )
+            .bind(&root_id)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(|err| db_err("lock artifact space membership", err))?
-            .is_none()
-        {
-            return Err(isolation_not_found());
-        }
-        let anchor = Self::find_visible(&mut *tx, actor, &parsed.artifact_id, None, None).await?;
-        let keys: Vec<String> = sqlx::query_scalar(
-            r#"DELETE FROM "artifacts"
-               WHERE "spaceId" = $1
-                 AND ("id" = $2 OR "rootArtifactId" = $2)
-                 AND ("memberUserId" IS NULL OR "memberUserId" = $3)
-               RETURNING "storageKey""#,
-        )
-        .bind(actor.actor.space_id.as_str())
-        .bind(anchor.family_id())
-        .bind(actor.actor.user_id.as_str())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|err| db_err("artifacts.remove", err))?;
-        tx.commit()
-            .await
-            .map_err(|err| db_err("commit artifact removal", err))?;
-        for key in keys {
+            .map_err(|err| db_err("artifacts.remove check child", err))?;
+            if has_child {
+                tx.rollback()
+                    .await
+                    .map_err(|err| db_err("rollback artifact root removal", err))?;
+                continue;
+            }
             self.storage
-                .remove_bytes(actor.actor.space_id.as_str(), &key)
-                .await;
+                .try_remove_bytes(space_id, &root_key)
+                .await
+                .map_err(|_| db_err("artifacts.remove blob", "storage removal failed"))?;
+            sqlx::query(r#"DELETE FROM "artifacts" WHERE "id" = $1"#)
+                .bind(&root_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| db_err("artifacts.remove root", err))?;
+            tx.commit()
+                .await
+                .map_err(|err| db_err("commit artifact root removal", err))?;
+            return Ok(to_value(OkOutput { ok: true }));
         }
-        Ok(to_value(OkOutput { ok: true }))
     }
 }
 
@@ -928,11 +801,31 @@ pub fn router_with_guard(pool: PgPool, guard: Option<SignedInGuard>) -> Router {
         ("/rpc/collections/create", "collections", "create"),
         ("/rpc/collections/update", "collections", "update"),
         ("/rpc/collections/archive", "collections", "archive"),
-        ("/rpc/collections/records/list", "collections", "records/list"),
-        ("/rpc/collections/records/save", "collections", "records/save"),
-        ("/rpc/collections/records/archive", "collections", "records/archive"),
-        ("/rpc/collections/records/relations", "collections", "records/relations"),
-        ("/rpc/collections/records/activities", "collections", "records/activities"),
+        (
+            "/rpc/collections/records/list",
+            "collections",
+            "records/list",
+        ),
+        (
+            "/rpc/collections/records/save",
+            "collections",
+            "records/save",
+        ),
+        (
+            "/rpc/collections/records/archive",
+            "collections",
+            "records/archive",
+        ),
+        (
+            "/rpc/collections/records/relations",
+            "collections",
+            "records/relations",
+        ),
+        (
+            "/rpc/collections/records/activities",
+            "collections",
+            "records/activities",
+        ),
         ("/rpc/pins/list", "pins", "list"),
         ("/rpc/pins/pin", "pins", "pin"),
         ("/rpc/pins/unpin", "pins", "unpin"),
@@ -942,9 +835,18 @@ pub fn router_with_guard(pool: PgPool, guard: Option<SignedInGuard>) -> Router {
     for (path, domain, proc_name) in routes {
         router = router.route(path, pg_procedure_route(domain, proc_name));
     }
-    let router = router.with_state(store);
-    match guard {
-        Some(guard) => router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
-        None => router,
-    }
+    // The byte routes ride the same store; they authenticate and
+    // guard cross-site cookie requests themselves (PAG-4), so the
+    // signed-in layer stays on the RPC routes only.
+    // The signed-in guard carries no origins of its own; the
+    // product guard loads the same set from the process env.
+    let origins = TrustedOrigins::from_process()
+        .unwrap_or_else(|_| TrustedOrigins::from_vars(|_| Ok(None)).expect("unconfigured origins"));
+    let http_router = crate::artifact_routes_pg::router_with_store(store.clone(), origins);
+    let rpc_router = router.with_state(store);
+    let rpc_router = match guard {
+        Some(guard) => rpc_router.layer(middleware::from_fn_with_state(guard, signed_in_guard)),
+        None => rpc_router,
+    };
+    rpc_router.merge(http_router)
 }

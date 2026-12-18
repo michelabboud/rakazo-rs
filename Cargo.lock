@@ -2349,6 +2349,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hmac 0.12.1",
+ "http-body",
+ "http-body-util",
  "jsonwebtoken",
  "libc",
  "rakazo-adapters",

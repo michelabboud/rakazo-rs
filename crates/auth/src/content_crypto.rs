@@ -615,6 +615,10 @@ pub fn open_artifact(
     Ok(out)
 }
 
+mod stream;
+
+pub use stream::{ArtifactOpener, ArtifactSealer};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +905,49 @@ mod tests {
             )
             .unwrap();
             assert_eq!(opened, payload);
+        }
+    }
+
+    #[test]
+    fn artifact_streaming_matches_slice_form() {
+        let key = test_key();
+        // Awkward piece sizes around the segment boundary.
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        for source in [
+            Vec::new(),
+            b"small".to_vec(),
+            vec![9u8; ARTIFACT_CHUNK - 1],
+            vec![3u8; ARTIFACT_CHUNK],
+            vec![4u8; ARTIFACT_CHUNK + 1],
+            payload.clone(),
+        ] {
+            let mut sealer = ArtifactSealer::new(&key, "file-1").unwrap();
+            let mut sealed = Vec::new();
+            for piece in source.chunks(7_919) {
+                sealed.extend_from_slice(&sealer.push(piece));
+            }
+            sealed.extend_from_slice(&sealer.finish());
+            // Slice opener reads the streamed seal.
+            assert_eq!(
+                open_artifact(&|_| Ok(test_key()), "file-1", &sealed).unwrap(),
+                source
+            );
+            // Streamed opener reads both streamed and slice seals.
+            let sliced = seal_artifact(&key, "file-1", &source).unwrap();
+            for body in [&sealed, &sliced] {
+                let head_len = body.len().min(300);
+                let mut opener =
+                    ArtifactOpener::new(&|_| Ok(test_key()), "file-1", &body[..head_len]).unwrap();
+                let mut opened = Vec::new();
+                let mut rest = &body[head_len..];
+                while !rest.is_empty() {
+                    let take = rest.len().min(31_337);
+                    opened.extend_from_slice(&opener.push(&rest[..take]).unwrap());
+                    rest = &rest[take..];
+                }
+                opened.extend_from_slice(&opener.finish().unwrap());
+                assert_eq!(opened, source);
+            }
         }
     }
 

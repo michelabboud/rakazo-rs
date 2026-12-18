@@ -4,38 +4,39 @@
 /// Identifies the originating TypeScript module for this crate.
 pub const TS_SOURCE: &str = "packages/core/src/index.ts";
 
-pub mod app_connect;
-pub mod routine_events;
-pub mod search_text;
-pub mod zip_write;
-pub mod zip_read;
 pub mod account_archive;
+pub mod app_connect;
 pub mod bot_export;
 pub mod bot_intro;
 pub mod bot_messages;
 pub mod primitives;
 pub mod provider_transport;
+pub mod routine_events;
 pub mod routines;
+pub mod search_text;
 pub mod threads;
+pub mod zip_read;
+pub mod zip_write;
 
-pub mod approvals;
-pub mod approval_policy;
-pub mod effect_uncertain;
-pub mod approval_rules;
 pub mod approval_effect_key;
+pub mod approval_policy;
+pub mod approval_rules;
+pub mod approvals;
+pub mod attachments;
+pub mod call_agent;
+pub mod computers;
+pub mod effect_uncertain;
 pub mod instruction_diff;
-pub mod review_predicates;
-pub mod secret_values;
-pub mod sites;
 pub mod messages;
 pub mod messaging_commands;
-pub mod run_origin;
-pub mod computers;
-pub mod runs;
 pub mod phone_numbers;
-pub mod telephony;
 pub mod realtime_voice;
-pub mod call_agent;
+pub mod review_predicates;
+pub mod run_origin;
+pub mod runs;
+pub mod secret_values;
+pub mod sites;
+pub mod telephony;
 
 #[cfg(test)]
 mod tests {
