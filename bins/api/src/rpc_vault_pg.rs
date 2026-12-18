@@ -129,7 +129,7 @@ where
 /// The TS vault errors: each refusal keeps its own
 /// words and wire status; storage failures answer the
 /// generic internal error (their text stays in the log).
-fn vault_error(error: VaultError) -> RpcError {
+pub(crate) fn vault_rpc_error(error: VaultError) -> RpcError {
     let status = error.status();
     let code = match status {
         400 => "BAD_REQUEST",
@@ -232,7 +232,7 @@ async fn item_dto_by_name(
         true,
     )
     .await
-    .map_err(vault_error)?;
+    .map_err(vault_rpc_error)?;
     let row = rows
         .into_iter()
         .next()
@@ -265,7 +265,7 @@ async fn list_h(
             true,
         )
         .await
-        .map_err(vault_error)?;
+        .map_err(vault_rpc_error)?;
         Ok(json!(rows.iter().map(item_dto).collect::<Vec<_>>()))
     })
     .await
@@ -281,10 +281,10 @@ async fn bots_h(
             .pool
             .acquire()
             .await
-            .map_err(|error| vault_error(VaultError::Database(error.to_string())))?;
+            .map_err(|error| vault_rpc_error(VaultError::Database(error.to_string())))?;
         let spaces = account_vault_spaces(&mut conn, actor.user_id.as_str())
             .await
-            .map_err(vault_error)?;
+            .map_err(vault_rpc_error)?;
         let out: Vec<VaultBot> = spaces
             .into_iter()
             .flat_map(|space| {
@@ -340,7 +340,7 @@ async fn save_credential(
             },
         )
         .await
-        .map_err(vault_error)?;
+        .map_err(vault_rpc_error)?;
         if !relabeled {
             return Err(RpcError {
                 code: "NOT_FOUND",
@@ -392,7 +392,7 @@ async fn save_credential(
         }
     };
     if !name.is_empty() {
-        store(name.clone(), false).await.map_err(vault_error)?;
+        store(name.clone(), false).await.map_err(vault_rpc_error)?;
         return item_dto_by_name(state, scope, &name).await;
     }
     let destination = BotSecretDestination {
@@ -410,17 +410,17 @@ async fn save_credential(
             .pool
             .acquire()
             .await
-            .map_err(|error| vault_error(VaultError::Database(error.to_string())))?;
+            .map_err(|error| vault_rpc_error(VaultError::Database(error.to_string())))?;
         let fresh = new_vault_item_name(&mut conn, scope, &base, &kind)
             .await
-            .map_err(vault_error)?;
+            .map_err(vault_rpc_error)?;
         drop(conn);
         match store(fresh.clone(), true).await {
             Ok(_) => return item_dto_by_name(state, scope, &fresh).await,
             Err(error) if attempt < 2 && error.is_already_saved() => {
                 continue;
             }
-            Err(error) => return Err(vault_error(error)),
+            Err(error) => return Err(vault_rpc_error(error)),
         }
     }
     unreachable!("the loop returns or errors by the third attempt")
@@ -459,7 +459,7 @@ async fn remove_h(
         let scope = scope_of(&actor, parsed.scope.scope, None);
         let removed = forget_bot_secret(&state.pool, &state.store, &scope, &parsed.name)
             .await
-            .map_err(vault_error)?;
+            .map_err(vault_rpc_error)?;
         Ok(json!({ "ok": true, "removed": removed }))
     })
     .await

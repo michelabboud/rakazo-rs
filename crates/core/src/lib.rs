@@ -14,6 +14,7 @@ pub mod bot_export;
 pub mod bot_intro;
 pub mod bot_messages;
 pub mod primitives;
+pub mod provider_transport;
 pub mod routines;
 pub mod threads;
 

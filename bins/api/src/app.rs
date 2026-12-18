@@ -681,7 +681,7 @@ fn build_router(
     // meetings.ask reads transcripts from the same store as the meetings router.
     let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
     let fill_store = crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone());
-    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(store.clone(), std::sync::Arc::new(fill_store), std::sync::Arc::new(auth_store.clone()), state.pool.is_none(), state.pool.is_none());
+    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(store.clone(), std::sync::Arc::new(fill_store), std::sync::Arc::new(auth_store.clone()), state.pool.is_none(), state.pool.is_none(), state.pool.is_none());
     // Routines use the same actor and bot store as conversations.
     let rrsm_router = match &bts_store {
         rpc_bts::BtsStore::Postgres(pg_store) => {
@@ -797,7 +797,7 @@ fn build_router(
         .merge(crate::product_mail::routes_from(product_mail_pool.clone(), auth_store.secret()))
         .merge(bts_router)
         .merge(bots2_router)
-        .merge(fill_router);
+        .merge(fill_router).merge(crate::rpc_providers_pg::mount(state.pool.clone(), std::sync::Arc::new(auth_store.clone()), std::sync::Arc::new(rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new()))), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new)));
     // ACC-1: call-events layers (after_call + account area), still
     // inside the session guard layered just below.
     let page_app_secret = auth_store.secret(); let router = crate::call_events::mount_events(router, &events_pool, auth_store, live_devices);

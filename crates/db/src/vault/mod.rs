@@ -11,6 +11,7 @@ pub mod commands;
 pub mod items;
 pub mod login_fill;
 pub mod page_share;
+pub mod providers;
 pub mod redaction;
 pub mod save;
 pub mod spaces;

@@ -21,6 +21,7 @@ pub mod email;
 pub mod memory_providers;
 pub mod messaging_rest;
 pub mod models;
+pub mod provider_transport;
 pub mod slack_install;
 pub mod messaging_twa;
 mod pi_history;

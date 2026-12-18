@@ -114,12 +114,12 @@ use crate::{
 
 /// Router over fresh in-memory stores (no auth guard: typed 401s).
 pub fn router() -> Router {
-    build_router(FillState::fresh(), None, true, true)
+    build_router(FillState::fresh(), None, true, true, true)
 }
 
 /// Router with the `signedIn` guard over fresh in-memory stores.
 pub fn router_with_guard(guard: SignedInGuard) -> Router {
-    build_router(FillState::fresh(), Some(guard), true, true)
+    build_router(FillState::fresh(), Some(guard), true, true, true)
 }
 
 /// Router over caller-supplied stores (no auth guard: typed 401s).
@@ -128,13 +128,13 @@ pub fn router_with_guard(guard: SignedInGuard) -> Router {
 /// `threads.exportMarkdown` read the same rows `rpc_bts`/`rpc_bots2`
 /// write.
 pub fn router_with_store(bts: Arc<InMemoryStore>, fill: Arc<FillStore>) -> Router {
-    build_router(FillState::fresh().with_stores(bts, fill), None, true, true)
+    build_router(FillState::fresh().with_stores(bts, fill), None, true, true, true)
 }
 
 /// Router with the `signedIn` guard over a caller-built [`FillState`]
 /// (tests point the updater client at a stub sidecar this way).
 pub fn router_with_guard_state(state: FillState, guard: SignedInGuard) -> Router {
-    build_router(state, Some(guard), true, true)
+    build_router(state, Some(guard), true, true, true)
 }
 
 /// Router with the `signedIn` guard, caller stores, and the shared
@@ -148,6 +148,7 @@ pub fn router_with_guard_and_store_and_auth(
     build_router(
         FillState::fresh().with_stores(bts, fill).with_auth(auth),
         Some(guard),
+        true,
         true,
         true,
     )
@@ -164,6 +165,7 @@ pub(crate) fn router_with_store_and_auth(
         None,
         true,
         true,
+        true,
     )
 }
 
@@ -178,12 +180,14 @@ pub(crate) fn router_with_store_and_auth_pg(
     auth: Arc<crate::auth_routes::AuthStore>,
     include_export: bool,
     include_updater: bool,
+    include_providers: bool,
 ) -> Router {
     build_router(
         FillState::fresh().with_stores(bts, fill).with_auth(auth),
         None,
         include_export,
         include_updater,
+        include_providers,
     )
 }
 
@@ -193,7 +197,7 @@ pub fn router_with_guard_and_store(
     fill: Arc<FillStore>,
     guard: SignedInGuard,
 ) -> Router {
-    build_router(FillState::fresh().with_stores(bts, fill), Some(guard), true, true)
+    build_router(FillState::fresh().with_stores(bts, fill), Some(guard), true, true, true)
 }
 
 /// Shared state for every fill procedure: the BTS store (owned by
@@ -291,6 +295,7 @@ fn build_router(
     guard: Option<SignedInGuard>,
     include_export: bool,
     include_updater: bool,
+    include_providers: bool,
 ) -> Router {
     let router = Router::new()
         .route("/rpc/releaseFreshness", post(release_freshness))
@@ -316,34 +321,6 @@ fn build_router(
         .route(
             "/rpc/connections/beginForOrganization",
             post(connections_begin_for_org),
-        )
-        .route(
-            "/rpc/credentialProviders/status",
-            post(credential_providers_status),
-        )
-        .route(
-            "/rpc/credentialProviders/connect",
-            post(credential_providers_connect),
-        )
-        .route(
-            "/rpc/credentialProviders/createPairing",
-            post(credential_providers_create_pairing),
-        )
-        .route(
-            "/rpc/credentialProviders/sync",
-            post(credential_providers_sync),
-        )
-        .route(
-            "/rpc/credentialProviders/disconnect",
-            post(credential_providers_disconnect),
-        )
-        .route(
-            "/rpc/credentialProviders/logins",
-            post(credential_providers_logins),
-        )
-        .route(
-            "/rpc/credentialProviders/saveLogin",
-            post(credential_providers_save_login),
         )
         .route("/rpc/deployment/get", post(deployment_get))
         .route("/rpc/deployment/update", post(deployment_update))
@@ -392,6 +369,40 @@ fn build_router(
             .route("/rpc/updater/status", post(updater_status))
             .route("/rpc/updater/check", post(updater_check))
             .route("/rpc/updater/apply", post(updater_apply))
+    } else {
+        router
+    };
+    // ORG-25: Postgres serves the provider routes from its own mount.
+    let router = if include_providers {
+        router
+            .route(
+                "/rpc/credentialProviders/status",
+                post(credential_providers_status),
+            )
+            .route(
+                "/rpc/credentialProviders/connect",
+                post(credential_providers_connect),
+            )
+            .route(
+                "/rpc/credentialProviders/createPairing",
+                post(credential_providers_create_pairing),
+            )
+            .route(
+                "/rpc/credentialProviders/sync",
+                post(credential_providers_sync),
+            )
+            .route(
+                "/rpc/credentialProviders/disconnect",
+                post(credential_providers_disconnect),
+            )
+            .route(
+                "/rpc/credentialProviders/logins",
+                post(credential_providers_logins),
+            )
+            .route(
+                "/rpc/credentialProviders/saveLogin",
+                post(credential_providers_save_login),
+            )
     } else {
         router
     };

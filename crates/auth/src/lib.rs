@@ -15,6 +15,7 @@ pub mod mcp_oauth;
 pub mod oauth_tokens;
 pub mod otp;
 pub mod passkey;
+pub mod provider_protocol;
 pub mod password;
 pub mod scim;
 pub mod secret_seal;
