@@ -59,6 +59,7 @@ pub async fn connect_pg(url: &str, pool_max: u32) -> QueueResult<PgJobQueue> {
     Ok(PgJobQueue::new(connect_pool(url, pool_max).await?))
 }
 
+#[derive(Clone)]
 pub enum WorkerQueue {
     Memory(Arc<MemoryJobQueue>),
     Pg(Arc<PgJobQueue>),

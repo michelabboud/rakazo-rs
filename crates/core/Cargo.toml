@@ -13,6 +13,7 @@ tracing = { workspace = true }
 rakazo-contracts = { path = "../contracts" }
 jiff = "=1.1.1"
 sha2 = "0.10"
+ryu = "1.0"
 unicode-normalization = "0.1.26"
 url = "2.5"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

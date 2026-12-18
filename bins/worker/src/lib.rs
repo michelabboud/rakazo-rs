@@ -23,6 +23,7 @@ pub mod member_computer_cleanup;
 pub mod messaging_delivery;
 pub mod queue;
 pub mod routines;
+pub mod watches;
 pub mod run_failure;
 pub mod run_tools;
 pub mod run_turn;

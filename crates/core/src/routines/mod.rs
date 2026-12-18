@@ -3,5 +3,6 @@
 
 pub mod schedule;
 pub mod timezone_move;
+pub mod watch;
 
 pub use schedule::*;

@@ -47,6 +47,7 @@ use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_credential_cleanup;
 use rakazo_worker::messaging_delivery;
 use rakazo_worker::routines;
+use rakazo_worker::watches;
 use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
 use rakazo_worker::telemetry;
@@ -263,11 +264,17 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         let tick_stop = stopping.clone();
         let tick_owner = config.worker_id.clone();
         let tick_pg = pg_routines.clone();
+        let tick_watch_kinds = std::sync::Arc::new(watches::WatchKinds::mounted(
+            std::sync::Arc::new(watches::SafeHttpFetch),
+            None,
+        ));
         tokio::spawn(async move {
             while !tick_stop.is_aborted() {
                 match &tick_pg {
                     Some(repo) => {
                         routines::tick_routines_pg(&tick_queue, repo, now_ms(), 25).await;
+                        watches::tick_watches_pg(repo, &tick_queue, &tick_watch_kinds, now_ms(), 25)
+                            .await;
                     }
                     None => {
                         routines::tick_routines(

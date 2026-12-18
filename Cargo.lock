@@ -2445,6 +2445,7 @@ dependencies = [
  "flate2",
  "jiff",
  "rakazo-contracts",
+ "ryu",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2569,6 +2570,8 @@ dependencies = [
 name = "rakazo-worker"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "futures",

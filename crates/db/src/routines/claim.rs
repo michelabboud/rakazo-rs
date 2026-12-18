@@ -293,7 +293,7 @@ impl RoutineRepository {
     }
 }
 
-async fn ensure_routine_member_thread(
+pub(super) async fn ensure_routine_member_thread(
     conn: &mut sqlx::PgConnection,
     space_id: &str,
     bot_id: &str,
