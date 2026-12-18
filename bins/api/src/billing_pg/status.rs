@@ -320,7 +320,7 @@ impl BillingPg {
                 if (media.images && media.image_micros > 0 && media.image_micros <= MEDIA_ALLOWANCE_CENTS * 10_000)
                     || (media.video && media.video_micros > 0 && media.video_micros <= MEDIA_ALLOWANCE_CENTS * 10_000) =>
             {
-                media_balance(self.pool(), organization_id, now).await?
+                media_balance(self.pool(), organization_id, now, None).await?
             }
             _ => None,
         };

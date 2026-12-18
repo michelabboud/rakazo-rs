@@ -100,17 +100,30 @@ fn saved_media_charge(request: &serde_json::Value) -> Option<(String, i64)> {
     Some((organization_id.to_owned(), micros))
 }
 
+/// An image hold being checked (TS `HeldImage`): only holds
+/// made before it count — its own included, later ones not — so
+/// images started together go through in submission order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldImage {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// What the organization's generations still in flight
 /// will charge once they complete: videos polling
 /// within the poll deadline and images submitting
-/// within ten minutes, each without its charge yet.
+/// within ten minutes, each without its charge yet. With
+/// `held_by`, image holds after that hold do not count.
 pub async fn queued_media_micros(
     pool: &PgPool,
     organization_id: &str,
     now: DateTime<Utc>,
+    held_by: Option<&HeldImage>,
 ) -> Result<i64, AccountError> {
     let video_since = (now - Duration::milliseconds(MEDIA_POLL_DEADLINE_MS)).naive_utc();
     let image_since = (now - Duration::milliseconds(IMAGE_HOLD_MS)).naive_utc();
+    let held_at = held_by.map(|held| held.created_at);
+    let held_id = held_by.map(|held| held.id.as_str());
     let rows = sqlx::query(
         r#"SELECT e.id, e.request
              FROM external_effects e
@@ -123,13 +136,18 @@ pub async fn queued_media_micros(
                 OR
                 (e.request ->> 'tool' = 'generate_image'
                  AND e.status = 'media_submitting'
-                 AND e."createdAt" >= $4)
+                 AND e."createdAt" >= $4
+                 AND ($5::timestamptz IS NULL
+                      OR e."createdAt" < $5
+                      OR (e."createdAt" = $5 AND e.id <= $6)))
               )"#,
     )
     .bind(organization_id)
     .bind(video_since)
     .bind(MEDIA_JOB_KIND)
     .bind(image_since)
+    .bind(held_at)
+    .bind(held_id)
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
@@ -169,12 +187,13 @@ pub async fn media_balance(
     pool: &PgPool,
     organization_id: &str,
     now: DateTime<Utc>,
+    held_by: Option<&HeldImage>,
 ) -> Result<Option<MediaBalance>, AccountError> {
     let Some(plan) = media_allowance_plan(pool, organization_id, now).await? else {
         return Ok(None);
     };
     let charged = media_charged_micros(pool, organization_id, plan.since).await?;
-    let queued = queued_media_micros(pool, organization_id, now).await?;
+    let queued = queued_media_micros(pool, organization_id, now, held_by).await?;
     Ok(Some(MediaBalance {
         limit_micros: plan.limit_micros,
         used_micros: charged + queued,

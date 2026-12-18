@@ -26,6 +26,7 @@ pub mod partner_sales;
 pub mod referrals;
 pub mod media_balance;
 pub mod media_charge;
+pub mod media_price;
 pub mod model_charge;
 pub mod owners;
 pub mod trials;
@@ -72,8 +73,13 @@ pub use computer_sizes::{
     save_space_computer_size, sized_kinds,
 };
 pub use media_balance::{
-    MEDIA_JOB_KIND, MediaAllowancePlan, MediaBalance, media_allowance_plan, media_balance,
-    queued_media_micros,
+    HeldImage, MEDIA_JOB_KIND, MediaAllowancePlan, MediaBalance, media_allowance_plan,
+    media_balance, queued_media_micros,
+};
+pub use media_price::{
+    MEDIA_REFUSAL_NO_PLAN, MEDIA_REFUSAL_TRIAL, MEDIA_REFUSAL_UNAVAILABLE, MediaKind, MediaPrices,
+    PriceMediaOutcome, media_offer_capabilities, media_price_micros, media_refusal_balance,
+    media_within_allowance, price_media,
 };
 pub use media_charge::{charge_media, media_charged_micros};
 pub use partner_sales::{
