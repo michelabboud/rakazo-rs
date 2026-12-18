@@ -86,6 +86,7 @@ pub mod space_navigation;
 pub mod leases;
 pub mod bot_lifecycle;
 pub mod bot_messages;
+pub mod bot_outcomes;
 pub mod member_computers;
 pub mod run_retry;
 pub mod run_history;

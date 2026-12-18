@@ -183,6 +183,16 @@ pub async fn pause_for_approval(input: PauseForApproval<'_>) -> Result<bool, Str
     if let Some(continuation) = &paused.continuation_run_id {
         rakazo_db::chat_blocks::wake_run(input.pool, continuation).await;
     }
+    // TOOL-22: a delegated run paused for approval tells
+    // the asking bot it is waiting (one notice per pause).
+    report_wait_notice(
+        input.pool,
+        input.ring,
+        input.scope,
+        lease,
+        &format!("approve {}", input.pending.name),
+    )
+    .await;
     Ok(true)
 }
 
@@ -322,6 +332,7 @@ pub async fn pause_for_answer(input: PauseForAnswer<'_>) -> Result<bool, String>
             })
             .collect()
     });
+    let wait_ask = safe_text.clone();
     let mut block = json!({
         "kind": "ask",
         "text": safe_text,
@@ -385,5 +396,57 @@ pub async fn pause_for_answer(input: PauseForAnswer<'_>) -> Result<bool, String>
     if let Some(continuation) = &paused.continuation_run_id {
         rakazo_db::chat_blocks::wake_run(input.pool, continuation).await;
     }
+    // TOOL-22: a delegated run paused for the user tells
+    // the asking bot what it is waiting on.
+    report_wait_notice(input.pool, input.ring, input.scope, lease, &wait_ask).await;
     Ok(true)
+}
+
+/// TOOL-22 wait notice: one status per pause attempt,
+/// keyed by the attempt row (the same pause never repeats).
+async fn report_wait_notice(
+    pool: &sqlx::PgPool,
+    ring: Option<&std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    scope: &RunToolScope,
+    lease: &crate::run_tools::context::RunLease,
+    ask: &str,
+) {
+    let run = &scope.run;
+    if run.trigger != "bot_message" {
+        return;
+    }
+    let wait_id = match &run.attempt_id {
+        Some(attempt_id) => attempt_id.clone(),
+        None => match rakazo_db::bot_outcomes::attempt_id_for(pool, &run.run_id, lease.fence).await {
+            Ok(Some(attempt_id)) => attempt_id,
+            _ => run.run_id.clone(),
+        },
+    };
+    let reference = rakazo_db::bot_messages::BotRunRef {
+        id: run.run_id.clone(),
+        space_id: run.space_id.clone(),
+        thread_id: run.thread_id.clone(),
+        bot_id: run.bot_id.clone(),
+        user_id: run.user_id.clone(),
+        source_message_id: run.source_message_id.clone(),
+    };
+    let sender = rakazo_db::bot_messages::BotSender {
+        id: run.bot_id.clone(),
+        name: run.bot_name.clone(),
+    };
+    let lease_ref = (lease.owner.as_str(), lease.fence);
+    if let Err(error) = crate::bot_outcomes::report_bot_message_wait(
+        pool,
+        ring,
+        &reference,
+        &sender,
+        &run.trigger,
+        ask,
+        &wait_id,
+        Some(lease_ref),
+    )
+    .await
+    {
+        tracing::warn!(run_id = %run.run_id, error = %error, "bot wait notice failed");
+    }
 }

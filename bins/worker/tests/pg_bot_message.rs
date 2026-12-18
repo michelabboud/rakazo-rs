@@ -227,6 +227,7 @@ async fn pg_worker_completion_persists_bot_message_and_event() {
         &thread,
         0,
         "must not persist",
+        None,
     )
     .await
     .unwrap();

@@ -502,7 +502,12 @@ async fn handle_run_continue(
             if error.retryable() {
                 return Err(error.to_string());
             }
-            return if settle_context_error(store, &run_id, fence, &error).await? {
+            let settled = settle_context_error(store, &run_id, fence, &error).await?;
+            if settled && !matches!(error, crate::run_context::ContextError::Cancelled(_))
+                && let Some(pool) = crate::bot_outcomes::pg_pool_of(store).as_ref() { // status guard carries it (no executor here)
+                crate::bot_outcomes::dispatch_failure_return(pool, content_ring.as_ref(), &run_id, &error.to_string(), None).await;
+            }
+            return if settled {
                 Ok(HandlerOutcome::Ack)
             } else {
                 Err(lease_lost_error(&run_id))
@@ -563,7 +568,11 @@ async fn handle_run_continue(
         heartbeat.abort();
         tracing::warn!(%run_id, "run failed before the model: space model lock");
         return match crate::run_failure::fail_run(store, &run_id, fence, &message).await {
-            Ok(_) => Ok(HandlerOutcome::Ack),
+            Ok(_) => {
+                if let Some(pool) = crate::bot_outcomes::pg_pool_of(store).as_ref() {
+                    crate::bot_outcomes::dispatch_failure_return(pool, content_ring.as_ref(), &run_id, &message, pg_executor.as_deref()).await; }
+                Ok(HandlerOutcome::Ack)
+            }
             Err(error) => Err(error),
         };
     }
@@ -766,30 +775,16 @@ async fn handle_run_continue(
                             // model never replayed fails the run.
                             if !fail_run(store, &run_id, fence, &message).await? {
                                 lease_lost.store(true, Ordering::SeqCst);
-                            }
+                            } else if let Some(pool) = crate::bot_outcomes::pg_pool_of(store).as_ref() {
+                                crate::bot_outcomes::dispatch_failure_return(pool, content_ring.as_ref(), &run_id, &message, pg_executor.as_deref()).await; }
                             break;
                         } else {
                             // PG mode: final text persists as the bot's
                             // message in the settling transaction (H8).
                             let completed = match &**store {
                                 RunStore::Pg(pg_store) if prepared.saved_thread => {
-                                    let trimmed = text.as_deref().filter(|t| !t.trim().is_empty());
-                                    match trimmed {
-                                        Some(final_text) => crate::bot_message::persist_bot_completion(
-                                            pg_store.pool(),
-                                            content_ring.as_ref(),
-                                            &run_id,
-                                            &record.bot_id,
-                                            &record.thread_id,
-                                            fence,
-                                            final_text,
-                                        )
-                                        .await.map_err(|e| format!("bot completion storage failed: {e}"))?,
-                                        None => store
-                                            .transition_fenced(&run_id, RunStatus::Completed, fence)
-                                            .await
-                                            .map_err(err_string)?,
-                                    }
+                                    // TOOL-22 quiet replies settle without their text (bot_outcomes).
+                                    crate::bot_outcomes::settle_bot_completion(pg_store.pool(), content_ring.as_ref(), store, pg_executor.as_deref(), &run_id, &record.bot_id, &record.thread_id, fence, text.as_deref()).await?
                                 }
                                 _ => store
                                     .transition_fenced(&run_id, RunStatus::Completed, fence)
@@ -803,6 +798,10 @@ async fn handle_run_continue(
                                     if prepared.saved_thread {
                                         enqueue_messaging_reply(ctx, &run_id).await;
                                     }
+                                    // TOOL-22: delegated outcome after commit (sweep retries).
+                                    if let (RunStore::Pg(pg_store), Some(final_text)) = (&**store, text.as_deref().filter(|t| !t.trim().is_empty())) {
+                                        crate::bot_outcomes::dispatch_completed_return(pg_store.pool(), content_ring.as_ref(), &run_id, final_text, pg_executor.as_deref()).await;
+                                    }
                                 }
                                 false => lease_lost.store(true, Ordering::SeqCst),
                             }
@@ -814,9 +813,11 @@ async fn handle_run_continue(
             }
             Err(error) => {
                 heartbeat.abort();
-                if !fail_run(store, &run_id, fence, &runtime_failure_message(&error)).await? {
+                let failure_message = runtime_failure_message(&error);
+                if !fail_run(store, &run_id, fence, &failure_message).await? {
                     lease_lost.store(true, Ordering::SeqCst);
-                }
+                } else if let Some(pool) = crate::bot_outcomes::pg_pool_of(store).as_ref() {
+                    crate::bot_outcomes::dispatch_failure_return(pool, content_ring.as_ref(), &run_id, &failure_message, pg_executor.as_deref()).await; }
                 break;
             }
         }
@@ -843,7 +844,8 @@ async fn handle_run_continue(
         tracing::warn!(%run_id, "runtime stream ended without a terminal event; failing run");
         if !fail_run(store, &run_id, fence, MESSAGE).await? {
             tracing::warn!(%run_id, "settle lost the fence race; replacement owns the run");
-        }
+        } else if let Some(pool) = crate::bot_outcomes::pg_pool_of(store).as_ref() {
+            crate::bot_outcomes::dispatch_failure_return(pool, content_ring.as_ref(), &run_id, MESSAGE, pg_executor.as_deref()).await; }
     }
     exporter.export_span(
         &SpanRecord::new(

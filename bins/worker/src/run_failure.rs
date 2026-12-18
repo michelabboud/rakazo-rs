@@ -154,7 +154,11 @@ pub async fn reconcile_abandoned_runs(pool: &PgPool) -> Result<usize, FailureSto
     settle_pg_failures(pool, FailureTarget::Abandoned, TASK_FAILURE_MESSAGE).await
 }
 
-pub async fn run_reconciliation_loop(pool: PgPool, stopping: AbortSignal) {
+pub async fn run_reconciliation_loop(
+    pool: PgPool,
+    ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    stopping: AbortSignal,
+) {
     let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -167,6 +171,12 @@ pub async fn run_reconciliation_loop(pool: PgPool, stopping: AbortSignal) {
                 error_class = error.class,
                 "abandoned run sweep failed; retrying next tick"
             );
+            continue;
+        }
+        // TOOL-22: ended delegated runs whose outcome never
+        // landed go back to their requesters in the same pass.
+        if let Err(error) = crate::bot_outcomes::reconcile_bot_outcomes(&pool, ring.as_ref()).await {
+            tracing::warn!(error = %error, "bot outcome sweep failed; retrying next tick");
         }
     }
 }

@@ -177,6 +177,11 @@ pub struct RunToolExecutor {
 }
 
 impl RunToolExecutor {
+    /// The context this executor drives calls with.
+    pub fn context(&self) -> &Arc<RunToolContext> {
+        &self.ctx
+    }
+
     /// The run's secret values, for redacting pause text.
     pub fn secret_values(&self) -> Vec<String> {
         self.ctx.secret_values()

@@ -21,6 +21,7 @@ use sqlx::{PgPool, Row};
 /// fenced transaction. Returns `Ok(false)` when the fence no longer
 /// matches (a replacement lease owns the run; nothing was written).
 /// Mirrors `transition_fenced(Completed)` semantics on that path.
+#[allow(clippy::too_many_arguments)]
 pub async fn persist_bot_completion(
     pool: &PgPool,
     ring: Option<&Arc<ContentKeyRing>>,
@@ -29,6 +30,7 @@ pub async fn persist_bot_completion(
     thread_id: &str,
     expected_fence: i64,
     text: &str,
+    peer_inline: Option<bool>,
 ) -> Result<bool, String> {
     // The completion reads threads/runs/messages across the run's
     // space; as the runtime login a bare transaction sees nothing
@@ -86,7 +88,7 @@ pub async fn persist_bot_completion(
     // the mirror row under the thread lock.
     let blocks = vec![MessageBlock::Text {
         text: text.to_owned(),
-        peer_inline: None,
+        peer_inline,
     }];
     let blocks_value =
         serde_json::to_value(&blocks).map_err(|e| format!("bot blocks: {e}"))?;

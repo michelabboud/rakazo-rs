@@ -267,9 +267,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         signal_stop.abort();
     });
 
-    let reconciler = job_queue
-        .pool()
-        .map(|pool| tokio::spawn(run_reconciliation_loop(pool, stopping.clone())));
+    let reconciler = job_queue.pool().map(|pool| {
+        tokio::spawn(run_reconciliation_loop(
+            pool,
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            stopping.clone(),
+        ))
+    });
 
     // ACC-2: audit retention + forwarding on the same pool; a bad
     // AUDIT_* setting refuses the start here.
