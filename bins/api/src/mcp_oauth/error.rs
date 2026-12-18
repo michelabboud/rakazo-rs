@@ -46,6 +46,10 @@ impl OAuthFailure {
         Self::new(400, error, Some(description.into()))
     }
 
+    pub fn invalid_client(description: impl Into<String>) -> Self {
+        Self::bad_request("invalid_client", description)
+    }
+
     /// The database is out of reach: the sign-in layer's 503 (which
     /// carries its own retry-after header).
     pub fn database_unavailable() -> Self {

@@ -69,6 +69,8 @@ pub struct SafeHttpRequest {
 pub struct SafeHttpResponse {
     pub status: StatusCode,
     pub content_type: Option<String>,
+    /// Every response header as `(lowercase name, value)`, in wire order.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub truncated: bool,
 }
@@ -246,10 +248,21 @@ async fn send(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
     let (body, truncated) = read_prefix(response.bytes_stream(), limit).await?;
     Ok(SafeHttpResponse {
         status,
         content_type,
+        headers,
         body,
         truncated,
     })

@@ -4,6 +4,10 @@
 //! later; until then their paths fall through to the auth router's
 //! 404, and `/oauth2/consent` keeps the mount's blocked-path answer.
 
+pub mod client_document;
+pub mod client_document_cache;
+pub mod client_document_fetch;
+pub mod client_lookup;
 pub mod config;
 pub mod error;
 pub mod jws;
@@ -40,6 +44,8 @@ pub struct McpOAuth {
     pub(super) pool: PgPool,
     pub(super) secret: String,
     pub(super) base_url: String,
+    pub(super) fetcher: Arc<dyn client_document_fetch::DocumentFetcher>,
+    pub(super) cache: Arc<client_document_cache::DocumentCache>,
     seeded: tokio::sync::OnceCell<()>,
 }
 
@@ -47,12 +53,29 @@ impl McpOAuth {
     /// Build from the process environment and the sign-in base URL;
     /// `None` keeps the whole feature off (K0).
     pub fn from_process(pool: PgPool, auth_base_url: &str) -> Option<Arc<Self>> {
+        Self::from_process_with_fetcher(
+            pool,
+            auth_base_url,
+            Arc::new(client_document_fetch::SafeHttpDocumentFetcher),
+        )
+    }
+
+    /// As `from_process`, with an injected document fetcher (tests
+    /// serve documents from a fake; the permit and cache rules run
+    /// around it unchanged).
+    pub fn from_process_with_fetcher(
+        pool: PgPool,
+        auth_base_url: &str,
+        fetcher: Arc<dyn client_document_fetch::DocumentFetcher>,
+    ) -> Option<Arc<Self>> {
         let resolved = config::resolve(auth_base_url)?;
         Some(Arc::new(Self {
             config: resolved.config,
             pool,
             secret: resolved.secret,
             base_url: resolved.base_url,
+            fetcher,
+            cache: Arc::new(client_document_cache::DocumentCache::new()),
             seeded: tokio::sync::OnceCell::new(),
         }))
     }

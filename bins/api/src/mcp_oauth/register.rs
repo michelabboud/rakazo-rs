@@ -725,6 +725,7 @@ async fn try_register(
     let new_client = NewOAuthClient {
         client_id: client_id.clone(),
         client_secret: stored_secret,
+        client_discovery_id: None,
         subject_type: reg.subject_type.clone(),
         scopes: MCP_SCOPES.iter().map(|scope| scope.to_string()).collect(),
         user_id,

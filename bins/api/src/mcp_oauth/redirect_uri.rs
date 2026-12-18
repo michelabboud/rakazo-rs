@@ -5,6 +5,8 @@
 //! insecure-redirect allowance, so `http:` off exact loopback hosts
 //! always fails.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +128,7 @@ fn is_loopback_ip(hostname: &str) -> bool {
 
 /// The permissive loopback-host test (`isLoopbackHost`): loopback IPs,
 /// `localhost`, and any `.localhost` name.
-fn is_loopback_host(hostname: &str) -> bool {
+pub(crate) fn is_loopback_host(hostname: &str) -> bool {
     let lowered = hostname
         .trim()
         .trim_end_matches('.')
@@ -189,18 +191,23 @@ fn is_reverse_domain_scheme(scheme: &str) -> bool {
     labels.len() >= 2 && labels.iter().all(|label| is_scheme_label(label))
 }
 
-/// RFC 8252 private-use forms: an authority-free reverse-domain URI,
-/// or a custom scheme carrying a host and a path.
-fn is_native_private_use(url: &Url) -> bool {
+/// The authority-free reverse-domain private-use form.
+pub(crate) fn is_reverse_domain_private_use(url: &Url) -> bool {
     let scheme = url.scheme();
     let after_scheme = &url.as_str()[scheme.len() + 1..];
-    let reverse_domain = scheme != "http"
+    scheme != "http"
         && scheme != "https"
         && url.host_str().is_none_or(|host| host.is_empty())
         && after_scheme.starts_with('/')
         && !after_scheme.starts_with("//")
-        && is_reverse_domain_scheme(scheme);
-    if reverse_domain {
+        && is_reverse_domain_scheme(scheme)
+}
+
+/// RFC 8252 private-use forms: an authority-free reverse-domain URI,
+/// or a custom scheme carrying a host and a path.
+pub(crate) fn is_native_private_use(url: &Url) -> bool {
+    let scheme = url.scheme();
+    if is_reverse_domain_private_use(url) {
         return true;
     }
     if NON_PRIVATE_USE_SCHEMES.contains(&scheme) {
@@ -287,6 +294,166 @@ pub fn validate_post_logout_uri(uri: &str) -> Result<(), String> {
         return Err(format!("{INSECURE_REDIRECT_URI_MESSAGE}: {uri}"));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Host classification (library `classifyHost`): public-routable only
+// ---------------------------------------------------------------------------
+
+const CLOUD_METADATA_HOSTS: [&str; 5] = [
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+];
+
+fn classify_ipv4(ip: Ipv4Addr) -> &'static str {
+    let value = u32::from(ip);
+    let in_range = |base: u32, prefix: u32| -> bool {
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        value & mask == base & mask
+    };
+    let v4 = |a: u8, b: u8, c: u8, d: u8| u32::from(Ipv4Addr::new(a, b, c, d));
+    if ip == Ipv4Addr::UNSPECIFIED {
+        "unspecified"
+    } else if ip == Ipv4Addr::BROADCAST {
+        "broadcast"
+    } else if in_range(v4(127, 0, 0, 0), 8) {
+        "loopback"
+    } else if in_range(v4(10, 0, 0, 0), 8)
+        || in_range(v4(172, 16, 0, 0), 12)
+        || in_range(v4(192, 168, 0, 0), 16)
+    {
+        "private"
+    } else if in_range(v4(169, 254, 0, 0), 16) {
+        "linkLocal"
+    } else if in_range(v4(100, 64, 0, 0), 10) {
+        "sharedAddressSpace"
+    } else if in_range(v4(192, 0, 2, 0), 24)
+        || in_range(v4(198, 51, 100, 0), 24)
+        || in_range(v4(203, 0, 113, 0), 24)
+    {
+        "documentation"
+    } else if in_range(v4(198, 18, 0, 0), 15) {
+        "benchmarking"
+    } else if in_range(v4(224, 0, 0, 0), 4) {
+        "multicast"
+    } else if in_range(0, 8)
+        || in_range(v4(192, 0, 0, 0), 24)
+        || in_range(v4(192, 88, 99, 0), 24)
+        || in_range(v4(240, 0, 0, 0), 4)
+    {
+        "reserved"
+    } else {
+        "public"
+    }
+}
+
+fn classify_ipv6(addr: Ipv6Addr) -> &'static str {
+    let seg = addr.segments();
+    if addr.is_unspecified() {
+        return "unspecified";
+    }
+    if addr.is_loopback() {
+        return "loopback";
+    }
+    let first = (seg[0] >> 8) as u8;
+    let second = (seg[0] & 0xff) as u8;
+    if first == 255 {
+        return "multicast";
+    }
+    if first == 254 && second & 192 == 128 {
+        return "linkLocal";
+    }
+    if first & 254 == 252 {
+        return "private";
+    }
+    // Well-known NAT64 64:ff9b::/96 takes its embedded IPv4's class.
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        return if classify_ipv4(embedded) == "public" {
+            "public"
+        } else {
+            "reserved"
+        };
+    }
+    if first & 224 != 32 {
+        return "reserved";
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return "documentation";
+    }
+    if seg[0] == 0x3fff && seg[1] >> 12 == 0 {
+        return "documentation";
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0 {
+        return "benchmarking";
+    }
+    if seg[0] == 0x2001 && seg[1] == 0 {
+        return "reserved";
+    }
+    if seg[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        );
+        if classify_ipv4(embedded) != "public" {
+            return "reserved";
+        }
+    }
+    "public"
+}
+
+/// Whether a hostname (as the URL parser presents it) is a public
+/// routable destination: loopback, private, link-local, reserved,
+/// documentation, multicast, shared, benchmarking, broadcast, and
+/// cloud-metadata names are all refused.
+pub(crate) fn is_public_routable_host(hostname: &str) -> bool {
+    let bare = hostname
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(hostname);
+    let without_zone = bare.split('%').next().unwrap_or(bare);
+    let lowered = without_zone
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lowered.is_empty() {
+        return false;
+    }
+    match lowered.parse::<IpAddr>() {
+        Ok(IpAddr::V4(addr)) => classify_ipv4(addr) == "public",
+        Ok(IpAddr::V6(addr)) => {
+            // IPv4-mapped addresses classify as their IPv4.
+            if let [0, 0, 0, 0, 0, 0xffff, hi, lo] = addr.segments() {
+                let v4 = Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    (hi & 0xff) as u8,
+                    (lo >> 8) as u8,
+                    (lo & 0xff) as u8,
+                );
+                return classify_ipv4(v4) == "public";
+            }
+            classify_ipv6(addr) == "public"
+        }
+        Err(_) => {
+            lowered != "localhost"
+                && !lowered.ends_with(".localhost")
+                && !CLOUD_METADATA_HOSTS.contains(&lowered.as_str())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -405,4 +572,3 @@ mod tests {
         );
     }
 }
-

@@ -621,6 +621,7 @@ fn minimal_client(client_id: &str, created_at: chrono::DateTime<chrono::Utc>) ->
     rakazo_db::mcp_oauth_clients::NewOAuthClient {
         client_id: client_id.to_string(),
         client_secret: None,
+        client_discovery_id: None,
         subject_type: None,
         scopes: vec!["mcp:use".to_string(), "offline_access".to_string()],
         user_id: None,

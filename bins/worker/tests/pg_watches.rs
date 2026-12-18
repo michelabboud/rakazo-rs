@@ -146,6 +146,7 @@ impl FakeFetch {
         Ok(SafeHttpResponse {
             status: StatusCode::from_u16(code).unwrap(),
             content_type: None,
+            headers: vec![],
             body: body.as_bytes().to_vec(),
             truncated: false,
         })

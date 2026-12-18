@@ -89,6 +89,8 @@ pub struct NewOAuthClient {
     pub client_id: String,
     /// Stored (hashed) secret; the clear value only reaches the response.
     pub client_secret: Option<String>,
+    /// `cimd` for document-registered clients (CON-31), else null.
+    pub client_discovery_id: Option<String>,
     pub subject_type: Option<String>,
     pub scopes: Vec<String>,
     pub user_id: Option<String>,
@@ -257,7 +259,7 @@ pub async fn insert_client_with_link(
     .bind(new_row_id())
     .bind(&client.client_id)
     .bind(&client.client_secret)
-    .bind(None::<String>)
+    .bind(&client.client_discovery_id)
     .bind(Some(false))
     .bind(None::<bool>)
     .bind(None::<bool>)
@@ -470,4 +472,129 @@ pub async fn insert_jwk(pool: &PgPool, jwk: &NewJwk) -> Result<JwkRow> {
     .await
     .map_err(DbError::from)?;
     jwk_from_row(&row)
+}
+
+/// The fields a document refresh writes (CON-31 D3): every document
+/// field replaces the stored one (omitted lists empty, omitted
+/// scalars null), while operator columns (`disabled`,
+/// `skipConsent`, …) are not named here and so never change.
+/// `subject_type: None` keeps the stored value; `metadata: None`
+/// keeps the stored metadata.
+#[derive(Clone, Debug)]
+pub struct DocumentRefresh {
+    pub scopes: Vec<String>,
+    pub name: Option<String>,
+    pub uri: Option<String>,
+    pub icon: Option<String>,
+    pub contacts: Vec<String>,
+    pub tos: Option<String>,
+    pub policy: Option<String>,
+    pub software_id: Option<String>,
+    pub software_version: Option<String>,
+    pub software_statement: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub post_logout_redirect_uris: Vec<String>,
+    pub token_endpoint_auth_method: String,
+    pub application_type: Option<String>,
+    pub jwks: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub dpop_bound_access_tokens: Option<bool>,
+    pub subject_type: Option<Option<String>>,
+    pub metadata: Option<Value>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// D3: update the `cimd` row for this client and ensure its resource
+/// link, in one transaction. `None` when no row matched (the client
+/// vanished or changed registration source).
+pub async fn refresh_client_with_link(
+    pool: &PgPool,
+    client_id: &str,
+    refresh: &DocumentRefresh,
+    resource_identifier: Option<&str>,
+) -> Result<Option<OAuthClientRow>> {
+    let mut tx = pool.begin().await?;
+    let mut update = sqlx::QueryBuilder::new(
+        "UPDATE \"oauthClient\" SET \"scopes\" = ",
+    );
+    update
+        .push_bind(&refresh.scopes)
+        .push(", \"name\" = ")
+        .push_bind(&refresh.name)
+        .push(", \"uri\" = ")
+        .push_bind(&refresh.uri)
+        .push(", \"icon\" = ")
+        .push_bind(&refresh.icon)
+        .push(", \"contacts\" = ")
+        .push_bind(&refresh.contacts)
+        .push(", \"tos\" = ")
+        .push_bind(&refresh.tos)
+        .push(", \"policy\" = ")
+        .push_bind(&refresh.policy)
+        .push(", \"softwareId\" = ")
+        .push_bind(&refresh.software_id)
+        .push(", \"softwareVersion\" = ")
+        .push_bind(&refresh.software_version)
+        .push(", \"softwareStatement\" = ")
+        .push_bind(&refresh.software_statement)
+        .push(", \"redirectUris\" = ")
+        .push_bind(&refresh.redirect_uris)
+        .push(", \"postLogoutRedirectUris\" = ")
+        .push_bind(&refresh.post_logout_redirect_uris)
+        .push(", \"backchannelLogoutUri\" = NULL")
+        .push(", \"tokenEndpointAuthMethod\" = ")
+        .push_bind(&refresh.token_endpoint_auth_method)
+        .push(", \"applicationType\" = ")
+        .push_bind(&refresh.application_type)
+        .push(", \"jwks\" = ")
+        .push_bind(&refresh.jwks)
+        .push(", \"jwksUri\" = ")
+        .push_bind(&refresh.jwks_uri)
+        .push(", \"grantTypes\" = ")
+        .push_bind(&refresh.grant_types)
+        .push(", \"responseTypes\" = ")
+        .push_bind(&refresh.response_types)
+        .push(", \"dpopBoundAccessTokens\" = ")
+        .push_bind(refresh.dpop_bound_access_tokens)
+        .push(", \"updatedAt\" = ")
+        .push_bind(refresh.updated_at);
+    if let Some(subject_type) = &refresh.subject_type {
+        update
+            .push(", \"subjectType\" = ")
+            .push_bind(subject_type);
+    }
+    if let Some(metadata) = &refresh.metadata {
+        update
+            .push(", \"metadata\" = ")
+            .push_bind(Json(metadata));
+    }
+    update
+        .push(" WHERE \"clientId\" = ")
+        .push_bind(client_id)
+        .push(" AND \"clientDiscoveryId\" = 'cimd' RETURNING ")
+        .push(CLIENT_COLUMNS);
+    let row = update.build().fetch_optional(&mut *tx).await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let stored = client_from_row(&row)?;
+    if let Some(resource_id) = resource_identifier {
+        sqlx::query(
+            "INSERT INTO \"oauthClientResource\" \
+             (\"id\", \"clientId\", \"resourceId\", \"metadata\", \"createdAt\") \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (\"clientId\", \"resourceId\") DO NOTHING",
+        )
+        .bind(new_row_id())
+        .bind(client_id)
+        .bind(resource_id)
+        .bind(None::<Json<Value>>)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Some(stored))
 }
