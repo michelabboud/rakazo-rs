@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+async-trait = "0.1"
 chrono = { workspace = true }
 futures-channel = "0.3"
 futures-util = "0.3"

@@ -145,6 +145,7 @@ impl FakeFetch {
     fn ok(code: u16, body: &str) -> Result<SafeHttpResponse, SafeHttpError> {
         Ok(SafeHttpResponse {
             status: StatusCode::from_u16(code).unwrap(),
+            content_type: None,
             body: body.as_bytes().to_vec(),
             truncated: false,
         })

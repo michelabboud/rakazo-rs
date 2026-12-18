@@ -30,6 +30,7 @@ pub mod product_events;
 pub mod paired_computer;
 pub mod pi_sse;
 pub mod registry;
+pub mod media;
 pub mod safe_http;
 pub mod scripted_runtime;
 pub mod telephony;

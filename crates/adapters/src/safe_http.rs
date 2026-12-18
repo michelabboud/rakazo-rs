@@ -68,6 +68,7 @@ pub struct SafeHttpRequest {
 
 pub struct SafeHttpResponse {
     pub status: StatusCode,
+    pub content_type: Option<String>,
     pub body: Vec<u8>,
     pub truncated: bool,
 }
@@ -240,9 +241,15 @@ async fn send(
         .await
         .map_err(|_| SafeHttpError::RequestFailed)?;
     let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let (body, truncated) = read_prefix(response.bytes_stream(), limit).await?;
     Ok(SafeHttpResponse {
         status,
+        content_type,
         body,
         truncated,
     })
