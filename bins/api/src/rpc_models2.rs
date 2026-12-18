@@ -67,7 +67,6 @@ fn sid(value: &str) -> Id {
 }
 
 /// TS `usableModelId` lives in contracts (`model_secret::usable_model_id`).
-
 fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
 where
     T: serde::de::DeserializeOwned,
@@ -1926,8 +1925,20 @@ pub fn router() -> Router {
 }
 
 /// Router over a caller-supplied store (tests, future Postgres swap).
+/// Router without the saved-paths procedures (connect, rename,
+/// saveModelSettings, disconnect, disconnectPreview): in Postgres
+/// mode `rpc_models_pg` serves them (MOD-4; connect's sign-in paths
+/// arrive with MOD-6/MOD-7).
+pub fn router_with_store_without_saved_paths(store: Arc<Models2Store>) -> Router {
+    build_router_with_store(store, false)
+}
+
 pub fn router_with_store(store: Arc<Models2Store>) -> Router {
-    Router::new()
+    build_router_with_store(store, true)
+}
+
+fn build_router_with_store(store: Arc<Models2Store>, include_saved_paths: bool) -> Router {
+    let router = Router::new()
         .route("/rpc/models/role", procedure_route("models", "role"))
         .route("/rpc/models/setRole", procedure_route("models", "setRole"))
         .route(
@@ -1944,7 +1955,6 @@ pub fn router_with_store(store: Arc<Models2Store>) -> Router {
             "/rpc/models/setBackups",
             procedure_route("models", "setBackups"),
         )
-        .route("/rpc/models/connect", procedure_route("models", "connect"))
         .route(
             "/rpc/models/probeOpenAiCompatible",
             procedure_route("models", "probeOpenAiCompatible"),
@@ -1981,19 +1991,6 @@ pub fn router_with_store(store: Arc<Models2Store>) -> Router {
             "/rpc/models/setDefault",
             procedure_route("models", "setDefault"),
         )
-        .route("/rpc/models/rename", procedure_route("models", "rename"))
-        .route(
-            "/rpc/models/saveModelSettings",
-            procedure_route("models", "saveModelSettings"),
-        )
-        .route(
-            "/rpc/models/disconnectPreview",
-            procedure_route("models", "disconnectPreview"),
-        )
-        .route(
-            "/rpc/models/disconnect",
-            procedure_route("models", "disconnect"),
-        )
         .route(
             "/rpc/models/deployment/get",
             procedure_route("models", "deployment/get"),
@@ -2022,7 +2019,27 @@ pub fn router_with_store(store: Arc<Models2Store>) -> Router {
             "/rpc/models/organizationConnections/remove",
             procedure_route("models", "organizationConnections/remove"),
         )
-        .with_state(store)
+        ;
+    let router = if include_saved_paths {
+        router
+            .route("/rpc/models/connect", procedure_route("models", "connect"))
+            .route("/rpc/models/rename", procedure_route("models", "rename"))
+            .route(
+                "/rpc/models/saveModelSettings",
+                procedure_route("models", "saveModelSettings"),
+            )
+            .route(
+                "/rpc/models/disconnectPreview",
+                procedure_route("models", "disconnectPreview"),
+            )
+            .route(
+                "/rpc/models/disconnect",
+                procedure_route("models", "disconnect"),
+            )
+    } else {
+        router
+    };
+    router.with_state(store)
 }
 
 #[cfg(test)]

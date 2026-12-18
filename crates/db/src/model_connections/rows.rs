@@ -82,7 +82,7 @@ pub async fn credentials_for_provider(
     Ok(rows.iter().map(credential_from_row).collect())
 }
 
-/// Every connection of a member, in list order (provider, then age).
+/// Every connection of a member, newest first (the list order).
 pub async fn credentials_of_user(
     tx: &mut PgConnection,
     user_id: &str,
@@ -90,7 +90,7 @@ pub async fn credentials_of_user(
     let rows = sqlx::query(AssertSqlSafe(format!(
         r#"SELECT {CREDENTIAL_COLUMNS} FROM user_model_credentials
            WHERE "userId" = $1
-           ORDER BY provider ASC, "createdAt" ASC, id ASC"#
+           ORDER BY "updatedAt" DESC, "createdAt" DESC, id DESC"#
     )))
     .bind(user_id)
     .fetch_all(&mut *tx)
@@ -321,6 +321,7 @@ pub struct PreferenceRow {
     pub credential_id: String,
     pub model_id: Option<String>,
     pub thinking_level: Option<String>,
+    pub updated_at: NaiveDateTime,
 }
 
 fn preference_from_row(row: &sqlx::postgres::PgRow) -> PreferenceRow {
@@ -329,6 +330,7 @@ fn preference_from_row(row: &sqlx::postgres::PgRow) -> PreferenceRow {
         credential_id: row.get("credentialId"),
         model_id: row.get("modelId"),
         thinking_level: row.get("thinkingLevel"),
+        updated_at: row.get("updatedAt"),
     }
 }
 
@@ -338,7 +340,7 @@ pub async fn preferences_for_user(
     user_id: &str,
 ) -> Result<Vec<PreferenceRow>> {
     let rows = sqlx::query(
-        r#"SELECT "userId", "credentialId", "modelId", "thinkingLevel"
+        r#"SELECT "userId", "credentialId", "modelId", "thinkingLevel", "updatedAt"
            FROM user_model_preferences WHERE "userId" = $1"#,
     )
     .bind(user_id)
@@ -354,7 +356,7 @@ pub async fn preference_for(
     credential_id: &str,
 ) -> Result<Option<PreferenceRow>> {
     let row = sqlx::query(
-        r#"SELECT "userId", "credentialId", "modelId", "thinkingLevel"
+        r#"SELECT "userId", "credentialId", "modelId", "thinkingLevel", "updatedAt"
            FROM user_model_preferences WHERE "userId" = $1 AND "credentialId" = $2"#,
     )
     .bind(user_id)
@@ -521,8 +523,7 @@ async fn insert_role_rows(
     for (position, choice) in choices.iter().enumerate() {
         let thinking: Option<String> = choice
             .thinking_level
-            .map(|level| serde_json::to_value(level).ok())
-            .flatten()
+            .and_then(|level| serde_json::to_value(level).ok())
             .and_then(|value| value.as_str().map(str::to_owned));
         let sql = if space_id.is_some() {
             format!(

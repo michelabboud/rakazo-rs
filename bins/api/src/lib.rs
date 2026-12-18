@@ -90,6 +90,8 @@ pub mod rpc_meetings2;
 pub mod rpc_memory2;
 pub mod rpc_messaging2;
 pub mod rpc_misc2;
+pub mod models_pg;
+pub mod rpc_models_pg;
 pub mod rpc_models2;
 pub mod rpc_orgs;
 pub mod rpc_orgs_pg;

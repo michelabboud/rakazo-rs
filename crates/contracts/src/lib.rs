@@ -38,6 +38,7 @@ pub mod ids;
 pub mod integrations;
 pub mod meetings;
 pub mod model_secret;
+pub mod model_secret_validation;
 pub mod models;
 pub mod routines;
 pub mod skills;

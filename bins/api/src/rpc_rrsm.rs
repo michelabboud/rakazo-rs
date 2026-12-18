@@ -2296,8 +2296,19 @@ pub fn router_with_guard(store: Arc<RrsmStore>, guard: crate::auth_guard::Signed
 }
 
 /// Router over a caller-supplied store (tests, future Postgres swap).
+/// Router without `models_credentials`: in Postgres mode the
+/// `rpc_models_pg` mount serves it over the real tables (MOD-4), so
+/// the seeded list must not shadow it.
+pub fn router_with_store_without_credentials(store: Arc<RrsmStore>) -> Router {
+    build_router_with_store(store, false)
+}
+
 pub fn router_with_store(store: Arc<RrsmStore>) -> Router {
-    Router::new()
+    build_router_with_store(store, true)
+}
+
+fn build_router_with_store(store: Arc<RrsmStore>, include_credentials: bool) -> Router {
+    let router = Router::new()
         .route("/rpc/runs/list", procedure_route("runs", "list"))
         .route("/rpc/runs/get", procedure_route("runs", "get"))
         .route("/rpc/runs/history", procedure_route("runs", "history"))
@@ -2347,12 +2358,16 @@ pub fn router_with_store(store: Arc<RrsmStore>) -> Router {
             procedure_route("agentSkills", "get"),
         )
         .route("/rpc/models/list", procedure_route("models", "list"))
-        .route("/rpc/models/forRole", procedure_route("models", "forRole"))
-        .route(
+        .route("/rpc/models/forRole", procedure_route("models", "forRole"));
+    let router = if include_credentials {
+        router.route(
             "/rpc/models/credentials",
             procedure_route("models", "credentials"),
         )
-        .with_state(store)
+    } else {
+        router
+    };
+    router.with_state(store)
 }
 
 #[cfg(test)]

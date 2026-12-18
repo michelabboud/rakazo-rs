@@ -48,3 +48,4 @@
 - 2026-12-13 · second bot router lane · the start refusal says "required in production" also when `NODE_ENV` is only unset · open
 - 2026-12-14 · messaging planning · the worker sends every finished run of a linked chat to the person's messaging app; TypeScript sends only runs that started there or were made for it (package MSG-7) · open
 - 2026-12-14 · messaging planning · Slack replies in a thread fail: the channel and the thread time are passed as one value (package MSG-5) · open
+- 2026-12-14 · MOD-4 close-out · `registry_completeness::non_rpc_session_exemptions_match_the_inventory` fails on HEAD: the session exemptions in `auth_guard.rs` gained the app-association files, dev emails, email unsubscribe, CSP report, native crash envelope and internal health routes (0.2.91) without updating the expected inventory in the test; add them (GET+HEAD where paired) to the expected list. · open

@@ -13,7 +13,7 @@ pub mod serve;
 
 pub use choose::{
     choose_model_credential, default_model_credential_candidates, provider_filter_ids,
-    OrderedCredential,
+    ModelChoice, OrderedCredential, OrderedPreference,
 };
 pub use rows::{
     applied_role_primary, credentials_for_provider, credentials_of_user, credential_by_id,
