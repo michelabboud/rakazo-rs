@@ -1,0 +1,195 @@
+//! The stored-home contract (TOOL-40): one trait, the
+//! local-disk store, and the path, policy, staging, and
+//! walk pieces it is built from. TS `home.ts` splits the
+//! same way across `home.ts` and `workspace-save-policy.ts`.
+
+pub mod local;
+pub mod paths;
+pub mod policy;
+pub mod staging;
+pub mod walk;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use rakazo_contracts::computers::ComputerFileEntry;
+
+pub use local::LocalHomeStore;
+pub use policy::{
+    WorkspaceExportLimits, should_skip_portable_workspace_file, workspace_save_limits,
+    workspace_save_limits_from_value,
+};
+pub use staging::Staging;
+
+/// Boxed futures, as `rakazo-db` and `rakazo-adapters` do:
+/// the workspace has no `async-trait` dependency.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What a home contains when it is not stored locally
+/// (TOOL-41 object storage, TOOL-42 remote disk). The
+/// local store has no versions, exactly as TS reports.
+pub trait HomeVersions: Send + Sync {}
+
+/// Why a home operation failed. Messages match the
+/// TypeScript errors where TS names them.
+#[derive(Debug, thiserror::Error)]
+pub enum HomeError {
+    #[error("Invalid bot id")]
+    InvalidKey,
+    #[error("Path escapes the bot home")]
+    Escapes,
+    #[error("folder escapes the team home")]
+    FolderEscapes,
+    #[error("Path component is not a directory")]
+    NotDirectory,
+    #[error("Home entry is not a regular file")]
+    NotRegularFile,
+    #[error("Home entry is hidden")]
+    HiddenEntry,
+    #[error("file exceeds the {0}-byte read limit")]
+    FileTooLarge(u64),
+    #[error("{0}")]
+    InvalidLimit(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// One file of an exported home (TS `PortableFile`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortableFile {
+    pub path: String,
+    pub content: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Export bounds (TS `HomeExportOptions`). The oversized
+/// callback is borrowed for the export call's duration,
+/// matching the futures the trait returns.
+#[derive(Clone, Default)]
+pub struct ExportOptions<'cb> {
+    pub skip_hidden: bool,
+    pub max_file_bytes: Option<u64>,
+    pub on_oversized: Option<&'cb (dyn Fn(u64) + Send + Sync)>,
+}
+
+
+/// The store's self-description (TS `describe()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeStoreDescription {
+    pub id: &'static str,
+    pub contract_version: &'static str,
+    pub adapter_version: &'static str,
+    pub revisions: bool,
+}
+
+/// The stored-home contract. The caller names a home key
+/// read from a `computers` row, never from a request.
+pub trait HomeStore: Send + Sync {
+    fn path_for(&self, home_key: &str) -> Result<PathBuf, HomeError>;
+
+    /// A new directory on the data volume, touched while
+    /// in use and removed when the `Staging` drops.
+    fn create_staging<'a>(&'a self) -> BoxFuture<'a, Result<Staging, HomeError>>;
+
+    /// Saves a staged tree as the home; answers the new
+    /// revision text.
+    fn commit<'a>(
+        &'a self,
+        home_key: &'a str,
+        staged: Staging,
+    ) -> BoxFuture<'a, Result<String, HomeError>>;
+
+    /// Records a fresh revision without changing files.
+    fn revise<'a>(&'a self, home_key: &'a str) -> BoxFuture<'a, Result<String, HomeError>>;
+
+    /// The files below `directory`, in name order.
+    fn export<'a>(
+        &'a self,
+        home_key: &'a str,
+        directory: &'a str,
+        opts: ExportOptions<'a>,
+    ) -> BoxFuture<'a, Result<Vec<PortableFile>, HomeError>>;
+
+    fn read_file<'a>(
+        &'a self,
+        home_key: &'a str,
+        path: &'a str,
+        max_bytes: Option<u64>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, HomeError>>;
+
+    fn write_file<'a>(
+        &'a self,
+        home_key: &'a str,
+        path: &'a str,
+        content: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), HomeError>>;
+
+    fn list<'a>(
+        &'a self,
+        home_key: &'a str,
+        dir: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ComputerFileEntry>, HomeError>>;
+
+    /// Deletes folders directly under `parent`; answers
+    /// whether any were there.
+    fn remove_folders<'a>(
+        &'a self,
+        home_key: &'a str,
+        parent: &'a str,
+        names: &'a [String],
+    ) -> BoxFuture<'a, Result<bool, HomeError>>;
+
+    /// Deletes this host's copy of the home, an
+    /// interrupted save's previous copy, and its markers.
+    fn remove<'a>(&'a self, home_key: &'a str) -> BoxFuture<'a, Result<(), HomeError>>;
+
+    /// Brings the home onto this host. Local homes are
+    /// already here.
+    fn hydrate<'a>(
+        &'a self,
+        _home_key: &'a str,
+        _keep_live: bool,
+    ) -> BoxFuture<'a, Result<(), HomeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn versions(&self) -> Option<&dyn HomeVersions> {
+        None
+    }
+}
+
+/// A fresh revision text (TS `newRevision`): `rev-<millis>-<8 hex>`.
+pub fn new_revision() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("rev-{millis}-{}", random_hex(4))
+}
+
+/// Random lowercase hex of `bytes` bytes.
+pub(crate) fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("system random source unavailable");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Deletes the home of a deleted computer from this host
+/// (TS `removeAgentHome` for the local store): the
+/// previous copy first, then the home, then both markers.
+pub fn remove_agent_home_at(root: &std::path::Path, home_key: &str) -> Result<(), HomeError> {
+    LocalHomeStore::remove_home_at(root, home_key)
+}
+
+/// Deletes folders under `parent` in a stored home
+/// (TS `removeAgentHomeFolders` for the local store).
+pub fn remove_agent_home_folders_at(
+    root: &std::path::Path,
+    home_key: &str,
+    parent: &str,
+    names: &[String],
+) -> Result<bool, HomeError> {
+    let store = LocalHomeStore::new(root.to_path_buf());
+    store.remove_folders_sync(home_key, parent, names)
+}

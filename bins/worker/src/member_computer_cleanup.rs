@@ -36,29 +36,14 @@ fn data_dir() -> PathBuf {
 }
 
 /// Remove one home tree (the worker twin of the api's
-/// `remove_agent_home`): one path segment under
-/// `<data_dir>/homes`; a missing home is already gone.
+/// `remove_agent_home`): the TOOL-40 local store's
+/// removal — previous copy, home, and both markers; a
+/// missing home is already gone.
 fn remove_home(home_key: &str) -> Result<(), String> {
-    if home_key.is_empty()
-        || home_key == "."
-        || home_key == ".."
-        || home_key.contains('/')
-        || home_key.contains('\\')
-    {
-        return Err(format!("invalid home key {home_key:?}"));
-    }
-    let target = data_dir().join("homes").join(home_key);
-    let metadata = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let removed = if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        std::fs::remove_file(&target)
-    } else {
-        std::fs::remove_dir_all(&target)
-    };
-    removed.map_err(err_string)
+    rakazo_computers::remove_agent_home_at(&data_dir(), home_key).map_err(|error| match error {
+        rakazo_computers::HomeError::InvalidKey => format!("invalid home key {home_key:?}"),
+        other => err_string(other),
+    })
 }
 
 async fn destroy_machine(

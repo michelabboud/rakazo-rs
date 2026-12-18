@@ -2350,6 +2350,7 @@ dependencies = [
  "libc",
  "rakazo-adapters",
  "rakazo-auth",
+ "rakazo-computers",
  "rakazo-contracts",
  "rakazo-core",
  "rakazo-db",
@@ -2407,6 +2408,20 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "rakazo-computers"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "libc",
+ "rakazo-contracts",
+ "regex",
+ "serde",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -2561,6 +2576,7 @@ dependencies = [
  "getrandom 0.3.4",
  "rakazo-adapters",
  "rakazo-auth",
+ "rakazo-computers",
  "rakazo-contracts",
  "rakazo-core",
  "rakazo-db",

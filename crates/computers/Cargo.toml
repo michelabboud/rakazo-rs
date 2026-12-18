@@ -1,0 +1,19 @@
+[package]
+name = "rakazo-computers"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+regex = "1.13"
+libc = "0.2"
+getrandom = "0.3"
+rakazo-contracts = { path = "../contracts" }
+
+[dev-dependencies]
+tokio = { workspace = true }

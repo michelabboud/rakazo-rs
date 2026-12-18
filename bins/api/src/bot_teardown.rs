@@ -119,29 +119,18 @@ pub fn data_dir() -> PathBuf {
 /// under `<data_dir>/homes`; anything else is refused.
 /// A missing home is already gone.
 pub fn remove_agent_home(data_dir: &Path, home_key: &str) -> TeardownResult<()> {
-    if home_key.is_empty()
-        || home_key == "."
-        || home_key == ".."
-        || home_key.contains('/')
-        || home_key.contains('\\')
-    {
-        return Err(TeardownError::Sandbox(format!(
-            "invalid home key {home_key:?}"
-        )));
-    }
-    let target = data_dir.join("homes").join(home_key);
-    let metadata = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(TeardownError::Database(sqlx::Error::Io(error))),
-    };
-    let removed = if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        std::fs::remove_file(&target)
-    } else {
-        std::fs::remove_dir_all(&target)
-    };
-    removed.map_err(|error| TeardownError::Database(sqlx::Error::Io(error)))?;
-    Ok(())
+    // TOOL-40: the local store's removal — previous copy
+    // first, then the home, then both markers; read-only
+    // trees (Go's module cache) included.
+    rakazo_computers::remove_agent_home_at(data_dir, home_key).map_err(|error| match error {
+        rakazo_computers::HomeError::InvalidKey => {
+            TeardownError::Sandbox(format!("invalid home key {home_key:?}"))
+        }
+        rakazo_computers::HomeError::Io(io_error) => {
+            TeardownError::Database(sqlx::Error::Io(io_error))
+        }
+        other => TeardownError::Sandbox(other.to_string()),
+    })
 }
 
 async fn cancel_jobs(pool: &PgPool, keys: &[String]) {

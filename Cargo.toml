@@ -10,6 +10,7 @@ members = [
   "crates/logging",
   "crates/page-kit",
   "crates/model-access",
+  "crates/computers",
   "bins/api",
   "bins/worker",
   "bins/supervisor",

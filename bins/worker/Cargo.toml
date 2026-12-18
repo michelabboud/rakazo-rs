@@ -24,5 +24,6 @@ rakazo-contracts = { path = "../../crates/contracts" }
 rakazo-core = { path = "../../crates/core" }
 rakazo-db = { path = "../../crates/db" }
 rakazo-adapters = { path = "../../crates/adapters" }
+rakazo-computers = { path = "../../crates/computers" }
 rakazo-logging = { path = "../../crates/logging" }
 rakazo-auth = { path = "../../crates/auth" }
