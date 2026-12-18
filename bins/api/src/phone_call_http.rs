@@ -1,8 +1,8 @@
-//! The API's side of phone calls (MTG-16): the shared
+//! The API's side of phone calls (MTG-16/17): the shared
 //! service state, the provider's webhooks (status callbacks
-//! and calls to the deployment's numbers), mounted outside
-//! the session guard — only the signature counts. The media
-//! socket (MTG-17) mounts beside them. TS sources:
+//! and calls to the deployment's numbers), and the media
+//! socket, mounted outside the session guard — only the
+//! signature counts. TS sources:
 //! `apps/api/src/phone-calls/app-phone-calls.ts`,
 //! `phone-call-routes.ts` (`mountPhoneCallWebhooks`).
 
@@ -29,6 +29,9 @@ use rakazo_db::queue::PgJobQueue;
 #[derive(Clone)]
 pub struct PhoneCallPgState {
     pub service: Option<Arc<PhoneCallService>>,
+    /// The media bridge (MTG-17), built when telephony is
+    /// configured; `current_bridge` reaches it for drain.
+    pub bridge: Option<Arc<crate::phone_call_bridge::PhoneCallBridge>>,
 }
 
 impl PhoneCallPgState {
@@ -39,15 +42,18 @@ impl PhoneCallPgState {
     /// refuses its start on the same error.
     pub fn from_pool(pool: Option<PgPool>) -> Self {
         let Some(pool) = pool else {
-            return Self { service: None };
+            return Self {
+                service: None,
+                bridge: None,
+            };
         };
         let ring = ContentKeyRing::from_process_env().map(Arc::new);
         let queue = Arc::new(PgJobQueue::new(pool.clone()));
         let env: std::collections::HashMap<String, String> = std::env::vars().collect();
         let service = match PhoneCallService::from_env(
-            pool,
+            pool.clone(),
             ring,
-            queue,
+            Arc::clone(&queue),
             &|name| env.get(name).cloned(),
             None,
         ) {
@@ -61,13 +67,40 @@ impl PhoneCallPgState {
                 None
             }
         };
-        Self { service }
+        let bridge = match &service {
+            Some(service) => {
+                let secrets =
+                    rakazo_db::secrets::SecretStore::from_process_env().ok().map(Arc::new);
+                let factory =
+                    crate::phone_call_bridge::default_session_factory(pool.clone(), secrets);
+                Some(crate::phone_call_bridge::PhoneCallBridge::new(
+                    Arc::clone(service),
+                    pool,
+                    Arc::clone(&queue),
+                    factory,
+                ))
+            }
+            None => None,
+        };
+        Self { service, bridge }
     }
 
     /// State over a caller-built service (tests).
     pub fn with_service(service: Arc<PhoneCallService>) -> Self {
         Self {
             service: Some(service),
+            bridge: None,
+        }
+    }
+
+    /// State with a caller-built bridge (tests).
+    pub fn with_bridge(
+        service: Arc<PhoneCallService>,
+        bridge: Arc<crate::phone_call_bridge::PhoneCallBridge>,
+    ) -> Self {
+        Self {
+            service: Some(service),
+            bridge: Some(bridge),
         }
     }
 }
@@ -80,7 +113,7 @@ pub fn mounted(state: PhoneCallPgState) -> Router {
     if state.service.is_none() {
         return Router::new();
     }
-    Router::new()
+    let mut router = Router::new()
         .route(
             rakazo_db::phone_call_service::STATUS_ROUTE,
             post(status_webhook),
@@ -88,7 +121,14 @@ pub fn mounted(state: PhoneCallPgState) -> Router {
         .route(
             rakazo_db::phone_call_service::INBOUND_ROUTE,
             post(inbound_webhook),
-        )
+        );
+    if state.bridge.is_some() {
+        router = router.route(
+            rakazo_db::phone_call_service::MEDIA_ROUTE,
+            axum::routing::get(crate::phone_call_media::media_socket),
+        );
+    }
+    router
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
 }

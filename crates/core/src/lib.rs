@@ -34,6 +34,8 @@ pub mod computers;
 pub mod runs;
 pub mod phone_numbers;
 pub mod telephony;
+pub mod realtime_voice;
+pub mod call_agent;
 
 #[cfg(test)]
 mod tests {

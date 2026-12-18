@@ -795,7 +795,7 @@ async fn webhooks_and_procedures() {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         // No telephony: 404 unavailable (H27).
         let bare = rakazo_api::rpc_phone_calls_pg::router(
-            rakazo_api::phone_call_http::PhoneCallPgState { service: None },
+            rakazo_api::phone_call_http::PhoneCallPgState { service: None, bridge: None },
         ).layer(axum::Extension(actor_ctx(&fx.user, &fx.space)));
         let resp = bare.oneshot(
             Request::builder().method("POST").uri("/rpc/phoneCalls/transcript")
