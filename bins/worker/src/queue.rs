@@ -133,6 +133,31 @@ impl WorkerQueue {
         }
     }
 
+    /// Hand the job back after a delay without using an attempt
+    /// (TOOL-13 hold while a space is paused).
+    pub async fn hold(&self, claimed: &ClaimedJob, delay_secs: i64) -> QueueResult<bool> {
+        match self {
+            Self::Memory(q) => Ok(q.hold(claimed, delay_secs, Utc::now())),
+            Self::Pg(q) => Ok(q.hold(claimed, delay_secs).await?),
+        }
+    }
+
+    /// Enqueue unless the key already has a queued row with
+    /// attempts left (PAG-17 Q11 recovery keep-existing).
+    pub async fn enqueue_keep_existing(
+        &self,
+        job: &Job,
+        replace_locked_before: Option<chrono::DateTime<Utc>>,
+    ) -> QueueResult<()> {
+        match self {
+            Self::Memory(q) => {
+                q.enqueue_keep_existing(job.clone(), replace_locked_before);
+                Ok(())
+            }
+            Self::Pg(q) => Ok(q.enqueue_keep_existing(job, replace_locked_before).await?),
+        }
+    }
+
     /// Renew the claim's lease (heartbeat). False = lease lost.
     pub async fn renew(&self, claimed: &ClaimedJob) -> QueueResult<bool> {
         match self {
@@ -186,6 +211,47 @@ mod tests {
         assert!(queue.ack(&claimed).await.unwrap());
         assert_eq!(queue.memory_len(), Some(0));
         assert!(queue.claim("w1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_backend_hold_gives_the_attempt_back() {
+        // TOOL-13 T13-8: a job held while its space is paused is
+        // put back without counting an attempt.
+        let queue = WorkerQueue::memory();
+        queue.enqueue(&job("media.poll")).await.unwrap();
+        let claimed = queue.claim("w1").await.unwrap().unwrap();
+        assert_eq!(claimed.attempts, 1);
+        assert!(queue.hold(&claimed, 0).await.unwrap());
+        let reclaimed = queue.claim("w1").await.unwrap().expect("due again at once");
+        assert_eq!(reclaimed.attempts, 1, "the hold did not use an attempt");
+    }
+
+    #[tokio::test]
+    async fn memory_backend_keep_existing_leaves_a_planned_job() {
+        // PAG-17 Q11: a scheduled poll stays as planned.
+        let queue = WorkerQueue::memory();
+        let planned = Job {
+            name: "media.poll".into(),
+            payload: serde_json::json!({"jobId": "j1"}),
+            queue_name: None,
+            available_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            max_attempts: None,
+            replace_key: Some("media.poll:j1".into()),
+        };
+        queue.enqueue(&planned).await.unwrap();
+        let soon = Job {
+            available_at: Some(Utc::now()),
+            ..planned.clone()
+        };
+        queue
+            .enqueue_keep_existing(&soon, Some(Utc::now() - chrono::Duration::minutes(10)))
+            .await
+            .unwrap();
+        assert_eq!(queue.memory_len(), Some(1));
+        assert!(
+            queue.claim("w1").await.unwrap().is_none(),
+            "the planned run_at stands, so nothing is due yet"
+        );
     }
 
     #[tokio::test]

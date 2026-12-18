@@ -132,6 +132,31 @@ pub const NACK_JOB_SQL: &str = "\
 UPDATE public.rakazo_jobs \
 SET locked_at = NULL, locked_by = NULL, run_at = GREATEST(run_at, now() + ($3 || ' seconds')::interval), updated_at = now() \
 WHERE id = $1 AND locked_by = $2";
+/// Hold (TOOL-13 T13-8): unlock and delay like a nack, but the
+/// claim's attempt is given back, so waiting out a paused space
+/// never uses an attempt up.
+pub const HOLD_JOB_SQL: &str = "\
+UPDATE public.rakazo_jobs \
+SET locked_at = NULL, locked_by = NULL, attempts = GREATEST(attempts - 1, 0), \
+    run_at = GREATEST(run_at, now() + ($3 || ' seconds')::interval), updated_at = now() \
+WHERE id = $1 AND locked_by = $2";
+/// Keep-existing insert (Graphile `keepExisting`): a keyed row that
+/// is already queued stays exactly as scheduled.
+pub const ENQUEUE_KEEP_EXISTING_SQL: &str = "\
+INSERT INTO public.rakazo_jobs (task, payload, queue_name, run_at, max_attempts, key) \
+VALUES ($1, $2, $3, COALESCE($4, now()), COALESCE($5, 25), $6) \
+ON CONFLICT (key) DO NOTHING";
+/// Replace a keyed row only when it is abandoned: locked before
+/// the cutoff, or queued with its attempts exhausted (Graphile
+/// `replaceLockedBefore` plus the exhausted case, PAG-17 Q11).
+pub const REPLACE_STALE_JOB_SQL: &str = "\
+UPDATE public.rakazo_jobs SET \
+  task = $1, payload = $2, queue_name = $3, run_at = COALESCE($4, now()), \
+  max_attempts = COALESCE($5, 25), attempts = 0, locked_at = NULL, locked_by = NULL, \
+  updated_at = now() \
+WHERE key = $6 AND key IS NOT NULL AND (\
+  (locked_at IS NOT NULL AND locked_at < $7) \
+  OR (locked_by IS NULL AND attempts >= max_attempts))";
 /// Renew a live lease (owner-fenced, unexpired only): a heartbeat keeps
 /// `locked_at` fresh so a long handler is never reclaimed mid-flight.
 pub const RENEW_JOB_SQL: &str = "\
@@ -360,6 +385,39 @@ impl PgJobQueue {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// Hand the job back after `delay_secs` without using an
+    /// attempt (TOOL-13: a job held while its space is paused).
+    pub async fn hold(&self, claimed: &ClaimedJob, delay_secs: i64) -> Result<bool> {
+        let done = sqlx::query(HOLD_JOB_SQL)
+            .bind(claimed.id)
+            .bind(&claimed.locked_by)
+            .bind(delay_secs.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Enqueue unless the key already has a queued row (Graphile
+    /// `keepExisting`): a scheduled poll is left alone; only a
+    /// missing, exhausted, or abandoned-locked row is replaced
+    /// (PAG-17 Q11: `replaceLockedBefore`).
+    pub async fn enqueue_keep_existing(
+        &self,
+        job: &Job,
+        replace_locked_before: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        enqueue_query(ENQUEUE_KEEP_EXISTING_SQL, job)
+            .execute(&self.pool)
+            .await?;
+        if let Some(cutoff) = replace_locked_before {
+            enqueue_query(REPLACE_STALE_JOB_SQL, job)
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Renew the caller's lease while it is still live and owned.

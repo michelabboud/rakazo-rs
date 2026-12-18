@@ -289,14 +289,18 @@ async fn private_member_of_run(pool: &PgPool, run_id: &str) -> Result<Option<Str
 /// `also`; any failure after the write removes the file, and a
 /// retryable clash repeats the whole transaction, `also`
 /// included — so `also` may only write through its transaction.
-pub async fn attach_run_file<F, Fut>(
-    deps: &FileDeps,
+pub async fn attach_run_file<'a, F>(
+    deps: &'a FileDeps,
     file: RunFile<'_>,
     mut also: F,
 ) -> Result<Attached, AttachError>
 where
-    F: FnMut(&mut Transaction<'_, Postgres>, &AttachedArtifact) -> Fut,
-    Fut: Future<Output = Result<(), AttachError>> + Send,
+    F: for<'b> FnMut(
+        &'b mut Transaction<'a, Postgres>,
+        &'b AttachedArtifact,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<(), AttachError>> + Send + 'b>,
+    >,
 {
     let posix_path = file.path.replace('\\', "/");
     let file_name = posix_path
@@ -397,8 +401,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn attach_attempt<F, Fut>(
-    deps: &FileDeps,
+async fn attach_attempt<'a, F>(
+    deps: &'a FileDeps,
     space_id: &str,
     user_id: &str,
     bot_id: &str,
@@ -415,8 +419,12 @@ async fn attach_attempt<F, Fut>(
     also: &mut F,
 ) -> Result<Attached, AttachError>
 where
-    F: FnMut(&mut Transaction<'_, Postgres>, &AttachedArtifact) -> Fut,
-    Fut: Future<Output = Result<(), AttachError>> + Send,
+    F: for<'b> FnMut(
+        &'b mut Transaction<'a, Postgres>,
+        &'b AttachedArtifact,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<(), AttachError>> + Send + 'b>,
+    >,
 {
     let mut tx = deps.pool.begin().await.map_err(DbError::from)?;
     let key = VersionKey {

@@ -173,6 +173,65 @@ impl MemoryJobQueue {
         }
     }
 
+    /// Unlock and delay until `now + delay_secs`, giving the
+    /// claim's attempt back (TOOL-13 hold: a paused space waits
+    /// without using an attempt).
+    pub fn hold(&self, claimed: &ClaimedJob, delay_secs: i64, now: DateTime<Utc>) -> bool {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        if let Some(row) = st.rows.iter_mut().find(|r| {
+            r.id == claimed.id && r.locked_by.as_deref() == Some(claimed.locked_by.as_str())
+        }) {
+            row.locked_by = None;
+            row.locked_at = None;
+            row.attempts = row.attempts.saturating_sub(1);
+            row.job.available_at = Some(now + Duration::seconds(delay_secs));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enqueue unless the key already has a queued row with
+    /// attempts left (PAG-17 Q11 keep-existing): a scheduled poll
+    /// is left alone; a missing, exhausted, or abandoned-locked
+    /// row is replaced.
+    pub fn enqueue_keep_existing(
+        &self,
+        job: Job,
+        replace_locked_before: Option<DateTime<Utc>>,
+    ) -> i64 {
+        let mut st = self.state.lock().expect("queue mutex poisoned");
+        if let Some(key) = &job.replace_key
+            && let Some(id) = st.keyed.get(key).copied()
+            && let Some(row) = st.rows.iter_mut().find(|r| r.id == id)
+        {
+            let max = row.job.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+            let abandoned = replace_locked_before
+                .is_some_and(|cutoff| row.locked_at.is_some_and(|t| t < cutoff));
+            let exhausted = row.locked_by.is_none() && row.attempts >= max;
+            if abandoned || exhausted {
+                row.job = job;
+                row.attempts = 0;
+                row.locked_by = None;
+                row.locked_at = None;
+            }
+            return id;
+        }
+        st.next_id += 1;
+        let id = st.next_id;
+        if let Some(key) = &job.replace_key {
+            st.keyed.insert(key.clone(), id);
+        }
+        st.rows.push(Row {
+            id,
+            job,
+            attempts: 0,
+            locked_by: None,
+            locked_at: None,
+        });
+        id
+    }
+
     /// Unlock and delay until `now + delay_secs`.
     pub fn nack(&self, claimed: &ClaimedJob, delay_secs: i64, now: DateTime<Utc>) -> bool {
         let mut st = self.state.lock().expect("queue mutex poisoned");

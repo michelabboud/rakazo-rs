@@ -210,10 +210,10 @@ async fn same_name_versions_sequential_and_concurrent() {
     with_database(|pool, root| async move {
         let fx = seed(&pool, "versions").await;
         let deps = Arc::new(deps(&pool, &root));
-        let first = attach_run_file(&deps, run_file(&fx, "out/notes.txt", b"one"), |_, _| async { Ok(()) })
+        let first = attach_run_file(&deps, run_file(&fx, "out/notes.txt", b"one"), |_, _| Box::pin(async { Ok(()) }))
             .await
             .unwrap();
-        let second = attach_run_file(&deps, run_file(&fx, "notes.txt", b"two"), |_, _| async { Ok(()) })
+        let second = attach_run_file(&deps, run_file(&fx, "notes.txt", b"two"), |_, _| Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_ne!(first.artifact_id, second.artifact_id);
@@ -235,7 +235,7 @@ async fn same_name_versions_sequential_and_concurrent() {
                     task: String::new(),
                     run: fx_run,
                 };
-                attach_run_file(&deps, run_file(&fx2, "notes.txt", format!("c{n}").as_bytes()), |_, _| async { Ok(()) })
+                attach_run_file(&deps, run_file(&fx2, "notes.txt", format!("c{n}").as_bytes()), |_, _| Box::pin(async { Ok(()) }))
                     .await
                     .map(|attached| attached.artifact_id)
             }));
@@ -273,7 +273,7 @@ async fn private_group_and_helper_member_scoping() {
             space: fx.space.clone(), user: fx.user.clone(), user2: fx.user2.clone(),
             bot: fx.bot.clone(), thread: fx.thread.clone(), task: fx.task.clone(), run: fx.run.clone(),
         }};
-        attach_run_file(&deps, run_file(&member_run, "diary.txt", b"d"), |_, _| async { Ok(()) })
+        attach_run_file(&deps, run_file(&member_run, "diary.txt", b"d"), |_, _| Box::pin(async { Ok(()) }))
             .await
             .unwrap();
 
@@ -292,7 +292,7 @@ async fn private_group_and_helper_member_scoping() {
         let mut group_file = run_file(&fx, "group.txt", b"g");
         group_file.run_id = "run_scope_g";
         group_file.group_id = Some(group);
-        attach_run_file(&deps, group_file, |_, _| async { Ok(()) }).await.unwrap();
+        attach_run_file(&deps, group_file, |_, _| Box::pin(async { Ok(()) })).await.unwrap();
 
         // Helper run: started by a message in the member chat.
         let helper_thread = "thread_scope_helper";
@@ -306,7 +306,7 @@ async fn private_group_and_helper_member_scoping() {
             .execute(&pool).await.unwrap();
         let mut helper_file = run_file(&fx, "helper.txt", b"h");
         helper_file.run_id = "run_scope_h";
-        attach_run_file(&deps, helper_file, |_, _| async { Ok(()) }).await.unwrap();
+        attach_run_file(&deps, helper_file, |_, _| Box::pin(async { Ok(()) })).await.unwrap();
 
         let rows = artifact_rows(&pool, &fx.space).await;
         let by_name: std::collections::HashMap<String, (Option<String>, Option<String>)> = sqlx::query(
@@ -362,9 +362,9 @@ async fn also_failure_removes_and_conflict_retries() {
         let deps = deps(&pool, &root);
 
         // also fails plainly: no row, no file.
-        let failed = attach_run_file(&deps, run_file(&fx, "gone.txt", b"x"), |_, _| async {
+        let failed = attach_run_file(&deps, run_file(&fx, "gone.txt", b"x"), |_, _| Box::pin(async {
             Err(AttachError::Message("also said no".to_owned()))
-        })
+        }))
         .await;
         assert!(matches!(failed, Err(AttachError::Message(_))));
         assert!(artifact_rows(&pool, &fx.space).await.is_empty());
@@ -379,14 +379,14 @@ async fn also_failure_removes_and_conflict_retries() {
         let calls_in_also = calls.clone();
         let attached = attach_run_file(&deps, run_file(&fx, "kept.txt", b"data"), move |_, _| {
             let calls = calls_in_also.clone();
-            async move {
+            Box::pin(async move {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Err(AttachError::Db(rakazo_db::DbError::Sqlx(
                         sqlx::Error::Database(Box::new(ConflictProbe)),
                     )));
                 }
                 Ok(())
-            }
+            })
         })
         .await
         .unwrap();
@@ -418,7 +418,7 @@ async fn refusals_and_office_name() {
         let deps = deps(&pool, &root);
 
         // Windows path: the name is the last part, type unsupported.
-        let err = attach_run_file(&deps, run_file(&fx, "C:\\notes\\evil.exe", b"x"), |_, _| async { Ok(()) })
+        let err = attach_run_file(&deps, run_file(&fx, "C:\\notes\\evil.exe", b"x"), |_, _| Box::pin(async { Ok(()) }))
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "Unsupported attachment type for evil.exe");
@@ -429,7 +429,7 @@ async fn refusals_and_office_name() {
             ..deps.clone()
         };
         let big = vec![b'x'; 2 * 1024 * 1024 + 1];
-        let err = attach_run_file(&small, run_file(&fx, "big.txt", &big), |_, _| async { Ok(()) })
+        let err = attach_run_file(&small, run_file(&fx, "big.txt", &big), |_, _| Box::pin(async { Ok(()) }))
             .await
             .unwrap_err();
         assert!(
@@ -441,7 +441,7 @@ async fn refusals_and_office_name() {
         // Office name takes its type's own extension.
         let mut office = run_file(&fx, "invoice.docx", b"doc");
         office.name = Some("Invoice.docm");
-        let attached = attach_run_file(&deps, office, |_, _| async { Ok(()) }).await.unwrap();
+        let attached = attach_run_file(&deps, office, |_, _| Box::pin(async { Ok(()) })).await.unwrap();
         let stored_name: String = sqlx::query_scalar(r#"SELECT name FROM "artifacts" WHERE id = $1"#)
             .bind(&attached.artifact_id)
             .fetch_one(&pool)
@@ -462,7 +462,7 @@ async fn signal_sent_once_after_commit() {
         let deps = deps(&pool, &root);
         let mut listener = PgListener::connect_with(&pool).await.unwrap();
         listener.listen("rakazo_events").await.unwrap();
-        attach_run_file(&deps, run_file(&fx, "ping.txt", b"p"), |_, _| async { Ok(()) })
+        attach_run_file(&deps, run_file(&fx, "ping.txt", b"p"), |_, _| Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         let note = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv())

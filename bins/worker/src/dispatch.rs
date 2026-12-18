@@ -55,6 +55,9 @@ pub enum HandlerOutcome {
     Ack,
     /// Hand the job back for redelivery after a delay: nack it.
     Retry { delay_secs: i64 },
+    /// Hand the job back after a delay without using an attempt
+    /// (TOOL-13: the job waits while its space is paused).
+    Hold { delay_secs: i64 },
     /// Earlier work is still pending and this claim needs no further settlement.
     Deferred,
 }
@@ -967,6 +970,13 @@ pub async fn run_dispatch_loop(
                     tracing::warn!(job_id = job.id, "stale claim nack affected no rows; replacement owns the job")
                 }
                 Err(error) => tracing::warn!(%error, job_id = job.id, "job nack failed"),
+            },
+            Ok(HandlerOutcome::Hold { delay_secs }) => match queue.hold(&job, delay_secs).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(job_id = job.id, "stale claim hold affected no rows; replacement owns the job")
+                }
+                Err(error) => tracing::warn!(%error, job_id = job.id, "job hold failed"),
             },
             Err(message) => {
                 tracing::warn!(%message, task = %job.name, job_id = job.id, "job handler failed; nacking for retry");

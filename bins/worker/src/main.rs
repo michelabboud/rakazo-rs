@@ -43,6 +43,7 @@ use rakazo_worker::device_expire;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
+use rakazo_worker::media;
 use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_credential_cleanup;
 use rakazo_worker::messaging_delivery;
@@ -171,6 +172,9 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Arc::new(ApprovalStore::new()),
         Arc::new(DeadJobStore::new()),
     );
+    // PAG-17: the media deps are built in the PG block below and
+    // the recovery pass spawns once the stop signal exists.
+    let mut media_deps: Option<Arc<media::MediaDeps>> = None;
     // H11: durable messaging delivery runs only against Postgres
     // (the outbound rows and lane locks live there). Unregistered in
     // memory mode, so messaging.send work stays queued for a capable
@@ -200,7 +204,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             member_computer_cleanup::member_computer_cleanup_handler(pool.clone()),
         );
         let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
-            rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool),
+            rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool.clone()),
             Arc::new(messaging_delivery::HttpMessagingTransport::new()),
             Arc::new(messaging_delivery::EnvProviderCredentials::from_env()),
             rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
@@ -213,6 +217,25 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             messaging_delivery::MESSAGING_REPLY_TASK,
             messaging_delivery::messaging_reply_handler(delivery),
         );
+        // PAG-17: finished videos are checked by the media.poll
+        // job. The deployment's hosted provider comes from the
+        // same env names the TS factory reads; a bad configuration
+        // refuses the start, as the TS factory throws.
+        let media_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let hosted_media =
+            rakazo_adapters::media::factory::create_media_generation_provider(&media_env)
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+        media_deps = Some(Arc::new(media::MediaDeps::new(
+            pool.clone(),
+            Arc::clone(&job_queue),
+            hosted_media,
+        )));
+        if let Some(deps) = &media_deps {
+            registry.register(
+                media::MEDIA_POLL_TASK,
+                media::poll::media_poll_handler(Arc::clone(deps)),
+            );
+        }
     }
 
     let stopping = AbortSignal::new();
@@ -254,6 +277,12 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Some(pool) => Some(audit_log::spawn(pool, stopping.clone())?),
         None => None,
     };
+
+    // PAG-17 Q11: the media recovery pass runs beside the other
+    // periodic passes, never twice at once.
+    let media_reconcile_task = media_deps.map(|deps| {
+        media::poll::spawn_reconcile_loop(deps, stopping.clone())
+    });
 
     // The PG scan commits each occurrence with its run wake. In-memory
     // routines use the local scan and wakeup handler.
@@ -331,6 +360,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("audit log reconciler task panicked");
+        }
+    }
+    if let Some(media_reconcile_task) = media_reconcile_task {
+        media_reconcile_task.abort();
+        if let Err(error) = media_reconcile_task.await
+            && !error.is_cancelled()
+        {
+            error!("media recovery task panicked");
         }
     }
     worker_health.stop().await;

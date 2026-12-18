@@ -262,6 +262,17 @@ pub async fn append_event_in_ref(
     kind: &str,
     payload: &Value,
 ) -> Result<AppendedEvent, HistoryError> {
+    append_event_inner(tx, ring, write, kind, payload, false).await
+}
+
+async fn append_event_inner(
+    tx: &mut PgConnection,
+    ring: Option<&ContentKeyRing>,
+    write: &RunWrite<'_>,
+    kind: &str,
+    payload: &Value,
+    allow_cancelled: bool,
+) -> Result<AppendedEvent, HistoryError> {
     let payload = sanitize_json_value(payload);
     let counters = lock_thread_counters(tx, write.thread_id).await?;
     let timing = if kind == "run.cancelled" {
@@ -277,7 +288,7 @@ pub async fn append_event_in_ref(
         }
         None
     } else {
-        let timing = assert_run_writable(tx, write, false).await?;
+        let timing = assert_run_writable(tx, write, allow_cancelled).await?;
         if is_thinking_activity(kind, &payload) {
             let (owner, _) = write.lease.ok_or(HistoryError::RunLost)?;
             let running = timing.as_ref().is_some_and(|timing| {
@@ -420,6 +431,28 @@ pub async fn add_message_in(
     write: &RunWrite<'_>,
     message: &NewMessage,
 ) -> Result<Written, HistoryError> {
+    add_message_inner(tx, ring, write, message, false).await
+}
+
+/// [`add_message_in`] for a message posted after its run ended
+/// (TS `persistMessageInTransaction(..., allowCancelledRun)`):
+/// a cancelled run still takes the message.
+pub async fn add_message_after_run_in(
+    tx: &mut PgConnection,
+    ring: Option<&Arc<ContentKeyRing>>,
+    write: &RunWrite<'_>,
+    message: &NewMessage,
+) -> Result<Written, HistoryError> {
+    add_message_inner(tx, ring, write, message, true).await
+}
+
+async fn add_message_inner(
+    tx: &mut PgConnection,
+    ring: Option<&Arc<ContentKeyRing>>,
+    write: &RunWrite<'_>,
+    message: &NewMessage,
+    allow_cancelled: bool,
+) -> Result<Written, HistoryError> {
     let (shown, split_history) = split_tool_history(&message.blocks);
     let tool_history = message
         .tool_history
@@ -430,7 +463,7 @@ pub async fn add_message_in(
 
     let counters = lock_thread_counters(tx, write.thread_id).await?;
     let seq = bump_message_counter(tx, write.thread_id, &counters).await?;
-    assert_run_writable(tx, write, false).await?;
+    assert_run_writable(tx, write, allow_cancelled).await?;
     let space_id = if write.space_id.is_empty() {
         &counters.space_id
     } else {
@@ -493,12 +526,13 @@ pub async fn add_message_in(
     if let Some(call_id) = call_id_from_client_nonce(message.client_nonce.as_deref()) {
         payload.insert("callId".to_owned(), Value::String(call_id));
     }
-    let event = append_event_in(
+    let event = append_event_inner(
         tx,
-        ring,
+        ring.map(Arc::as_ref),
         write,
         "thread.message.created",
         &Value::Object(payload),
+        allow_cancelled,
     )
     .await?;
     Ok(Written {
