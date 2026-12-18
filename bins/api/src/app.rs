@@ -681,7 +681,7 @@ fn build_router(
     // meetings.ask reads transcripts from the same store as the meetings router.
     let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
     let fill_store = crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone());
-    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(store.clone(), std::sync::Arc::new(fill_store), std::sync::Arc::new(auth_store.clone()), state.pool.is_none());
+    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(store.clone(), std::sync::Arc::new(fill_store), std::sync::Arc::new(auth_store.clone()), state.pool.is_none(), state.pool.is_none());
     // Routines use the same actor and bot store as conversations.
     let rrsm_router = match &bts_store {
         rpc_bts::BtsStore::Postgres(pg_store) => {
@@ -733,7 +733,7 @@ fn build_router(
     };
     if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store && let Some(secret) = auth_store.secret() {
         crate::referral_mail::start_if_enabled(pg_store.pool().clone(), secret.clone());
-        crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret));
+        crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret)); crate::local_computer_host::spawn_startup_clear(pg_store.pool().clone());
     }
     let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
     let misc_store = match bts_store {
@@ -770,7 +770,7 @@ fn build_router(
         )))
         .merge(crate::rpc_thread_reads_pg::mount(state.pool.clone(), std::sync::Arc::new(threads_store)))
         .merge(crate::rpc_thread_runs_pg::mount(state.pool.clone(), supervisor.clone()))
-        .merge(crate::rpc_thread_answers_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::rpc_reactions_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::bot_webhooks::router(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new)))
+        .merge(crate::rpc_thread_answers_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::rpc_reactions_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::bot_webhooks::router(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::rpc_updater_pg::mount(state.pool.clone())).merge(crate::local_computer_host::mount(state.pool.clone()))
         .merge(computer_router)
         .merge(match &product_mail_pool { Some(pool) => crate::rpc_orgs_pg::router(crate::rpc_orgs_pg::OrgsPgState::new(pool.clone(), crate::browser_egress_routes::web_origin_from_env(), crate::auth_routes::AuthMailQueue::current(), auth_store.secret().unwrap_or_default(), auth_store.email_enabled()).with_supervisor(supervisor.clone())), None => crate::rpc_orgs::router() })
         .merge(crate::rpc_models2::router())

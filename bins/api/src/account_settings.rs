@@ -119,7 +119,7 @@ pub fn parse_attachment_count(raw: Option<&str>) -> Result<i64, String> {
 /// TS `resolveSandboxProvider` without the per-kind env bindings
 /// (the computers area owns the full table): blank is "none",
 /// unset is "docker", anything else is taken as written.
-fn sandbox_provider_from_env() -> String {
+pub(crate) fn sandbox_provider_from_env() -> String {
     match env("SANDBOX_PROVIDER") {
         None => "docker".to_owned(),
         Some(value) if value.trim().is_empty() => "none".to_owned(),
