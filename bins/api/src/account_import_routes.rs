@@ -6,13 +6,13 @@
 //! `apps/api/src/account/account-import.ts` (route at the
 //! foot, `importArchive` above it).
 //!
-//! Not mounted in production yet: the home-staging
-//! (TOOL-40) and page-checker (PAG-5) seams have no
-//! production implementations, and mounting without them
-//! would drop workspace files or miscompile pages while
-//! looking complete — the same call ACC-17's export made.
-//! Tests mount the router with fakes. The production
-//! adapters below cover the seams that do exist.
+//! Not mounted in production yet: the page-checker
+//! (PAG-5) seam has no production implementation, and
+//! mounting without it would miscompile pages while
+//! looking complete. Home staging now has its production
+//! implementation (`home_store_adapters::LocalHomeStaging`
+//! over TOOL-40's local store); tests mount the router
+//! with fakes for the checker.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};

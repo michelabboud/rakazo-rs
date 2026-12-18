@@ -2,10 +2,10 @@
 //! manifest builder, `export/bot`, and the two HTTP routes.
 //! TS source: apps/api/src/bots/bot-export.ts.
 //!
-//! Not mounted in production yet: TOOL-40 (HomeStore) is not in
-//! main, so per the plan the procedure and routes stay out of the
-//! router and allow list (step 3, as ACC-17); tests mount them
-//! through `mounted()` with fakes.
+//! Mounted in Postgres mode by
+//! `home_store_adapters::export_mounted` with the local
+//! home store behind `WorkspaceFiles`; `export/bot` is
+//! dispatched from `rpc_account_pg`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -44,7 +44,7 @@ use crate::export_links;
 use crate::rpc::RpcError;
 
 /// Who the session names, for POST (TS `sessionActor`). The
-/// production resolver lands with the mount (TOOL-40).
+/// production resolver is `home_store_adapters::PgSessionActor`.
 pub trait SessionActor: Send + Sync {
     fn actor<'a>(
         &'a self,
@@ -569,7 +569,7 @@ fn internal_rpc() -> RpcError {
 }
 
 /// `export/bot` (E1-E5): one bot's manifest, no file-size cap.
-/// The RPC dispatch wraps this once TOOL-40 lands.
+ /// Dispatched from `rpc_account_pg`.
 pub async fn export_bot(
     deps: &BotExportDeps,
     actor: &Actor,
@@ -960,8 +960,8 @@ pub async fn get_export(
     no_store(response)
 }
 
-/// The two HTTP routes (mounted by tests until TOOL-40; see the
-/// module note).
+/// The two HTTP routes; mounted by
+/// `home_store_adapters::export_mounted` in Postgres mode.
 pub fn mounted(deps: Arc<BotExportDeps>) -> Router {
     Router::new()
         .route("/api/bots/export", get(get_export).post(post_export))

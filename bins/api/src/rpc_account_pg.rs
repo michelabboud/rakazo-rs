@@ -76,6 +76,9 @@ pub(crate) const PROCEDURES: &[&str] = &[
     "botAvatars/generation",
     "botAvatars/createDesigner",
     "search/query",
+    "export/bot",
+    "export/accountToken",
+    "export/accountPage",
 ];
 
 /// State the area handlers need (ACC-1 step 5).
@@ -118,6 +121,9 @@ pub(crate) struct AccountPg {
     pub live_devices: Arc<dyn crate::paired_devices::LiveDevices>,
     /// W2 (ACC-15): user devices enabled over a secure web origin.
     pub browser_egress_enabled: bool,
+    /// Bot-home files for exports (ACC-17/18 over TOOL-40):
+    /// the process-wide local home store.
+    pub workspace: Arc<dyn crate::account_export_routes::WorkspaceFiles>,
 }
 
 impl AccountPg {
@@ -150,6 +156,9 @@ impl AccountPg {
             picture_source: crate::rpc_bot_sections_pg::no_picture_source(),
             live_devices: Arc::new(crate::paired_devices::NoLiveDevices),
             browser_egress_enabled: crate::browser_egress_routes::egress_enabled(),
+            workspace: Arc::new(crate::home_store_adapters::LocalWorkspaceFiles::new(
+                crate::home_store_adapters::shared_home_store(),
+            )),
             catalog_timeout: std::time::Duration::from_secs(15),
             model: Arc::new(crate::rpc_me_pg::EnvModelSummary),
         }
@@ -177,6 +186,60 @@ pub(crate) struct Call<'a> {
 
 fn bad_input(field: &str) -> RpcError {
     RpcError::bad_request(format!("security.events input is invalid: {field}"))
+}
+
+/// The bot-export deps the procedures share (ACC-18); the
+/// session resolver is only read by the HTTP POST route,
+/// which mounts its own deps in `app.rs`.
+fn bot_export_deps(pg: &AccountPg) -> crate::bot_export_pg::BotExportDeps {
+    crate::bot_export_pg::BotExportDeps {
+        pool: pg.pool.clone(),
+        auth: pg.auth.clone(),
+        ring: pg.keys.clone(),
+        workspace: pg.workspace.clone(),
+        session_actor: Arc::new(crate::home_store_adapters::PgSessionActor::new(
+            crate::auth_guard::ActorResolver::none(),
+        )),
+    }
+}
+
+/// `export/bot`: one bot's manifest (ACC-18).
+async fn export_bot(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
+    let Some(bot_id) = call.input.get("botId").and_then(Value::as_str) else {
+        return Err(RpcError::bad_request(
+            "export.bot input is invalid: botId",
+        ));
+    };
+    crate::bot_export_pg::export_bot(&bot_export_deps(pg), &call.context.actor, bot_id).await
+}
+
+/// `export/accountToken`: identity-confirmed, then a
+/// one-time token (ACC-17); without a browser session
+/// there is no confirmation to read.
+async fn export_account_token(pg: &AccountPg, call: &Call<'_>) -> Result<Value, RpcError> {
+    let Some(session_id) = call.context.session_id.as_deref() else {
+        return Err(RpcError {
+            code: "IDENTITY_CONFIRMATION_REQUIRED",
+            message: "Confirm it's you".to_owned(),
+            status: 403,
+        });
+    };
+    crate::account_export_routes::issue_account_token(
+        &pg.auth,
+        session_id,
+        call.context.actor.user_id.as_str(),
+    )
+    .await
+}
+
+/// `export/accountPage`: the export and import page URLs
+/// under the web origin (ACC-17).
+fn export_account_page(pg: &AccountPg) -> Value {
+    serde_json::to_value(rakazo_contracts::account::ExportAccountPageOutput {
+        url: format!("{}/account-data/export", pg.web_origin),
+        import_url: Some(format!("{}/account-data/import", pg.web_origin)),
+    })
+    .expect("static output serializes")
 }
 
 fn security_events_input(input: &Value) -> Result<(), RpcError> {
@@ -291,6 +354,9 @@ pub(crate) async fn dispatch(
             Some(crate::rpc_bot_sections_pg::create_designer(pg, call).await)
         }
         "search/query" => Some(crate::rpc_search_pg::query(pg, call).await),
+        "export/bot" => Some(export_bot(pg, call).await),
+        "export/accountToken" => Some(export_account_token(pg, call).await),
+        "export/accountPage" => Some(Ok(export_account_page(pg))),
         _ => None,
     }
 }

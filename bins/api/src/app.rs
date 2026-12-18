@@ -759,6 +759,7 @@ fn build_router(
             account_store,
         )))
         .merge(crate::audit_export::mounted(&events_pool, &guard))
+        .merge(crate::home_store_adapters::export_mounted(&events_pool, auth_store.clone(), match &guard { Some(guard) => guard.resolver(), None => crate::auth_guard::ActorResolver::none() }))
         .merge(crate::paired_devices::mounted(&events_pool, &guard, live_devices.clone()))
         .merge(crate::device_connect::mounted_env(&events_pool, &device_hub))
         .merge(crate::browser_egress_routes::mounted(&events_pool, &guard, &paired_computers))

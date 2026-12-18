@@ -1,8 +1,8 @@
 //! The account export download (ACC-17, L1-L6) and its token
-//! procedure. The route is NOT mounted and the procedure NOT
-//! dispatched until TOOL-40's HomeStore lands (plan step 5):
-//! an archive without workspace files would look complete.
-//! Tests mount it with fakes.
+//! procedure. Mounted in Postgres mode by
+//! `home_store_adapters::export_mounted` with the local
+//! home store behind `WorkspaceFiles`; the procedures are
+//! dispatched from `rpc_account_pg`.
 //! TS sources: apps/api/src/account/account-export.ts,
 //! apps/api/src/routes/content.ts (`export.accountToken`).
 
@@ -508,8 +508,8 @@ async fn write_archive(
     Ok(())
 }
 
-/// The download route (mounted by tests until TOOL-40; see the
-/// module note). One-time token only, no session guard (L3).
+/// The download route. One-time token only, no session
+/// guard (L3).
 pub fn mounted(deps: Arc<ExportDeps>) -> Router {
     Router::new()
         .route("/api/account/export", get(download))
@@ -517,7 +517,7 @@ pub fn mounted(deps: Arc<ExportDeps>) -> Router {
 }
 
 /// `export/accountToken`: identity-confirmed, then a one-time
-/// token (L2). The RPC dispatch wraps this once TOOL-40 lands.
+/// token (L2). Dispatched from `rpc_account_pg`.
 pub async fn issue_account_token(
     auth: &AuthStore,
     session_id: &str,
