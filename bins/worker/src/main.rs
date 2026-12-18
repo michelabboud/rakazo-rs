@@ -50,6 +50,7 @@ use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_credential_cleanup;
 use rakazo_worker::messaging_delivery;
 use rakazo_worker::routines;
+use rakazo_worker::secret_cleanup_pg;
 use rakazo_worker::watches;
 use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
@@ -216,6 +217,20 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 connection_cleanup::connection_cleanup_handler(Arc::clone(&connection_deps)),
             );
         }
+        // MOD-3: the durable secret cleanup job replaces
+        // the in-memory handler in PostgreSQL mode. Without
+        // a configured key the store cannot open values,
+        // but cleanup deletes need no key.
+        let secret_store = Arc::new(
+            rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|error| {
+                tracing::warn!("secret store not configured: {error}");
+                rakazo_db::secrets::SecretStore::with_key(String::new())
+            }),
+        );
+        registry.register(
+            secret_cleanup_pg::TASK,
+            secret_cleanup_pg::secret_cleanup_handler(pool.clone(), secret_store),
+        );
         // MSG-2 step 5: replaced installation credentials
         // drain through the legacy cleanup job (PG rows).
         registry.register(

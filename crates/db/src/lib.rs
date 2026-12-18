@@ -76,6 +76,7 @@ pub mod space_overrides;
 pub mod space_policy;
 pub mod space_search;
 pub mod settings_scope;
+pub mod secrets;
 pub mod system_tx;
 pub mod tenant;
 pub mod product_emails;
