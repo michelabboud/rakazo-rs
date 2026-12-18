@@ -599,6 +599,136 @@ impl AppConnector for ConfiguredConnector {
         }
     }
 
+    async fn begin_sign_in(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        redirect_url: &str,
+    ) -> Result<super::provider::BeginSignInResult, AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector.begin_sign_in(context, provider, redirect_url).await
+            }
+            None => {
+                self.required()
+                    .await?
+                    .begin_sign_in(context, provider, redirect_url)
+                    .await
+            }
+        }
+    }
+
+    async fn complete_sign_in(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        state: &str,
+        code: Option<&str>,
+    ) -> Result<(), AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector.complete_sign_in(context, provider, state, code).await
+            }
+            None => {
+                self.required()
+                    .await?
+                    .complete_sign_in(context, provider, state, code)
+                    .await
+            }
+        }
+    }
+
+    async fn resolve_account_id_excluding(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: Option<&str>,
+        exclude_ids: &[String],
+    ) -> Result<Option<String>, AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector
+                    .resolve_account_id_excluding(context, provider, reference, exclude_ids)
+                    .await
+            }
+            None => match self.resolve().await? {
+                Some(connector) => {
+                    connector
+                        .resolve_account_id_excluding(context, provider, reference, exclude_ids)
+                        .await
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn prepare_account_identity_lookup(
+        &self,
+        context: &AppContext,
+        provider: &str,
+    ) -> Result<Option<super::provider::AccountIdentityLookup>, AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector.prepare_account_identity_lookup(context, provider).await
+            }
+            None => match self.resolve().await? {
+                Some(connector) => {
+                    connector.prepare_account_identity_lookup(context, provider).await
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn connected_account_identity(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: &str,
+    ) -> Result<Option<String>, AppError> {
+        match &self.prepared {
+            Some(connector) => {
+                connector
+                    .connected_account_identity(context, provider, reference)
+                    .await
+            }
+            None => match self.resolve().await? {
+                Some(connector) => {
+                    connector
+                        .connected_account_identity(context, provider, reference)
+                        .await
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn list_connected_refs(
+        &self,
+        context: &AppContext,
+    ) -> Result<Option<Vec<String>>, AppError> {
+        match &self.prepared {
+            Some(connector) => connector.list_connected_refs(context).await,
+            None => match self.resolve().await? {
+                Some(connector) => connector.list_connected_refs(context).await,
+                None => Ok(None),
+            },
+        }
+    }
+
+    async fn list_reconnect_refs(
+        &self,
+        context: &AppContext,
+    ) -> Result<Vec<String>, AppError> {
+        match &self.prepared {
+            Some(connector) => connector.list_reconnect_refs(context).await,
+            None => match self.resolve().await? {
+                Some(connector) => connector.list_reconnect_refs(context).await,
+                None => Ok(Vec::new()),
+            },
+        }
+    }
+
     async fn warm_directory(&self, context: &AppContext) -> Result<(), AppError> {
         match self.resolve().await? {
             Some(connector) => connector.warm_directory(context).await,

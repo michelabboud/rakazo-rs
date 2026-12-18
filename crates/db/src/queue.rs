@@ -256,6 +256,15 @@ impl PgJobQueue {
         Ok(())
     }
 
+    /// Enqueue on a bare connection (the caller's
+    /// transaction through its connection handle).
+    pub async fn enqueue_on(conn: &mut PgConnection, job: &Job) -> Result<()> {
+        enqueue_query(ENQUEUE_JOB_SQL, job)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     /// Publish a wake in the transaction that makes its run visible.
     pub async fn enqueue_in(tx: &mut Transaction<'_, Postgres>, job: &Job) -> Result<()> {
         enqueue_query(ENQUEUE_JOB_SQL, job)

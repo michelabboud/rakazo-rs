@@ -9,12 +9,14 @@ pub mod accounts;
 pub mod cleanup;
 pub mod scope;
 pub mod fake;
+pub mod identity;
 pub mod provider;
 pub mod registry;
 pub mod settings;
 
 pub use provider::{
-    AccountIdentity, AccountRef, AppConnector, AppContext, AppError, BeginOutcome, BeginRequest,
+    AccountIdentity, AccountIdentityLookup, AccountRef, AppConnector, AppContext, AppError,
+    BeginOutcome, BeginRequest, BeginSignInResult,
     CancelSignal, CatalogItem, ConnectedAccount, ConnectorApp, ConnectorCallSpec, ConnectorEvent,
     ConnectorRoute, ConnectorStream, ConnectorTraits, OutgoingDraft, PreparedConnector,
     PreparedRecheck, ToolBatch, ToolSpec,

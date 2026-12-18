@@ -167,6 +167,23 @@ pub async fn try_lock_scope(
     Ok(locked)
 }
 
+/// Take a named two-part advisory lock (TS
+/// `advisoryLock(tx, name, key)`).
+pub async fn advisory_lock2(
+    conn: &mut PgConnection,
+    name: &str,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+    )
+    .bind(name)
+    .bind(key)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// How one removal attempt ended (TS
 /// `ConnectionCleanupOutcome`). Only `done` lets a backup
 /// job go.

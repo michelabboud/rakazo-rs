@@ -5,10 +5,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use std::collections::HashMap;
+
 use super::provider::{
-    AccountIdentity, AccountRef, AppConnector, AppContext, AppError, BeginOutcome, BeginRequest,
-    CatalogItem, ConnectedAccount, ConnectorCallSpec, ConnectorEvent, ConnectorStream,
-    ConnectorTraits, ToolSpec,
+    AccountIdentity, AccountIdentityLookup, AccountRef, AppConnector, AppContext, AppError,
+    BeginOutcome, BeginRequest, BeginSignInResult, CatalogItem, ConnectedAccount,
+    ConnectorCallSpec, ConnectorEvent, ConnectorStream, ConnectorTraits, ToolSpec,
 };
 
 /// A connector with recorded calls and scripted replies.
@@ -44,6 +46,27 @@ pub struct FakeConnector {
     pub before_sign_in_error: Option<AppError>,
     /// Scripted legacy hosted-link lifetime (ms).
     pub legacy_lifetime_ms: Option<u64>,
+    /// Scripted `begin_sign_in` result (CON-11).
+    pub begin_sign_in_result: Option<BeginSignInResult>,
+    /// Scripted `begin_sign_in` failure.
+    pub begin_sign_in_error: Option<AppError>,
+    /// Scripted `complete_sign_in` failure.
+    pub complete_error: Option<AppError>,
+    /// Scripted resolve outcomes by ref (CON-11 C8); an
+    /// unscripted ref resolves to itself unless excluded.
+    pub resolve_script: HashMap<String, Option<String>>,
+    /// Scripted resolve outcome for a null ref.
+    pub resolve_for_null: Option<Option<String>>,
+    /// Whether `connection_ready` answers true.
+    pub ready_result: bool,
+    /// Scripted person identities by account ref (D1).
+    pub identity_by_ref: HashMap<String, String>,
+    /// Scripted identity lookup failure.
+    pub identity_error: Option<AppError>,
+    /// Scripted signed-in refs (O4); `None` = cannot say.
+    pub connected_refs: Option<Vec<String>>,
+    /// Scripted dead refs (O4).
+    pub reconnect_refs: Vec<String>,
 }
 
 impl FakeConnector {
@@ -80,6 +103,16 @@ impl FakeConnector {
             before_sign_in_accounts: None,
             before_sign_in_error: None,
             legacy_lifetime_ms: None,
+            begin_sign_in_result: None,
+            begin_sign_in_error: None,
+            complete_error: None,
+            resolve_script: HashMap::new(),
+            resolve_for_null: None,
+            ready_result: true,
+            identity_by_ref: HashMap::new(),
+            identity_error: None,
+            connected_refs: None,
+            reconnect_refs: Vec::new(),
         }
     }
 
@@ -284,5 +317,135 @@ impl AppConnector for FakeConnector {
     async fn end_run(&self, _context: &AppContext) -> Result<(), AppError> {
         self.record("endRun");
         Ok(())
+    }
+
+    async fn begin_sign_in(
+        &self,
+        _context: &AppContext,
+        provider: &str,
+        redirect_url: &str,
+    ) -> Result<BeginSignInResult, AppError> {
+        self.record(&format!("beginSignIn:{provider}:{redirect_url}"));
+        if let Some(error) = &self.begin_sign_in_error {
+            return Err(error.clone());
+        }
+        Ok(self.begin_sign_in_result.clone().unwrap_or_else(|| BeginSignInResult {
+            state: provider.to_string(),
+            authorization_url: Some(format!(
+                "https://{}.example.test/sign-in",
+                self.id
+            )),
+            ..Default::default()
+        }))
+    }
+
+    async fn complete_sign_in(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+        state: &str,
+        code: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.record(&format!("completeSignIn:{state}:{}", code.unwrap_or("-")));
+        match &self.complete_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn connection_ready(
+        &self,
+        _context: &AppContext,
+        account: &ConnectedAccount,
+    ) -> Result<bool, AppError> {
+        self.record(&format!("connectionReady:{}", account.external_id));
+        Ok(self.ready_result)
+    }
+
+    async fn resolve_account_id_excluding(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+        reference: Option<&str>,
+        exclude_ids: &[String],
+    ) -> Result<Option<String>, AppError> {
+        self.record(&format!(
+            "resolve:{}:excl={}",
+            reference.unwrap_or("-"),
+            exclude_ids.join(",")
+        ));
+        if let Some(error) = &self.resolve_error {
+            return Err(error.clone());
+        }
+        match reference {
+            // A slug ref means "the account": the provider
+            // resolves it like a missing ref (CON-11 C8).
+            None => Ok(self.resolve_for_null.clone().unwrap_or(None)),
+            Some(reference) if reference == _provider => {
+                Ok(self.resolve_for_null.clone().unwrap_or(None))
+            }
+            Some(reference) => match self.resolve_script.get(reference) {
+                Some(scripted) => Ok(scripted.clone()),
+                None => {
+                    if exclude_ids.iter().any(|excluded| excluded == reference) {
+                        Ok(None)
+                    } else {
+                        Ok(Some(reference.to_string()))
+                    }
+                }
+            },
+        }
+    }
+
+    async fn prepare_account_identity_lookup(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+    ) -> Result<Option<AccountIdentityLookup>, AppError> {
+        self.record("prepareIdentityLookup");
+        if !self.traits.identity_lookup {
+            return Ok(None);
+        }
+        let by_ref = self.identity_by_ref.clone();
+        let error = self.identity_error.clone();
+        Ok(Some(Arc::new(move |reference: String| {
+            let by_ref = by_ref.clone();
+            let error = error.clone();
+            Box::pin(async move {
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                Ok(by_ref.get(&reference).cloned())
+            })
+        })))
+    }
+
+    async fn connected_account_identity(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+        reference: &str,
+    ) -> Result<Option<String>, AppError> {
+        self.record(&format!("accountIdentityFor:{reference}"));
+        if let Some(error) = &self.identity_error {
+            return Err(error.clone());
+        }
+        Ok(self.identity_by_ref.get(reference).cloned())
+    }
+
+    async fn list_connected_refs(
+        &self,
+        _context: &AppContext,
+    ) -> Result<Option<Vec<String>>, AppError> {
+        self.record("listConnectedRefs");
+        Ok(self.connected_refs.clone())
+    }
+
+    async fn list_reconnect_refs(
+        &self,
+        _context: &AppContext,
+    ) -> Result<Vec<String>, AppError> {
+        self.record("listReconnectRefs");
+        Ok(self.reconnect_refs.clone())
     }
 }

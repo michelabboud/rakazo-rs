@@ -9,17 +9,21 @@
 //! crate already depends on it, so the engine can join
 //! them to the gate and the queue).
 
+pub mod begin;
+mod begin_rows;
 pub mod cleanup_engine;
+pub mod complete;
 pub mod revoke;
 
 use std::future::Future;
 use std::time::Duration;
 
 use chrono::NaiveDateTime;
-use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use serde_json::{Value, json};
+use sqlx::{ConnectOptions, PgConnection, PgPool, Postgres, Row, Transaction};
 
 use rakazo_adapters::apps::provider::AppError;
+use rakazo_contracts::spaces::SpaceChangeKind;
 use rakazo_adapters::apps::registry::ProviderRegistry;
 use rakazo_adapters::apps::scope::{
     CleanupJobSpec, ConnectionOwner, PROVIDER_LOCK_TRANSACTION_MS,
@@ -63,6 +67,21 @@ pub enum ConnectionError {
     Provider(AppError),
     /// The caller's lease was lost (X1).
     Lease(crate::leases::LeaseError),
+    /// A refused state conflict (B4, B9, C4, O3).
+    Conflict(String),
+    /// The row is not the caller's to see (TS
+    /// `IsolationError`).
+    NotFound,
+    /// The Space's policy refuses the app (B1, B12, C13).
+    ToolNotAllowed(String),
+    /// The provider's answer cannot be used (B8, B9).
+    ServiceUnavailable(String),
+    /// The connector has no credentials configured (C1).
+    IntegrationNotConfigured,
+    /// The organization label is taken (B6).
+    NameTaken,
+    /// The app has no usable sign-in setup (B7).
+    AuthUnavailable,
 }
 
 impl std::fmt::Display for ConnectionError {
@@ -79,6 +98,19 @@ impl std::fmt::Display for ConnectionError {
             ConnectionError::Busy => f.write_str(BUSY_MESSAGE),
             ConnectionError::Provider(error) => write!(f, "{error}"),
             ConnectionError::Lease(error) => write!(f, "{error}"),
+            ConnectionError::Conflict(message) => f.write_str(message),
+            ConnectionError::NotFound => f.write_str("Not found"),
+            ConnectionError::ToolNotAllowed(message) => f.write_str(message),
+            ConnectionError::ServiceUnavailable(message) => f.write_str(message),
+            ConnectionError::IntegrationNotConfigured => {
+                f.write_str("Integration provider is not configured")
+            }
+            ConnectionError::NameTaken => f.write_str(
+                "A connection with this name already exists in the organization.",
+            ),
+            ConnectionError::AuthUnavailable => {
+                f.write_str("This app needs its own sign-in setup to connect.")
+            }
         }
     }
 }
@@ -94,6 +126,22 @@ impl From<sqlx::Error> for ConnectionError {
 impl From<crate::leases::LeaseError> for ConnectionError {
     fn from(error: crate::leases::LeaseError) -> Self {
         ConnectionError::Lease(error)
+    }
+}
+
+impl From<rakazo_adapters::apps::cleanup::CleanupError> for ConnectionError {
+    fn from(error: rakazo_adapters::apps::cleanup::CleanupError) -> Self {
+        match error {
+            rakazo_adapters::apps::cleanup::CleanupError::Database(inner) => {
+                ConnectionError::Database(inner)
+            }
+            rakazo_adapters::apps::cleanup::CleanupError::Provider(provider_error) => {
+                ConnectionError::Provider(provider_error)
+            }
+            rakazo_adapters::apps::cleanup::CleanupError::Conflict(message) => {
+                ConnectionError::Conflict(message)
+            }
+        }
     }
 }
 
@@ -168,6 +216,9 @@ pub struct ConnectionDeps {
     pub gate: ProviderGate,
     pub settings: IntegrationProviderSettings,
     pub registry: ProviderRegistry,
+    /// The RLS bypass key the audit appends inside
+    /// policy transactions ride (derived from the pool URL).
+    pub bypass_key: String,
 }
 
 impl ConnectionDeps {
@@ -184,11 +235,13 @@ impl ConnectionDeps {
         )
         .with_default("composio");
         let gate = ProviderGate::for_pool_max(pool.options().get_max_connections());
+        let bypass_key = bypass_key_for(&pool);
         Self {
             pool,
             gate,
             settings,
             registry,
+            bypass_key,
         }
     }
 
@@ -199,11 +252,13 @@ impl ConnectionDeps {
         settings: IntegrationProviderSettings,
         registry: ProviderRegistry,
     ) -> Self {
+        let bypass_key = bypass_key_for(&pool);
         Self {
             pool,
             gate,
             settings,
             registry,
+            bypass_key,
         }
     }
 }
@@ -423,6 +478,201 @@ where
     match outcome {
         Ok(result) => result,
         Err(_busy) => Err(ProviderLockError::Busy),
+    }
+}
+
+fn bypass_key_for(pool: &PgPool) -> String {
+    let url = pool.connect_options().to_url_lossy();
+    crate::row_security::rls_bypass_key(Some(url.as_str()))
+}
+
+/// Cut a string at `end` UTF-16 units without splitting a
+/// surrogate pair (TS `sliceWellFormed`).
+fn slice_well_formed(value: &str, end: usize) -> &str {
+    let mut units = 0usize;
+    let mut byte_idx = value.len();
+    for (index, ch) in value.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > end {
+            byte_idx = index;
+            break;
+        }
+        units += width;
+        byte_idx = index + ch.len_utf8();
+        if units == end {
+            break;
+        }
+    }
+    &value[..byte_idx]
+}
+
+/// A connection label from a catalog name (TS
+/// `connectionLabelFrom`): never blank (the provider's
+/// slug stands in) and short enough to leave room for
+/// `suffix`, which is kept whole. 80 UTF-16 units in all.
+pub fn connection_label_from(name: &str, fallback: &str, suffix: &str) -> String {
+    let trimmed = name.trim();
+    let base = if trimmed.is_empty() { fallback.trim() } else { trimmed };
+    let room = rakazo_contracts::integrations::CONNECTION_LABEL_MAX_LENGTH
+        .saturating_sub(suffix.encode_utf16().count());
+    format!("{}{}", slice_well_formed(base, room).trim_end(), suffix)
+}
+
+/// The wire shape of one connection (TS `connectionDto`).
+pub fn connection_dto(row: &ConnectionRow, managed_id: Option<&str>) -> Value {
+    let mut dto = json!({
+        "id": row.id,
+        "connectorId": row.connector_id,
+        "provider": row.provider,
+        "displayName": row.display_name,
+        "status": row.status,
+        "capabilities": [],
+        "createdAt": iso_utc(row.created_at),
+    });
+    if let Some(organization_id) = &row.organization_id {
+        dto["organization"] = json!(true);
+        dto["manageable"] = json!(managed_id == Some(organization_id.as_str()));
+    }
+    dto
+}
+
+fn iso_utc(value: NaiveDateTime) -> String {
+    let ms = rakazo_adapters::apps::cleanup::naive_to_unix_ms(value);
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .map(|value| value.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+        .unwrap_or_default()
+}
+
+/// Record a connection's creation as a security event
+/// (TS `connectionCreatedEvent` + `recordSecurityEvent`).
+pub async fn record_connection_created(
+    pool: &PgPool,
+    procedure: &str,
+    connection_id: &str,
+    user_id: &str,
+    space_id: &str,
+) {
+    let metadata: serde_json::Map<String, Value> = serde_json::json!({
+        "procedure": procedure,
+        "kind": "connection",
+        "connectionId": connection_id,
+    })
+    .as_object()
+    .expect("metadata object")
+    .clone();
+    let caller = crate::security_events::Caller::default();
+    let event = crate::security_events::SecurityEvent::new(
+        "credential.created",
+        &caller,
+        &metadata,
+    )
+    .with_user_space(Some(user_id), Some(space_id));
+    crate::security_events::record(pool, &event).await;
+}
+
+/// The analytics hook a connected row leaves (CON-11 open
+/// point): a no-op until the analytics package lands.
+pub fn on_tool_connected(_row: &ConnectionRow) {}
+
+/// Retire an expired hosted attempt while preserving its
+/// baseline for cleanup (E1): `pending`, slug ref,
+/// readable metadata, end passed, recorded list present,
+/// and no new account at the provider. The row becomes
+/// `revoked` and its hosted job is written at the end, in
+/// this transaction.
+pub async fn expire_hosted_sign_in(
+    conn: &mut PgConnection,
+    owner: &ConnectionOwner,
+    connector: &dyn rakazo_adapters::apps::provider::AppConnector,
+    context: &rakazo_adapters::apps::provider::AppContext,
+    row: &ConnectionRow,
+) -> ConnectionResult<bool> {
+    use rakazo_adapters::apps::cleanup::read_hosted_sign_in;
+    if row.status != "pending"
+        || row.provider_ref.as_deref() != Some(row.provider.as_str())
+    {
+        return Ok(false);
+    }
+    let Some(sign_in) = read_hosted_sign_in(&row.metadata) else {
+        return Ok(false);
+    };
+    let Some(expiry) = sign_in.expires_at_ms else {
+        return Ok(false);
+    };
+    if expiry > chrono::Utc::now().timestamp_millis() {
+        return Ok(false);
+    }
+    let Some(prior) = sign_in.prior_account_ids else {
+        return Ok(false);
+    };
+    let accounts = match connector
+        .list_account_ids_before_sign_in(context, &row.provider)
+        .await
+    {
+        Ok(Some(accounts)) => accounts,
+        Ok(None) => return Ok(false),
+        Err(error) => return Err(ConnectionError::Provider(error)),
+    };
+    if accounts.iter().any(|id| !prior.contains(id)) {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE connections SET status = 'revoked', \"updatedAt\" = clock_timestamp() \
+         WHERE id = $1",
+    )
+    .bind(&row.id)
+    .execute(&mut *conn)
+    .await?;
+    let payload = rakazo_adapters::apps::scope::ConnectionCleanup {
+        space_id: owner.space_id.clone(),
+        user_id: owner.user_id.clone(),
+        organization_id: owner.organization_id.clone(),
+        connector_id: row.connector_id.clone(),
+        provider: row.provider.clone(),
+        connection_id: Some(row.id.clone()),
+        ..Default::default()
+    };
+    let spec = rakazo_adapters::apps::scope::CleanupJobSpec::hosted_sign_in(
+        payload,
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expiry)
+            .unwrap_or_else(chrono::Utc::now),
+    );
+    crate::queue::PgJobQueue::enqueue_on(conn, &job_from_spec(&spec))
+        .await
+        .map_err(queue_sqlx)?;
+    Ok(true)
+}
+
+/// The integrations change signal (B16/C15/R10, TS
+/// `publishConnectionChange`): the actor's space, or
+/// every space of the organization. Publishing never
+/// fails the caller.
+pub async fn publish_integrations_change(
+    pool: &PgPool,
+    actor_space_id: &str,
+    organization_id: Option<&str>,
+) {
+    match organization_id {
+        Some(organization_id) => {
+            let spaces: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM spaces WHERE \"organizationId\" = $1")
+                    .bind(organization_id)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap_or_default();
+            for space_id in spaces {
+                crate::space_changes::publish(pool, &space_id, SpaceChangeKind::Integrations)
+                    .await;
+            }
+        }
+        None => {
+            crate::space_changes::publish(
+                pool,
+                actor_space_id,
+                SpaceChangeKind::Integrations,
+            )
+            .await;
+        }
     }
 }
 

@@ -156,6 +156,9 @@ pub enum AppError {
     /// The connector failed before issuing any remote
     /// delete (TS `remoteRevokePreDelete`).
     BeforeDelete(String),
+    /// The app has no usable sign-in configuration at
+    /// the provider yet (TS `ConnectorAuthUnavailableError`).
+    AuthUnavailable,
 }
 
 impl std::fmt::Display for AppError {
@@ -172,6 +175,9 @@ impl std::fmt::Display for AppError {
             AppError::NotSignedIn => f.write_str("not signed in"),
             AppError::Uncertain(message) => f.write_str(message),
             AppError::BeforeDelete(message) => f.write_str(message),
+            AppError::AuthUnavailable => {
+                f.write_str("This app needs its own sign-in setup to connect.")
+            }
         }
     }
 }
@@ -294,6 +300,10 @@ pub struct ConnectorTraits {
     /// no local row references (TS
     /// `revokeUnreferencedAccounts`).
     pub revoke_unreferenced: bool,
+    /// The connector can tell two accounts apart by a
+    /// person identity (TS `prepareAccountIdentityLookup`
+    /// / `connectedAccountIdentity`).
+    pub identity_lookup: bool,
 }
 
 /// One recorded app-side account (TS `ConnectedAccount`
@@ -377,6 +387,31 @@ pub struct ConnectorCallSpec {
     pub with_app: bool,
     pub with_catalog_schemas: bool,
 }
+
+/// What starting a sign-in produced (TS
+/// `ConnectionAuthProvider.begin`'s result).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BeginSignInResult {
+    /// The provider's state for this attempt: a request
+    /// id, an account id, or the app slug itself.
+    pub state: String,
+    /// The address to send the person to, when the
+    /// sign-in needs a browser.
+    pub authorization_url: Option<String>,
+    /// When a hosted link ends (ISO text), when the
+    /// provider gives the link an end.
+    pub expires_at: Option<String>,
+    /// Whether `complete` must finish the sign-in.
+    pub requires_completion: bool,
+}
+
+/// A prepared identity lookup (TS
+/// `prepareAccountIdentityLookup`'s returned function).
+pub type AccountIdentityLookup = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<String>, AppError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The account a ref-shaped removal call rides when a
 /// connector implements only the account-shaped surface.
@@ -605,6 +640,110 @@ pub trait AppConnector: Send + Sync {
         _provider: &str,
     ) -> Result<Option<Vec<String>>, AppError> {
         Ok(None)
+    }
+
+    /// Start a sign-in at the provider (TS
+    /// `begin({provider, redirectUrl}, context)`). The
+    /// default rides the account-shaped `begin`.
+    async fn begin_sign_in(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        redirect_url: &str,
+    ) -> Result<BeginSignInResult, AppError> {
+        let _ = redirect_url;
+        let request = BeginRequest {
+            connector: self.connector_id().to_string(),
+            user_id: context.user_id.clone(),
+            space_id: context.space_id.clone(),
+            organization_id: context.organization_id.clone(),
+        };
+        match self.begin(context, &request).await? {
+            BeginOutcome::Redirect { url } => Ok(BeginSignInResult {
+                state: provider.to_string(),
+                authorization_url: Some(url),
+                ..Default::default()
+            }),
+            BeginOutcome::SignInStarted { account }
+            | BeginOutcome::AlreadySignedIn { account } => Ok(BeginSignInResult {
+                state: account
+                    .provider_ref
+                    .clone()
+                    .unwrap_or_else(|| account.external_id.clone()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Finish a sign-in with the provider's code (TS
+    /// `complete({state, code}, context)`), under the lock.
+    async fn complete_sign_in(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        state: &str,
+        _code: Option<&str>,
+    ) -> Result<(), AppError> {
+        let account = synthetic_account(self.connector_id(), context, provider, state);
+        self.complete(context, &account).await
+    }
+
+    /// Resolve a ref to the concrete account id, skipping
+    /// excluded ids (TS `resolveConnectedAccountId` with
+    /// its exclude list).
+    async fn resolve_account_id_excluding(
+        &self,
+        context: &AppContext,
+        provider: &str,
+        reference: Option<&str>,
+        _exclude_ids: &[String],
+    ) -> Result<Option<String>, AppError> {
+        self.resolve_account_id_for_ref(
+            context,
+            provider,
+            reference.unwrap_or(provider),
+        )
+        .await
+    }
+
+    /// Prepare identity lookups for one app (TS
+    /// `prepareAccountIdentityLookup`).
+    async fn prepare_account_identity_lookup(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+    ) -> Result<Option<AccountIdentityLookup>, AppError> {
+        Ok(None)
+    }
+
+    /// The verified identity for one account ref (TS
+    /// `connectedAccountIdentity`).
+    async fn connected_account_identity(
+        &self,
+        _context: &AppContext,
+        _provider: &str,
+        _reference: &str,
+    ) -> Result<Option<String>, AppError> {
+        Ok(None)
+    }
+
+    /// Refs the provider reports as signed in; `None`
+    /// when the provider cannot say (TS
+    /// `listConnectedRefs`).
+    async fn list_connected_refs(
+        &self,
+        _context: &AppContext,
+    ) -> Result<Option<Vec<String>>, AppError> {
+        Ok(None)
+    }
+
+    /// Refs the provider reports as dead until the user
+    /// reconnects them (TS `listReconnectRefs`).
+    async fn list_reconnect_refs(
+        &self,
+        _context: &AppContext,
+    ) -> Result<Vec<String>, AppError> {
+        Ok(Vec::new())
     }
 
     async fn warm_directory(&self, _context: &AppContext) -> Result<(), AppError> {
