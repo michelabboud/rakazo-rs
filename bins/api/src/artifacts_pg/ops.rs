@@ -18,7 +18,7 @@ use rakazo_contracts::{
 
 use super::{ARTIFACT_COLS, PgArtifactRow, PgArtifactsStore, db_err, iso_of, unique_hex};
 use crate::{
-    artifact_storage::ArtifactReader,
+    artifact_storage::ArtifactRead,
     auth_guard::ActorContext,
     conversation_scope::{Chat, lock_chat, lock_membership, space_member_sql},
     pg_timestamp::utc_timestamp,
@@ -99,7 +99,7 @@ fn is_retryable_insert(err: &sqlx::Error) -> bool {
 pub(crate) struct Download {
     pub artifact: Artifact,
     pub etag: String,
-    pub reader: Option<ArtifactReader>,
+    pub reader: Option<ArtifactRead>,
 }
 
 impl PgArtifactsStore {
@@ -358,10 +358,10 @@ impl PgArtifactsStore {
         name: &str,
         reported_mime: &str,
         client_nonce: Option<&str>,
-        reader: &mut R,
+        reader: R,
     ) -> Result<Artifact, RpcError>
     where
-        R: AsyncRead + Unpin,
+        R: AsyncRead + Unpin + Send + 'static,
     {
         let chat = self
             .artifact_chat(actor, bot_id, group_id, expected_thread_id)
@@ -374,15 +374,13 @@ impl PgArtifactsStore {
         }
         let mime_type = rakazo_core::attachments::upload_mime(name, reported_mime)
             .map_err(|message| bad_request(&message))?;
-        let storage_key = unique_hex(16)?;
         let space_id = actor.actor.space_id.as_str();
-        let stored = self
+        let (storage_key, stored) = self
             .storage
-            .write_stream(
+            .write_stream_auto(
                 &self.pool,
                 self.keyring.as_deref(),
                 space_id,
-                &storage_key,
                 reader,
                 self.upload_limit,
             )

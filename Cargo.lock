@@ -2345,6 +2345,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "futures-util",
  "getrandom 0.3.4",

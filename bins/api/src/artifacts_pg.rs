@@ -186,13 +186,19 @@ impl PgArtifactsStore {
             Ok(limit) => limit,
             Err(message) => panic!("{message}"),
         };
-        Self {
+        let store = Self {
             pool,
             storage,
             keyring,
             fallback: Arc::new(Artifacts2Store::new_seeded()),
             upload_limit,
+        };
+        // T47-9: object storage without content keys is mixed
+        // plaintext and ciphertext and is refused at start.
+        if store.storage.has_object() && store.keyring.is_none() {
+            panic!("Storing artifacts in object storage needs content encryption keys");
         }
+        store
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -323,17 +329,10 @@ impl PgArtifactsStore {
         let size = i32::try_from(bytes.len())
             .map_err(|_| bad_request("Attachment exceeds the size limit"))?;
         let hash = sha256_hex(bytes);
-        let storage_key = unique_hex(16)?;
         let space_id = actor.actor.space_id.as_str();
-
-        self.storage
-            .write_bytes(
-                &self.pool,
-                self.keyring.as_deref(),
-                space_id,
-                &storage_key,
-                bytes,
-            )
+        let storage_key = self
+            .storage
+            .write_bytes_auto(&self.pool, self.keyring.as_deref(), space_id, bytes)
             .await?;
 
         self.insert_stored(

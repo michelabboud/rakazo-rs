@@ -11,6 +11,7 @@ pub mod admin;
 pub(crate) mod ai_recipients;
 pub mod app;
 pub mod app_association;
+pub mod artifact_object_store;
 pub mod artifact_routes_pg;
 pub mod artifact_storage;
 pub mod artifacts_pg;

@@ -32,7 +32,7 @@ use rakazo_contracts::{
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::{
-    artifact_storage::ArtifactReader,
+    artifact_storage::ArtifactRead,
     artifacts_pg::PgArtifactsStore,
     auth_guard::{ActorContext, TrustedOrigins},
     rpc::RpcError,
@@ -290,7 +290,7 @@ async fn upload(
         );
     }
     let expected_thread = expected_thread_id.as_deref().map(sid);
-    let mut reader = BodyReader::new(body);
+    let reader = BodyReader::new(body);
     let created = state
         .store
         .create_stream(
@@ -301,7 +301,7 @@ async fn upload(
             &name,
             &mime_type,
             client_nonce.as_deref(),
-            &mut reader,
+            reader,
         )
         .await;
     match created {
@@ -324,7 +324,7 @@ async fn upload(
 }
 
 struct DownloadState {
-    reader: ArtifactReader,
+    reader: ArtifactRead,
     first: Option<Bytes>,
 }
 

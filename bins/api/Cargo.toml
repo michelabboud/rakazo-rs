@@ -9,6 +9,7 @@ license.workspace = true
 axum = { workspace = true, features = ["ws"] }
 http-body = "1"
 http-body-util = "0.1"
+bytes = "1"
 getrandom = "0.3"
 libc = "0.2"
 tokio = { workspace = true }
