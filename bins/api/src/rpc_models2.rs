@@ -66,15 +66,7 @@ fn sid(value: &str) -> Id {
     Id::new(value.to_owned()).expect("seed id is non-empty without NUL")
 }
 
-/// TS `usableModelId`: trimmed, and blank/`"null"`/`"undefined"` count as unset.
-fn usable_model_id(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
+/// TS `usableModelId` lives in contracts (`model_secret::usable_model_id`).
 
 fn parse<T>(input: &Value, procedure: &str) -> Result<T, RpcError>
 where
@@ -1350,7 +1342,7 @@ impl Models2Store {
                 "models.setDefault: provider is required",
             ));
         }
-        let Some(model_id) = usable_model_id(&parsed.model_id) else {
+        let Some(model_id) = rakazo_contracts::model_secret::usable_model_id(&parsed.model_id) else {
             return Err(RpcError::bad_request("Choose a model"));
         };
         let mut inner = self.lock();
