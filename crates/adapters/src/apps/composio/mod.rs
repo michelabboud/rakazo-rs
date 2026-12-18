@@ -5,10 +5,14 @@
 //! it leaves (E4).
 
 pub mod accounts;
+pub mod calendar;
+pub mod calendar_google;
+pub mod calendar_outlook;
 pub mod client;
 pub mod directory;
 pub mod errors;
 pub mod sessions;
+pub mod windows_zones;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +71,12 @@ impl ComposioConnector {
             sessions,
             directory,
         }
+    }
+
+    /// The connected-calendars provider over the same
+    /// client (TS `connector.calendarProvider`, CON-25).
+    pub fn calendar_provider(&self) -> calendar::ComposioCalendars {
+        calendar::ComposioCalendars::new(self.client.clone())
     }
 
     fn owner(context: &AppContext) -> String {
