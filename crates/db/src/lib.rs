@@ -50,6 +50,7 @@ pub mod device_connections;
 pub mod account_export;
 pub mod account_import;
 pub mod device_invocations;
+pub mod pages;
 pub mod paired_devices;
 pub mod pg_row;
 pub mod pg_timestamp;

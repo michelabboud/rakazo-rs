@@ -287,10 +287,7 @@ impl ProviderLiveLists for LocalProbeSource {
                 api_protocol: None,
                 catalog_probe: true,
             };
-            match list_models(&query.http, &query.policy, &input).await {
-                Ok(ids) => Some(ids),
-                Err(_) => None,
-            }
+            list_models(&query.http, &query.policy, &input).await.ok()
         })
     }
 }

@@ -231,7 +231,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn b64url_encode(data: &[u8]) -> String {
+pub(crate) fn b64url_encode(data: &[u8]) -> String {
     let mut out = String::new();
     for chunk in data.chunks(3) {
         let b = [
@@ -252,7 +252,7 @@ fn b64url_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64url_decode(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64url_decode(value: &str) -> Option<Vec<u8>> {
     let mut vals = Vec::with_capacity(value.len());
     for ch in value.bytes() {
         let v = match ch {
@@ -313,7 +313,7 @@ fn b64_encode(data: &[u8]) -> String {
 
 /// TS `PageTitleSchema`: control chars and whitespace runs fold to one
 /// space, then trim; result must be 1..=200 chars.
-fn normalize_title(raw: &str) -> Result<String, RpcError> {
+pub(crate) fn normalize_title(raw: &str) -> Result<String, RpcError> {
     let mut out = String::new();
     let mut pending_space = false;
     for ch in raw.chars() {
