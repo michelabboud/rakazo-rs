@@ -1124,7 +1124,7 @@ pub enum ComputerProviderError {
     InvalidSettings(String),
 }
 
-fn optional_trimmed(value: Option<&String>) -> Option<String> {
+pub(crate) fn optional_trimmed(value: Option<&String>) -> Option<String> {
     value.and_then(|v| {
         let trimmed = v.trim();
         if trimmed.is_empty() {
@@ -1135,13 +1135,13 @@ fn optional_trimmed(value: Option<&String>) -> Option<String> {
     })
 }
 
-enum ParsedValue {
+pub(crate) enum ParsedValue {
     Text(Option<String>),
     Map(Option<HashMap<String, String>>),
     Int(Option<u64>),
 }
 
-fn parse_binding(
+pub(crate) fn parse_binding(
     binding: &EnvBinding,
     source: &HashMap<String, String>,
 ) -> Result<ParsedValue, ComputerProviderError> {
@@ -1200,7 +1200,7 @@ fn parse_binding(
     }
 }
 
-fn assign(options: &mut SandboxProviderOptions, option: &str, value: ParsedValue) -> bool {
+pub(crate) fn assign(options: &mut SandboxProviderOptions, option: &str, value: ParsedValue) -> bool {
     match (option, value) {
         ("e2bApiKey", ParsedValue::Text(v)) => options.e2b_api_key = v,
         ("novitaApiKey", ParsedValue::Text(v)) => options.novita_api_key = v,
@@ -1275,7 +1275,7 @@ fn assign(options: &mut SandboxProviderOptions, option: &str, value: ParsedValue
     true
 }
 
-fn option_is_set(options: &SandboxProviderOptions, option: &str) -> bool {
+pub(crate) fn option_is_set(options: &SandboxProviderOptions, option: &str) -> bool {
     // Text options count as set when Some (raw "" is set, matching TS `raw`);
     // map/int options when Some. Every binding's option is assigned above.
     match option {
@@ -1434,6 +1434,12 @@ impl NoneSandboxProvider {
         Self {
             message: NO_SANDBOX_MESSAGE.to_string(),
         }
+    }
+
+    /// The none provider with `message` as its failure text (the
+    /// sandbox factory's unavailable sentence).
+    pub fn with_message(message: String) -> Self {
+        Self { message }
     }
 
     fn fail<T>(&self) -> Result<T, SandboxError> {
@@ -3147,6 +3153,13 @@ pub fn create(
     kind: &str,
     options: &SandboxProviderOptions,
 ) -> Result<CreatedProvider, ComputerProviderError> {
+    // The sandbox factory (TOOL-44) answers kinds with no Rust
+    // provider yet and kinds missing required settings.
+    if is_known_kind(kind)
+        && let Some(Ok(provider)) = crate::sandbox::decide(kind, options, None)
+    {
+        return Ok(provider);
+    }
     match kind {
         "fake" => Ok(CreatedProvider::Fake(FakeSandboxProvider::new())),
         "none" => Ok(CreatedProvider::None(NoneSandboxProvider::new())),
@@ -3835,25 +3848,32 @@ mod tests {
             resolve_options("hyper-v", &HashMap::new()).unwrap_err(),
             ComputerProviderError::UnknownKind("hyper-v".to_string())
         );
+        // TOOL-44: kinds with no Rust provider yet boot as the none
+        // provider named by the factory sentence, not an error.
         for kind in ["boat", "e2b", "kubernetes", "desktop"] {
-            assert_eq!(
-                create(kind, &SandboxProviderOptions::default()).unwrap_err(),
-                ComputerProviderError::NotYetPorted {
-                    kind: kind.to_string(),
-                    detail: "live provider port pending".to_string(),
-                },
-                "{kind}"
-            );
+            let CreatedProvider::None(provider) =
+                create(kind, &SandboxProviderOptions::default()).unwrap()
+            else {
+                panic!("{kind} must boot as none");
+            };
+            assert!(provider.message.contains(&format!("SANDBOX_PROVIDER={kind}")), "{kind}: {}", provider.message);
+            assert!(provider.message.starts_with("Computers unavailable:"), "{kind}: {}", provider.message);
         }
-        // Missing env still fails before the not-yet-ported live create.
+        // Missing env still fails in resolve before the factory.
         assert!(matches!(
             create_from_env("e2b", &HashMap::new()),
             Err(ComputerProviderError::MissingRequiredEnv { .. })
         ));
-        let with_key = create_from_env("e2b", &source(&[("E2B_API_KEY", "k")])).unwrap_err();
-        assert!(matches!(
-            with_key,
-            ComputerProviderError::NotYetPorted { .. }
-        ));
+        // With its key, e2b still boots as none until TOOL-45 lands it.
+        let CreatedProvider::None(provider) =
+            create_from_env("e2b", &source(&[("E2B_API_KEY", "k")])).unwrap()
+        else {
+            panic!("e2b with key must boot as none");
+        };
+        assert!(
+            provider.message.contains("SANDBOX_PROVIDER=e2b"),
+            "{}",
+            provider.message
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod cloud_agents;
 pub mod computers;
 pub mod connectors;
 pub mod object_storage;
+pub mod sandbox;
 pub mod context;
 pub mod experiments;
 pub mod fake_sandbox;

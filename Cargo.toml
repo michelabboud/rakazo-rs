@@ -27,7 +27,7 @@ license = "Apache-2.0"
 # Versions pinned from docs/03-rust-stack.md (verified latest stable, Dec 2026).
 # Wave 1 (Ember) creates the member crates and wires these in.
 [workspace.dependencies]
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54", features = ["full", "test-util"] }
 axum = "0.8"
 tower = "0.5"
 tower-http = "0.7"
