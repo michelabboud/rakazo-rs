@@ -211,6 +211,8 @@ pub async fn record_action(
 ) {
     let kind = match kind {
         "write_file" => rakazo_contracts::computers::ComputerCommandKind::WriteFile,
+        "open_path" => rakazo_contracts::computers::ComputerCommandKind::OpenPath,
+        "launch_app" => rakazo_contracts::computers::ComputerCommandKind::LaunchApp,
         _ => rakazo_contracts::computers::ComputerCommandKind::AttachFile,
     };
     let command = rakazo_contracts::computers::ComputerCommand {

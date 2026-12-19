@@ -136,6 +136,8 @@ fn scope(fx: &Fx, trigger: &str) -> RunToolScope {
         phone_place_enabled: false,
         computer_off: false,
         model_sees_images: false,
+        graphical_tools_allowed: false,
+        in_computer_mode: false,
     }
 }
 
@@ -243,6 +245,8 @@ fn ctx_lease_scope(ctx: &RunToolContext) -> RunToolScope {
         phone_place_enabled: false,
         computer_off: false,
         model_sees_images: false,
+        graphical_tools_allowed: false,
+        in_computer_mode: false,
     }
 }
 

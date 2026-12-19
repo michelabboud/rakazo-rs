@@ -638,17 +638,34 @@ pub(super) async fn handle_run_continue(
                         }
                         break;
                     }
-                    AgentRuntimeEvent::Takeover { .. } => {
-                        match store
-                            .transition_fenced(&run_id, RunStatus::WaitingTakeover, fence)
-                            .await
-                            .map_err(err_string)?
-                        {
-                            true => {
-                                fence += 1;
-                                fence_shared.store(fence, Ordering::SeqCst);
+                    AgentRuntimeEvent::Takeover { reason, .. } => {
+                        // TOOL-18: the lease hold, sleep scheduling and
+                        // card posting live in the screen takeover
+                        // completion; the transition it ends with waits.
+                        if let Some(executor) = &pg_executor {
+                            let paused = crate::run_tools::screen::takeover::pause_for_takeover_event(
+                                executor, store, &run_id, fence, reason,
+                            )
+                            .await;
+                            crate::run_turn::pause::apply_pause_outcome(
+                                paused,
+                                &mut fence,
+                                &fence_shared,
+                                &lease_lost,
+                                &run_id,
+                            );
+                        } else {
+                            match store
+                                .transition_fenced(&run_id, RunStatus::WaitingTakeover, fence)
+                                .await
+                                .map_err(err_string)?
+                            {
+                                true => {
+                                    fence += 1;
+                                    fence_shared.store(fence, Ordering::SeqCst);
+                                }
+                                false => lease_lost.store(true, Ordering::SeqCst),
                             }
-                            false => lease_lost.store(true, Ordering::SeqCst),
                         }
                         break;
                     }

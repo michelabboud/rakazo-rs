@@ -172,6 +172,8 @@ fn scope(fx: &Fx, trigger: &str, uc: &UcScope, routine_id: Option<String>) -> Ru
         phone_place_enabled: false,
         computer_off: false,
         model_sees_images: false,
+        graphical_tools_allowed: false,
+        in_computer_mode: false,
     }
 }
 

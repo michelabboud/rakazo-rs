@@ -149,6 +149,8 @@ fn scope(fx: &Fx, user: &str, thread: &str) -> RunToolScope {
         phone_place_enabled: true,
         computer_off: false,
         model_sees_images: false,
+        graphical_tools_allowed: false,
+        in_computer_mode: false,
     }
 }
 

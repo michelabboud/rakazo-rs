@@ -71,6 +71,22 @@ impl PgRunStore {
             )
             .await
             .map_err(db_err)?;
+        } else if matches!(
+            outcome,
+            RunStatus::WaitingInput | RunStatus::WaitingTakeover
+        ) {
+            // Non-terminal mirror: canonical status follows the pause
+            // (TS `pauseForTakeover` sets the run row itself), with
+            // completedAt left unset as on the approval pause.
+            sqlx::query(
+                "UPDATE runs SET status = $2, \"updatedAt\" = statement_timestamp() \
+                 WHERE id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')",
+            )
+            .bind(run_id)
+            .bind(status_str(outcome))
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
         }
         Ok(())
     }

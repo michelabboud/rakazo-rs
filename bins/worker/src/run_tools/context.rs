@@ -61,6 +61,9 @@ pub struct ToolDeps {
     /// The concrete paired-computer gateway (ACC-24),
     /// for browser-route issuance (TOOL-43, T43-14).
     pub paired_computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
+    /// The purchase check counted before a screen
+    /// press (TOOL-18 T18-7; BIL-18 lands the real one).
+    pub payment_gate: Arc<dyn super::screen::PaymentCheck>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -93,6 +96,7 @@ impl ToolDeps {
             phone_calls: None,
             computer_lifecycle: None,
             paired_computers: None,
+            payment_gate: Arc::new(super::screen::NoPaymentCheck),
         }
     }
 }
@@ -315,6 +319,13 @@ pub struct RunToolScope {
     /// Whether the run's model sees images (TOOL-16
     /// T16-6), resolved at turn load.
     pub model_sees_images: bool,
+    /// Whether the screen tools are offered (TOOL-18
+    /// T18-1): graphical kind, model sees images, the
+    /// computer is not off or held for a takeover.
+    pub graphical_tools_allowed: bool,
+    /// Whether this turn runs in computer mode
+    /// (TOOL-18 T18-1), which of the mode tools offers.
+    pub in_computer_mode: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -483,6 +494,16 @@ pub struct RunToolContext {
     /// Whether the run's model sees images (TOOL-16
     /// T16-6), from the turn scope.
     pub model_sees_images: bool,
+    /// Whether the screen tools are offered
+    /// (TOOL-18 T18-1), from the turn scope.
+    pub graphical_tools_allowed: bool,
+    /// Whether this turn runs in computer mode
+    /// (TOOL-18 T18-1), from the turn scope.
+    pub in_computer_mode: bool,
+    /// Screen state between this run's screen calls
+    /// (TOOL-18): control fence, owed look, last
+    /// frame, unchanged streak.
+    pub screen: std::sync::Mutex<super::screen::ScreenState>,
     /// The run's computer (TOOL-43), started lazily by
     /// the first computer tool; canonical runs with a
     /// lifecycle wired only.
@@ -566,6 +587,9 @@ impl RunToolContext {
             phone_place_enabled: scope.phone_place_enabled,
             computer_off: scope.computer_off,
             model_sees_images: scope.model_sees_images,
+            graphical_tools_allowed: scope.graphical_tools_allowed,
+            in_computer_mode: scope.in_computer_mode,
+            screen: std::sync::Mutex::new(super::screen::ScreenState::default()),
             computer,
             computer_lease_cell,
             computer_lease_paused,

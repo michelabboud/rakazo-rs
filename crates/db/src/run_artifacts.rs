@@ -16,10 +16,10 @@ use std::sync::Arc;
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::integrations::MCP_APP_MIME_TYPE;
 use rakazo_contracts::threads_attachments::{
-    ARTIFACT_DESCRIPTION_MAX_LENGTH, ARTIFACT_NAME_MAX_LENGTH, attachment_max_bytes,
-    attachment_size_label, attachment_stored_name,
+    ARTIFACT_DESCRIPTION_MAX_LENGTH, ARTIFACT_NAME_MAX_LENGTH, ATTACHMENT_IMAGE_MIME_TYPES,
+    attachment_max_bytes, attachment_size_label, attachment_stored_name,
     infer_attachment_mime_type, is_allowed_attachment_mime_type, is_attachment_image_mime_type,
-    slice_well_formed, step_screenshot_mime_type, ATTACHMENT_IMAGE_MIME_TYPES,
+    slice_well_formed, step_screenshot_mime_type,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -157,6 +157,98 @@ fn hidden_mime_types() -> Vec<String> {
             .map(|image| step_screenshot_mime_type(image)),
     );
     hidden
+}
+
+/// The owner a step screenshot is kept under.
+pub struct ScreenshotOwner<'a> {
+    pub space_id: &'a str,
+    pub user_id: &'a str,
+    pub bot_id: &'a str,
+    pub group_id: Option<&'a str>,
+    pub run_id: &'a str,
+}
+
+/// Keep a step screenshot as a hidden artifact (TS
+/// `storeStepScreenshot` over `storeHiddenArtifact`):
+/// one copy per content per owner, named `screenshot`
+/// under the step-screenshot mime type; a failed row
+/// insert removes the stored bytes again.
+pub async fn store_step_screenshot(
+    deps: &FileDeps,
+    owner: &ScreenshotOwner<'_>,
+    image_mime_type: &str,
+    bytes: &[u8],
+) -> Result<String, AttachError> {
+    let ScreenshotOwner {
+        space_id,
+        user_id,
+        bot_id,
+        group_id,
+        run_id,
+    } = owner;
+    let (space_id, user_id, bot_id, group_id, run_id) =
+        (*space_id, *user_id, *bot_id, *group_id, *run_id);
+    let mime_type = step_screenshot_mime_type(image_mime_type);
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    let member_user_id = private_member_of_run(&deps.pool, run_id)
+        .await
+        .map_err(AttachError::Db)?;
+    let existing: Option<String> = sqlx::query_scalar(
+        r#"SELECT id FROM artifacts
+           WHERE "spaceId" = $1 AND "userId" = $2 AND "botId" = $3
+             AND "groupId" IS NOT DISTINCT FROM $4
+             AND "memberUserId" IS NOT DISTINCT FROM $5
+             AND hash = $6 AND "mimeType" = $7
+           LIMIT 1"#,
+    )
+    .bind(space_id)
+    .bind(user_id)
+    .bind(bot_id)
+    .bind(group_id)
+    .bind(member_user_id.as_deref())
+    .bind(&hash)
+    .bind(&mime_type)
+    .fetch_optional(&deps.pool)
+    .await
+    .map_err(DbError::from)?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let storage_key = hex_bytes(16);
+    deps.files
+        .write_bytes(
+            &deps.pool,
+            deps.ring.as_deref(),
+            space_id,
+            &storage_key,
+            bytes,
+        )
+        .await?;
+    let artifact_id = format!("art_{}", hex_bytes(12));
+    let inserted = sqlx::query(
+        r#"INSERT INTO "artifacts"
+           ("id", "spaceId", "botId", "groupId", "userId", "runId", "memberUserId",
+            "name", "mimeType", "size", "hash", "storageKey")
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'screenshot',$8,$9,$10,$11)"#,
+    )
+    .bind(&artifact_id)
+    .bind(space_id)
+    .bind(bot_id)
+    .bind(group_id)
+    .bind(user_id)
+    .bind(run_id)
+    .bind(member_user_id.as_deref())
+    .bind(&mime_type)
+    .bind(bytes.len() as i64)
+    .bind(&hash)
+    .bind(&storage_key)
+    .execute(&deps.pool)
+    .await;
+    if let Err(error) = inserted {
+        deps.files.remove_bytes(space_id, &storage_key).await;
+        return Err(AttachError::Db(DbError::from(error)));
+    }
+    Ok(artifact_id)
 }
 
 /// Take the family's advisory lock inside `tx` (PAG-4 S6): the

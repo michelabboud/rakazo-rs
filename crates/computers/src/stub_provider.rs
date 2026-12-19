@@ -80,6 +80,10 @@ pub struct StubProvider {
     pub stopped_list: Arc<Mutex<Option<Vec<ComputerFileEntry>>>>,
     /// Scripted stopped-snapshot read when set.
     pub stopped_read: Arc<Mutex<Option<StoppedRead>>>,
+    /// Computer actions handed to `act`, one batch per call (TOOL-18 tests).
+    pub act_batches: Arc<Mutex<Vec<Vec<rakazo_adapters::computers::ComputerAction>>>>,
+    /// How many times `observe` was called.
+    pub observe_calls: Arc<Mutex<usize>>,
 }
 
 impl Default for StubProvider {
@@ -113,6 +117,8 @@ impl StubProvider {
             provision_hook: None,
             stopped_list: Arc::new(Mutex::new(None)),
             stopped_read: Arc::new(Mutex::new(None)),
+            act_batches: Arc::new(Mutex::new(Vec::new())),
+            observe_calls: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -343,6 +349,7 @@ impl SandboxProvider for StubProvider {
         computer: &ComputerRef,
         context: &AdapterContext,
     ) -> Result<ComputerObservation, SandboxError> {
+        *self.observe_calls.lock().expect("observe lock") += 1;
         delegate!(self.observe(computer, context))
     }
 
@@ -352,6 +359,10 @@ impl SandboxProvider for StubProvider {
         request: ComputerActionRequest,
         context: &AdapterContext,
     ) -> Result<ComputerActionResult, SandboxError> {
+        self.act_batches
+            .lock()
+            .expect("act lock")
+            .push(request.actions.clone());
         delegate!(self.act(computer, request, context))
     }
 

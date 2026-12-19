@@ -932,6 +932,59 @@ pub fn ask_info_from_result(value: &Value) -> Option<AskInfo> {
     })
 }
 
+/// What a request_takeover pause carries to the loop
+/// (TOOL-18): the calling execution and the reason the
+/// person is asked to take the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeoverInfo {
+    pub execution_id: String,
+    pub reason: String,
+}
+
+/// The terminating result request_takeover returns
+/// (`details.takeover = "paused"`), mirroring
+/// [`ask_paused_result`].
+pub fn takeover_paused_result(execution_id: &str, reason: &str) -> Value {
+    serde_json::json!({
+        "kind": "agent_tool_result",
+        "content": [{ "type": "text", "text": "Takeover requested." }],
+        "details": {
+            "takeover": "paused",
+            "executionId": execution_id,
+            "reason": reason,
+        },
+        "terminate": true,
+    })
+}
+
+/// Reads a request_takeover pause back out of a
+/// [`takeover_paused_result`].
+pub fn takeover_info_from_result(value: &Value) -> Option<TakeoverInfo> {
+    let record = value.as_object()?;
+    if record.get("kind")?.as_str()? != "agent_tool_result" {
+        return None;
+    }
+    if record.get("terminate").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let details = record.get("details")?.as_object()?;
+    if details.get("takeover")?.as_str()? != "paused" {
+        return None;
+    }
+    Some(TakeoverInfo {
+        execution_id: details
+            .get("executionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        reason: details
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
 /// Loop-guard state carried across calls of one run (TS `ctx.state`):
 /// the streak, the over-limit counter, and each finished call's result
 /// fingerprint by execution id.

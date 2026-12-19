@@ -38,6 +38,7 @@ pub mod runs;
 pub mod secret_values;
 pub mod sites;
 pub mod telephony;
+pub mod computer_actions;
 pub mod workspace_paths;
 
 #[cfg(test)]

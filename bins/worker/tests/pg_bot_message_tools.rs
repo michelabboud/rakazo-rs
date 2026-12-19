@@ -200,6 +200,8 @@ fn scope(fx: &Fx, k: &ScopeKnobs) -> RunToolScope {
         phone_place_enabled: false,
         computer_off: false,
         model_sees_images: false,
+        graphical_tools_allowed: false,
+        in_computer_mode: false,
     }
 }
 

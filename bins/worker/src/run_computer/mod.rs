@@ -419,6 +419,16 @@ impl RunComputer {
         self.inner.held_for_takeover.store(held, Ordering::SeqCst);
     }
 
+    pub fn held_for_takeover(&self) -> bool {
+        self.inner.held_for_takeover.load(Ordering::SeqCst)
+    }
+
+    /// Hold the execution lease a day for a takeover
+    /// pause (TS `holdComputerExecutionLeaseForTakeover`).
+    pub async fn pause_for_takeover(&self) -> Result<bool, rakazo_db::error::DbError> {
+        release::pause_for_takeover(&self.inner).await
+    }
+
     pub fn set_resume_checkpoint(&self, resume: bool) {
         self.inner.resume_checkpoint.store(resume, Ordering::SeqCst);
     }
