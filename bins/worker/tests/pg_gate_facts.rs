@@ -143,6 +143,7 @@ fn ctx(pool: &PgPool, fx: &Fx) -> Arc<RunToolContext> {
         model_sees_images: false,
         graphical_tools_allowed: false,
         in_computer_mode: false,
+        page_browser_allowed: false,
         },
         AbortSignal::new(),
         Default::default(),

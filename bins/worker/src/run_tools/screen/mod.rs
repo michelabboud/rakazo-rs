@@ -34,6 +34,11 @@ pub trait PaymentCheck: Send + Sync {
         ctx: &RunToolContext,
         call: &super::reply::ToolCall,
     ) -> Option<String>;
+
+    /// Stop counting a purchase whose press clearly
+    /// never happened (TOOL-19 J2): the page refused
+    /// the step, or the code claim refused first.
+    async fn release_payment(&self, _ctx: &RunToolContext, _call: &super::reply::ToolCall) {}
 }
 
 /// The default payment check: no purchase is counted.
@@ -60,6 +65,13 @@ pub struct ScreenState {
     pub must_look: bool,
     pub last_frame_id: Option<String>,
     pub streak: UnchangedVisualStreak,
+    /// Where the page browser last reported the
+    /// page (TOOL-19 T19-10): the run's own record,
+    /// never matched against hidden page text.
+    pub page_url: Option<String>,
+    /// A failed or unsure browser step may have
+    /// moved the page (T19-10).
+    pub page_url_uncertain: bool,
 }
 
 /// The screen state cell on the run context.

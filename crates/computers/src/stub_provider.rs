@@ -53,6 +53,11 @@ pub struct StubProvider {
     pub environment_value: Arc<Mutex<Option<NativeEnvironment>>>,
     /// `page_browser` answer when set.
     pub page_browser_value: Option<PageBrowserResult>,
+    /// Scripted `page_browser` answers, consumed in
+    /// order before `page_browser_value` (TOOL-19 tests).
+    pub page_browser_script: Arc<Mutex<VecDeque<Result<PageBrowserResult, SandboxError>>>>,
+    /// Every `page_browser` command received (TOOL-19 tests).
+    pub page_browser_calls: Arc<Mutex<Vec<PageBrowserCommand>>>,
     /// Recorded delegating calls, in order.
     pub calls: Arc<Mutex<Vec<String>>>,
     /// Deleted machines, as `(provider, machine_id)`.
@@ -106,6 +111,8 @@ impl StubProvider {
             provision_kind_answer: None,
             environment_value: Arc::new(Mutex::new(None)),
             page_browser_value: None,
+            page_browser_script: Arc::new(Mutex::new(VecDeque::new())),
+            page_browser_calls: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             delete_calls: Arc::new(Mutex::new(Vec::new())),
             provision_script: Arc::new(Mutex::new(VecDeque::new())),
@@ -494,6 +501,18 @@ impl SandboxProvider for StubProvider {
         request: PageBrowserCommand,
         context: &AdapterContext,
     ) -> Option<Result<PageBrowserResult, SandboxError>> {
+        self.page_browser_calls
+            .lock()
+            .expect("page browser calls lock")
+            .push(request.clone());
+        if let Some(scripted) = self
+            .page_browser_script
+            .lock()
+            .expect("page browser script lock")
+            .pop_front()
+        {
+            return Some(scripted);
+        }
         match &self.page_browser_value {
             Some(result) => Some(Ok(result.clone())),
             None => delegate!(self.page_browser(computer, request, context)),

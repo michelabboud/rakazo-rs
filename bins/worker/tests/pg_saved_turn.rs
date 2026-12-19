@@ -552,6 +552,7 @@ async fn pg_turn_wiring_capture_save_requeue() {
         model_sees_images: false,
         graphical_tools_allowed: false,
         in_computer_mode: false,
+        page_browser_allowed: false,
         };
 
         let mut request = AgentRunRequest {

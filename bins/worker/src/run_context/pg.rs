@@ -620,7 +620,7 @@ impl Loader<'_> {
                 user_computer_screen: facts.user_computer_screen,
                 media_images_enabled,
                 media_video_enabled,
-                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup, phone_read_enabled, phone_place_enabled, computer_off: facts.computer_off, model_sees_images: false, graphical_tools_allowed: crate::run_tools::screen::lease::graphical_tools_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off, false).await, in_computer_mode: false,
+                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup, phone_read_enabled, phone_place_enabled, computer_off: facts.computer_off, model_sees_images: false, graphical_tools_allowed: crate::run_tools::screen::lease::graphical_tools_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off, false).await, in_computer_mode: false, page_browser_allowed: crate::run_tools::browser::page_browser_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off).await,
             }
         };
         let Scope {

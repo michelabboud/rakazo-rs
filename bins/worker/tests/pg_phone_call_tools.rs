@@ -151,6 +151,7 @@ fn scope(fx: &Fx, user: &str, thread: &str) -> RunToolScope {
         model_sees_images: false,
         graphical_tools_allowed: false,
         in_computer_mode: false,
+        page_browser_allowed: false,
     }
 }
 

@@ -284,6 +284,7 @@ fn scope(fx: &Fx, knobs: &Knobs) -> RunToolScope {
         model_sees_images: true,
         graphical_tools_allowed: knobs.graphical,
         in_computer_mode: knobs.in_computer,
+        page_browser_allowed: false,
     }
 }
 

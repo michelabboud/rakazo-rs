@@ -255,6 +255,7 @@ fn scope(fx: &Fx, trigger: &str, images_enabled: bool, video_enabled: bool) -> R
         model_sees_images: false,
         graphical_tools_allowed: false,
         in_computer_mode: false,
+        page_browser_allowed: false,
     }
 }
 

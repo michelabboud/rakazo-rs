@@ -64,6 +64,10 @@ pub struct ToolDeps {
     /// The purchase check counted before a screen
     /// press (TOOL-18 T18-7; BIL-18 lands the real one).
     pub payment_gate: Arc<dyn super::screen::PaymentCheck>,
+    /// Resolves the browser's saved-value fills
+    /// (TOOL-19 contract; ORG-24/BIL-17 register
+    /// theirs). Absent, every fill is unavailable.
+    pub fill_values: Option<Arc<dyn super::browser::fill::FillValues>>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -97,6 +101,7 @@ impl ToolDeps {
             computer_lifecycle: None,
             paired_computers: None,
             payment_gate: Arc::new(super::screen::NoPaymentCheck),
+            fill_values: None,
         }
     }
 }
@@ -326,6 +331,10 @@ pub struct RunToolScope {
     /// Whether this turn runs in computer mode
     /// (TOOL-18 T18-1), which of the mode tools offers.
     pub in_computer_mode: bool,
+    /// Whether the page browser tools are offered
+    /// (TOOL-19 T19-1): a graphical computer with a
+    /// page browser, not off. Computed at turn load.
+    pub page_browser_allowed: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -500,6 +509,9 @@ pub struct RunToolContext {
     /// Whether this turn runs in computer mode
     /// (TOOL-18 T18-1), from the turn scope.
     pub in_computer_mode: bool,
+    /// Whether the page browser tools are offered
+    /// (TOOL-19 T19-1), from the turn scope.
+    pub page_browser_allowed: bool,
     /// Screen state between this run's screen calls
     /// (TOOL-18): control fence, owed look, last
     /// frame, unchanged streak.
@@ -589,6 +601,7 @@ impl RunToolContext {
             model_sees_images: scope.model_sees_images,
             graphical_tools_allowed: scope.graphical_tools_allowed,
             in_computer_mode: scope.in_computer_mode,
+            page_browser_allowed: scope.page_browser_allowed,
             screen: std::sync::Mutex::new(super::screen::ScreenState::default()),
             computer,
             computer_lease_cell,
