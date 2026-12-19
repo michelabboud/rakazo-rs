@@ -19,6 +19,10 @@ pub mod exec_computer;
 pub mod image_computer;
 pub mod linux_desktop;
 pub mod provider_env;
+pub mod remote_archive;
+pub mod remote_core;
+pub mod remote_desktop;
+pub mod remote_page;
 pub mod tar_stream;
 pub mod workspace_shell;
 
