@@ -29,6 +29,7 @@ pub mod effect_uncertain;
 pub mod instruction_diff;
 pub mod messages;
 pub mod messaging_commands;
+pub mod node;
 pub mod phone_numbers;
 pub mod realtime_voice;
 pub mod review_predicates;

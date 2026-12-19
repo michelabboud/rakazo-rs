@@ -19,6 +19,7 @@ getrandom = "0.3"
 rakazo-contracts = { path = "../contracts" }
 rakazo-adapters = { path = "../adapters" }
 rakazo-db = { path = "../db" }
+rakazo-auth = { path = "../auth" }
 sqlx = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }

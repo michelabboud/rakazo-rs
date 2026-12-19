@@ -40,11 +40,10 @@ use rakazo_worker::audit_log;
 use rakazo_worker::cleanup;
 use rakazo_worker::cloud_agent_connections;
 use rakazo_worker::cloud_agent_poll;
-use rakazo_worker::phone_calls;
-use rakazo_worker::connection_cleanup;
+use rakazo_worker::computer_control_expire;
 use rakazo_worker::config;
+use rakazo_worker::connection_cleanup;
 use rakazo_worker::device_expire;
-use rakazo_worker::page_app_unused;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
@@ -52,12 +51,14 @@ use rakazo_worker::media;
 use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_credential_cleanup;
 use rakazo_worker::messaging_delivery;
+use rakazo_worker::page_app_unused;
+use rakazo_worker::phone_calls;
 use rakazo_worker::routines;
-use rakazo_worker::secret_cleanup_pg;
-use rakazo_worker::watches;
 use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
+use rakazo_worker::secret_cleanup_pg;
 use rakazo_worker::telemetry;
+use rakazo_worker::watches;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -201,6 +202,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             device_expire::device_expire_handler(pool.clone()),
         );
         registry.register(
+            computer_control_expire::TASK,
+            computer_control_expire::handler(pool.clone()),
+        );
+        registry.register(
             page_app_unused::TASK,
             page_app_unused::page_app_unused_handler(pool.clone()),
         );
@@ -266,8 +271,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         // job is retried, never dropped.
         {
             let phone_env: std::collections::HashMap<String, String> = std::env::vars().collect();
-            rakazo_adapters::telephony_core::configured_telephony(&|name| phone_env.get(name).cloned())
-                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            rakazo_adapters::telephony_core::configured_telephony(&|name| {
+                phone_env.get(name).cloned()
+            })
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
         }
         registry.register(
             phone_calls::TASK,
@@ -348,6 +355,15 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ))
     });
 
+    // TOOL-32: the control-lease sweep fills gaps the per-lease
+    // expiry jobs miss while the worker is down.
+    let control_expiry_sweep = job_queue.pool().map(|pool| {
+        tokio::spawn(computer_control_expire::run_sweep_loop(
+            pool,
+            stopping.clone(),
+        ))
+    });
+
     // ACC-2: audit retention + forwarding on the same pool; a bad
     // AUDIT_* setting refuses the start here.
     let audit_log_task = match job_queue.pool() {
@@ -357,15 +373,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     // PAG-17 Q11: the media recovery pass runs beside the other
     // periodic passes, never twice at once.
-    let media_reconcile_task = media_deps.map(|deps| {
-        media::poll::spawn_reconcile_loop(deps, stopping.clone())
-    });
+    let media_reconcile_task =
+        media_deps.map(|deps| media::poll::spawn_reconcile_loop(deps, stopping.clone()));
 
     // TOOL-24: the cloud-agent reconcile pass queues
     // every due poll whose job never landed.
-    let cloud_agent_reconcile_task = cloud_agent_poll_deps.map(|deps| {
-        cloud_agent_poll::spawn_reconcile_loop(deps, stopping.clone())
-    });
+    let cloud_agent_reconcile_task = cloud_agent_poll_deps
+        .map(|deps| cloud_agent_poll::spawn_reconcile_loop(deps, stopping.clone()));
 
     // The PG scan commits each occurrence with its run wake. In-memory
     // routines use the local scan and wakeup handler.
@@ -385,8 +399,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 match &tick_pg {
                     Some(repo) => {
                         routines::tick_routines_pg(&tick_queue, repo, now_ms(), 25).await;
-                        watches::tick_watches_pg(repo, &tick_queue, &tick_watch_kinds, now_ms(), 25)
-                            .await;
+                        watches::tick_watches_pg(
+                            repo,
+                            &tick_queue,
+                            &tick_watch_kinds,
+                            now_ms(),
+                            25,
+                        )
+                        .await;
                     }
                     None => {
                         routines::tick_routines(
@@ -429,6 +449,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Second stop path (TS stopNow): end the drain window at once, then
     // stop the heartbeat (unlinks the health file) and exit.
     drain.end();
+    if let Some(sweep) = control_expiry_sweep {
+        sweep.abort();
+        let _ = sweep.await;
+    }
     if let Some(reconciler) = reconciler {
         reconciler.abort();
         if let Err(error) = reconciler.await

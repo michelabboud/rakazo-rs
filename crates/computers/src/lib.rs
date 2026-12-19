@@ -7,6 +7,7 @@
 //! `workspace-save-policy.ts` under
 //! `/home/michel/projects/rakazo`.
 
+pub mod control;
 pub mod desktop_guard;
 pub mod home;
 pub mod host_aware;

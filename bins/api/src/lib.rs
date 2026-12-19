@@ -119,6 +119,7 @@ pub mod rpc_vault2;
 pub mod rpc_vault_pg;
 pub mod rpc_voice2;
 pub mod run_stop;
+pub mod screen_target;
 pub(crate) mod session_end;
 #[cfg(test)]
 pub(crate) mod session_end_pg_tests;

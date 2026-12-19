@@ -32,7 +32,7 @@ fn warn_dropped(message_id: &str, dropped: usize) {
 /// Row id for a row this module inserts (the API store's durable-id
 /// shape: OS-random through the session-token generator, with a
 /// counter fallback that never repeats in-process).
-pub(crate) fn new_id(prefix: &str) -> String {
+pub fn new_id(prefix: &str) -> String {
     if let Ok(token) = rakazo_auth::generate_session_token() {
         let short: String = token.chars().take(24).collect();
         return format!("{prefix}_{short}");
@@ -298,8 +298,10 @@ pub async fn append_event_in(
     event_type: &str,
     payload: Value,
 ) -> Result<i32> {
-    append_event_with_run_in(conn, key, space_id, thread_id, bot_id, None, event_type, payload)
-        .await
+    append_event_with_run_in(
+        conn, key, space_id, thread_id, bot_id, None, event_type, payload,
+    )
+    .await
 }
 
 /// Append one event carrying a run id inside the caller's

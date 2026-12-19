@@ -934,6 +934,8 @@ struct Inner {
 /// In-memory computer store. TODO(wave-8+): replace with the
 /// Postgres-backed computer/billing/settings stores; the supervisor
 /// seam above stays.
+pub(crate) mod screen_pg;
+
 pub struct ComputerStore {
     inner: Mutex<Inner>,
     supervisor: Arc<dyn ComputerSupervisor>,
@@ -1767,6 +1769,7 @@ pub struct PgComputerStore {
     pool: sqlx::PgPool,
     supervisor: Arc<dyn ComputerSupervisor>,
     inner: ComputerStore,
+    screen_cell: tokio::sync::OnceCell<Result<Arc<screen_pg::ComputerScreenPg>, String>>,
 }
 
 fn pg_db_err(err: sqlx::Error) -> RpcError {
@@ -1855,6 +1858,7 @@ impl PgComputerStore {
             pool,
             supervisor,
             inner,
+            screen_cell: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -2453,148 +2457,6 @@ impl PgComputerStore {
         Ok(self.status_value(&record, viewer))
     }
 
-    async fn pg_takeover(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
-        {
-            let parsed: TakeoverInput = parse(input, "computer.takeover")?;
-            let viewer = actor.user_id.as_str().to_owned();
-            let mut tx = self.begin_system("take computer control").await?;
-            let Some((row_id, mut record)) = self
-                .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
-                .await?
-            else {
-                tx.rollback().await.ok();
-                return Err(entity_not_found(
-                    "computer.takeover",
-                    "bot",
-                    parsed.bot_id.as_str(),
-                ));
-            };
-            if record.provider_ref.is_none() || record.state != ComputerState::Running {
-                tx.rollback().await.ok();
-                return Err(RpcError::bad_request("computer must be running"));
-            }
-            assert_not_another_persons_control(&record, &viewer)?;
-            let already = holds_control(&record, &viewer);
-            if parsed.existing_lease == Some(ExistingLease::Reject) && already {
-                tx.rollback().await.ok();
-                return Err(RpcError {
-                    code: "CONFLICT",
-                    message: format!(
-                        "You already control this computer. ({COMPUTER_CONTROL_ALREADY_HELD})"
-                    ),
-                    status: client_error_status(ClientErrorKind::Conflict),
-                });
-            }
-            let mut fence_bump = false;
-            let lease = if already && parsed.existing_lease != Some(ExistingLease::Replace) {
-                record.control_lease_id.clone().expect("holder has a lease")
-            } else {
-                fence_bump = true;
-                let lease = id(&unique_pg_id("lease"));
-                record.control_holder = ComputerControlHolder::User;
-                record.control_bot_id = Some(record.bot_id.clone());
-                record.control_user_id = Some(viewer.clone());
-                record.control_lease_id = Some(lease.clone());
-                lease
-            };
-            let expires = lease_expires_at();
-            record.control_lease_expires_at = Some(expires.clone());
-            self.save_record(&mut tx, &row_id, &record, fence_bump)
-                .await?;
-            tx.commit().await.map_err(pg_db_err)?;
-            Ok(to_value(&TakeoverOutput {
-                lease_id: lease,
-                expires_at: expires,
-            }))
-        }
-    }
-
-    async fn pg_release(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
-        let parsed: ReleaseComputerInput = parse(input, "computer.release")?;
-        let viewer = actor.user_id.as_str();
-        let mut tx = self.begin_system("release computer control").await?;
-        let Some((row_id, mut record)) = self
-            .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
-            .await?
-        else {
-            tx.rollback().await.ok();
-            return Err(entity_not_found(
-                "computer.release",
-                "bot",
-                parsed.bot_id.as_str(),
-            ));
-        };
-        let hand_back = parsed.lease_id.is_none() || parsed.lease_id == record.control_lease_id;
-        let mine = record.control_user_id.as_deref() == Some(viewer);
-        if parsed.reason.is_none() && parsed.run_id.is_none() {
-            if hand_back && mine {
-                clear_control(&mut record);
-                self.save_record(&mut tx, &row_id, &record, false).await?;
-            }
-            tx.commit().await.map_err(pg_db_err)?;
-            return Ok(ok());
-        }
-        match &record.waiting_run {
-            Some(waiting)
-                if parsed.run_id.is_none() || parsed.run_id.as_ref() == Some(&waiting.run_id) =>
-            {
-                if waiting.user_id != viewer {
-                    tx.rollback().await.ok();
-                    return Err(conflict("The bot is waiting for someone else"));
-                }
-                if hand_back && mine {
-                    clear_control(&mut record);
-                }
-                record.waiting_run = None;
-                record.takeover_requested = false;
-                self.save_record(&mut tx, &row_id, &record, false).await?;
-                tx.commit().await.map_err(pg_db_err)?;
-                return Ok(ok());
-            }
-            _ => {}
-        }
-        if parsed.run_id.is_some() {
-            tx.rollback().await.ok();
-            return Err(conflict("The bot is no longer waiting"));
-        }
-        if hand_back && mine {
-            clear_control(&mut record);
-            self.save_record(&mut tx, &row_id, &record, false).await?;
-        }
-        tx.commit().await.map_err(pg_db_err)?;
-        Ok(ok())
-    }
-
-    async fn pg_heartbeat(&self, actor: &Actor, input: &Value) -> Result<Value, RpcError> {
-        let parsed: HeartbeatInput = parse(input, "computer.heartbeat")?;
-        let viewer = actor.user_id.as_str();
-        let mut tx = self.begin_system("heartbeat computer control").await?;
-        let Some((row_id, mut record)) = self
-            .load_record(&mut tx, actor, parsed.bot_id.as_str(), true)
-            .await?
-        else {
-            tx.rollback().await.ok();
-            return Err(entity_not_found(
-                "computer.heartbeat",
-                "bot",
-                parsed.bot_id.as_str(),
-            ));
-        };
-        if let Some(expected) = &parsed.control_lease_id
-            && (!holds_control(&record, viewer)
-                || record.control_lease_id.as_ref() != Some(expected))
-        {
-            tx.rollback().await.ok();
-            return Err(conflict("Computer control ended."));
-        }
-        if holds_control(&record, viewer) {
-            record.control_lease_expires_at = Some(lease_expires_at());
-            self.save_record(&mut tx, &row_id, &record, false).await?;
-        }
-        tx.commit().await.map_err(pg_db_err)?;
-        Ok(ok())
-    }
-
     /// Mirror-sync delegation for procedures the PG store does not
     /// own yet: PG state in, seeded logic, PG state back out.
     async fn delegate(
@@ -2650,9 +2512,14 @@ impl PgComputerStore {
             ("computer", "status") => self.pg_status(actor, input).await,
             ("computer", "boot") => self.pg_boot(actor, input).await,
             ("computer", "stop") => self.pg_stop(actor, input).await,
-            ("computer", "takeover") => self.pg_takeover(actor, input).await,
-            ("computer", "release") => self.pg_release(actor, input).await,
-            ("computer", "heartbeat") => self.pg_heartbeat(actor, input).await,
+            ("computer", "takeover") => self.screen().await?.takeover(actor, input).await,
+            ("computer", "release") => self.screen().await?.release(actor, input).await,
+            ("computer", "heartbeat") => self.screen().await?.heartbeat(actor, input).await,
+            ("computer", "input") => self.screen().await?.input(actor, input).await,
+            ("computer", "uploadFile") => self.screen().await?.upload_file(actor, input).await,
+            ("computer", "screenUrl") => self.screen().await?.screen_url(actor, input).await,
+            ("computer", "terminalUrl") => self.screen().await?.terminal_url(actor, input).await,
+            ("computer", "preview") => self.screen().await?.preview(actor, input).await,
             _ => self.delegate(domain, procedure, input, actor).await,
         }
     }

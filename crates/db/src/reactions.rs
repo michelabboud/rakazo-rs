@@ -22,8 +22,7 @@ use rakazo_contracts::spaces::GROUP_MEMBER_MIN;
 use rakazo_contracts::threads_rpc::MESSAGE_REACTIONS;
 
 use crate::chat_blocks::{
-    append_event_with_run_in, is_stored_block, lock_thread, new_id, open_blocks,
-    stored_blocks,
+    append_event_with_run_in, is_stored_block, lock_thread, new_id, open_blocks, stored_blocks,
 };
 use crate::error::DbError;
 use crate::run_input::answer::{AnswerInput, answer_in};
@@ -34,7 +33,9 @@ use crate::system_tx::{Isolation, begin};
 pub mod follow_up;
 pub mod skip_image;
 
-pub use follow_up::{GroupFollowUpOutcome, answer_takeover_done, follow_up_group};
+pub use follow_up::{
+    GroupFollowUpOutcome, answer_takeover_done, answer_takeover_request, follow_up_group,
+};
 pub use skip_image::skip_image;
 
 /// 30 s between reaction turns (TS `REACTION_TURN_COOLDOWN_MS`).
@@ -50,12 +51,8 @@ const ACTIVE_RUN_STATUSES: &[&str] = &[
 ];
 /// Queue-holding statuses: active minus `waiting_input`
 /// (TS `QUEUE_HOLDING_RUN_STATUSES`).
-pub(crate) const QUEUE_HOLDING_RUN_STATUSES: &[&str] = &[
-    "queued",
-    "leased",
-    "running",
-    "waiting_takeover",
-];
+pub(crate) const QUEUE_HOLDING_RUN_STATUSES: &[&str] =
+    &["queued", "leased", "running", "waiting_takeover"];
 
 /// Why a reaction write stopped.
 #[derive(Debug)]
@@ -128,10 +125,7 @@ impl ResolvedTarget {
 }
 
 /// The space content key for sealing, when configured.
-pub(crate) fn space_key(
-    ring: Option<&Arc<ContentKeyRing>>,
-    space_id: &str,
-) -> Option<DataKey> {
+pub fn space_key(ring: Option<&Arc<ContentKeyRing>>, space_id: &str) -> Option<DataKey> {
     ring.and_then(|ring| ring.current_for_space(space_id))
 }
 
@@ -557,9 +551,7 @@ async fn reaction_reply_bot_id(
     for row in &newer {
         let message_id: String = row.get("id");
         let stored: Value = row.get("blocks");
-        let Some(blocks) =
-            open_intact(ring, space_id, thread_id, &message_id, &stored)
-        else {
+        let Some(blocks) = open_intact(ring, space_id, thread_id, &message_id, &stored) else {
             return Ok(None);
         };
         let role: String = row.get("role");
@@ -633,9 +625,7 @@ async fn start_reaction_turn(
         });
     }
     if let Some(active_run) = &active {
-        let others = holding
-            .iter()
-            .any(|run| run.id != active_run.id);
+        let others = holding.iter().any(|run| run.id != active_run.id);
         let is_asked_user = active_user.as_deref() == Some(user_id);
         // A thumbs-up while the run waits at the screen means
         // done: steer it, and the caller hands control back.
@@ -795,9 +785,9 @@ pub async fn react(
     let key = space_key(ring, space_id);
     let mut tx = begin(pool, "react to a message", Isolation::ReadCommitted).await?;
     let locked_members = match &target.group_id {
-        Some(group_id) => Some(
-            lock_and_load_group_members(&mut tx, space_id, group_id, &target.thread_id).await?,
-        ),
+        Some(group_id) => {
+            Some(lock_and_load_group_members(&mut tx, space_id, group_id, &target.thread_id).await?)
+        }
         None => None,
     };
     if !lock_thread(&mut tx, &target.thread_id).await? {
@@ -944,4 +934,3 @@ pub async fn react(
         runs,
     })
 }
-

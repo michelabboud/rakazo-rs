@@ -12,128 +12,127 @@
 //! Postgres lease job queue with its in-memory twin. Postgres is the only
 //! datastore; queue and realtime stay on it, exactly as in TypeScript.
 
-pub mod billing;
-pub mod adopt;
-pub mod artifact_files;
-pub mod run_artifacts;
-pub mod approval_settings;
+pub mod account_deletion;
+pub mod account_export;
+pub mod account_import;
 pub mod account_preferences;
 pub mod account_timezone;
-pub mod api_keys;
+pub mod adopt;
 pub mod ai_consent;
+pub mod api_keys;
+pub mod approval_settings;
+pub mod artifact_files;
 pub mod audit_events;
 pub mod audit_log;
-pub mod branch_db;
+pub mod billing;
+pub mod bot_lifecycle;
+pub mod bot_messages;
+pub mod bot_outcomes;
 pub mod bot_sections;
+pub mod branch_db;
+pub mod browser_egress;
 pub mod change_signals;
 pub mod chat_blocks;
 pub mod cloud_agents;
-pub mod phone_call_cards;
-pub mod phone_call_service;
-pub mod phone_call_service_ops;
-pub mod phone_calls;
+pub mod computer_control;
+pub mod connections;
 pub mod content_migration;
 pub mod content_read;
 mod conversation_scope;
 pub mod deferred;
+pub mod departures;
+pub mod device_connections;
+pub mod device_invocations;
 pub mod effect_receipts;
 pub mod error;
+pub mod external_effects;
 pub mod feedback_reports;
-pub mod media_jobs;
-pub mod model_connections;
+pub mod group_rows;
+pub mod groups;
+pub mod home_rows;
+pub mod inbound_routines;
+pub mod integration_provider_configs;
+pub mod invitation_limits;
+pub mod leases;
+pub mod lifecycle_mail;
 pub mod mcp_oauth_clients;
+pub mod media_jobs;
+pub mod member_computers;
 pub mod memory_queue;
-pub mod messaging_outbound;
 pub mod messaging_installations;
+pub mod messaging_outbound;
 pub mod migrate;
+pub mod model_connections;
 pub mod onboarding_chat;
 pub mod onboarding_connected;
 pub mod onboarding_progress;
+pub mod organization_invitations;
+pub mod organization_members;
+pub mod organizations;
+pub mod other_space;
 pub mod own_migrations;
-pub mod browser_egress;
-pub mod device_connections;
-pub mod account_export;
-pub mod account_import;
-pub mod device_invocations;
+pub mod own_space;
 pub mod pages;
 pub mod paired_devices;
 pub mod pg_row;
 pub mod pg_timestamp;
+pub mod phone_call_cards;
+pub mod phone_call_service;
+pub mod phone_call_service_ops;
+pub mod phone_calls;
 pub mod pool;
+pub mod product_emails;
+pub mod provider_gate;
 pub mod public_tasks;
 pub mod queue;
 pub mod queue_pg;
 pub mod reactions;
-pub mod inbound_routines;
-pub mod integration_provider_configs;
-pub mod connections;
-pub mod provider_gate;
 pub mod routines;
-pub mod run_cancellation;
+pub mod row_cascade;
 pub mod row_security;
+pub mod run_artifacts;
+pub mod run_cancellation;
+pub mod run_history;
+pub mod run_input;
+pub mod run_retry;
+pub mod run_start;
+pub mod run_teardown;
+pub mod run_turns;
 pub mod runtime_role;
 pub mod schema_compare;
 pub mod schema_export;
+pub mod secrets;
 pub mod security_events;
+pub mod settings_scope;
 pub mod space_changes;
+pub mod space_deletion;
+pub mod space_invites;
 pub mod space_keys;
+pub mod space_members;
+pub mod space_navigation;
 pub mod space_overrides;
 pub mod space_policy;
 pub mod space_search;
-pub mod settings_scope;
-pub mod voice_credentials;
-pub mod secrets;
-pub mod vault;
+pub mod spaces;
+pub mod steering;
 pub mod system_tx;
 pub mod tenant;
-pub mod product_emails;
-pub mod lifecycle_mail;
-pub mod home_rows;
-pub mod invitation_limits;
-pub mod organization_invitations;
-pub mod own_space;
-pub mod departures;
-pub mod space_members;
-pub mod space_navigation;
-pub mod leases;
-pub mod bot_lifecycle;
-pub mod bot_messages;
-pub mod bot_outcomes;
-pub mod member_computers;
-pub mod run_retry;
-pub mod run_history;
-pub mod run_input;
-pub mod run_start;
-pub mod run_turns;
-pub mod steering;
-pub mod other_space;
-pub mod external_effects;
-pub mod space_deletion;
-pub mod account_deletion;
-pub mod run_teardown;
-pub mod thread_stop;
-pub mod space_invites;
-pub mod spaces;
-pub mod organizations;
-pub mod organization_members;
-pub mod row_cascade;
-pub mod groups;
-pub mod group_rows;
-pub mod thread_snapshot;
 pub(crate) mod text_limits;
+pub mod thread_snapshot;
+pub mod thread_stop;
+pub mod vault;
+pub mod voice_credentials;
 
+pub use api_keys::ApiKeyRepository;
 pub use branch_db::{
     BRANCH_DATABASE_COMMENT, CatalogDatabase, PrunePlan, branch_data_dir, branch_data_root,
     branch_database_comment, branch_database_name, branch_database_owner, branch_only_migrations,
     comment_owner_suffix, plan_prune,
 };
+pub use content_migration::{ContentMigrationMode, TableProgress, migrate_content};
 pub use deferred::{
     CREATE_DEFERRED_MIGRATIONS_TABLE_SQL, DEFERRED_MIGRATION_MARKER, FORGET_DEFERRED_SQL,
     LOCK_RETRY_DELAYS_MS, LOCK_TIMEOUT_MS, RECORD_DEFERRED_SEEN_SQL, held_back,
-};
-pub use api_keys::ApiKeyRepository;
-pub use content_migration::{
-    ContentMigrationMode, TableProgress, migrate_content,
 };
 pub use effect_receipts::{CREATE_EFFECT_RECEIPTS_TABLE_SQL, EffectReceiptRepository};
 pub use error::{DbError, Result};
@@ -155,9 +154,8 @@ pub use queue::{
 };
 pub use routines::{
     DueFire, EndOutcome, FireOutcome, RoutineClaimOutcome, RoutinePatch, RoutineRecord,
-    RoutineRepository, RoutineRunRecord, WatchComputerRow, WatchDue, WatchSlotLock,
-    next_run_at_ms, test_run_nonce,
-    timer_nonce, zone_offset_ms,
+    RoutineRepository, RoutineRunRecord, WatchComputerRow, WatchDue, WatchSlotLock, next_run_at_ms,
+    test_run_nonce, timer_nonce, zone_offset_ms,
 };
 pub use row_security::{
     CURRENT_RLS_SETTINGS_SQL, ConnectionCredentials, DbContext, LOCAL_SETTINGS_SQL,

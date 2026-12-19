@@ -40,6 +40,7 @@ pub mod meetings;
 pub mod model_secret;
 pub mod model_secret_validation;
 pub mod models;
+pub mod network_host;
 pub mod routines;
 pub mod skills;
 pub mod spaces;

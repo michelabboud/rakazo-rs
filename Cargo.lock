@@ -2430,6 +2430,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "rakazo-adapters",
+ "rakazo-auth",
  "rakazo-contracts",
  "rakazo-db",
  "regex",
@@ -2451,6 +2452,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "url",
  "validator",
 ]
 
@@ -2458,7 +2460,11 @@ dependencies = [
 name = "rakazo-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "flate2",
+ "getrandom 0.3.4",
+ "hmac 0.12.1",
  "jiff",
  "rakazo-contracts",
  "ryu",
@@ -2599,6 +2605,7 @@ dependencies = [
  "getrandom 0.3.4",
  "jiff",
  "rakazo-adapters",
+ "rakazo-api",
  "rakazo-auth",
  "rakazo-computers",
  "rakazo-contracts",
@@ -2613,6 +2620,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

@@ -219,9 +219,13 @@ async fn run_bot_messages(
     for row in &rows {
         let message_id: String = row.get("id");
         let stored: Value = row.get("blocks");
-        if let Ok(opened) =
-            open_blocks(ring.map(|v| &**v), space_id, thread_id, &message_id, &stored)
-        {
+        if let Ok(opened) = open_blocks(
+            ring.map(|v| &**v),
+            space_id,
+            thread_id,
+            &message_id,
+            &stored,
+        ) {
             messages.push((message_id, opened));
         }
     }
@@ -242,6 +246,32 @@ pub async fn answer_takeover_done(
     bot_id: &str,
     run_id: &str,
 ) -> ReactionResult<bool> {
+    answer_takeover_request(pool, ring, space_id, bot_id, run_id, "done").await
+}
+
+/// Answer a waiting takeover (TS `answerTakeoverRequest`):
+/// the run resumes from the `takeover` checkpoint (`done`) or
+/// `takeover-skipped` (`skipped`), its pending computer cards
+/// settle, and the release lands as an event. Only the run's own
+/// pending card answers, once.
+pub async fn answer_takeover_request(
+    pool: &PgPool,
+    ring: Option<&Arc<ContentKeyRing>>,
+    space_id: &str,
+    bot_id: &str,
+    run_id: &str,
+    reason: &str,
+) -> ReactionResult<bool> {
+    let checkpoint = if reason == "skipped" {
+        "takeover-skipped"
+    } else {
+        "takeover"
+    };
+    let settled_state = if reason == "skipped" || reason == "expired" {
+        "Skipped"
+    } else {
+        "Done"
+    };
     let key = space_key(ring, space_id);
     let mut tx = begin(pool, "answer a takeover request", Isolation::ReadCommitted).await?;
     let run: Option<String> = sqlx::query_scalar(
@@ -268,10 +298,11 @@ pub async fn answer_takeover_done(
         return Ok(false);
     }
     let resumed = sqlx::query(
-        r#"UPDATE runs SET status = 'queued', checkpoint = 'takeover'
+        r#"UPDATE runs SET status = 'queued', checkpoint = $2
            WHERE id = $1 AND status = 'waiting_takeover'"#,
     )
     .bind(run_id)
+    .bind(checkpoint)
     .execute(&mut *tx)
     .await?;
     let was_waiting = resumed.rows_affected() == 1;
@@ -279,10 +310,11 @@ pub async fn answer_takeover_done(
         // A run still preparing its pause holds its lease; the
         // checkpoint stamp lets it continue.
         let stamped = sqlx::query(
-            r#"UPDATE runs SET checkpoint = 'takeover'
+            r#"UPDATE runs SET checkpoint = $2
                WHERE id = $1 AND status IN ('leased', 'running')"#,
         )
         .bind(run_id)
+        .bind(checkpoint)
         .execute(&mut *tx)
         .await?;
         if stamped.rows_affected() != 1 {
@@ -302,7 +334,7 @@ pub async fn answer_takeover_done(
             if is_pending_takeover_computer(block) {
                 let mut next = block.clone();
                 if let Some(object) = next.as_object_mut() {
-                    object.insert("state".to_owned(), json!("Done"));
+                    object.insert("state".to_owned(), json!(settled_state));
                 }
                 next
             } else {
@@ -347,7 +379,7 @@ pub async fn answer_takeover_done(
         json!({
             "holder": "none",
             "leaseId": Value::Null,
-            "reason": "done",
+            "reason": reason,
             "answered": true,
         }),
     )
@@ -356,6 +388,3 @@ pub async fn answer_takeover_done(
     crate::chat_blocks::notify_thread(pool, &thread_id, event_seq).await;
     Ok(true)
 }
-
-
-

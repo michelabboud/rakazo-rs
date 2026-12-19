@@ -34,3 +34,5 @@ rakazo-page-kit = { path = "../../crates/page-kit" }
 
 [dev-dependencies]
 rakazo-computers = { path = "../../crates/computers", features = ["test-support"] }
+tower = { version = "0.5", features = ["util"] }
+rakazo-api = { path = "../api" }
