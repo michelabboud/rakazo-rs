@@ -1124,7 +1124,7 @@ pub enum ComputerProviderError {
     InvalidSettings(String),
 }
 
-pub(crate) fn optional_trimmed(value: Option<&String>) -> Option<String> {
+pub fn optional_trimmed(value: Option<&String>) -> Option<String> {
     value.and_then(|v| {
         let trimmed = v.trim();
         if trimmed.is_empty() {
@@ -1135,13 +1135,13 @@ pub(crate) fn optional_trimmed(value: Option<&String>) -> Option<String> {
     })
 }
 
-pub(crate) enum ParsedValue {
+pub enum ParsedValue {
     Text(Option<String>),
     Map(Option<HashMap<String, String>>),
     Int(Option<u64>),
 }
 
-pub(crate) fn parse_binding(
+pub fn parse_binding(
     binding: &EnvBinding,
     source: &HashMap<String, String>,
 ) -> Result<ParsedValue, ComputerProviderError> {
@@ -1200,7 +1200,7 @@ pub(crate) fn parse_binding(
     }
 }
 
-pub(crate) fn assign(options: &mut SandboxProviderOptions, option: &str, value: ParsedValue) -> bool {
+pub fn assign(options: &mut SandboxProviderOptions, option: &str, value: ParsedValue) -> bool {
     match (option, value) {
         ("e2bApiKey", ParsedValue::Text(v)) => options.e2b_api_key = v,
         ("novitaApiKey", ParsedValue::Text(v)) => options.novita_api_key = v,
@@ -1275,7 +1275,7 @@ pub(crate) fn assign(options: &mut SandboxProviderOptions, option: &str, value: 
     true
 }
 
-pub(crate) fn option_is_set(options: &SandboxProviderOptions, option: &str) -> bool {
+pub fn option_is_set(options: &SandboxProviderOptions, option: &str) -> bool {
     // Text options count as set when Some (raw "" is set, matching TS `raw`);
     // map/int options when Some. Every binding's option is assigned above.
     match option {
@@ -1744,14 +1744,22 @@ fn parse_observation_json(value: &serde_json::Value) -> Result<ComputerObservati
     };
     let width = value.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let height = value.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let cursor = value.get("cursor").map(|c| crate::computers::CursorPosition {
-        x: c.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        y: c.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
-    });
-    let active_window = value.get("activeWindow").map(|w| crate::computers::ActiveWindow {
-        id: w.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        title: w.get("title").and_then(|v| v.as_str()).map(str::to_string),
-    });
+    let cursor = value
+        .get("cursor")
+        .map(|c| crate::computers::CursorPosition {
+            x: c.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            y: c.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        });
+    let active_window = value
+        .get("activeWindow")
+        .map(|w| crate::computers::ActiveWindow {
+            id: w
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            title: w.get("title").and_then(|v| v.as_str()).map(str::to_string),
+        });
     let frame_id = {
         use sha2::Digest as _;
         let mut hasher = sha2::Sha256::new();
@@ -1822,10 +1830,7 @@ impl DockerSupervisorHttp {
         cap: usize,
         extra_headers: &[(String, String)],
     ) -> Result<HttpReply, SandboxError> {
-        let mut request = self
-            .client
-            .request(method, self.url(path))
-            .timeout(timeout);
+        let mut request = self.client.request(method, self.url(path)).timeout(timeout);
         for (name, value) in self.headers(context, bot_id) {
             request = request.header(name, value);
         }
@@ -1849,8 +1854,8 @@ impl DockerSupervisorHttp {
         let mut stream = response.bytes_stream();
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk =
-                chunk.map_err(|e| SandboxError::Other(format!("sandbox supervisor read failed: {e}")))?;
+            let chunk = chunk
+                .map_err(|e| SandboxError::Other(format!("sandbox supervisor read failed: {e}")))?;
             if bytes.len() + chunk.len() > cap {
                 return Err(SandboxError::Other(
                     "sandbox supervisor response too large".to_string(),
@@ -1893,7 +1898,12 @@ impl DockerSupervisorHttp {
             return None;
         }
         let value = self.json_value(&reply).ok()?;
-        Some(value.get("running").and_then(|v| v.as_bool()).unwrap_or(false))
+        Some(
+            value
+                .get("running")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        )
     }
 
     fn gone(computer: &ComputerRef) -> SandboxError {
@@ -1946,13 +1956,13 @@ impl SandboxProvider for DockerSupervisorHttp {
         if reply.status != 200 {
             let detail = safe_body_detail(&reply.body);
             if reply.status == 429
-                && let Some(start) = detail.to_lowercase().find("computer limit reached for space")
+                && let Some(start) = detail
+                    .to_lowercase()
+                    .find("computer limit reached for space")
             {
                 let text = &detail[start..];
                 let end = text.find(')').map(|i| i + 1).unwrap_or(text.len());
-                return Err(SandboxError::ProvisionLimitReached(
-                    text[..end].to_string(),
-                ));
+                return Err(SandboxError::ProvisionLimitReached(text[..end].to_string()));
             }
             let message = format!("sandbox provision failed: {} {}", reply.status, detail);
             return Err(SandboxError::Other(message.trim().to_string()));
@@ -2043,10 +2053,18 @@ impl SandboxProvider for DockerSupervisorHttp {
                 };
                 match value.get("type").and_then(|v| v.as_str()) {
                     Some("stdout") => events.push(crate::computers::ProcessEvent::Stdout {
-                        data: value.get("data").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                        data: value
+                            .get("data")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                     }),
                     Some("stderr") => events.push(crate::computers::ProcessEvent::Stderr {
-                        data: value.get("data").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                        data: value
+                            .get("data")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
                     }),
                     Some("exit") => events.push(crate::computers::ProcessEvent::Exit {
                         code: value.get("code").and_then(|v| v.as_i64()).unwrap_or(1) as i32,
@@ -2057,7 +2075,10 @@ impl SandboxProvider for DockerSupervisorHttp {
             return Ok(events);
         }
         let body = self.json_value(&reply)?;
-        let stderr = body.get("stderr").and_then(|v| v.as_str()).unwrap_or_default();
+        let stderr = body
+            .get("stderr")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
         if code != 0 && stderr.to_lowercase().contains("no such container") {
             return Err(Self::gone(computer));
@@ -2066,10 +2087,14 @@ impl SandboxProvider for DockerSupervisorHttp {
         if let Some(stdout) = body.get("stdout").and_then(|v| v.as_str())
             && !stdout.is_empty()
         {
-            events.push(crate::computers::ProcessEvent::Stdout { data: stdout.to_string() });
+            events.push(crate::computers::ProcessEvent::Stdout {
+                data: stdout.to_string(),
+            });
         }
         if !stderr.is_empty() {
-            events.push(crate::computers::ProcessEvent::Stderr { data: stderr.to_string() });
+            events.push(crate::computers::ProcessEvent::Stderr {
+                data: stderr.to_string(),
+            });
         }
         events.push(crate::computers::ProcessEvent::Exit { code });
         Ok(events)
@@ -2119,11 +2144,17 @@ impl SandboxProvider for DockerSupervisorHttp {
             return Ok(session);
         }
         let body = self.json_value(&reply)?;
-        let screen_url = body.get("screenUrl").and_then(|v| v.as_str()).map(str::to_string);
+        let screen_url = body
+            .get("screenUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         if request.interactive && screen_url.is_none() {
-            return Err(SandboxError::Other("control screen failed to start".to_string()));
+            return Err(SandboxError::Other(
+                "control screen failed to start".to_string(),
+            ));
         }
-        let url = screen_url.or_else(|| Some(self.url(&format!("/computers/{}/screen", computer.id))));
+        let url =
+            screen_url.or_else(|| Some(self.url(&format!("/computers/{}/screen", computer.id))));
         Ok(ScreenSession::new(url, "text/html"))
     }
 
@@ -2213,7 +2244,6 @@ impl SandboxProvider for DockerSupervisorHttp {
                 .to_string(),
         }))
     }
-
 
     async fn send_input(
         &self,
@@ -2318,7 +2348,10 @@ impl SandboxProvider for DockerSupervisorHttp {
             Some(obs) => Some(parse_observation_json(obs)?),
             None => None,
         };
-        Ok(crate::computers::ComputerActionResult { completed, observation })
+        Ok(crate::computers::ComputerActionResult {
+            completed,
+            observation,
+        })
     }
 
     async fn list_files(
@@ -2352,15 +2385,28 @@ impl SandboxProvider for DockerSupervisorHttp {
         }
         let body = self.json_value(&reply)?;
         let Some(arr) = body.as_array() else {
-            return Err(SandboxError::Other("sandbox file listing invalid".to_string()));
+            return Err(SandboxError::Other(
+                "sandbox file listing invalid".to_string(),
+            ));
         };
         Ok(arr
             .iter()
             .map(|e| ComputerFileEntry {
-                path: e.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                kind: e.get("kind").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                path: e
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                kind: e
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
                 size: e.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
-                executable: e.get("executable").and_then(|v| v.as_bool()).unwrap_or(false),
+                executable: e
+                    .get("executable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             })
             .collect())
     }
@@ -2408,7 +2454,10 @@ impl SandboxProvider for DockerSupervisorHttp {
             return Err(SandboxError::Other(message.trim().to_string()));
         }
         let body = self.json_value(&reply)?;
-        let content = body.get("content").and_then(|v| v.as_str()).unwrap_or_default();
+        let content = body
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         BASE64
             .decode(content.as_bytes())
             .map_err(|e| SandboxError::Other(format!("sandbox file content invalid: {e}")))
@@ -2562,7 +2611,10 @@ impl SandboxProvider for DockerSupervisorHttp {
         } else {
             let mut value = request.payload.clone();
             if let Some(obj) = value.as_object_mut() {
-                obj.insert("command".to_string(), serde_json::Value::String(request.action.clone()));
+                obj.insert(
+                    "command".to_string(),
+                    serde_json::Value::String(request.action.clone()),
+                );
             } else {
                 value = serde_json::json!({ "command": request.action, "payload": value });
             }
@@ -2927,10 +2979,7 @@ impl SandboxProvider for CreatedProvider {
     // Remaining trait methods forward too (factory qualification:
     // is_running/is_stopped probes must reach the real provider,
     // not the trait defaults that answer "unknown").
-    async fn keeps_home(
-        &self,
-        computer: &ComputerRef,
-    ) -> Option<bool> {
+    async fn keeps_home(&self, computer: &ComputerRef) -> Option<bool> {
         match self {
             CreatedProvider::Fake(p) => p.keeps_home(computer).await,
             CreatedProvider::None(p) => p.keeps_home(computer).await,
@@ -2965,10 +3014,7 @@ impl SandboxProvider for CreatedProvider {
         }
     }
 
-    async fn own_connection(
-        &self,
-        home_key: &str,
-    ) -> Option<Result<bool, SandboxError>> {
+    async fn own_connection(&self, home_key: &str) -> Option<Result<bool, SandboxError>> {
         match self {
             CreatedProvider::Fake(p) => p.own_connection(home_key).await,
             CreatedProvider::None(p) => p.own_connection(home_key).await,
@@ -3020,10 +3066,17 @@ impl SandboxProvider for CreatedProvider {
         context: &AdapterContext,
     ) -> Result<(), SandboxError> {
         match self {
-            CreatedProvider::Fake(p) => p.cancel_run_work(computer, computer_id, run_id, context).await,
-            CreatedProvider::None(p) => p.cancel_run_work(computer, computer_id, run_id, context).await,
+            CreatedProvider::Fake(p) => {
+                p.cancel_run_work(computer, computer_id, run_id, context)
+                    .await
+            }
+            CreatedProvider::None(p) => {
+                p.cancel_run_work(computer, computer_id, run_id, context)
+                    .await
+            }
             CreatedProvider::DockerSupervisor(p) => {
-                p.cancel_run_work(computer, computer_id, run_id, context).await
+                p.cancel_run_work(computer, computer_id, run_id, context)
+                    .await
             }
         }
     }
@@ -3035,10 +3088,17 @@ impl SandboxProvider for CreatedProvider {
         context: &AdapterContext,
     ) -> crate::computers::BackgroundWorkState {
         match self {
-            CreatedProvider::Fake(p) => p.inspect_background_work(computer, marker_id, context).await,
-            CreatedProvider::None(p) => p.inspect_background_work(computer, marker_id, context).await,
+            CreatedProvider::Fake(p) => {
+                p.inspect_background_work(computer, marker_id, context)
+                    .await
+            }
+            CreatedProvider::None(p) => {
+                p.inspect_background_work(computer, marker_id, context)
+                    .await
+            }
             CreatedProvider::DockerSupervisor(p) => {
-                p.inspect_background_work(computer, marker_id, context).await
+                p.inspect_background_work(computer, marker_id, context)
+                    .await
             }
         }
     }
@@ -3052,13 +3112,16 @@ impl SandboxProvider for CreatedProvider {
     ) -> Result<(), SandboxError> {
         match self {
             CreatedProvider::Fake(p) => {
-                p.set_screen_control(computer, interactive, context, control_token).await
+                p.set_screen_control(computer, interactive, context, control_token)
+                    .await
             }
             CreatedProvider::None(p) => {
-                p.set_screen_control(computer, interactive, context, control_token).await
+                p.set_screen_control(computer, interactive, context, control_token)
+                    .await
             }
             CreatedProvider::DockerSupervisor(p) => {
-                p.set_screen_control(computer, interactive, context, control_token).await
+                p.set_screen_control(computer, interactive, context, control_token)
+                    .await
             }
         }
     }
@@ -3071,10 +3134,17 @@ impl SandboxProvider for CreatedProvider {
         saved_at: Option<&str>,
     ) -> Option<Result<Option<Vec<crate::computers::ComputerFileEntry>>, SandboxError>> {
         match self {
-            CreatedProvider::Fake(p) => p.list_stopped_files(computer, path, context, saved_at).await,
-            CreatedProvider::None(p) => p.list_stopped_files(computer, path, context, saved_at).await,
+            CreatedProvider::Fake(p) => {
+                p.list_stopped_files(computer, path, context, saved_at)
+                    .await
+            }
+            CreatedProvider::None(p) => {
+                p.list_stopped_files(computer, path, context, saved_at)
+                    .await
+            }
             CreatedProvider::DockerSupervisor(p) => {
-                p.list_stopped_files(computer, path, context, saved_at).await
+                p.list_stopped_files(computer, path, context, saved_at)
+                    .await
             }
         }
     }
@@ -3089,13 +3159,16 @@ impl SandboxProvider for CreatedProvider {
     ) -> Option<Result<Option<Vec<u8>>, SandboxError>> {
         match self {
             CreatedProvider::Fake(p) => {
-                p.read_stopped_file(computer, path, context, max_bytes, saved_at).await
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at)
+                    .await
             }
             CreatedProvider::None(p) => {
-                p.read_stopped_file(computer, path, context, max_bytes, saved_at).await
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at)
+                    .await
             }
             CreatedProvider::DockerSupervisor(p) => {
-                p.read_stopped_file(computer, path, context, max_bytes, saved_at).await
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at)
+                    .await
             }
         }
     }
@@ -3129,7 +3202,9 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.page_browser(computer, request, context).await,
             CreatedProvider::None(p) => p.page_browser(computer, request, context).await,
-            CreatedProvider::DockerSupervisor(p) => p.page_browser(computer, request, context).await,
+            CreatedProvider::DockerSupervisor(p) => {
+                p.page_browser(computer, request, context).await
+            }
         }
     }
 
@@ -3639,10 +3714,7 @@ mod tests {
                     let mut chunk = [0u8; 4096];
                     // Read headers, then exactly content-length body bytes.
                     let header_end = loop {
-                        if let Some(pos) = buf
-                            .windows(4)
-                            .position(|w| w == b"\r\n\r\n")
-                        {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             break pos + 4;
                         }
                         match socket.read(&mut chunk).await {
@@ -3655,7 +3727,8 @@ mod tests {
                         .lines()
                         .find_map(|l| {
                             let (k, v) = l.split_once(':')?;
-                            k.trim().eq_ignore_ascii_case("content-length")
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
                                 .then(|| v.trim().parse().ok())
                                 .flatten()
                         })
@@ -3791,7 +3864,9 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                crate::computers::ProcessEvent::Stdout { data: "hello\n".to_string() },
+                crate::computers::ProcessEvent::Stdout {
+                    data: "hello\n".to_string()
+                },
                 crate::computers::ProcessEvent::Exit { code: 0 },
             ]
         );
@@ -3799,7 +3874,11 @@ mod tests {
         provider
             .write_file(
                 &computer,
-                PortableFile { path: "a.txt".to_string(), content: b"file-body".to_vec(), executable: false },
+                PortableFile {
+                    path: "a.txt".to_string(),
+                    content: b"file-body".to_vec(),
+                    executable: false,
+                },
                 &context,
             )
             .await
@@ -3817,8 +3896,14 @@ mod tests {
         assert!(seen.contains("POST /computers HTTP"), "{seen}");
         assert!(seen.contains("\"botId\":\"bot-1\""), "{seen}");
         assert!(seen.contains("\"spaceId\":\"space-1\""), "{seen}");
-        assert!(seen.to_lowercase().contains("authorization: bearer tok-1"), "{seen}");
-        assert!(seen.to_lowercase().contains("x-rakazo-space-id: space-1"), "{seen}");
+        assert!(
+            seen.to_lowercase().contains("authorization: bearer tok-1"),
+            "{seen}"
+        );
+        assert!(
+            seen.to_lowercase().contains("x-rakazo-space-id: space-1"),
+            "{seen}"
+        );
         assert!(seen.contains("POST /computers/comp-1/exec"), "{seen}");
         assert!(seen.contains("DELETE /computers/comp-1"), "{seen}");
 
@@ -3856,8 +3941,18 @@ mod tests {
             else {
                 panic!("{kind} must boot as none");
             };
-            assert!(provider.message.contains(&format!("SANDBOX_PROVIDER={kind}")), "{kind}: {}", provider.message);
-            assert!(provider.message.starts_with("Computers unavailable:"), "{kind}: {}", provider.message);
+            assert!(
+                provider
+                    .message
+                    .contains(&format!("SANDBOX_PROVIDER={kind}")),
+                "{kind}: {}",
+                provider.message
+            );
+            assert!(
+                provider.message.starts_with("Computers unavailable:"),
+                "{kind}: {}",
+                provider.message
+            );
         }
         // Missing env still fails in resolve before the factory.
         assert!(matches!(

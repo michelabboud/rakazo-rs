@@ -19,18 +19,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use rakazo_adapters::computer_providers::{create_from_env, descriptor};
 use rakazo_adapters::computers::{
-    CommandRequest, ComputerRef, NativeEnvironment, ProcessEvent, ProvisionRequest,
-    SandboxError, SandboxProvider,
-};
-use rakazo_adapters::computer_providers::{
-    CreatedProvider, create_from_env, descriptor,
+    CommandRequest, ComputerRef, NativeEnvironment, ProcessEvent, ProvisionRequest, SandboxError,
+    SandboxProvider,
 };
 use rakazo_adapters::fake_sandbox::normalize_workspace_path;
 use rakazo_adapters::types::{AbortSignal, AdapterContext};
 use rakazo_computers::desktop_guard::protected_computer_lifecycle_refusal;
 use rakazo_contracts::routines::StoredRoutineWatchState;
-use rakazo_core::routines::watch::{compare_reading, read_items, sha256, stable_stringify, utf16_slice};
+use rakazo_core::routines::watch::{
+    compare_reading, read_items, sha256, stable_stringify, utf16_slice,
+};
 use rakazo_core::secret_values::redact_secrets;
 use rakazo_db::{PgJobQueue, RoutineRepository, WatchComputerRow};
 
@@ -130,12 +130,8 @@ pub trait WatchVault: Send + Sync {
         user_id: &str,
         bot_id: &str,
     ) -> Vec<String>;
-    async fn purchase_redactions(
-        &self,
-        space_id: &str,
-        user_id: &str,
-        bot_id: &str,
-    ) -> Vec<String>;
+    async fn purchase_redactions(&self, space_id: &str, user_id: &str, bot_id: &str)
+    -> Vec<String>;
     async fn record_use(&self, used: &[VaultItemUse]);
 }
 
@@ -307,11 +303,7 @@ fn posix_relative(from: &str, to: &str) -> String {
 }
 
 /// TS `resolveWatchPath`: team paths stay inside the bot's folder.
-fn resolve_watch_path(
-    mode: ComputerMode,
-    bot_id: &str,
-    path: &str,
-) -> Result<String, WatchError> {
+fn resolve_watch_path(mode: ComputerMode, bot_id: &str, path: &str) -> Result<String, WatchError> {
     let folder = watch_folder(mode, bot_id);
     let resolved = posix_resolve(&folder, path);
     if mode == ComputerMode::Team
@@ -355,7 +347,11 @@ fn native_shell_argv(command: &str, environment: &NativeEnvironment) -> Vec<Stri
 
 fn watch_context(target: &WatchTarget, now_ms: i64) -> AdapterContext {
     let operation_id = format!("watch:{}:{now_ms}", target.id);
-    let mut ctx = AdapterContext::new(operation_id.clone(), target.space_id.clone(), target.user_id.clone());
+    let mut ctx = AdapterContext::new(
+        operation_id.clone(),
+        target.space_id.clone(),
+        target.user_id.clone(),
+    );
     ctx.trace_id = operation_id;
     ctx.bot_id = Some(target.bot_id.clone());
     ctx
@@ -404,9 +400,7 @@ impl WatchKind for ComputerWatchKind {
                 "This bot has no computer to check.".to_owned(),
             ));
         };
-        let row = if target.member_user_id.is_some()
-            && bot_row.conversation_mode == "private"
-        {
+        let row = if target.member_user_id.is_some() && bot_row.conversation_mode == "private" {
             let member = target.member_user_id.clone().expect("checked above");
             let runs_on_machine = descriptor(&bot_row.kind)
                 .is_some_and(|definition| definition.capabilities.runs_on_user_machine);
@@ -518,7 +512,11 @@ impl WatchKind for ComputerWatchKind {
                     "-c".to_owned(),
                     FILES_SCRIPT.to_owned(),
                     "watch".to_owned(),
-                    if mode == ComputerMode::Team { ".".to_owned() } else { String::new() },
+                    if mode == ComputerMode::Team {
+                        ".".to_owned()
+                    } else {
+                        String::new()
+                    },
                 ];
                 argv.extend(files_argv_paths);
                 (argv, None)
@@ -675,16 +673,52 @@ impl WatchKind for ComputerWatchKind {
 /// registry's live kinds; not-yet-ported kinds refuse at start).
 pub struct AdaptersWatchSandbox {
     pool: sqlx::PgPool,
+    secrets: Option<Arc<rakazo_db::secrets::SecretStore>>,
+    routed: tokio::sync::OnceCell<Result<Arc<rakazo_computers::RoutedProvider>, String>>,
 }
 
 impl AdaptersWatchSandbox {
     pub fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            secrets: None,
+            routed: tokio::sync::OnceCell::new(),
+        }
     }
 
-    fn provider(&self, kind: &str) -> Result<CreatedProvider, String> {
-        let env: HashMap<String, String> = std::env::vars().collect();
-        create_from_env(kind, &env).map_err(|error| error.to_string())
+    pub fn with_secrets(
+        pool: sqlx::PgPool,
+        secrets: Option<Arc<rakazo_db::secrets::SecretStore>>,
+    ) -> Self {
+        Self {
+            pool,
+            secrets,
+            routed: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The process-wide routed sandbox (TS `createRunSandbox`),
+    /// built on first use.
+    async fn provider(&self) -> Result<Arc<rakazo_computers::RoutedProvider>, String> {
+        self.routed
+            .get_or_init(|| async {
+                let env: HashMap<String, String> = std::env::vars().collect();
+                let sandbox_env = rakazo_computers::SandboxEnv::new(
+                    rakazo_adapters::sandbox::provider_env::resolve_sandbox_provider(&env),
+                    rakazo_adapters::sandbox::provider_env::sandbox_provider_options_from_env(&env)
+                        .map_err(|error| error.to_string())?,
+                );
+                rakazo_computers::create_run_sandbox(
+                    Some(self.pool.clone()),
+                    self.secrets.clone(),
+                    &sandbox_env,
+                )
+                .await
+                .map(Arc::new)
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .clone()
     }
 
     fn computer_ref(row: &WatchComputerRow) -> ComputerRef {
@@ -693,10 +727,7 @@ impl AdaptersWatchSandbox {
                 .provider_ref
                 .clone()
                 .unwrap_or_else(|| row.computer_id.clone()),
-            bot_id: row
-                .home_key
-                .clone()
-                .unwrap_or_else(|| row.bot_id.clone()),
+            bot_id: row.home_key.clone().unwrap_or_else(|| row.bot_id.clone()),
             kind: row.kind.clone(),
             provider_ref: row
                 .provider_ref
@@ -719,20 +750,14 @@ impl WatchSandbox for AdaptersWatchSandbox {
         row: &WatchComputerRow,
         ctx: &AdapterContext,
     ) -> Result<ProvisionedWatchComputer, WatchError> {
-        let provider = self.provider(&row.kind).map_err(|error| {
+        let provider = self.provider().await.map_err(|error| {
             WatchError::Permanent(format!("Could not start the bot's computer: {error}"))
         })?;
         let mut provision_ctx = ctx.clone();
         provision_ctx.signal = AbortSignal::new();
         let request = ProvisionRequest {
-            bot_id: row
-                .home_key
-                .clone()
-                .unwrap_or_else(|| row.bot_id.clone()),
-            home_path: row
-                .home_key
-                .clone()
-                .unwrap_or_else(|| row.bot_id.clone()),
+            bot_id: row.home_key.clone().unwrap_or_else(|| row.bot_id.clone()),
+            home_path: row.home_key.clone().unwrap_or_else(|| row.bot_id.clone()),
             provider_ref: row.provider_ref.clone(),
             provider_kind: Some(row.kind.clone()),
             saved_at: None,
@@ -760,9 +785,9 @@ impl WatchSandbox for AdaptersWatchSandbox {
         if let Err(error) = provider.prepare(&reference, &provision_ctx).await {
             return Err(match error {
                 SandboxError::ScreenUnavailable => WatchError::Retry(None),
-                other => WatchError::Permanent(format!(
-                    "Could not start the bot's computer: {other}"
-                )),
+                other => {
+                    WatchError::Permanent(format!("Could not start the bot's computer: {other}"))
+                }
             });
         }
         Ok(ProvisionedWatchComputer {
@@ -780,10 +805,8 @@ impl WatchSandbox for AdaptersWatchSandbox {
         request: &CommandRequest,
         ctx: &AdapterContext,
     ) -> Result<Vec<ProcessEvent>, WatchError> {
-        let provider = self.provider(&computer.kind).map_err(|error| {
-            WatchError::Permanent(format!(
-                "The check could not run on the computer: {error}"
-            ))
+        let provider = self.provider().await.map_err(|error| {
+            WatchError::Permanent(format!("The check could not run on the computer: {error}"))
         })?;
         let reference = ComputerRef {
             id: computer.id.clone(),
@@ -800,17 +823,23 @@ impl WatchSandbox for AdaptersWatchSandbox {
             trial: None,
             own_connection: None,
         };
-        provider.execute(&reference, request.clone(), ctx).await.map_err(|error| {
-            WatchError::Permanent(format!(
-                "The check could not run on the computer: {error}"
-            ))
-        })
+        provider
+            .execute(&reference, request.clone(), ctx)
+            .await
+            .map_err(|error| {
+                WatchError::Permanent(format!("The check could not run on the computer: {error}"))
+            })
     }
 
     fn graphical(&self, kind: &str) -> bool {
-        self.provider(kind)
-            .map(|provider| provider.describe().capabilities.graphical)
-            .unwrap_or(false)
+        if let Some(Ok(provider)) = self.routed.get() {
+            provider.describe().capabilities.graphical
+        } else {
+            let env: HashMap<String, String> = std::env::vars().collect();
+            create_from_env(kind, &env)
+                .map(|provider| provider.describe().capabilities.graphical)
+                .unwrap_or(false)
+        }
     }
 
     fn native_shell(&self, kind: &str) -> bool {
@@ -822,7 +851,7 @@ impl WatchSandbox for AdaptersWatchSandbox {
         computer: &ProvisionedWatchComputer,
         ctx: &AdapterContext,
     ) -> Option<NativeEnvironment> {
-        let provider = self.provider(&computer.kind).ok()?;
+        let provider = self.provider().await.ok()?;
         let reference = ComputerRef {
             id: computer.id.clone(),
             bot_id: computer
@@ -854,18 +883,16 @@ impl WatchSandbox for AdaptersWatchSandbox {
             Some(not_after) => idle_at.min(not_after).max(0),
             None => idle_at,
         };
-        let at_dt = chrono::DateTime::from_timestamp_millis(at)
-            .unwrap_or_else(chrono::Utc::now);
-        let _ = PgJobQueue::new(self.pool.clone()).enqueue(
-            &rakazo_db::Job {
+        let at_dt = chrono::DateTime::from_timestamp_millis(at).unwrap_or_else(chrono::Utc::now);
+        let _ = PgJobQueue::new(self.pool.clone())
+            .enqueue(&rakazo_db::Job {
                 name: "computer.sleep".to_owned(),
                 payload: serde_json::json!({ "computerId": computer_id }),
                 queue_name: None,
                 available_at: Some(at_dt),
                 max_attempts: None,
                 replace_key: Some(format!("computer.sleep:{computer_id}")),
-            },
-        )
-        .await;
+            })
+            .await;
     }
 }

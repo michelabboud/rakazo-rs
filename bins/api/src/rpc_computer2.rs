@@ -157,11 +157,9 @@ fn machine_error(error: &SupervisorError) -> RpcError {
             ClientErrorKind::NotFound,
             format!("Computer no longer exists: {message}"),
         ),
-        SupervisorError::NotFound(message) => err(
-            "NOT_FOUND",
-            ClientErrorKind::NotFound,
-            message.clone(),
-        ),
+        SupervisorError::NotFound(message) => {
+            err("NOT_FOUND", ClientErrorKind::NotFound, message.clone())
+        }
         SupervisorError::ProvisionLimit(message) => err(
             "TOO_MANY_REQUESTS",
             ClientErrorKind::TooManyRequests,
@@ -260,10 +258,8 @@ pub trait ComputerSupervisor: Send + Sync {
         &self,
         call: &SupervisorCall,
     ) -> Result<Option<String>, SupervisorError>;
-    async fn observe(
-        &self,
-        call: &SupervisorCall,
-    ) -> Result<Option<PreviewImage>, SupervisorError>;
+    async fn observe(&self, call: &SupervisorCall)
+    -> Result<Option<PreviewImage>, SupervisorError>;
     async fn apply_input(
         &self,
         call: &SupervisorCall,
@@ -302,10 +298,7 @@ pub trait ComputerSupervisor: Send + Sync {
         ))
     }
     /// Read-only liveness probe for status; `None` means "cannot say".
-    async fn probe_running(
-        &self,
-        _call: &SupervisorCall,
-    ) -> Result<Option<bool>, SupervisorError> {
+    async fn probe_running(&self, _call: &SupervisorCall) -> Result<Option<bool>, SupervisorError> {
         Ok(None)
     }
     /// Whether file procedures run through this supervisor (live path)
@@ -403,7 +396,10 @@ impl ComputerSupervisor for FakeSupervisor {
             call.bot_id, call.computer_id
         ));
         Ok(ScreenSession {
-            url: format!("https://screen.example.com/{}?session=fake", call.computer_id),
+            url: format!(
+                "https://screen.example.com/{}?session=fake",
+                call.computer_id
+            ),
             single_use_screen: None,
         })
     }
@@ -508,9 +504,7 @@ impl ComputerSupervisor for FakeSupervisor {
 fn supervisor_error(error: rakazo_adapters::computers::SandboxError) -> SupervisorError {
     use rakazo_adapters::computers::SandboxError;
     match error {
-        SandboxError::ProvisionLimitReached(message) => {
-            SupervisorError::ProvisionLimit(message)
-        }
+        SandboxError::ProvisionLimitReached(message) => SupervisorError::ProvisionLimit(message),
         SandboxError::ComputerNotFound => SupervisorError::Gone(error.to_string()),
         SandboxError::FileNotFound => SupervisorError::NotFound(error.to_string()),
         SandboxError::ScreenUnavailable => {
@@ -520,7 +514,9 @@ fn supervisor_error(error: rakazo_adapters::computers::SandboxError) -> Supervis
     }
 }
 
-fn mapped_to_input(mapped: &Value) -> Result<rakazo_adapters::computers::ComputerInput, SupervisorError> {
+fn mapped_to_input(
+    mapped: &Value,
+) -> Result<rakazo_adapters::computers::ComputerInput, SupervisorError> {
     use rakazo_adapters::computers::ComputerInput;
     let text = |key: &str| {
         mapped
@@ -555,7 +551,7 @@ fn mapped_to_input(mapped: &Value) -> Result<rakazo_adapters::computers::Compute
 /// HTTP. Other provider kinds stay unported typed failures at `create`;
 /// this seam only ever builds docker, matching the served default.
 pub struct HttpComputerSupervisor {
-    provider: rakazo_adapters::computer_providers::CreatedProvider,
+    provider: rakazo_computers::RoutedProvider,
 }
 
 impl HttpComputerSupervisor {
@@ -568,8 +564,11 @@ impl HttpComputerSupervisor {
             supervisor_token,
             ..Default::default()
         };
-        let provider = rakazo_adapters::computer_providers::create("docker", &options)
-            .map_err(|e| SupervisorError::Unavailable(e.to_string()))?;
+        let env = rakazo_computers::SandboxEnv::new("docker".to_string(), options);
+        let provider =
+            rakazo_computers::build_base_provider("docker", &env.options, None, &env, None)
+                .map(rakazo_computers::RoutedProvider::from)
+                .map_err(|e| SupervisorError::Unavailable(e.to_string()))?;
         Ok(Self { provider })
     }
 
@@ -688,7 +687,11 @@ impl ComputerSupervisor for HttpComputerSupervisor {
     async fn destroy(&self, call: &SupervisorCall) -> Result<(), SupervisorError> {
         use rakazo_adapters::computers::SandboxProvider as _;
         self.provider
-            .destroy(&call.computer_ref(), &call.adapter_context("destroy"), false)
+            .destroy(
+                &call.computer_ref(),
+                &call.adapter_context("destroy"),
+                false,
+            )
             .await
             .map_err(supervisor_error)
     }
@@ -745,15 +748,17 @@ impl ComputerSupervisor for HttpComputerSupervisor {
             fence: 0,
         };
         self.provider
-            .send_input(&call.computer_ref(), input, &lease, &call.adapter_context("input"))
+            .send_input(
+                &call.computer_ref(),
+                input,
+                &lease,
+                &call.adapter_context("input"),
+            )
             .await
             .map_err(supervisor_error)
     }
 
-    async fn probe_running(
-        &self,
-        call: &SupervisorCall,
-    ) -> Result<Option<bool>, SupervisorError> {
+    async fn probe_running(&self, call: &SupervisorCall) -> Result<Option<bool>, SupervisorError> {
         use rakazo_adapters::computers::SandboxProvider as _;
         match self
             .provider
@@ -789,7 +794,12 @@ impl ComputerSupervisor for HttpComputerSupervisor {
     ) -> Result<Vec<u8>, SupervisorError> {
         use rakazo_adapters::computers::SandboxProvider as _;
         self.provider
-            .read_file(&call.computer_ref(), path, &call.adapter_context("read-file"), None)
+            .read_file(
+                &call.computer_ref(),
+                path,
+                &call.adapter_context("read-file"),
+                None,
+            )
             .await
             .map_err(supervisor_error)
     }
@@ -801,7 +811,11 @@ impl ComputerSupervisor for HttpComputerSupervisor {
     ) -> Result<(), SupervisorError> {
         use rakazo_adapters::computers::SandboxProvider as _;
         self.provider
-            .write_file(&call.computer_ref(), file, &call.adapter_context("write-file"))
+            .write_file(
+                &call.computer_ref(),
+                file,
+                &call.adapter_context("write-file"),
+            )
             .await
             .map_err(supervisor_error)
     }
@@ -816,9 +830,7 @@ impl ComputerSupervisor for HttpComputerSupervisor {
                 "provider verification is not wired for {provider}"
             )));
         }
-        let rakazo_adapters::computer_providers::CreatedProvider::DockerSupervisor(http) =
-            &self.provider
-        else {
+        let Some(http) = self.provider.docker_supervisor() else {
             return Err(SupervisorError::Unavailable(
                 "docker supervisor is not configured".to_string(),
             ));
@@ -832,10 +844,9 @@ impl ComputerSupervisor for HttpComputerSupervisor {
         if let Some(token) = &http.supervisor_token {
             request = request.bearer_auth(token);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| SupervisorError::Unavailable(format!("supervisor health check failed: {e}")))?;
+        let response = request.send().await.map_err(|e| {
+            SupervisorError::Unavailable(format!("supervisor health check failed: {e}"))
+        })?;
         if response.status().is_success() {
             Ok(())
         } else {
@@ -965,8 +976,14 @@ impl ComputerStore {
             kind: snapshot.kind.as_str().to_string(),
             provider_ref: snapshot.provider_ref.clone(),
             home_path: snapshot.home_path.clone(),
-            control_token: snapshot.control_lease_id.as_ref().map(|id| id.as_str().to_string()),
-            screen_lease_id: snapshot.control_lease_id.as_ref().map(|id| id.as_str().to_string()),
+            control_token: snapshot
+                .control_lease_id
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
+            screen_lease_id: snapshot
+                .control_lease_id
+                .as_ref()
+                .map(|id| id.as_str().to_string()),
         }
     }
 
@@ -999,9 +1016,13 @@ impl ComputerStore {
             ("computer", "status") => self.computer_status(input, viewer).await,
             ("computer", "boot") => self.computer_boot(input, viewer).await,
             ("computer", "stop") => self.computer_stop(input, viewer).await,
-            ("computer", "recover") => self.computer_repair(input, ComputerUpdateAction::Recover, viewer),
+            ("computer", "recover") => {
+                self.computer_repair(input, ComputerUpdateAction::Recover, viewer)
+            }
             ("computer", "reset") => self.computer_reset(input, viewer).await,
-            ("computer", "update") => self.computer_repair(input, ComputerUpdateAction::Update, viewer),
+            ("computer", "update") => {
+                self.computer_repair(input, ComputerUpdateAction::Update, viewer)
+            }
             ("computer", "updates") => self.computer_updates(),
             ("computer", "releaseInterrupted") => self.computer_release_interrupted(input),
             ("computer", "dismissUpdate") => self.computer_dismiss_update(input),
@@ -1187,7 +1208,10 @@ fn another_person_holds(record: &ComputerRecord, viewer: &str) -> bool {
             .is_none_or(|expires| expires > now_string().as_str())
 }
 
-fn assert_not_another_persons_control(record: &ComputerRecord, viewer: &str) -> Result<(), RpcError> {
+fn assert_not_another_persons_control(
+    record: &ComputerRecord,
+    viewer: &str,
+) -> Result<(), RpcError> {
     if another_person_holds(record, viewer) {
         return Err(conflict("Someone else is using this computer"));
     }
@@ -1595,7 +1619,8 @@ impl ComputerStore {
         let parsed: HeartbeatInput = parse(input, "computer.heartbeat")?;
         let snapshot = self.find_snapshot("computer.heartbeat", &parsed.bot_id)?;
         if let Some(expected) = &parsed.control_lease_id
-            && (!holds_control(&snapshot, viewer) || snapshot.control_lease_id.as_ref() != Some(expected))
+            && (!holds_control(&snapshot, viewer)
+                || snapshot.control_lease_id.as_ref() != Some(expected))
         {
             return Err(conflict("Computer control ended."));
         }
@@ -1848,7 +1873,12 @@ impl PgComputerStore {
         waiting_run: Option<WaitingRun>,
     ) -> Result<ComputerRecord, RpcError> {
         use sqlx::Row as _;
-        let get = |name: &str| row.try_get::<Option<String>, _>(name).map_err(pg_db_err).ok().flatten();
+        let get = |name: &str| {
+            row.try_get::<Option<String>, _>(name)
+                .map_err(pg_db_err)
+                .ok()
+                .flatten()
+        };
         let scope: String = row.try_get("scope").map_err(pg_db_err)?;
         let kind_text: String = row.try_get("kind").map_err(pg_db_err)?;
         let used: Option<i64> = row.try_get("diskUsedBytes").ok().flatten();
@@ -1873,7 +1903,8 @@ impl PgComputerStore {
             } else {
                 ComputerMode::Dedicated
             },
-            kind: SandboxKind::new(kind_text).unwrap_or_else(|_| SandboxKind::new("docker").unwrap()),
+            kind: SandboxKind::new(kind_text)
+                .unwrap_or_else(|_| SandboxKind::new("docker").unwrap()),
             state: parse_computer_state(&row.try_get::<String, _>("state").map_err(pg_db_err)?),
             provider_ref: provider_ref.clone(),
             control_holder: match get("controlHolder").as_deref() {
@@ -1884,10 +1915,16 @@ impl PgComputerStore {
             control_bot_id: get("controlBotId").map(|v| id(&v)),
             control_user_id: get("controlUserId"),
             control_lease_id: get("controlLeaseId").map(|v| id(&v)),
-            control_lease_expires_at: crate::pg_timestamp::optional_utc_timestamp(row, "controlLeaseExpiresAt")
-                .map_err(pg_db_err)?
-                .map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
-            home_revision: row.try_get::<Option<String>, _>("homeRevision").ok().flatten(),
+            control_lease_expires_at: crate::pg_timestamp::optional_utc_timestamp(
+                row,
+                "controlLeaseExpiresAt",
+            )
+            .map_err(pg_db_err)?
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
+            home_revision: row
+                .try_get::<Option<String>, _>("homeRevision")
+                .ok()
+                .flatten(),
             busy_bot_name,
             takeover_requested: waiting_run.is_some(),
             waiting_run,
@@ -1952,7 +1989,11 @@ impl PgComputerStore {
     ) -> Result<Option<(String, ComputerRecord)>, RpcError> {
         use sqlx::Row as _;
         let lock_suffix = if lock { " FOR UPDATE" } else { "" };
-        let team_key = format!("team:{}:{}", actor.space_id.as_str(), actor.user_id.as_str());
+        let team_key = format!(
+            "team:{}:{}",
+            actor.space_id.as_str(),
+            actor.user_id.as_str()
+        );
         let row = sqlx::query(sqlx::AssertSqlSafe(
             format!(
                 r#"SELECT {COMPUTER_ROW_COLUMNS} FROM "computers"
@@ -2127,11 +2168,12 @@ impl PgComputerStore {
         .execute(&mut *tx)
         .await
         .map_err(pg_db_err)?;
-        let id: String = sqlx::query_scalar(r#"SELECT "id" FROM "computers" WHERE "scopeKey" = $1"#)
-            .bind(&scope_key)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(pg_db_err)?;
+        let id: String =
+            sqlx::query_scalar(r#"SELECT "id" FROM "computers" WHERE "scopeKey" = $1"#)
+                .bind(&scope_key)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(pg_db_err)?;
         tx.commit().await.map_err(pg_db_err)?;
         Ok(id)
     }
@@ -2224,7 +2266,10 @@ impl PgComputerStore {
         };
         if bot_exists.is_none() {
             // Fixture/seeded bots keep working through delegation.
-            return self.inner.dispatch_as("computer", "boot", input, viewer).await;
+            return self
+                .inner
+                .dispatch_as("computer", "boot", input, viewer)
+                .await;
         }
         self.ensure_record(actor, parsed.bot_id.as_str(), &bot_space)
             .await?;
@@ -2286,7 +2331,11 @@ impl PgComputerStore {
             .await?
         else {
             tx.rollback().await.ok();
-            return Err(entity_not_found("computer.stop", "bot", parsed.bot_id.as_str()));
+            return Err(entity_not_found(
+                "computer.stop",
+                "bot",
+                parsed.bot_id.as_str(),
+            ));
         };
         assert_not_another_persons_control(&snapshot, viewer)?;
         // A repeated Stop must not turn an unsafe guest back into an
@@ -2302,7 +2351,10 @@ impl PgComputerStore {
             tx.rollback().await.ok();
             return Ok(self.status_value(&snapshot, viewer));
         }
-        if matches!(snapshot.state, ComputerState::Booting | ComputerState::Suspending) {
+        if matches!(
+            snapshot.state,
+            ComputerState::Booting | ComputerState::Suspending
+        ) {
             tx.rollback().await.ok();
             return Err(conflict("Computer is busy"));
         }
@@ -2447,7 +2499,8 @@ impl PgComputerStore {
             };
             let expires = lease_expires_at();
             record.control_lease_expires_at = Some(expires.clone());
-            self.save_record(&mut tx, &row_id, &record, fence_bump).await?;
+            self.save_record(&mut tx, &row_id, &record, fence_bump)
+                .await?;
             tx.commit().await.map_err(pg_db_err)?;
             Ok(to_value(&TakeoverOutput {
                 lease_id: lease,
@@ -2471,8 +2524,7 @@ impl PgComputerStore {
                 parsed.bot_id.as_str(),
             ));
         };
-        let hand_back = parsed.lease_id.is_none()
-            || parsed.lease_id == record.control_lease_id;
+        let hand_back = parsed.lease_id.is_none() || parsed.lease_id == record.control_lease_id;
         let mine = record.control_user_id.as_deref() == Some(viewer);
         if parsed.reason.is_none() && parsed.run_id.is_none() {
             if hand_back && mine {
@@ -2559,7 +2611,9 @@ impl PgComputerStore {
             .and_then(|v| Id::new(v.to_owned()).ok());
         let mut mirrored_row: Option<String> = None;
         if let Some(bot_id) = &bot_id {
-            let mut tx = self.begin_system("mirror computer state for delegation").await?;
+            let mut tx = self
+                .begin_system("mirror computer state for delegation")
+                .await?;
             if let Some((row_id, record)) = self
                 .load_record(&mut tx, actor, bot_id.as_str(), false)
                 .await?
@@ -2576,7 +2630,9 @@ impl PgComputerStore {
         if let (Some(row_id), Some(bot_id)) = (mirrored_row, bot_id)
             && let Some(record) = self.inner.record_snapshot(&bot_id)
         {
-            let mut tx = self.begin_system("persist delegated computer state").await?;
+            let mut tx = self
+                .begin_system("persist delegated computer state")
+                .await?;
             self.save_record(&mut tx, &row_id, &record, false).await?;
             tx.commit().await.map_err(pg_db_err)?;
         }
@@ -2829,8 +2885,7 @@ impl ComputerStore {
                     other => machine_error(other),
                 })?
         } else {
-            let (_, file) =
-                Self::stored_file(&snapshot, "computer.downloadFile", &parsed.path)?;
+            let (_, file) = Self::stored_file(&snapshot, "computer.downloadFile", &parsed.path)?;
             file.content
         };
         if content.len() > MAX_TRANSFER_BYTES {
@@ -2982,7 +3037,11 @@ impl ComputerStore {
         }
         let stored = {
             let inner = self.lock();
-            let slot = if account { &inner.account } else { &inner.deployment };
+            let slot = if account {
+                &inner.account
+            } else {
+                &inner.deployment
+            };
             checked_provider_settings(&provider, &parsed.values, slot.as_ref(), account)
                 .map_err(|_| RpcError::bad_request(VERIFICATION_FAILED))?
         };
@@ -3696,7 +3755,6 @@ pub fn router_with_store(store: Arc<ComputerStore>) -> Router {
         .with_state(store)
 }
 
-
 /// One static PG procedure route with the signed-in actor.
 fn procedure_route_pg(
     domain: &'static str,
@@ -3737,7 +3795,10 @@ async fn handle_envelope_pg(
             }
         }
     };
-    match store.dispatch_pg(domain, procedure, &input, &ctx.actor).await {
+    match store
+        .dispatch_pg(domain, procedure, &input, &ctx.actor)
+        .await
+    {
         Ok(output) => Json(json!({ "json": output })).into_response(),
         Err(err) => error_response(err),
     }
@@ -3762,7 +3823,10 @@ pub fn router_with_guard_pg(
     )
 }
 
-fn build_router_pg(store: Arc<PgComputerStore>, guard: Option<crate::auth_guard::SignedInGuard>) -> Router {
+fn build_router_pg(
+    store: Arc<PgComputerStore>,
+    guard: Option<crate::auth_guard::SignedInGuard>,
+) -> Router {
     let router = router_pg_with_store(store);
     match guard {
         Some(guard) => router.layer(axum::middleware::from_fn_with_state(
@@ -3785,7 +3849,10 @@ pub fn router_pg_with_store(store: Arc<PgComputerStore>) -> Router {
             "/rpc/computer/recover",
             procedure_route_pg("computer", "recover"),
         )
-        .route("/rpc/computer/reset", procedure_route_pg("computer", "reset"))
+        .route(
+            "/rpc/computer/reset",
+            procedure_route_pg("computer", "reset"),
+        )
         .route(
             "/rpc/computer/update",
             procedure_route_pg("computer", "update"),
@@ -3822,8 +3889,14 @@ pub fn router_pg_with_store(store: Arc<PgComputerStore>) -> Router {
             "/rpc/computer/release",
             procedure_route_pg("computer", "release"),
         )
-        .route("/rpc/computer/input", procedure_route_pg("computer", "input"))
-        .route("/rpc/computer/files", procedure_route_pg("computer", "files"))
+        .route(
+            "/rpc/computer/input",
+            procedure_route_pg("computer", "input"),
+        )
+        .route(
+            "/rpc/computer/files",
+            procedure_route_pg("computer", "files"),
+        )
         .route(
             "/rpc/computer/readFile",
             procedure_route_pg("computer", "readFile"),
@@ -3900,7 +3973,8 @@ mod tests {
     async fn status_shapes_and_disk_warning_dismissal() {
         let store = store();
         let status = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"})).await
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"}))
+            .await
             .unwrap();
         assert_eq!(status["botId"], "bot_fixture_chief");
         assert_eq!(status["computerId"], "computer_fixture_chief");
@@ -3918,7 +3992,8 @@ mod tests {
         assert!(status.get("runsOnUserMachine").is_none());
 
         let local = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_local"})).await
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_local"}))
+            .await
             .unwrap();
         assert_eq!(local["state"], "stopped");
         assert_eq!(local["mode"], "dedicated");
@@ -3926,11 +4001,13 @@ mod tests {
         assert_eq!(local["canUpdate"], false);
 
         let missing = store
-            .dispatch("computer", "status", &json!({"botId": "bot_nope"})).await
+            .dispatch("computer", "status", &json!({"botId": "bot_nope"}))
+            .await
             .unwrap_err();
         assert_eq!((missing.code, missing.status), ("NOT_FOUND", 404));
         let invalid = store
-            .dispatch("computer", "status", &json!({})).await
+            .dispatch("computer", "status", &json!({}))
+            .await
             .unwrap_err();
         assert_eq!((invalid.code, invalid.status), ("BAD_REQUEST", 400));
 
@@ -3939,11 +4016,13 @@ mod tests {
                 "computer",
                 "dismissDiskWarning",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(dismissed, json!({"ok": true}));
         let after = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"})).await
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"}))
+            .await
             .unwrap();
         assert!(after.get("diskFullPercent").is_none());
     }
@@ -3952,7 +4031,8 @@ mod tests {
     async fn boot_stop_repair_and_reset_transitions() {
         let store = store();
         let booted = store
-            .dispatch("computer", "boot", &json!({"botId": "bot_fixture_helper"})).await
+            .dispatch("computer", "boot", &json!({"botId": "bot_fixture_helper"}))
+            .await
             .unwrap();
         assert_eq!(booted["state"], "running");
 
@@ -3962,7 +4042,8 @@ mod tests {
                 "computer",
                 "recover",
                 &json!({"botId": "bot_fixture_helper", "expectedComputerId": "computer_nope"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((stale.code, stale.status), ("CONFLICT", 409));
 
@@ -3979,25 +4060,29 @@ mod tests {
         assert_eq!(recovered["name"], "Helper");
 
         let updated = store
-            .dispatch("computer", "update", &json!({"botId": "bot_fixture_chief"})).await
+            .dispatch("computer", "update", &json!({"botId": "bot_fixture_chief"}))
+            .await
             .unwrap();
         assert_eq!(updated["action"], "update");
 
         // Desktop kind has no in-place repair.
         let refused = store
-            .dispatch("computer", "update", &json!({"botId": "bot_fixture_local"})).await
+            .dispatch("computer", "update", &json!({"botId": "bot_fixture_local"}))
+            .await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("BAD_REQUEST", 400));
         assert!(refused.message.contains("not available on this device"));
 
         let reset = store
-            .dispatch("computer", "reset", &json!({"botId": "bot_fixture_local"})).await
+            .dispatch("computer", "reset", &json!({"botId": "bot_fixture_local"}))
+            .await
             .unwrap();
         assert_eq!(reset["state"], "running");
         assert_eq!(reset["computerId"], "computer_replaced_1");
 
         let stopped = store
-            .dispatch("computer", "stop", &json!({"botId": "bot_fixture_helper"})).await
+            .dispatch("computer", "stop", &json!({"botId": "bot_fixture_helper"}))
+            .await
             .unwrap();
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["screenAvailable"], false);
@@ -4006,7 +4091,10 @@ mod tests {
     #[tokio::test]
     async fn updates_list_and_dismiss_failed_only() {
         let store = store();
-        let updates = store.dispatch("computer", "updates", &Value::Null).await.unwrap();
+        let updates = store
+            .dispatch("computer", "updates", &Value::Null)
+            .await
+            .unwrap();
         let rows = updates.as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["id"], "update_fixture_failed");
@@ -4017,7 +4105,8 @@ mod tests {
                 "computer",
                 "dismissUpdate",
                 &json!({"id": "update_fixture_failed"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(dismissed, json!({"ok": true}));
         // Dismissing a running or unknown update is a no-op ok (TS).
@@ -4026,11 +4115,15 @@ mod tests {
                 "computer",
                 "dismissUpdate",
                 &json!({"id": "update_fixture_running"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(noop, json!({"ok": true}));
 
-        let after = store.dispatch("computer", "updates", &Value::Null).await.unwrap();
+        let after = store
+            .dispatch("computer", "updates", &Value::Null)
+            .await
+            .unwrap();
         let rows = after.as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "update_fixture_running");
@@ -4040,7 +4133,8 @@ mod tests {
                 "computer",
                 "releaseInterrupted",
                 &json!({"id": "update_fixture_running", "workersStopped": true}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((forbidden.code, forbidden.status), ("FORBIDDEN", 403));
         let invalid = store
@@ -4048,7 +4142,8 @@ mod tests {
                 "computer",
                 "releaseInterrupted",
                 &json!({"id": "update_fixture_running", "workersStopped": false}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(invalid.status, 400);
     }
@@ -4061,7 +4156,8 @@ mod tests {
                 "computer",
                 "homeVersions",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(versions.as_array().unwrap().len(), 2);
         assert_eq!(versions[0]["id"], "homever_chief_2");
@@ -4071,7 +4167,8 @@ mod tests {
                 "computer",
                 "homeVersions",
                 &json!({"botId": "bot_fixture_local"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert!(local.as_array().unwrap().is_empty());
 
@@ -4080,11 +4177,13 @@ mod tests {
                 "computer",
                 "restoreHomeVersion",
                 &json!({"botId": "bot_fixture_chief", "versionId": "homever_chief_1"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(restored, json!({"ok": true}));
         let status = store
-            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"})).await
+            .dispatch("computer", "status", &json!({"botId": "bot_fixture_chief"}))
+            .await
             .unwrap();
         assert_eq!(status["homeRevision"], "homever_chief_1");
 
@@ -4093,7 +4192,8 @@ mod tests {
                 "computer",
                 "restoreHomeVersion",
                 &json!({"botId": "bot_fixture_chief", "versionId": "homever_nope"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(missing.status, 404);
 
@@ -4102,7 +4202,8 @@ mod tests {
                 "computer",
                 "restoreHomeVersion",
                 &json!({"botId": "bot_fixture_local", "versionId": "homever_chief_1"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("BAD_REQUEST", 400));
     }
@@ -4118,7 +4219,8 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_helper"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((stopped.code, stopped.status), ("BAD_REQUEST", 400));
         assert!(stopped.message.contains("computer must be running"));
@@ -4129,7 +4231,8 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(
             screen["url"],
@@ -4141,7 +4244,8 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         let lease = taken["leaseId"].as_str().unwrap().to_owned();
         assert!(!taken["expiresAt"].as_str().unwrap().is_empty());
@@ -4152,7 +4256,8 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(renewed["leaseId"], lease);
         let rejected = store
@@ -4160,7 +4265,8 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief", "existingLease": "reject"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((rejected.code, rejected.status), ("CONFLICT", 409));
 
@@ -4169,7 +4275,8 @@ mod tests {
                 "computer",
                 "heartbeat",
                 &json!({"botId": "bot_fixture_chief", "controlLeaseId": lease}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(heartbeat, json!({"ok": true}));
         let stale = store
@@ -4177,7 +4284,8 @@ mod tests {
                 "computer",
                 "heartbeat",
                 &json!({"botId": "bot_fixture_chief", "controlLeaseId": "lease_nope"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((stale.code, stale.status), ("CONFLICT", 409));
 
@@ -4187,7 +4295,8 @@ mod tests {
                 "computer",
                 "input",
                 &json!({"botId": "bot_fixture_chief", "kind": "key", "payload": {"key": "Enter"}}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(input, json!({"ok": true}));
         assert!(
@@ -4201,7 +4310,8 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert!(
             interactive["url"]
@@ -4214,7 +4324,8 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_chief", "controlLeaseId": "lease_nope"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(stale_screen.status, 409);
 
@@ -4223,7 +4334,8 @@ mod tests {
                 "computer",
                 "preview",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(preview["image"], "data:image/png;base64,ZmFrZS1zY3JlZW4=");
         let wrong_run = store
@@ -4231,7 +4343,8 @@ mod tests {
                 "computer",
                 "preview",
                 &json!({"botId": "bot_fixture_chief", "runId": "run_nope"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(wrong_run["image"], Value::Null);
 
@@ -4260,7 +4373,8 @@ mod tests {
                 "computer",
                 "input",
                 &json!({"botId": "bot_fixture_chief", "kind": "key", "payload": {}}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((denied.code, denied.status), ("FORBIDDEN", 403));
     }
@@ -4273,7 +4387,8 @@ mod tests {
                 "computer",
                 "commands",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         let rows = commands.as_array().unwrap();
         assert_eq!(rows.len(), 2);
@@ -4326,7 +4441,8 @@ mod tests {
     async fn files_read_download_upload_and_guards() {
         let store = store();
         let root = store
-            .dispatch("computer", "files", &json!({"botId": "bot_fixture_chief"})).await
+            .dispatch("computer", "files", &json!({"botId": "bot_fixture_chief"}))
+            .await
             .unwrap();
         let paths: Vec<&str> = root
             .as_array()
@@ -4340,7 +4456,8 @@ mod tests {
                 "computer",
                 "files",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(workspace.as_array().unwrap().len(), 1);
         assert_eq!(workspace[0]["kind"], "file");
@@ -4350,7 +4467,8 @@ mod tests {
                 "computer",
                 "files",
                 &json!({"botId": "bot_fixture_chief", "path": "../etc"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(escape.status, 400);
 
@@ -4359,7 +4477,8 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/notes.txt"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(read["content"], "hello computer");
         let missing = store
@@ -4367,7 +4486,8 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/nope.txt"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(missing.status, 404);
         let dir = store
@@ -4375,7 +4495,8 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(dir.status, 400);
 
@@ -4384,7 +4505,8 @@ mod tests {
                 "computer",
                 "downloadFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/notes.txt"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(
             decode_base64(download["contentBase64"].as_str().unwrap()).unwrap(),
@@ -4405,7 +4527,8 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         let uploaded = store
             .dispatch(
@@ -4420,7 +4543,8 @@ mod tests {
                 "computer",
                 "readFile",
                 &json!({"botId": "bot_fixture_chief", "path": "/workspace/up.txt"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(read_back["content"], "hi");
 
@@ -4430,7 +4554,8 @@ mod tests {
                 "computer",
                 "downloadFile",
                 &json!({"botId": "bot_fixture_helper", "path": "/notes.txt"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((stopped.code, stopped.status), ("CONFLICT", 409));
     }
@@ -4443,7 +4568,8 @@ mod tests {
                 "computer",
                 "terminalUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((nodef.code, nodef.status), ("FORBIDDEN", 403));
         store
@@ -4451,14 +4577,16 @@ mod tests {
                 "computer",
                 "takeover",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         let url = store
             .dispatch(
                 "computer",
                 "terminalUrl",
                 &json!({"botId": "bot_fixture_chief"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(
             url["url"],
@@ -4470,7 +4598,8 @@ mod tests {
                 "computer",
                 "terminalUrl",
                 &json!({"botId": "bot_fixture_local"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(local["url"], Value::Null);
         let screen = store
@@ -4478,7 +4607,8 @@ mod tests {
                 "computer",
                 "screenUrl",
                 &json!({"botId": "bot_fixture_local"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(screen["url"], Value::Null);
     }
@@ -4487,7 +4617,8 @@ mod tests {
     async fn cloud_size_get_set_and_refine_validation() {
         let store = store();
         let account = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"})).await
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"}))
+            .await
             .unwrap();
         assert_eq!(account["savedSize"], "standard");
         assert_eq!(account["size"], "standard");
@@ -4495,7 +4626,8 @@ mod tests {
         assert_eq!(account["canManage"], true);
 
         let space = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "space"})).await
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "space"}))
+            .await
             .unwrap();
         assert_eq!(space["savedSize"], Value::Null);
         assert_eq!(space["size"], Value::Null);
@@ -4506,7 +4638,8 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "account", "size": null}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((refused.code, refused.status), ("BAD_REQUEST", 400));
         // Size outside the plan refuses.
@@ -4515,12 +4648,14 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "account", "size": "xlarge"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(unplanned.status, 400);
         assert!(unplanned.message.contains("plan does not include"));
         let bad_scope = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "bogus"})).await
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "bogus"}))
+            .await
             .unwrap_err();
         assert_eq!(bad_scope.status, 400);
 
@@ -4529,7 +4664,8 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "account", "size": "large"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(set, json!({"ok": true}));
         let space_set = store
@@ -4537,11 +4673,13 @@ mod tests {
                 "cloudComputers/size",
                 "set",
                 &json!({"scope": "space", "size": null}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(space_set, json!({"ok": true}));
         let after = store
-            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"})).await
+            .dispatch("cloudComputers/size", "get", &json!({"scope": "account"}))
+            .await
             .unwrap();
         assert_eq!(after["savedSize"], "large");
         assert_eq!(after["size"], "large");
@@ -4551,7 +4689,8 @@ mod tests {
     async fn provider_settings_validation_and_secret_keeping() {
         let store = store();
         let initial = store
-            .dispatch("computerProvider", "get", &Value::Null).await
+            .dispatch("computerProvider", "get", &Value::Null)
+            .await
             .unwrap();
         assert_eq!(initial["provider"], "default");
         assert_eq!(initial["defaultProvider"], "docker");
@@ -4571,7 +4710,8 @@ mod tests {
                 "computerProvider",
                 "update",
                 &json!({"provider": "nope", "values": {}}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!((unknown.code, unknown.status), ("BAD_REQUEST", 400));
         assert_eq!(unknown.message, "Unknown computer provider");
@@ -4580,7 +4720,8 @@ mod tests {
                 "computerProvider",
                 "update",
                 &json!({"provider": "desktop", "values": {"desktopId": "d1"}}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(incomplete.message, "Could not verify computer settings");
         let bad_url = store
@@ -4592,7 +4733,8 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "s",
                     "mcpUrl": "http://localhost:8080", "mcpToken": "t"
                 }}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(bad_url.status, 400);
 
@@ -4605,7 +4747,8 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "s3cret",
                     "mcpUrl": "https://gateway.example.com", "mcpToken": "tok"
                 }}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(saved["provider"], "desktop");
         assert_eq!(saved["values"]["desktopId"], "d1");
@@ -4624,7 +4767,8 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "",
                     "mcpUrl": "https://gateway.example.com", "mcpToken": "tok"
                 }}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(kept["values"]["desktopId"], "d2");
         assert_eq!(kept["savedSecrets"]["accessKeySecret"], true);
@@ -4635,7 +4779,8 @@ mod tests {
                 "computerProvider",
                 "update",
                 &json!({"provider": "default", "values": {}}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(cleared["provider"], "default");
         assert!(cleared["values"].as_object().unwrap().is_empty());
@@ -4645,7 +4790,8 @@ mod tests {
     async fn provider_account_sign_in_flow() {
         let store = store();
         let account = store
-            .dispatch("computerProvider/account", "get", &Value::Null).await
+            .dispatch("computerProvider/account", "get", &Value::Null)
+            .await
             .unwrap();
         // Account view filters to per-account providers and marks sign-in.
         let ids: Vec<&str> = account["providers"]
@@ -4663,7 +4809,8 @@ mod tests {
                 "computerProvider/account",
                 "update",
                 &json!({"provider": "e2b", "values": {"apiKey": "k"}}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(refused.status, 400);
 
@@ -4676,7 +4823,8 @@ mod tests {
                     "accessKeyId": "k", "accessKeySecret": "s",
                     "mcpUrl": "https://gateway.example.com", "mcpToken": "tok"
                 }}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(inline["provider"], "desktop");
         assert_eq!(inline["signedIn"], Value::Null);
@@ -4687,7 +4835,8 @@ mod tests {
                 "computerProvider/account/signIn",
                 "begin",
                 &json!({"provider": "e2b"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(no_sign_in.status, 400);
         let begun = store
@@ -4695,7 +4844,8 @@ mod tests {
                 "computerProvider/account/signIn",
                 "begin",
                 &json!({"provider": "desktop"}),
-            ).await
+            )
+            .await
             .unwrap();
         let url = begun["url"].as_str().unwrap().to_owned();
         assert!(
@@ -4709,7 +4859,8 @@ mod tests {
                 "computerProvider/account/signIn",
                 "complete",
                 &json!({"state": state, "code": ""}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(empty_code.status, 400);
         let bad_state = store
@@ -4717,7 +4868,8 @@ mod tests {
                 "computerProvider/account/signIn",
                 "complete",
                 &json!({"state": "garbage", "code": "abc"}),
-            ).await
+            )
+            .await
             .unwrap_err();
         assert_eq!(bad_state.status, 400);
 
@@ -4726,7 +4878,8 @@ mod tests {
                 "computerProvider/account/signIn",
                 "complete",
                 &json!({"state": state, "code": "good-code"}),
-            ).await
+            )
+            .await
             .unwrap();
         assert_eq!(completed["provider"], "desktop");
         assert_eq!(completed["signedIn"], "active");
@@ -4825,8 +4978,10 @@ mod tests {
     }
     /// Hand-rolled fake supervisor HTTP server with an in-memory file map,
     /// for the live served-path test.
-    async fn spawn_live_fake_supervisor(
-    ) -> (String, std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>) {
+    async fn spawn_live_fake_supervisor() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4913,17 +5068,17 @@ mod tests {
                                 match files_conn.lock().unwrap().get(&want) {
                                     Some(bytes) => {
                                         use base64::{
-                                            Engine as _,
-                                            engine::general_purpose::STANDARD as B64,
+                                            Engine as _, engine::general_purpose::STANDARD as B64,
                                         };
                                         (
                                             "200 OK",
                                             format!(r#"{{"content":"{}"}}"#, B64.encode(bytes)),
                                         )
                                     }
-                                    None => {
-                                        ("404 Not Found", r#"{"error":"file not found"}"#.to_string())
-                                    }
+                                    None => (
+                                        "404 Not Found",
+                                        r#"{"error":"file not found"}"#.to_string(),
+                                    ),
                                 }
                             } else {
                                 let entries: Vec<Value> = files_conn
@@ -4978,8 +5133,8 @@ mod tests {
     #[tokio::test]
     async fn live_http_supervisor_boots_and_round_trips_files() {
         let (base_url, _files) = spawn_live_fake_supervisor().await;
-        let supervisor = HttpComputerSupervisor::new(Some(base_url), Some("tok-1".to_string()))
-            .unwrap();
+        let supervisor =
+            HttpComputerSupervisor::new(Some(base_url), Some("tok-1".to_string())).unwrap();
         let mut record = seed_computers().into_iter().next().unwrap();
         record.kind = SandboxKind::new("docker").expect("kind");
         record.space_id = "space-1".to_string();
@@ -5003,11 +5158,7 @@ mod tests {
             .unwrap();
         assert_eq!(status["state"], "running", "{status}");
         assert_eq!(
-            store
-                .lock()
-                .computers[0]
-                .provider_ref
-                .as_deref(),
+            store.lock().computers[0].provider_ref.as_deref(),
             Some("comp-9")
         );
 
@@ -5033,11 +5184,7 @@ mod tests {
         assert_eq!(upload["ok"], true, "{upload}");
 
         let listed = store
-            .dispatch(
-                "computer",
-                "files",
-                &json!({"botId": bot_id, "path": "/"}),
-            )
+            .dispatch("computer", "files", &json!({"botId": bot_id, "path": "/"}))
             .await
             .unwrap();
         let entries = listed.as_array().unwrap();
@@ -5071,5 +5218,4 @@ mod tests {
             .unwrap();
         assert_eq!(stopped["state"], "stopped", "{stopped}");
     }
-
 }

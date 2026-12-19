@@ -31,3 +31,6 @@ rakazo-computers = { path = "../../crates/computers" }
 rakazo-logging = { path = "../../crates/logging" }
 rakazo-auth = { path = "../../crates/auth" }
 rakazo-page-kit = { path = "../../crates/page-kit" }
+
+[dev-dependencies]
+rakazo-computers = { path = "../../crates/computers", features = ["test-support"] }

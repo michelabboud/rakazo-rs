@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -14,6 +17,13 @@ regex = "1.13"
 libc = "0.2"
 getrandom = "0.3"
 rakazo-contracts = { path = "../contracts" }
+rakazo-adapters = { path = "../adapters" }
+rakazo-db = { path = "../db" }
+sqlx = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+serde_json = { workspace = true }
+sha2 = "0.10"
+async-trait = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true }

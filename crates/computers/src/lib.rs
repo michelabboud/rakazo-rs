@@ -9,6 +9,13 @@
 
 pub mod desktop_guard;
 pub mod home;
+pub mod host_aware;
+pub mod provider_core;
+pub mod router;
+pub mod router_settings;
+pub mod services;
+#[cfg(feature = "test-support")]
+pub mod stub_provider;
 
 pub use desktop_guard::{
     desktop_guard_applies, desktop_guard_refusal_message, protected_computer_lifecycle_refusal,
@@ -20,3 +27,12 @@ pub use home::{
     remove_agent_home_folders_at, should_skip_portable_workspace_file, workspace_save_limits,
     workspace_save_limits_from_value,
 };
+
+pub use host_aware::HostAwareSandbox;
+pub use provider_core::ProviderCore;
+pub use router::{ConfiguredOptions, ConfiguredSandbox, RoutedProvider};
+pub use router_settings::{
+    ComputerProviderSelection, StoredSettings, load_owner_settings, load_provider_selection,
+    parse_stored_settings,
+};
+pub use services::{SandboxEnv, build_base_provider, create_run_sandbox, machine_cleanup_job_key};

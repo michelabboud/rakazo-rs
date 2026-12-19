@@ -2425,11 +2425,18 @@ dependencies = [
 name = "rakazo-computers"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
  "getrandom 0.3.4",
  "libc",
+ "rakazo-adapters",
  "rakazo-contracts",
+ "rakazo-db",
  "regex",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
