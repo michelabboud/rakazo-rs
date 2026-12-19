@@ -406,6 +406,7 @@ impl InboundSink for SharedSink {
 pub struct MessagingWebhookSink {
     groups: Option<MessagingGroupsState>,
     direct: Option<Arc<crate::messaging_direct::MessagingDirectState>>,
+    pool: Option<PgPool>,
 }
 
 impl MessagingWebhookSink {
@@ -413,7 +414,25 @@ impl MessagingWebhookSink {
         groups: Option<MessagingGroupsState>,
         direct: Option<Arc<crate::messaging_direct::MessagingDirectState>>,
     ) -> Self {
-        Self { groups, direct }
+        Self {
+            groups,
+            direct,
+            pool: None,
+        }
+    }
+
+    /// Production construction with the pool the delivery-status
+    /// reports apply against (MSG-4 Q15/Q16).
+    pub fn with_pool(
+        groups: Option<MessagingGroupsState>,
+        direct: Option<Arc<crate::messaging_direct::MessagingDirectState>>,
+        pool: Option<PgPool>,
+    ) -> Self {
+        Self {
+            groups,
+            direct,
+            pool,
+        }
     }
 }
 
@@ -456,11 +475,29 @@ impl InboundSink for MessagingWebhookSink {
 
     fn status<'a>(
         &'a self,
-        _event: MessagingOutboundStatus,
+        event: MessagingOutboundStatus,
     ) -> BoxFuture<'a, Result<(), SinkFailure>> {
-        // Slack and Telegram report no delivery statuses
-        // (MSG-9 platforms wire the outbound queue here).
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            // Signed delivery-status reports (MSG-4 Q15/Q16);
+            // Slack and Telegram report none, so this is inert
+            // for them. A database failure answers 500 so the
+            // platform retries the report.
+            if let Some(pool) = &self.pool {
+                rakazo_db::messaging_delivery_status::apply_status(
+                    pool,
+                    &rakazo_db::messaging_delivery_status::DeliveryStatusEvent {
+                        provider: event.provider,
+                        handle: event.handle,
+                        status: event.status,
+                        transport: event.transport,
+                        error_code: event.error_code,
+                    },
+                )
+                .await
+                .map_err(|error| SinkFailure(error.to_string()))?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -531,7 +568,7 @@ pub fn state_from_env(
         state
     });
     let sink: Arc<dyn InboundSink> = Arc::new(SharedSink::new(Arc::new(
-        MessagingWebhookSink::new(groups, direct),
+        MessagingWebhookSink::with_pool(groups, direct, pool.clone()),
     )));
     let installations: Arc<dyn SlackInstallations> = Arc::new(DbSlackInstallations {
         pool: pool.clone(),
@@ -567,8 +604,7 @@ static DIRECT_FOR_SHUTDOWN: std::sync::OnceLock<
 
 /// The direct intake to hand off at shutdown, if this
 /// process built one.
-pub fn direct_for_shutdown(
-) -> Option<Arc<crate::messaging_direct::MessagingDirectState>> {
+pub fn direct_for_shutdown() -> Option<Arc<crate::messaging_direct::MessagingDirectState>> {
     DIRECT_FOR_SHUTDOWN.get().cloned()
 }
 

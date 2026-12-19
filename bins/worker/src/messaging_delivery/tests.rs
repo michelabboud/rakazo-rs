@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use super::deliver::{connect_invite_pair, file_artifact_id, is_unsolicited_direct_key};
 use super::mirror::{count_artifact_refs, extract_outbound_text};
 use super::*;
 use std::collections::VecDeque;
@@ -13,6 +14,34 @@ struct FakeTransport {
 impl MessagingTransport for FakeTransport {
     fn execute(&self, spec: &RequestSpec, _timeout: Duration) -> TransportFuture<'_> {
         self.calls.lock().unwrap().push(spec.clone());
+        let resp = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("fake transport response queued");
+        Box::pin(async move { Ok(resp) })
+    }
+
+    fn execute_multipart<'a>(
+        &'a self,
+        _request: &'a MultipartRequest,
+        _timeout: Duration,
+    ) -> TransportFuture<'a> {
+        let resp = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("fake transport response queued");
+        Box::pin(async move { Ok(resp) })
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        _request: &'a RawRequest,
+        _timeout: Duration,
+    ) -> TransportFuture<'a> {
         let resp = self
             .responses
             .lock()
@@ -134,22 +163,22 @@ async fn execute_classifies_provider_answers() {
         ])),
         calls: Mutex::new(Vec::new()),
     };
-    match execute_spec(&fake, &spec).await {
-        Err(SendOutcome::Error {
+    match super::port::execute_spec(&fake, &spec).await {
+        Err(ChatSendError {
             permanent: false, ..
         }) => {}
         other => panic!("503 must be transient, got {}", other.is_ok()),
     }
-    let (handle, _) = execute_spec(&fake, &spec).await.unwrap();
-    assert_eq!(handle, "777");
-    match execute_spec(&fake, &spec).await {
-        Err(SendOutcome::Error {
+    let sent = super::port::execute_spec(&fake, &spec).await.unwrap();
+    assert_eq!(sent.handle, "777");
+    match super::port::execute_spec(&fake, &spec).await {
+        Err(ChatSendError {
             permanent: true, ..
         }) => {}
         _ => panic!("400 must be permanent"),
     }
-    match execute_spec(&fake, &spec).await {
-        Err(SendOutcome::Error {
+    match super::port::execute_spec(&fake, &spec).await {
+        Err(ChatSendError {
             permanent: false,
             retry_after_ms: Some(30_000),
             ..
@@ -164,9 +193,9 @@ fn unsolicited_and_special_keys_classify() {
     assert!(is_unsolicited_direct_key("invite:abc"));
     assert!(is_unsolicited_direct_key("command:connected:1"));
     assert!(!is_unsolicited_direct_key("msg:m1:text:0"));
-    assert!(is_connect_key("connect:b1:b2"));
-    assert!(is_file_key("msg:m1:file:a1"));
-    assert!(!is_file_key("msg:m1:text:0"));
+    assert_eq!(connect_invite_pair("connect:b1:b2"), Some(("b1", "b2")));
+    assert_eq!(file_artifact_id("msg:m1:file:a1"), Some("a1"));
+    assert_eq!(file_artifact_id("msg:m1:text:0"), None);
     assert_eq!(provider_of_thread_id("slack:C1"), "slack");
     assert_eq!(provider_of_thread_id("sendblue:g:xx"), "sendblue");
 }

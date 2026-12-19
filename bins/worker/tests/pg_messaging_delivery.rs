@@ -6,29 +6,28 @@
 //! is held (never posted, job moved out).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rakazo_adapters::messaging_rest::RequestSpec;
+use rakazo_db::PgJobQueue;
 use rakazo_db::messaging_outbound::{
     Lane, MessagingOutboundRepository, NewOutboundRow, SEND_MAX_ATTEMPTS,
 };
-use rakazo_db::PgJobQueue;
 use rakazo_worker::dispatch::HandlerOutcome;
 use rakazo_worker::messaging_delivery::{
-    EnvProviderCredentials, MessagingDelivery, MessagingTransport, TransportFuture,
-    TransportResponse,
+    EnvProviderCredentials, MessagingDelivery, MessagingTransport, MultipartRequest, RawRequest,
+    TransportFuture, TransportResponse,
 };
 use rakazo_worker::queue::WorkerQueue;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Canned provider: scripted statuses, auto message ids on 200s.
-type ScriptedReplies =
-    Arc<tokio::sync::Mutex<std::collections::VecDeque<(u16, Option<String>)>>>;
+type ScriptedReplies = Arc<tokio::sync::Mutex<std::collections::VecDeque<(u16, Option<String>)>>>;
 
 struct LoopbackProvider {
     base: String,
@@ -41,8 +40,7 @@ impl LoopbackProvider {
     async fn start(script: Vec<(u16, Option<String>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let script: ScriptedReplies =
-            Arc::new(tokio::sync::Mutex::new(script.into()));
+        let script: ScriptedReplies = Arc::new(tokio::sync::Mutex::new(script.into()));
         let posts = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let counter = Arc::new(AtomicUsize::new(800));
         let (script2, posts2, counter2) = (script.clone(), posts.clone(), counter.clone());
@@ -80,19 +78,11 @@ impl LoopbackProvider {
                         }
                     }
                     let text = String::from_utf8_lossy(&raw).to_string();
-                    let body_text = text
-                        .split("\r\n\r\n")
-                        .nth(1)
-                        .unwrap_or("")
-                        .to_owned();
+                    let body_text = text.split("\r\n\r\n").nth(1).unwrap_or("").to_owned();
                     if let Ok(body) = serde_json::from_str::<Value>(&body_text) {
                         posts3.lock().await.push(body);
                     }
-                    let (status, fixed) = script3
-                        .lock()
-                        .await
-                        .pop_front()
-                        .unwrap_or((200, None));
+                    let (status, fixed) = script3.lock().await.pop_front().unwrap_or((200, None));
                     let reason = match status {
                         200 => "OK",
                         400 => "Bad Request",
@@ -171,6 +161,84 @@ impl MessagingTransport for LoopbackTransport {
             }
             let resp = req
                 .json(&spec.body)
+                .send()
+                .await
+                .map_err(|e| format!("loopback request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            Ok(TransportResponse {
+                status,
+                retry_after: None,
+                body,
+            })
+        })
+    }
+    fn execute_multipart<'a>(
+        &'a self,
+        request: &'a MultipartRequest,
+        timeout: Duration,
+    ) -> TransportFuture<'a> {
+        let client = self.client.clone();
+        let base = self.base.clone();
+        let request = request.clone();
+        Box::pin(async move {
+            let path = match request.url.split_once("://") {
+                Some((_, rest)) => match rest.find('/') {
+                    Some(i) => &rest[i..],
+                    None => "/",
+                },
+                None => request.url.as_str(),
+            };
+            let url = format!("{base}{path}");
+            let mut form = reqwest::multipart::Form::new();
+            for (name, value) in &request.text_fields {
+                form = form.text(name.clone(), value.clone());
+            }
+            let file = reqwest::multipart::Part::bytes(request.file_bytes.clone())
+                .file_name(request.file_name.clone())
+                .mime_str(&request.file_mime)
+                .map_err(|_| "loopback multipart failed".to_owned())?;
+            form = form.part(request.file_field.clone(), file);
+            let resp = client
+                .post(&url)
+                .timeout(timeout)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| format!("loopback request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            Ok(TransportResponse {
+                status,
+                retry_after: None,
+                body,
+            })
+        })
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        request: &'a RawRequest,
+        timeout: Duration,
+    ) -> TransportFuture<'a> {
+        let client = self.client.clone();
+        let base = self.base.clone();
+        let request = request.clone();
+        Box::pin(async move {
+            let path = match request.url.split_once("://") {
+                Some((_, rest)) => match rest.find('/') {
+                    Some(i) => &rest[i..],
+                    None => "/",
+                },
+                None => request.url.as_str(),
+            };
+            let url = format!("{base}{path}");
+            let resp = client
+                .post(&url)
+                .timeout(timeout)
+                .body(request.body)
                 .send()
                 .await
                 .map_err(|e| format!("loopback request failed: {e}"))?;
@@ -346,7 +414,10 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
     let first = drain
         .send_job("out-l1-a", Some((1, SEND_MAX_ATTEMPTS)), &queue)
         .await;
-    assert!(first.is_err(), "transient without retry-after surfaces for queue backoff");
+    assert!(
+        first.is_err(),
+        "transient without retry-after surfaces for queue backoff"
+    );
     assert_eq!(row_state(&pool, "out-l1-a").await.0, "retry");
     assert_eq!(row_state(&pool, "out-l1-b").await.0, "pending");
 
@@ -357,14 +428,21 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
     assert_eq!(second, HandlerOutcome::Ack);
     let (status_a, handle_a, delivery_a) = row_state(&pool, "out-l1-a").await;
     let (status_b, handle_b, _) = row_state(&pool, "out-l1-b").await;
-    assert_eq!((status_a.as_str(), delivery_a.as_deref()), ("sent", Some("accepted")));
+    assert_eq!(
+        (status_a.as_str(), delivery_a.as_deref()),
+        ("sent", Some("accepted"))
+    );
     assert_eq!(status_b, "sent");
     assert!(handle_a.is_some() && handle_b.is_some() && handle_a != handle_b);
     // Visible provider sends: part-one, part-two in order (the 503 post
     // carried no success); exactly two accepted sends.
     assert_eq!(
         provider.posted_texts().await,
-        vec!["part-one".to_owned(), "part-one".to_owned(), "part-two".to_owned()]
+        vec![
+            "part-one".to_owned(),
+            "part-one".to_owned(),
+            "part-two".to_owned()
+        ]
     );
     // Backup jobs cancelled on settle.
     let backup_jobs: i64 = sqlx::query_scalar(
@@ -399,7 +477,10 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
     .await
     .unwrap();
     provider
-        .push_script(vec![(200, Some(r#"{"ok":true,"result":{"message_id":555}}"#.to_owned()))])
+        .push_script(vec![(
+            200,
+            Some(r#"{"ok":true,"result":{"message_id":555}}"#.to_owned()),
+        )])
         .await;
     drain
         .send_job("out-l2-a", Some((1, SEND_MAX_ATTEMPTS)), &queue)
@@ -416,11 +497,12 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
     .await
     .unwrap();
     assert!(delivered_at.is_some());
-    let receipts_left: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "messaging_delivery_receipts" WHERE "id" = 'receipt-1'"#)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let receipts_left: i64 = sqlx::query_scalar(
+        r#"SELECT COUNT(*) FROM "messaging_delivery_receipts" WHERE "id" = 'receipt-1'"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(receipts_left, 0, "consumed early receipt deleted");
 
     // --- lane 3: permanent refusal fails the row visibly.
@@ -451,7 +533,10 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
         .claim_head(&Lane::Dm(identity4.clone()), Some("out-l4-a"))
         .await
         .unwrap();
-    assert!(matches!(claimed, rakazo_db::messaging_outbound::ClaimOutcome::Claimed { .. }));
+    assert!(matches!(
+        claimed,
+        rakazo_db::messaging_outbound::ClaimOutcome::Claimed { .. }
+    ));
     sqlx::query(
         r#"UPDATE "messaging_outbound"
            SET "updatedAt" = now() - interval '200 seconds', "claimedAt" = now() - interval '200 seconds'
@@ -507,7 +592,11 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
         .await
         .unwrap();
     assert_eq!(row_state(&pool, "out-l5-a").await.0, "pending");
-    assert_eq!(provider.posted_texts().await.len(), before, "paused space posts nothing");
+    assert_eq!(
+        provider.posted_texts().await.len(),
+        before,
+        "paused space posts nothing"
+    );
     let job_run_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         r#"SELECT run_at FROM public.rakazo_jobs WHERE "key" = 'messaging.send:out-l5-a'"#,
     )
@@ -534,7 +623,9 @@ async fn pg_deliver_run_materializes_reply_lanes() {
         .expect("TEST_DATABASE_URL must be set and non-empty to run this test");
     let pool = PgPool::connect(&url).await.unwrap();
     rakazo_db::migrate::migrate_all(&pool).await.unwrap();
-    rakazo_worker::run_store::ensure_run_schema(&pool).await.unwrap();
+    rakazo_worker::run_store::ensure_run_schema(&pool)
+        .await
+        .unwrap();
     PgJobQueue::new(pool.clone()).migrate().await.unwrap();
     for stmt in [
         "DELETE FROM \"messaging_outbound\" WHERE \"idempotencyKey\" LIKE 'msg:msg-l6%' OR \"idempotencyKey\" LIKE 'msg:msg-l7%'",
@@ -627,7 +718,14 @@ async fn pg_deliver_run_materializes_reply_lanes() {
     }
 
     // Seed identity rows use botId `bot-{tag}` matching the run's bot.
-    seed_run_lane(&pool, "lane6", "See [the guide](page:pg9) for details.", "run-l6", "msg-l6-bot").await;
+    seed_run_lane(
+        &pool,
+        "lane6",
+        "See [the guide](page:pg9) for details.",
+        "run-l6",
+        "msg-l6-bot",
+    )
+    .await;
     let outcome = drain.deliver_run("run-l6", &queue).await.unwrap();
     assert_eq!(outcome, HandlerOutcome::Ack);
     assert_eq!(
@@ -667,8 +765,15 @@ async fn pg_deliver_run_materializes_reply_lanes() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(rows, vec!["msg:msg-l7-bot".to_owned(), "msg:msg-l7-bot:2".to_owned()]);
+    assert_eq!(
+        rows,
+        vec!["msg:msg-l7-bot".to_owned(), "msg:msg-l7-bot:2".to_owned()]
+    );
     let posts = provider.posted_texts().await;
     assert_eq!(posts.len(), 3, "two parts posted after the first lane");
-    assert_eq!(posts[1].len() + posts[2].len(), 4500, "parts partition the body");
+    assert_eq!(
+        posts[1].len() + posts[2].len(),
+        4500,
+        "parts partition the body"
+    );
 }

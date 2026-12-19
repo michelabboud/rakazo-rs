@@ -76,7 +76,7 @@ impl Lane {
             Lane::Thread(id) => format!("thread:{id}"),
         }
     }
-    fn where_sql(&self) -> (&'static str, String) {
+    pub(crate) fn where_sql(&self) -> (&'static str, String) {
         match self {
             Lane::Dm(id) => ("\"identityId\" = $1", id.clone()),
             Lane::Thread(id) => ("\"identityId\" IS NULL AND \"threadId\" = $1", id.clone()),
@@ -111,10 +111,16 @@ pub struct IdentityRow {
 
 pub enum ClaimOutcome {
     Empty,
-    Blocked { retry_at: DateTime<Utc> },
-    Claimed { row: Box<OutboundRow>, claimed_at: DateTime<Utc> },
+    Blocked {
+        retry_at: DateTime<Utc>,
+    },
+    Claimed {
+        row: Box<OutboundRow>,
+        claimed_at: DateTime<Utc>,
+    },
 }
 
+#[derive(Clone)]
 pub struct MessagingOutboundRepository {
     pool: PgPool,
 }
@@ -166,7 +172,11 @@ async fn first_readable(
         if let Some(stale_before) = stale_before {
             query = query.bind(stale_before);
         }
-        let row = query.bind(own_row_id).bind(&*skipped).fetch_optional(&mut **tx).await?;
+        let row = query
+            .bind(own_row_id)
+            .bind(&*skipped)
+            .fetch_optional(&mut **tx)
+            .await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -186,6 +196,11 @@ pub fn log_unreadable_outbound(id: &str) {
 }
 
 /// TS `messagingSendJobKey`.
+pub use crate::messaging_outbound_ops::{
+    ArtifactRef, InviteGate, SEND_STALE_MARGIN_MS, STALLED_OUTBOUND_MS, SWEEP_BATCH,
+    database_capacity_backoff_ms, database_unavailable,
+};
+
 pub fn send_job_key(outbound_id: &str) -> String {
     format!("messaging.send:{outbound_id}")
 }
@@ -208,15 +223,13 @@ impl MessagingOutboundRepository {
         r.as_ref().map(row_from).transpose()
     }
 
-    pub async fn id_by_idempotency_key(
-        &self,
-        key: &str,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let id: Option<String> =
-            sqlx::query_scalar(r#"SELECT "id" FROM "messaging_outbound" WHERE "idempotencyKey" = $1"#)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
+    pub async fn id_by_idempotency_key(&self, key: &str) -> Result<Option<String>, sqlx::Error> {
+        let id: Option<String> = sqlx::query_scalar(
+            r#"SELECT "id" FROM "messaging_outbound" WHERE "idempotencyKey" = $1"#,
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(id)
     }
 
@@ -273,7 +286,10 @@ impl MessagingOutboundRepository {
 
     /// The thread owner's user id for a source message (group/intro
     /// deactivated-author check).
-    pub async fn source_thread_user(&self, message_id: &str) -> Result<Option<String>, sqlx::Error> {
+    pub async fn source_thread_user(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
         let user: Option<String> = sqlx::query_scalar(
             r#"SELECT t."userId" FROM "messages" m JOIN "threads" t ON t."id" = m."threadId"
                WHERE m."id" = $1"#,
@@ -347,6 +363,14 @@ impl MessagingOutboundRepository {
                 created_ids.push(id);
             }
         }
+        // MSG-4 step 7: a message recorded by this process must
+        // not wait out its backup delay when the recording process
+        // is not the sending worker (the API): move the lane
+        // head's backup job to now. Best effort: TS's direct send
+        // never fails the recording either.
+        if let Err(error) = self.wake_lane(tx, lane).await {
+            tracing::warn!(error = %error, "messaging lane wake failed");
+        }
         Ok(created_ids)
     }
 
@@ -375,8 +399,14 @@ impl MessagingOutboundRepository {
         );
         let mut skipped = Vec::new();
         let in_flight = first_readable(
-            &mut tx, &in_flight_sql, &lane_value, own_row_id, Some(stale_before), &mut skipped,
-        ).await?;
+            &mut tx,
+            &in_flight_sql,
+            &lane_value,
+            own_row_id,
+            Some(stale_before),
+            &mut skipped,
+        )
+        .await?;
         if let Some(row) = in_flight {
             let stale_at = next_slot(row.updated_at, SEND_STALE_MS)?;
             let retry_at = if stale_at > now {
@@ -397,8 +427,14 @@ impl MessagingOutboundRepository {
                ORDER BY "createdAt" ASC, "id" ASC LIMIT 1"#
         );
         let head = first_readable(
-            &mut tx, &head_sql, &lane_value, own_row_id, None, &mut skipped,
-        ).await?;
+            &mut tx,
+            &head_sql,
+            &lane_value,
+            own_row_id,
+            None,
+            &mut skipped,
+        )
+        .await?;
         let Some(head) = head else {
             tx.rollback().await?;
             return Ok(ClaimOutcome::Empty);
@@ -425,217 +461,16 @@ impl MessagingOutboundRepository {
         .await?;
         let Some(claimed) = claimed else {
             tx.rollback().await?;
-            return Ok(ClaimOutcome::Blocked { retry_at: next_slot(now, CLAIM_RECHECK_MS)? });
+            return Ok(ClaimOutcome::Blocked {
+                retry_at: next_slot(now, CLAIM_RECHECK_MS)?,
+            });
         };
         let claimed_at = utc_timestamp(&claimed, "updatedAt")?;
         tx.commit().await?;
-        Ok(ClaimOutcome::Claimed { row: Box::new(head), claimed_at })
-    }
-
-    /// Settles a row that went out, merging any early signed receipt for
-    /// `(provider, handle)` buffered before the handle was recorded
-    /// (TS `finish` sent branch). False when the claim was taken over.
-    pub async fn finish_sent(
-        &self,
-        row: &OutboundRow,
-        claimed_at: DateTime<Utc>,
-        provider: Option<&str>,
-        handle: &str,
-        transport: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        let mut receipt_id: Option<String> = None;
-        let (status, delivery_status, delivery_transport, delivery_error, delivered_at) =
-            if let (Some(provider), true) = (provider, !handle.is_empty()) {
-                lock_delivery_handle(&mut tx, provider, handle).await?;
-                let receipt = sqlx::query(
-                    r#"SELECT "id", "status", "transport", "errorCode", "occurredAt"
-                       FROM "messaging_delivery_receipts"
-                       WHERE "provider" = $1 AND "handle" = $2"#,
-                )
-                .bind(provider)
-                .bind(handle)
-                .fetch_optional(&mut *tx)
-                .await?;
-                match receipt {
-                    Some(r) => {
-                        receipt_id = Some(column(&r, "id")?);
-                        let receipt_status: String = column(&r, "status")?;
-                        let occurred_at = utc_timestamp(&r, "occurredAt")?;
-                        let transport_value: Option<String> = column(&r, "transport")?;
-                        let error_code: Option<String> = column(&r, "errorCode")?;
-                        let normalized = normalize_delivery_status(&receipt_status);
-                        let merged = normalized
-                            .map(|n| merge_delivery_status(Some("accepted"), n))
-                            .unwrap_or("accepted");
-                        let delivered_at: Option<DateTime<Utc>> =
-                            if merged == "delivered" || merged == "read" {
-                                Some(occurred_at)
-                            } else {
-                                None
-                            };
-                        let merged_transport = transport_value.or_else(|| transport.map(str::to_owned));
-                        let merged_error: Option<String> = if merged == "failed" {
-                            error_code
-                        } else {
-                            None
-                        };
-                        (
-                            outbox_status_for_delivery(merged),
-                            merged.to_owned(),
-                            merged_transport,
-                            merged_error,
-                            delivered_at,
-                        )
-                    }
-                    None => (
-                        "sent",
-                        "accepted".to_owned(),
-                        transport.map(str::to_owned),
-                        None,
-                        None,
-                    ),
-                }
-            } else {
-                ("sent", "accepted".to_owned(), transport.map(str::to_owned), None, None)
-            };
-        let settled = sqlx::query(
-            r#"UPDATE "messaging_outbound"
-               SET "provider" = $2, "providerHandle" = $3, "status" = $4,
-                   "deliveryStatus" = $5, "deliveryTransport" = $6,
-                   "deliveryErrorCode" = $7, "deliveredAt" = $8, "claimedAt" = NULL,
-                   "updatedAt" = now()
-               WHERE "id" = $1 AND "status" = 'sent' AND "providerHandle" IS NULL
-                 AND "updatedAt" = $9"#,
-        )
-        .bind(&row.id)
-        .bind(provider)
-        .bind(handle)
-        .bind(status)
-        .bind(&delivery_status)
-        .bind(&delivery_transport)
-        .bind(&delivery_error)
-        .bind(delivered_at)
-        .bind(claimed_at)
-        .execute(&mut *tx)
-        .await?;
-        if settled.rows_affected() != 1 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        if let Some(receipt_id) = receipt_id {
-            sqlx::query(r#"DELETE FROM "messaging_delivery_receipts" WHERE "id" = $1"#)
-                .bind(&receipt_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        cancel_send_job(&mut *tx, &row.id).await?;
-        tx.commit().await?;
-        Ok(true)
-    }
-
-    /// Settles a row that will never go out and removes its backup job.
-    pub async fn finish_failed(
-        &self,
-        row: &OutboundRow,
-        claimed_at: DateTime<Utc>,
-    ) -> Result<bool, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        let settled = sqlx::query(
-            r#"UPDATE "messaging_outbound"
-               SET "status" = 'failed', "claimedAt" = NULL, "updatedAt" = now()
-               WHERE "id" = $1 AND "status" = 'sent' AND "providerHandle" IS NULL
-                 AND "updatedAt" = $2"#,
-        )
-        .bind(&row.id)
-        .bind(claimed_at)
-        .execute(&mut *tx)
-        .await?;
-        if settled.rows_affected() != 1 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        cancel_send_job(&mut *tx, &row.id).await?;
-        tx.commit().await?;
-        Ok(true)
-    }
-
-    /// Releases a claimed row back to `retry` after a clean transient
-    /// failure (the backup job carries on from there).
-    pub async fn release_retry(
-        &self,
-        row: &OutboundRow,
-        claimed_at: DateTime<Utc>,
-    ) -> Result<bool, sqlx::Error> {
-        let n = sqlx::query(
-            r#"UPDATE "messaging_outbound"
-               SET "status" = 'retry', "claimedAt" = NULL, "updatedAt" = now()
-               WHERE "id" = $1 AND "status" = 'sent' AND "providerHandle" IS NULL
-                 AND "updatedAt" = $2"#,
-        )
-        .bind(&row.id)
-        .bind(claimed_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(n.rows_affected() == 1)
-    }
-
-    /// Releases a held row back to `pending` (paused space, vendor cap).
-    pub async fn release_held(
-        &self,
-        row: &OutboundRow,
-        claimed_at: DateTime<Utc>,
-    ) -> Result<bool, sqlx::Error> {
-        let n = sqlx::query(
-            r#"UPDATE "messaging_outbound"
-               SET "status" = 'pending', "claimedAt" = NULL, "updatedAt" = now()
-               WHERE "id" = $1 AND "status" = 'sent' AND "providerHandle" IS NULL
-                 AND "updatedAt" = $2"#,
-        )
-        .bind(&row.id)
-        .bind(claimed_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(n.rows_affected() == 1)
-    }
-
-    /// Fails a waiting row with no lane (TS `sendJob` no-lane branch).
-    pub async fn fail_waiting(&self, id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"UPDATE "messaging_outbound"
-               SET "status" = 'failed', "updatedAt" = now()
-               WHERE "id" = $1 AND "status" IN ('pending', 'retry')"#,
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Increments the identity's outbound-since-inbound counter. Never
-    /// fails the send (TS `countOutbound`): the caller logs and moves on.
-    pub async fn count_outbound(&self, identity_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"UPDATE "messaging_identities"
-               SET "outboundSinceInbound" = "outboundSinceInbound" + 1, "updatedAt" = now()
-               WHERE "id" = $1"#,
-        )
-        .bind(identity_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// Enqueues (or moves up) the backup job for a row, in the caller's
-    /// transaction when given one. Outside a transaction this is its own
-    /// statement; the replace key coalesces with any queued backup job.
-    pub async fn enqueue_backup(&self, outbound_id: &str, at: DateTime<Utc>) -> Result<(), sqlx::Error> {
-        enqueue_send_job(&self.pool, outbound_id, at).await
-    }
-
-    /// Cancels the backup job row (by replace key) outside a transaction.
-    pub async fn cancel_backup(&self, outbound_id: &str) -> Result<(), sqlx::Error> {
-        cancel_send_job(&self.pool, outbound_id).await
+        Ok(ClaimOutcome::Claimed {
+            row: Box::new(head),
+            claimed_at,
+        })
     }
 }
 
@@ -644,7 +479,7 @@ fn next_slot(at: DateTime<Utc>, ms: i64) -> Result<DateTime<Utc>, sqlx::Error> {
         .ok_or_else(|| sqlx::Error::Protocol("outbound timestamp is out of range".to_owned()))
 }
 
-async fn enqueue_send_job(
+pub(crate) async fn enqueue_send_job(
     conn: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     outbound_id: &str,
     at: DateTime<Utc>,
@@ -661,7 +496,7 @@ async fn enqueue_send_job(
     Ok(())
 }
 
-async fn cancel_send_job(
+pub(crate) async fn cancel_send_job(
     conn: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     outbound_id: &str,
 ) -> Result<(), sqlx::Error> {
@@ -674,10 +509,7 @@ async fn cancel_send_job(
 
 /// TS `lockLane`: the identity/channel row first, then the advisory lock,
 /// always in that order.
-async fn lock_lane(
-    conn: &mut sqlx::PgConnection,
-    lane: &Lane,
-) -> Result<(), sqlx::Error> {
+async fn lock_lane(conn: &mut sqlx::PgConnection, lane: &Lane) -> Result<(), sqlx::Error> {
     match lane {
         Lane::Dm(id) => {
             sqlx::query(r#"SELECT "id" FROM "messaging_identities" WHERE "id" = $1 FOR UPDATE"#)
@@ -686,10 +518,12 @@ async fn lock_lane(
                 .await?;
         }
         Lane::Thread(thread_id) => {
-            sqlx::query(r#"SELECT "id" FROM "messaging_channels" WHERE "threadId" = $1 FOR UPDATE"#)
-                .bind(thread_id)
-                .execute(&mut *conn)
-                .await?;
+            sqlx::query(
+                r#"SELECT "id" FROM "messaging_channels" WHERE "threadId" = $1 FOR UPDATE"#,
+            )
+            .bind(thread_id)
+            .execute(&mut *conn)
+            .await?;
         }
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -700,7 +534,7 @@ async fn lock_lane(
 }
 
 /// TS `lockDeliveryHandle`.
-async fn lock_delivery_handle(
+pub(crate) async fn lock_delivery_handle(
     conn: &mut sqlx::PgConnection,
     provider: &str,
     handle: &str,
@@ -738,8 +572,13 @@ fn progress_rank(state: &str) -> i32 {
 /// downgrade; `failed` is terminal over accepted/sent but never
 /// overwrites delivered/read.
 pub fn merge_delivery_status(current: Option<&str>, incoming: &str) -> &'static str {
-    let Some(current) = current else { return static_state(incoming) };
-    if !matches!(current, "accepted" | "sent" | "delivered" | "read" | "failed") {
+    let Some(current) = current else {
+        return static_state(incoming);
+    };
+    if !matches!(
+        current,
+        "accepted" | "sent" | "delivered" | "read" | "failed"
+    ) {
         return static_state(incoming);
     }
     if current == incoming {
@@ -781,11 +620,12 @@ pub fn outbox_status_for_delivery(state: &str) -> &'static str {
 pub async fn lane_space_id(pool: &PgPool, lane: &Lane) -> Result<Option<String>, sqlx::Error> {
     match lane {
         Lane::Dm(id) => {
-            let space: Option<String> =
-                sqlx::query_scalar(r#"SELECT "spaceId" FROM "messaging_identities" WHERE "id" = $1"#)
-                    .bind(id)
-                    .fetch_optional(pool)
-                    .await?;
+            let space: Option<String> = sqlx::query_scalar(
+                r#"SELECT "spaceId" FROM "messaging_identities" WHERE "id" = $1"#,
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
             Ok(space)
         }
         Lane::Thread(thread_id) => {
@@ -799,7 +639,6 @@ pub async fn lane_space_id(pool: &PgPool, lane: &Lane) -> Result<Option<String>,
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,8 +646,14 @@ mod tests {
     #[test]
     fn delivery_status_merge_is_monotonic() {
         assert_eq!(merge_delivery_status(None, "sent"), "sent");
-        assert_eq!(merge_delivery_status(Some("accepted"), "delivered"), "delivered");
-        assert_eq!(merge_delivery_status(Some("delivered"), "sent"), "delivered");
+        assert_eq!(
+            merge_delivery_status(Some("accepted"), "delivered"),
+            "delivered"
+        );
+        assert_eq!(
+            merge_delivery_status(Some("delivered"), "sent"),
+            "delivered"
+        );
         assert_eq!(merge_delivery_status(Some("sent"), "failed"), "failed");
         assert_eq!(merge_delivery_status(Some("read"), "failed"), "read");
         assert_eq!(merge_delivery_status(Some("failed"), "delivered"), "failed");

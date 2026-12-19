@@ -222,6 +222,9 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // the recovery pass spawns once the stop signal exists.
     let mut media_deps: Option<Arc<media::MediaDeps>> = None;
     let mut cloud_agent_poll_deps: Option<Arc<cloud_agent_poll::CloudAgentPollDeps>> = None;
+    // MSG-4: the outbound sweep loop spawns once the stop signal
+    // exists, from the delivery built in the PG block below.
+    let mut outbound_delivery: Option<Arc<messaging_delivery::MessagingDelivery>> = None;
     // H11: durable messaging delivery runs only against Postgres
     // (the outbound rows and lane locks live there). Unregistered in
     // memory mode, so messaging.send work stays queued for a capable
@@ -332,6 +335,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             messaging_delivery::MESSAGING_SEND_TASK,
             messaging_delivery::messaging_send_handler(Arc::clone(&delivery)),
         );
+        outbound_delivery = Some(Arc::clone(&delivery));
         registry.register(
             messaging_delivery::MESSAGING_REPLY_TASK,
             messaging_delivery::messaging_reply_handler(delivery),
@@ -400,6 +404,11 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
             stopping.clone(),
         ))
+    });
+
+    // MSG-4 Q17: the stalled-outbound sweep, one page per tick.
+    let outbound_sweep = outbound_delivery.map(|delivery| {
+        messaging_delivery::spawn_sweep_loop(delivery, Arc::clone(&job_queue), stopping.clone())
     });
 
     // TOOL-32: the control-lease sweep fills gaps the per-lease
@@ -522,6 +531,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("media recovery task panicked");
+        }
+    }
+    if let Some(outbound_sweep) = outbound_sweep {
+        outbound_sweep.abort();
+        if let Err(error) = outbound_sweep.await
+            && !error.is_cancelled()
+        {
+            error!("messaging outbound sweep task panicked");
         }
     }
     if let Some(cloud_agent_reconcile_task) = cloud_agent_reconcile_task {

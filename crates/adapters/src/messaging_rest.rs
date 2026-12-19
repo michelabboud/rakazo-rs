@@ -2689,6 +2689,53 @@ pub fn slack_post_message(
     )
 }
 
+/// Slack `conversations.open` parameters: opens (or reuses) the DM
+/// channel with one user (TS adapter `openDM`).
+pub fn slack_open_dm(token: &str, user_id: &str) -> RequestSpec {
+    RequestSpec::new(
+        "slack",
+        "POST",
+        format!("{SLACK_API_BASE}/conversations.open"),
+        bearer(token),
+        json!({ "users": user_id }),
+    )
+}
+
+/// Slack `files.getUploadURLExternal` parameters (file posts).
+pub fn slack_get_upload_url(token: &str, filename: &str, length: u64) -> RequestSpec {
+    RequestSpec::new(
+        "slack",
+        "POST",
+        format!("{SLACK_API_BASE}/files.getUploadURLExternal"),
+        bearer(token),
+        json!({ "filename": filename, "length": length }),
+    )
+}
+
+/// Slack `files.completeUploadExternal` parameters (file posts).
+pub fn slack_complete_upload(
+    token: &str,
+    channel_id: &str,
+    file_id: &str,
+    title: &str,
+    thread_ts: Option<&str>,
+) -> RequestSpec {
+    let mut body = json!({
+        "channel_id": channel_id,
+        "files": [{ "id": file_id, "title": title }],
+    });
+    if let Some(thread_ts) = thread_ts {
+        body["thread_ts"] = json!(thread_ts);
+    }
+    RequestSpec::new(
+        "slack",
+        "POST",
+        format!("{SLACK_API_BASE}/files.completeUploadExternal"),
+        bearer(token),
+        body,
+    )
+}
+
 /// Slack `chat.getPermalink` parameters (messageLinks capability).
 pub fn slack_get_permalink(token: &str, channel: &str, message_ts: &str) -> RequestSpec {
     RequestSpec::new(
@@ -2715,6 +2762,33 @@ pub fn sendblue_send_message(
     from_number: Option<&str>,
 ) -> RequestSpec {
     let mut body = json!({ "number": to_number, "content": content });
+    if let Some(from) = from_number {
+        body["from_number"] = json!(from);
+    }
+    RequestSpec::new(
+        "sendblue",
+        "POST",
+        format!("{}/api/send-message", base_url.trim_end_matches('/')),
+        vec![
+            ("sb-api-key-id".into(), api_key_id.into()),
+            ("sb-api-secret-key".into(), api_secret.into()),
+            ("content-type".into(), "application/json".into()),
+        ],
+        body,
+    )
+}
+
+/// Sendblue DM media send (`/api/send-message` with `media_url`).
+pub fn sendblue_send_media_message(
+    base_url: &str,
+    api_key_id: &str,
+    api_secret: &str,
+    to_number: &str,
+    content: &str,
+    media_url: &str,
+    from_number: Option<&str>,
+) -> RequestSpec {
+    let mut body = json!({ "number": to_number, "content": content, "media_url": media_url });
     if let Some(from) = from_number {
         body["from_number"] = json!(from);
     }
@@ -2838,6 +2912,54 @@ pub fn whatsapp_send_text(
             "to": to,
             "type": "text",
             "text": { "body": body_text },
+        }),
+    )
+}
+
+/// WhatsApp media upload URL (`POST /{phone-id}/media`, multipart).
+pub fn whatsapp_media_upload_url(api_url: Option<&str>, phone_number_id: &str) -> String {
+    let base = api_url
+        .unwrap_or("https://graph.facebook.com/v21.0")
+        .trim_end_matches('/');
+    format!("{base}/{phone_number_id}/media")
+}
+
+/// WhatsApp media message send (`POST /{phone-id}/messages` with a
+/// previously uploaded media id).
+#[allow(clippy::too_many_arguments)]
+pub fn whatsapp_send_media(
+    access_token: &str,
+    api_url: Option<&str>,
+    phone_number_id: &str,
+    to: &str,
+    media_type: &str,
+    media_id: &str,
+    caption: Option<&str>,
+    filename: Option<&str>,
+) -> RequestSpec {
+    let base = api_url
+        .unwrap_or("https://graph.facebook.com/v21.0")
+        .trim_end_matches('/');
+    let mut media = json!({ "id": media_id });
+    if let Some(caption) = caption {
+        media["caption"] = json!(caption);
+    }
+    if media_type == "document"
+        && let Some(filename) = filename
+    {
+        media["filename"] = json!(filename);
+    }
+    RequestSpec::new(
+        "whatsapp",
+        "POST",
+        format!("{base}/{phone_number_id}/messages"),
+        bearer(access_token),
+        json!({
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to,
+            "type": media_type,
+            media_type: media,
         }),
     )
 }
