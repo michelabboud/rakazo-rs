@@ -479,7 +479,7 @@ pub(crate) struct Route {
 /// TS `ensureMemberThread`: the member's private chat with
 /// the bot, created when missing (a concurrent create
 /// settles on one row).
-async fn ensure_member_thread(
+pub(crate) async fn ensure_member_thread(
     conn: &mut PgConnection,
     space_id: &str,
     user_id: &str,

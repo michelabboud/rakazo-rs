@@ -1212,15 +1212,17 @@ async fn archived_channel_bot_is_replaced_once() {
         .await
         .expect("seed bot");
     }
+    let workspace = format!("T-{run}");
     sqlx::query(
         r#"INSERT INTO external_conversations
              (id, provider, "workspaceId", "externalKey", "conversationId",
               "displayName", "spaceId", "botId", "userId", "updatedAt")
-           VALUES ($1,'slack','T1',$2,$3,'general',$4,$5,$6,now())
+           VALUES ($1,'slack',$2,$3,$4,'general',$5,$6,$7,now())
            ON CONFLICT (id) DO NOTHING"#,
     )
     .bind(format!("conv_old_{run}"))
-    .bind("slack:T1:C1")
+    .bind(&workspace)
+    .bind(format!("slack:{workspace}:C1"))
     .bind(format!("thread_old_{run}"))
     .bind(&space)
     .bind(&archived)
@@ -1232,11 +1234,12 @@ async fn archived_channel_bot_is_replaced_once() {
         r#"INSERT INTO external_conversations
              (id, provider, "workspaceId", "externalKey", "conversationId",
               "displayName", "spaceId", "botId", "userId", "updatedAt")
-           VALUES ($1,'slack','T1',$2,$3,'random',$4,$5,$6,now())
+           VALUES ($1,'slack',$2,$3,$4,'random',$5,$6,$7,now())
            ON CONFLICT (id) DO NOTHING"#,
     )
     .bind(format!("conv_live_{run}"))
-    .bind("slack:T1:C2")
+    .bind(&workspace)
+    .bind(format!("slack:{workspace}:C2"))
     .bind(format!("thread_live_{run}"))
     .bind(&space)
     .bind(&replacement)
@@ -1247,8 +1250,9 @@ async fn archived_channel_bot_is_replaced_once() {
 
     // The installation bot is the live replacement bot.
     let resolver = DbChannelBotResolver::new(pool.clone());
-    let first = resolver.resolve("T1", "slack:T1:C1", &replacement);
-    let second = resolver.resolve("T1", "slack:T1:C1", &replacement);
+    let key_c1 = format!("slack:{workspace}:C1");
+    let first = resolver.resolve(&workspace, &key_c1, &replacement);
+    let second = resolver.resolve(&workspace, &key_c1, &replacement);
     let (one, two) = tokio::join!(first, second);
     assert_eq!(one.expect("resolve one"), replacement);
     assert_eq!(two.expect("resolve two"), replacement);
@@ -1262,8 +1266,9 @@ async fn archived_channel_bot_is_replaced_once() {
     assert_eq!(rebound, replacement);
 
     // A channel whose bot is still live is returned untouched.
+    let key_c2 = format!("slack:{workspace}:C2");
     let live = resolver
-        .resolve("T1", "slack:T1:C2", &replacement)
+        .resolve(&workspace, &key_c2, &replacement)
         .await
         .expect("resolve live");
     assert_eq!(live, replacement);

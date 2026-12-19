@@ -99,8 +99,12 @@ impl MessagingWebhookState {
 }
 
 /// Production wiring from the deployment environment.
-pub fn router(pool: Option<PgPool>, ring: Option<Arc<ContentKeyRing>>) -> Router {
-    router_with_state(state_from_env(pool, ring))
+pub fn router(
+    pool: Option<PgPool>,
+    ring: Option<Arc<ContentKeyRing>>,
+    supervisor: Option<Arc<dyn crate::rpc_computer2::ComputerSupervisor>>,
+) -> Router {
+    router_with_state(state_from_env(pool, ring, supervisor))
 }
 
 /// The webhook routes over an explicit state (tests).
@@ -395,26 +399,35 @@ impl InboundSink for SharedSink {
     }
 }
 
-/// The production sink: group events to MSG-12's handler;
-/// direct (MSG-10) and team chat (MSG-14) are not wired
-/// yet and fail, so their webhooks answer 500 and the
-/// platform retries rather than dropping the message.
+/// The production sink: group events to MSG-12's handler,
+/// direct events to MSG-10's intake; team chat (MSG-14) is
+/// not wired yet and fails, so its webhooks answer 500 and
+/// the platform retries rather than dropping the message.
 pub struct MessagingWebhookSink {
     groups: Option<MessagingGroupsState>,
+    direct: Option<crate::messaging_direct::MessagingDirectState>,
 }
 
 impl MessagingWebhookSink {
-    pub fn new(groups: Option<MessagingGroupsState>) -> Self {
-        Self { groups }
+    pub fn new(
+        groups: Option<MessagingGroupsState>,
+        direct: Option<crate::messaging_direct::MessagingDirectState>,
+    ) -> Self {
+        Self { groups, direct }
     }
 }
 
 impl InboundSink for MessagingWebhookSink {
     fn direct<'a>(
         &'a self,
-        _event: MessagingInboundMessage,
+        event: MessagingInboundMessage,
     ) -> BoxFuture<'a, Result<(), SinkFailure>> {
-        Box::pin(async { Err(SinkFailure("direct messaging is not wired yet".into())) })
+        Box::pin(async move {
+            let Some(direct) = &self.direct else {
+                return Err(SinkFailure("direct messaging is not wired yet".into()));
+            };
+            direct.handle_direct(&event).await
+        })
     }
 
     fn group<'a>(
@@ -455,6 +468,7 @@ impl InboundSink for MessagingWebhookSink {
 pub fn state_from_env(
     pool: Option<PgPool>,
     ring: Option<Arc<ContentKeyRing>>,
+    supervisor: Option<Arc<dyn crate::rpc_computer2::ComputerSupervisor>>,
 ) -> MessagingWebhookState {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let secret_key = env
@@ -469,12 +483,42 @@ pub fn state_from_env(
         slack_bots: slack_bots.clone(),
         telegram_bots: Arc::new(TelegramBotIdentities::new()),
     });
-    let groups = pool.clone().map(|pool| match ring {
+    let groups = pool.clone().map(|pool| match ring.clone() {
         Some(ring) => MessagingGroupsState::with_keyring(pool, ring),
         None => MessagingGroupsState::new(pool),
     });
-    let sink: Arc<dyn InboundSink> =
-        Arc::new(SharedSink::new(Arc::new(MessagingWebhookSink::new(groups))));
+    let direct = pool.clone().map(|pool| {
+        let mut telegram_tokens: HashMap<String, String> = HashMap::new();
+        if let Some(token) = env.get("TELEGRAM_BOT_TOKEN").map(|v| v.trim())
+            && !token.is_empty()
+        {
+            telegram_tokens.insert("telegram".to_owned(), token.to_owned());
+        }
+        for bot in rakazo_adapters::messaging_rest::telegram_bots_from_env(&env) {
+            telegram_tokens.insert(format!("telegram-{}", bot.name), bot.bot_token);
+        }
+        let receipts = Arc::new(crate::messaging_receipts::MessagingReceipts::new(Arc::new(
+            crate::messaging_receipts::RestReceiptSender::new(
+                env.get("SLACK_BOT_TOKEN")
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+                telegram_tokens,
+            ),
+        )));
+        let open_signup = env
+            .get("RAKAZO_MESSAGING_OPEN_SIGNUP")
+            .is_some_and(|value| value.trim() == "true");
+        crate::messaging_direct::MessagingDirectState::new(
+            pool,
+            ring.clone(),
+            receipts,
+            supervisor.clone(),
+            open_signup,
+        )
+    });
+    let sink: Arc<dyn InboundSink> = Arc::new(SharedSink::new(Arc::new(
+        MessagingWebhookSink::new(groups, direct),
+    )));
     let installations: Arc<dyn SlackInstallations> = Arc::new(DbSlackInstallations {
         pool: pool.clone(),
         secret_key,

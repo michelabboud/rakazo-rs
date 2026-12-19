@@ -9,6 +9,30 @@
 /// (TS `STOPPED_BY_MESSAGE_NOTE`).
 pub const STOPPED_NOTE: &str = "Stopped. Anything already done stays done.";
 
+/// One owner text command (TS `MessagingCommand`): exact
+/// `YES`/`NO`/`LEAVE` after trim and upper-case, or a stop
+/// word under `is_stop_word`'s normalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessagingCommand {
+    Approve,
+    Decline,
+    Leave,
+    Stop,
+}
+
+/// Parse one direct-message text as an owner command (TS
+/// `parseMessagingCommand`).
+pub fn parse_messaging_command(text: &str) -> Option<MessagingCommand> {
+    let normalized = text.trim().to_uppercase();
+    match normalized.as_str() {
+        "YES" => Some(MessagingCommand::Approve),
+        "NO" => Some(MessagingCommand::Decline),
+        "LEAVE" => Some(MessagingCommand::Leave),
+        _ if is_stop_word(text) => Some(MessagingCommand::Stop),
+        _ => None,
+    }
+}
+
 /// "Stop" in each app language, so people can stop work
 /// in their own words.
 const STOP_WORDS: &[&str] = &[
