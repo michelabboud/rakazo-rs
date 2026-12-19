@@ -8,24 +8,24 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use rakazo_adapters::tools_executor::approval_pause_from_result;
 use rakazo_adapters::types::AbortSignal;
-use rakazo_worker::run_tools::context::{
-    RunLease, RunScope, RunSource, RunToolContext, RunToolScope, ToolDeps,
-};
+use rakazo_contracts::integrations::{ActionApprovalEffect, ActionApprovalMatchKind};
 use rakazo_db::approval_settings::{
     AutoReviewPreference, AutoReviewUpdate, MemberScope, save_preference,
 };
-use rakazo_adapters::tools_executor::approval_pause_from_result;
-use rakazo_contracts::integrations::{
-    ActionApprovalEffect, ActionApprovalMatchKind,
+use rakazo_worker::run_tools::context::{
+    RunLease, RunScope, RunSource, RunToolContext, RunToolScope, ToolDeps,
 };
-use rakazo_worker::run_tools::execute::{RunToolExecutor, build_pg_executor};
+use rakazo_worker::run_tools::execute::{
+    RunToolExecutor, build_pg_executor_plain as build_pg_executor,
+};
 use rakazo_worker::run_tools::gate::decide::{CardPending, PersonGate, PersonGateState};
-use rakazo_worker::run_tools::registry::ToolSpec;
 use rakazo_worker::run_tools::occurrence::Occurrences;
+use rakazo_worker::run_tools::register_areas;
+use rakazo_worker::run_tools::registry::ToolSpec;
 use rakazo_worker::run_tools::registry::{Registry, ToolRegistrar};
 use rakazo_worker::run_tools::reply::{Finish, ToolCall};
-use rakazo_worker::run_tools::register_areas;
 
 #[path = "../../api/src/pg_test_schema.rs"]
 mod pg_test_schema;
@@ -72,12 +72,21 @@ async fn seed(pool: &PgPool, tag: &str) -> Fx {
         run_id: format!("run_{tag}_{run}"),
         attempt_id: format!("attempt_{tag}_{run}"),
     };
-    sqlx::query(r#"INSERT INTO "organization" (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#)
-        .bind(&fx.org).execute(pool).await.unwrap();
+    sqlx::query(
+        r#"INSERT INTO "organization" (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#,
+    )
+    .bind(&fx.org)
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::query(r#"INSERT INTO "user" (id, email, name, "createdAt", "updatedAt") VALUES ($1, $2, $1, now(), now())"#)
         .bind(&fx.user).bind(format!("{}@example.test", fx.user)).execute(pool).await.unwrap();
     sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $2, 'S')"#)
-        .bind(&fx.space).bind(&fx.org).execute(pool).await.unwrap();
+        .bind(&fx.space)
+        .bind(&fx.org)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query(r#"INSERT INTO "member" (id, "organizationId", "userId", role, "createdAt") VALUES ($1, $2, $3, 'owner', now())"#)
         .bind(format!("member_{}", fx.user)).bind(&fx.org).bind(&fx.user).execute(pool).await.unwrap();
     sqlx::query(r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", "createdAt") VALUES ($1, $2, $3, $4, now())"#)
@@ -174,15 +183,27 @@ async fn make_executor_mode(
     if mode != Mode::Ask {
         let mut tx = pool.begin().await.unwrap();
         let update = match mode {
-            Mode::Never => AutoReviewUpdate { enabled: None, skip_approvals: Some(true) },
-            Mode::Auto => AutoReviewUpdate { enabled: Some(true), skip_approvals: Some(false) },
+            Mode::Never => AutoReviewUpdate {
+                enabled: None,
+                skip_approvals: Some(true),
+            },
+            Mode::Auto => AutoReviewUpdate {
+                enabled: Some(true),
+                skip_approvals: Some(false),
+            },
             Mode::Ask => unreachable!(),
         };
         save_preference(
             &mut tx,
-            &MemberScope { user_id: &fx.user, space_id: &fx.space },
+            &MemberScope {
+                user_id: &fx.user,
+                space_id: &fx.space,
+            },
             update,
-            AutoReviewPreference { enabled: true, skip_approvals: false },
+            AutoReviewPreference {
+                enabled: true,
+                skip_approvals: false,
+            },
             None,
             None,
         )
@@ -276,17 +297,22 @@ async fn pg_feedback_fifth_passes_sixth_is_refused() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "fblimit").await;
-        let (executor, _ctx) =
-            make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 7).await;
+        let (executor, _ctx) = make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 7).await;
         for _ in 0..5 {
             let outcome = executor
-                .execute(call("feedback", json!({ "kind": "feedback", "description": "More" })))
+                .execute(call(
+                    "feedback",
+                    json!({ "kind": "feedback", "description": "More" }),
+                ))
                 .await
                 .unwrap();
             assert_eq!(outcome.value["sent"], json!(true), "{}", outcome.value);
         }
         let outcome = executor
-            .execute(call("feedback", json!({ "kind": "feedback", "description": "More" })))
+            .execute(call(
+                "feedback",
+                json!({ "kind": "feedback", "description": "More" }),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -344,7 +370,10 @@ async fn pg_feedback_tickets_run_files_no_message() {
         let (executor, _ctx) =
             make_executor(&pool, &fx, "tickets", RunSource::OwnerStarted, 7).await;
         let outcome = executor
-            .execute(call("feedback", json!({ "kind": "bug", "description": "Broken" })))
+            .execute(call(
+                "feedback",
+                json!({ "kind": "bug", "description": "Broken" }),
+            ))
             .await
             .unwrap();
         assert_eq!(outcome.value["sent"], json!(true), "{}", outcome.value);
@@ -367,10 +396,12 @@ async fn pg_feedback_lease_lost_files_nothing() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "fblease").await;
-        let (executor, _ctx) =
-            make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 99).await;
+        let (executor, _ctx) = make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 99).await;
         let result = executor
-            .execute(call("feedback", json!({ "kind": "bug", "description": "Broken" })))
+            .execute(call(
+                "feedback",
+                json!({ "kind": "bug", "description": "Broken" }),
+            ))
             .await;
         let failed = match &result {
             Err(_) => true,
@@ -388,40 +419,46 @@ async fn pg_preferences_reads_null_values_and_toggles_marketing() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "prefread").await;
-        let (executor, _ctx) =
-            make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 7).await;
-        let outcome = executor.execute(call("update_preferences", json!({}))).await.unwrap();
+        let (executor, _ctx) = make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 7).await;
+        let outcome = executor
+            .execute(call("update_preferences", json!({})))
+            .await
+            .unwrap();
         assert_eq!(outcome.value["timezone"], Value::Null);
         assert_eq!(outcome.value["marketingEmails"], json!(true));
         assert_eq!(outcome.value["composerModelPicker"], Value::Null);
         assert_eq!(outcome.value["streamReplies"], Value::Null);
 
         let outcome = executor
-            .execute(call("update_preferences", json!({ "marketingEmails": false })))
+            .execute(call(
+                "update_preferences",
+                json!({ "marketingEmails": false }),
+            ))
             .await
             .unwrap();
         assert_eq!(outcome.value["marketingEmails"], json!(false));
-        let opt_out: Option<chrono::NaiveDateTime> = sqlx::query_scalar(
-            r#"SELECT "marketingEmailOptOutAt" FROM "user" WHERE id = $1"#,
-        )
-        .bind(&fx.user)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let opt_out: Option<chrono::NaiveDateTime> =
+            sqlx::query_scalar(r#"SELECT "marketingEmailOptOutAt" FROM "user" WHERE id = $1"#)
+                .bind(&fx.user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(opt_out.is_some());
 
         let outcome = executor
-            .execute(call("update_preferences", json!({ "marketingEmails": true })))
+            .execute(call(
+                "update_preferences",
+                json!({ "marketingEmails": true }),
+            ))
             .await
             .unwrap();
         assert_eq!(outcome.value["marketingEmails"], json!(true));
-        let opt_out: Option<chrono::NaiveDateTime> = sqlx::query_scalar(
-            r#"SELECT "marketingEmailOptOutAt" FROM "user" WHERE id = $1"#,
-        )
-        .bind(&fx.user)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let opt_out: Option<chrono::NaiveDateTime> =
+            sqlx::query_scalar(r#"SELECT "marketingEmailOptOutAt" FROM "user" WHERE id = $1"#)
+                .bind(&fx.user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(opt_out.is_none());
     })
     .await;
@@ -479,8 +516,7 @@ async fn pg_preferences_rejects_unknown_key_bad_zone_and_helper_writes() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "prefbad").await;
-        let (executor, _ctx) =
-            make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 7).await;
+        let (executor, _ctx) = make_executor(&pool, &fx, "user", RunSource::OwnerStarted, 7).await;
         // The executor's schema step refuses the unknown
         // key before the handler runs (TS pi does the
         // same); the handler's own sentence is unit-tested.
@@ -492,15 +528,19 @@ async fn pg_preferences_rejects_unknown_key_bad_zone_and_helper_writes() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("email"), "{error}");
-        let zone: Option<String> = sqlx::query_scalar(r#"SELECT timezone FROM "user" WHERE id = $1"#)
-            .bind(&fx.user)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let zone: Option<String> =
+            sqlx::query_scalar(r#"SELECT timezone FROM "user" WHERE id = $1"#)
+                .bind(&fx.user)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(zone.is_none(), "nothing saved: {zone:?}");
 
         let outcome = executor
-            .execute(call("update_preferences", json!({ "timezone": "Mars/Olympus" })))
+            .execute(call(
+                "update_preferences",
+                json!({ "timezone": "Mars/Olympus" }),
+            ))
             .await
             .unwrap();
         assert_eq!(outcome.value["error"], json!("timezone: Unknown timezone"));
@@ -528,14 +568,8 @@ async fn pg_account_tools_not_offered_outside_owner_started_runs() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "prefroutine").await;
-        let (executor, _ctx) = make_executor(
-            &pool,
-            &fx,
-            "routine",
-            RunSource::BackgroundHelper,
-            7,
-        )
-        .await;
+        let (executor, _ctx) =
+            make_executor(&pool, &fx, "routine", RunSource::BackgroundHelper, 7).await;
         for name in ["update_preferences", "feedback"] {
             let args = if name == "feedback" {
                 json!({ "kind": "bug", "description": "Broken" })
@@ -593,7 +627,10 @@ async fn seed_account_rule(
     let mut tx = pool.begin().await.unwrap();
     rakazo_db::approval_settings::save_rule(
         &mut tx,
-        &MemberScope { user_id: &fx.user, space_id: &fx.space },
+        &MemberScope {
+            user_id: &fx.user,
+            space_id: &fx.space,
+        },
         &rakazo_db::approval_settings::ApprovalRuleInput {
             effect,
             match_kind: kind,
@@ -661,9 +698,24 @@ async fn pg_suggest_pauses_in_every_mode_and_writes_nothing() {
     // In Never mode only a block suggestion reaches a card (R9);
     // the card still waits for the person (K3).
     let cases: [(&str, Mode, &str, &str); 3] = [
-        ("sugnever", Mode::Never, "block", "Block \u{201C}Web fetch\u{201D}?"),
-        ("sugask", Mode::Ask, "allow", "Always allow \u{201C}Web fetch\u{201D}?"),
-        ("sugauto", Mode::Auto, "allow", "Always allow \u{201C}Web fetch\u{201D}?"),
+        (
+            "sugnever",
+            Mode::Never,
+            "block",
+            "Block \u{201C}Web fetch\u{201D}?",
+        ),
+        (
+            "sugask",
+            Mode::Ask,
+            "allow",
+            "Always allow \u{201C}Web fetch\u{201D}?",
+        ),
+        (
+            "sugauto",
+            Mode::Auto,
+            "allow",
+            "Always allow \u{201C}Web fetch\u{201D}?",
+        ),
     ];
     for (tag, mode, change, expected_title) in cases {
         pg_test_schema::with_schema(async |pool| {
@@ -728,7 +780,10 @@ async fn pg_suggest_apply_writes_exactly_the_stored_request() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((effect.as_str(), value.as_str()), ("always_allow", "web_fetch"));
+        assert_eq!(
+            (effect.as_str(), value.as_str()),
+            ("always_allow", "web_fetch")
+        );
     })
     .await;
 }
@@ -759,12 +814,17 @@ async fn pg_suggest_changed_since_card_saves_nothing() {
         approve_all_intended(&pool, &fx).await;
         let replay = replay_executor(&pool, &fx, "user", RunSource::OwnerStarted).await;
         let outcome = replay
-            .execute(call("suggest_approval_rule", continuation_args(&card.effect_request)))
+            .execute(call(
+                "suggest_approval_rule",
+                continuation_args(&card.effect_request),
+            ))
             .await
             .unwrap();
         assert_eq!(
             outcome.value["error"],
-            json!("The user's approval settings changed after the card was shown. Nothing was saved.")
+            json!(
+                "The user's approval settings changed after the card was shown. Nothing was saved."
+            )
         );
         assert_eq!(rule_counts(&pool, &fx).await, (1, 0));
     })
@@ -792,12 +852,17 @@ async fn pg_suggest_changed_since_card_saves_nothing() {
         approve_all_intended(&pool, &fx).await;
         let replay = replay_executor(&pool, &fx, "user", RunSource::OwnerStarted).await;
         let outcome = replay
-            .execute(call("suggest_approval_rule", continuation_args(&card.effect_request)))
+            .execute(call(
+                "suggest_approval_rule",
+                continuation_args(&card.effect_request),
+            ))
             .await
             .unwrap();
         assert_eq!(
             outcome.value["error"],
-            json!("The user's approval settings changed after the card was shown. Nothing was saved.")
+            json!(
+                "The user's approval settings changed after the card was shown. Nothing was saved."
+            )
         );
         assert_eq!(rule_counts(&pool, &fx).await, (0, 0));
     })
@@ -816,9 +881,18 @@ async fn pg_suggest_changed_since_card_saves_nothing() {
         let mut tx = pool.begin().await.unwrap();
         save_preference(
             &mut tx,
-            &MemberScope { user_id: &fx.user, space_id: &fx.space },
-            AutoReviewUpdate { enabled: None, skip_approvals: Some(true) },
-            AutoReviewPreference { enabled: true, skip_approvals: false },
+            &MemberScope {
+                user_id: &fx.user,
+                space_id: &fx.space,
+            },
+            AutoReviewUpdate {
+                enabled: None,
+                skip_approvals: Some(true),
+            },
+            AutoReviewPreference {
+                enabled: true,
+                skip_approvals: false,
+            },
             None,
             None,
         )
@@ -828,12 +902,17 @@ async fn pg_suggest_changed_since_card_saves_nothing() {
         approve_all_intended(&pool, &fx).await;
         let replay = replay_executor(&pool, &fx, "user", RunSource::OwnerStarted).await;
         let outcome = replay
-            .execute(call("suggest_approval_rule", continuation_args(&card.effect_request)))
+            .execute(call(
+                "suggest_approval_rule",
+                continuation_args(&card.effect_request),
+            ))
             .await
             .unwrap();
         assert_eq!(
             outcome.value["error"],
-            json!("The user's approval settings changed after the card was shown. Nothing was saved.")
+            json!(
+                "The user's approval settings changed after the card was shown. Nothing was saved."
+            )
         );
         assert_eq!(rule_counts(&pool, &fx).await, (0, 0));
     })
@@ -893,7 +972,12 @@ async fn pg_suggest_tainted_run_may_only_tighten() {
             ))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("cannot suggest loosening a rule"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot suggest loosening a rule"),
+            "{error}"
+        );
         assert_eq!(rule_counts(&pool, &fx).await, (1, 0));
     })
     .await;
@@ -987,7 +1071,9 @@ async fn pg_suggest_two_cards_one_target_one_winner() {
             .unwrap();
         assert_eq!(
             two.value["error"],
-            json!("The user's approval settings changed after the card was shown. Nothing was saved.")
+            json!(
+                "The user's approval settings changed after the card was shown. Nothing was saved."
+            )
         );
         assert_eq!(rule_counts(&pool, &fx).await, (1, 0));
     })
@@ -1179,7 +1265,9 @@ async fn pg_suggest_allow_stops_the_next_ask() {
                 let sent_flag = Arc::clone(&sent_flag);
                 Box::pin(async move {
                     sent_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(rakazo_worker::run_tools::reply::ToolReply::new(json!({ "sent": true })))
+                    Ok(rakazo_worker::run_tools::reply::ToolReply::new(
+                        json!({ "sent": true }),
+                    ))
                 })
             }),
         ));
@@ -1201,8 +1289,15 @@ async fn pg_suggest_allow_stops_the_next_ask() {
             .execute(call("send_email", json!({ "to": "a@b.c" })))
             .await
             .unwrap();
-        assert!(sent.load(std::sync::atomic::Ordering::SeqCst), "handler ran without a card");
-        assert!(approval_pause_from_result(&outcome.value).is_none(), "{}", outcome.value);
+        assert!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            "handler ran without a card"
+        );
+        assert!(
+            approval_pause_from_result(&outcome.value).is_none(),
+            "{}",
+            outcome.value
+        );
         assert_eq!(outcome.finish, Finish::Continue);
     })
     .await;

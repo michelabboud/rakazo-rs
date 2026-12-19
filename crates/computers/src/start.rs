@@ -89,14 +89,9 @@ pub struct RunLeaseRef {
     pub fence: i64,
 }
 
-/// An execution lease held for this start (TOOL-43).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecutionLease {
-    pub computer_id: String,
-    pub bot_id: String,
-    pub run_id: String,
-    pub fence: i64,
-}
+/// An execution lease held for this start (TOOL-43):
+/// the db row's identity, defined with the leases.
+pub use rakazo_db::computer_leases::ExecutionLease;
 
 /// Who is asking for the start, and under what claim.
 #[derive(Clone, Debug)]
@@ -169,7 +164,7 @@ impl From<rakazo_db::error::DbError> for StartError {
 
 /// The adapter context of a start or maintenance call
 /// (TS `context`): who asks, under what lease.
-pub(crate) fn adapter_context(cx: &StartContext, row: &ComputerRow) -> AdapterContext {
+pub fn adapter_context(cx: &StartContext, row: &ComputerRow) -> AdapterContext {
     let mut adapter = AdapterContext::new(
         cx.operation_id.clone(),
         row.space_id.clone(),

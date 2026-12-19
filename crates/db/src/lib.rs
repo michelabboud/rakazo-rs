@@ -35,6 +35,7 @@ pub mod change_signals;
 pub mod chat_blocks;
 pub mod cloud_agents;
 pub mod computer_control;
+pub mod computer_leases;
 pub mod computer_rows;
 pub mod computer_runs;
 pub mod connections;

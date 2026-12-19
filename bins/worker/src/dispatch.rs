@@ -28,18 +28,33 @@ use futures_util::StreamExt;
 use rakazo_adapters::{AbortSignal, AgentRuntime, AgentRuntimeEvent};
 use rakazo_contracts::ids::RunStatus;
 use rakazo_adapters::tools_executor::MemoryEffectReceipts;
+#[allow(unused_imports)]
 use rakazo_db::{ClaimedJob, Job};
 
-use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use crate::config::{QueueKind, WorkerConfig};
 use crate::health::{HealthStatus, now_ms};
+#[allow(unused_imports)]
+use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
+#[allow(unused_imports)]
 use crate::queue::{QueueError, WorkerQueue};
+#[allow(unused_imports)]
 use crate::routines::RoutineStore;
 use crate::run_failure::{fail_run, runtime_failure_message, settle_context_error};
+#[allow(unused_imports)]
 use crate::run_store::{RunRecord, RunStore};
 use crate::runtime::WorkerRuntime;
+mod handlers;
 mod lease;
 mod usage;
+
+pub use handlers::{
+    build_run_tools, default_registry, default_registry_with_computers,
+    default_registry_with_exporter, enqueue_run, register_background_handlers,
+    run_continue_handler, run_continue_handler_with_computers, run_continue_handler_with_tools,
+};
+pub(crate) use handlers::messaging_reply_job;
+use handlers::enqueue_messaging_reply;
+pub(crate) use handlers::err_string;
 
 use crate::telemetry::{
     SPAN_NAME_AGENT_RUN, SPAN_NAME_PI_AGENT_TOOL, SpanAttr, SpanExporter, SpanRecord,
@@ -198,183 +213,6 @@ pub async fn pg_routine_repository(
 }
 
 /// Registry with the core handler: `run.continue` over the selected runtime.
-pub fn default_registry(store: Arc<RunStore>, runtime: WorkerRuntime) -> HandlerRegistry {
-    default_registry_with_exporter(store, runtime, Arc::new(crate::telemetry::NoopSpanExporter))
-}
-
-/// Registry with an explicit span exporter (telemetry is generic and
-/// operator-configured via `OTEL_EXPORTER_OTLP_ENDPOINT`; unset means
-/// spans are dropped locally and nothing is sent anywhere).
-pub fn default_registry_with_exporter(
-    store: Arc<RunStore>,
-    runtime: WorkerRuntime,
-    exporter: Arc<dyn SpanExporter>,
-) -> HandlerRegistry {
-    default_registry_with_computers(store, runtime, exporter, None)
-}
-
-/// Registry with the paired-computer gateway wired
-/// into `run.continue` (ACC-24).
-pub fn default_registry_with_computers(
-    store: Arc<RunStore>,
-    runtime: WorkerRuntime,
-    exporter: Arc<dyn SpanExporter>,
-    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
-) -> HandlerRegistry {
-    let mut registry = HandlerRegistry::new();
-    registry.register(
-        RUN_CONTINUE_TASK,
-        run_continue_handler_with_computers(store, runtime, exporter, computers),
-    );
-    registry
-}
-
-/// Register the non-run background handlers (`routine.wakeup`,
-/// `secret.cleanup`, `approval.expire`, `jobs.prune`) over the given
-/// in-memory stores. The wakeup/approval handlers enqueue follow-up
-/// jobs, so they hold the queue directly, as TS handlers hold `jobs`.
-pub fn register_background_handlers(
-    registry: &mut HandlerRegistry,
-    queue: Arc<WorkerQueue>,
-    runs: Arc<RunStore>,
-    routines: Arc<RoutineStore>,
-    secrets: Arc<SecretStore>,
-    approvals: Arc<ApprovalStore>,
-    dead_jobs: Arc<DeadJobStore>,
-) {
-    registry.register(
-        crate::routines::ROUTINE_WAKEUP_TASK,
-        crate::routines::routine_wakeup_handler(Arc::clone(&queue), Arc::clone(&runs), routines),
-    );
-    registry.register(
-        crate::cleanup::SECRET_CLEANUP_TASK,
-        crate::cleanup::secret_cleanup_handler(secrets),
-    );
-    registry.register(
-        crate::cleanup::APPROVAL_EXPIRE_TASK,
-        crate::cleanup::approval_expire_handler(approvals, runs, queue),
-    );
-    registry.register(
-        crate::cleanup::JOBS_PRUNE_TASK,
-        crate::cleanup::jobs_prune_handler(dead_jobs),
-    );
-}
-
-/// H11: schedule the durable messaging reply for a terminal run
-/// (TS executor schedules `messaging.reply` at run end). PG only —
-/// the reply handler is registered only against Postgres; in memory
-/// mode the job would never be claimed, so it is not enqueued.
-pub(crate) fn messaging_reply_job(run_id: &str) -> Job {
-    Job {
-        name: crate::messaging_delivery::MESSAGING_REPLY_TASK.to_owned(),
-        payload: serde_json::json!({ "runId": run_id }),
-        queue_name: None,
-        available_at: None,
-        max_attempts: None,
-        replace_key: Some(crate::messaging_delivery::reply_job_key(run_id)),
-    }
-}
-
-async fn enqueue_messaging_reply(ctx: &JobContext, run_id: &str) {
-    if let Err(error) = ctx.queue.enqueue(&messaging_reply_job(run_id)).await {
-        tracing::warn!(%error, run_id, "messaging.reply enqueue failed");
-    }
-}
-
-pub fn run_continue_handler(
-    store: Arc<RunStore>,
-    runtime: WorkerRuntime,
-    exporter: Arc<dyn SpanExporter>,
-) -> JobHandler {
-    run_continue_handler_with_computers(store, runtime, exporter, None)
-}
-
-/// `run.continue` with the paired-computer gateway
-/// wired into the per-run executor (ACC-24).
-pub fn run_continue_handler_with_computers(
-    store: Arc<RunStore>,
-    runtime: WorkerRuntime,
-    exporter: Arc<dyn SpanExporter>,
-    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
-) -> JobHandler {
-    run_continue_handler_with_tools(store, runtime, exporter, build_run_tools(), computers)
-}
-
-/// The per-run tool registry (H5-rest). Builtin tool registrations
-/// against the run's sandbox/connectors land here as they port; until
-/// then the registry is empty and model tool calls (should the catalog
-/// ever list any) resolve as executor errors, never silent successes.
-/// Registration is per-run because handlers close over run context.
-pub fn build_run_tools() -> Arc<rakazo_adapters::tools_executor::ToolsExecutor> {
-    Arc::new(rakazo_adapters::tools_executor::ToolsExecutor::new())
-}
-
-pub fn run_continue_handler_with_tools(
-    store: Arc<RunStore>,
-    runtime: WorkerRuntime,
-    exporter: Arc<dyn SpanExporter>,
-    tools: Arc<rakazo_adapters::tools_executor::ToolsExecutor>,
-    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
-) -> JobHandler {
-    // Memory-store receipts live for the process; PG receipts are durable
-    // per run (see `receipts_for_run`).
-    let memory_receipts = Arc::new(MemoryEffectReceipts::new());
-    // H1b: sealed mirror prompts open under the env-derived ring when
-    // encryption is configured; plaintext mode passes values through.
-    let content_ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
-        .map(std::sync::Arc::new);
-    Arc::new(move |ctx: JobContext, job: ClaimedJob| {
-        let store = Arc::clone(&store);
-        let runtime = runtime.clone();
-        let exporter = Arc::clone(&exporter);
-        let tools = Arc::clone(&tools);
-        let memory_receipts = Arc::clone(&memory_receipts);
-        let content_ring = content_ring.clone();
-        let computers = computers.clone();
-        Box::pin(async move {
-            handle_run_continue(
-                &store,
-                &runtime,
-                &exporter,
-                &ctx,
-                &job,
-                &tools,
-                &memory_receipts,
-                &content_ring,
-                &computers,
-                LEASE_RENEW_INTERVAL,
-            )
-            .await
-        })
-    })
-}
-
-/// Seed a run and enqueue its `run.continue` job (ids-only payload, as
-/// `wrapJobPayload` stores it). The replace key `run:<id>` matches the TS
-/// `RunJobPublisher` cancel convention, so a re-wake replaces in place.
-pub async fn enqueue_run(
-    queue: &WorkerQueue,
-    store: &RunStore,
-    record: RunRecord,
-) -> Result<(), QueueError> {
-    let run_id = record.run_id.clone();
-    store.create(record).await.map_err(QueueError::from_store)?;
-    queue
-        .enqueue(&Job {
-            name: RUN_CONTINUE_TASK.to_string(),
-            payload: serde_json::json!({"runId": run_id}),
-            queue_name: None,
-            available_at: None,
-            max_attempts: None,
-            replace_key: Some(format!("run:{run_id}")),
-        })
-        .await
-}
-
-pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
-    message.to_string()
-}
-
 /// The `run.continue` handler: lease, run one scripted turn recording
 /// events, settle or pause the run. See the module docs for the drain
 /// hand-back. Unknown runs are acked (dropped with a warning): the TS
@@ -382,7 +220,7 @@ pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
 /// by retrying, and the Postgres run store that replaces the in-memory
 /// one keeps that rule.
 #[allow(clippy::too_many_arguments)]
-async fn handle_run_continue(
+pub(super) async fn handle_run_continue(
     store: &Arc<RunStore>,
     runtime: &WorkerRuntime,
     exporter: &Arc<dyn SpanExporter>,
@@ -392,6 +230,8 @@ async fn handle_run_continue(
     memory_receipts: &Arc<MemoryEffectReceipts>,
     content_ring: &Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
     computers: &Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
+    computer_lifecycle: &Option<Arc<rakazo_computers::start::ComputerDeps>>,
+    paired_computers: &Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
     renew_interval: Duration,
 ) -> Result<HandlerOutcome, String> {
     let run_id = job
@@ -480,8 +320,21 @@ async fn handle_run_continue(
     let run_signal = AbortSignal::new();
     // Heartbeat (`H4`): renew the queue lease and touch the fenced run;
     // losing either aborts the turn; drain forwards into the signal.
+    let computer_lease_cell: Arc<std::sync::Mutex<Option<rakazo_computers::leases::ExecutionLease>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let computer_lease_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let heartbeat = lease::Heartbeat::start(
-        store, ctx, job, &run_id, &fence_shared, &lease_lost, &run_signal, renew_interval,
+        store,
+        ctx,
+        job,
+        &run_id,
+        &fence_shared,
+        &lease_lost,
+        &run_signal,
+        renew_interval,
+        Arc::clone(&computer_lease_cell),
+        Arc::clone(&computer_lease_paused),
+        crate::bot_outcomes::pg_pool_of(store).clone(),
     );
 
     let user_cloud_agents = crate::bot_outcomes::pg_pool_of(store).and_then(crate::cloud_agent_connections::seam_for_pool); let phone_calls = crate::bot_outcomes::pg_pool_of(store).and_then(|pool| crate::phone_calls::service_for_pool(pool.clone(), content_ring.clone())); let prepared = match crate::run_context::prepare(store, &record, content_ring.as_deref(), computers.as_ref().map(|c| c.as_ref()), user_cloud_agents.as_ref().map(|c| c.as_ref()))
@@ -520,6 +373,10 @@ async fn handle_run_continue(
                     content_ring.clone(),
                     run_signal.clone(),
                     computers.clone(), user_cloud_agents.clone(), phone_calls.clone(),
+                    computer_lifecycle.clone(),
+                    paired_computers.clone(),
+                    Arc::clone(&computer_lease_cell),
+                    Arc::clone(&computer_lease_paused),
                 )
                 .await?,
             )
@@ -560,6 +417,9 @@ async fn handle_run_continue(
     // model than the space lock fails before the model; the routine
     // back-off is the MEM-32 seam in `run_turn::start`.
     if let Some(message) = crate::run_turn::start::locked_turn_error(prepared.model_lock.as_ref(), request.turn_checkpoint.as_deref()) {
+        if let Some(computer) = pg_executor.as_deref().and_then(|executor| executor.computer()) {
+            computer.release().await;
+        }
         heartbeat.abort();
         tracing::warn!(%run_id, "run failed before the model: space model lock");
         return match crate::run_failure::fail_run(store, &run_id, fence, &message).await {
@@ -818,6 +678,14 @@ async fn handle_run_continue(
         }
     }
 
+    // TOOL-43: save the run's computer when dirty and
+    // let its lease go, on every way out of the turn.
+    if let Some(computer) = pg_executor.as_deref().and_then(|executor| executor.computer()) {
+        if let Err(error) = computer.save(crate::run_computer::SaveReason::TurnEnd).await {
+            tracing::warn!(%run_id, reason = %error, "computer save at turn end failed");
+        }
+        computer.release().await;
+    }
     heartbeat.abort();
     if lease_lost.load(Ordering::SeqCst) {
         // The replacement lease owns the run now: settle nothing here.

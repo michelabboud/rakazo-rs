@@ -32,6 +32,7 @@ pub mod page_app_unused;
 pub mod phone_calls;
 pub mod queue;
 pub mod routines;
+pub mod run_computer;
 mod run_context;
 pub mod run_failure;
 pub mod run_store;

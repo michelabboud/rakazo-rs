@@ -164,11 +164,38 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         ))
     });
 
+    // TOOL-43: the shared computer lifecycle (sandbox,
+    // home store, jobs) the run computers start from.
+    let computer_lifecycle = match job_queue.pool() {
+        Some(pool) => {
+            let ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new);
+            match rakazo_worker::run_computer::RunComputer::lifecycle_deps(
+                &pool,
+                Arc::new(rakazo_db::queue::PgJobQueue::new(pool.clone())),
+                ring,
+            )
+            .await
+            {
+                Ok(deps) => Some(deps),
+                Err(error) => {
+                    tracing::warn!(reason = %error, "computer lifecycle unavailable; run computers disabled");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let paired_dyn: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>> =
+        paired_computers
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>);
     let mut registry = dispatch::default_registry_with_computers(
         Arc::clone(&store),
         worker_runtime,
         Arc::clone(&span_exporter),
-        paired_computers.map(|c| c as Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>),
+        paired_dyn,
+        computer_lifecycle,
+        paired_computers.clone(),
     );
     register_background_handlers(
         &mut registry,

@@ -18,6 +18,7 @@ use rakazo_core::approvals::{
     tool_result_taints_run,
 };
 use rakazo_db::audit_events::{AuditActor, AuditEvent, AuditTarget};
+#[allow(unused_imports)]
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_db::error::DbError;
 
@@ -27,14 +28,22 @@ use rakazo_db::external_effects::{
     is_unique_violation, record_in, settle_uncertain,
 };
 
+#[allow(unused_imports)]
 use std::collections::BTreeSet;
 
+#[allow(unused_imports)]
 use super::context::{RunToolContext, RunToolScope, ToolDeps};
+#[allow(unused_imports)]
 use super::registry::ToolRegistrar;
 use super::occurrence::{Occurrences, effect_key};
 use super::registry::{Registry, ToolAccess, ToolOrder, ToolSpec, not_offered_text};
+#[allow(unused_imports)]
 use super::register_areas;
 use super::reply::{Finish, PreparedCall, ToolCall, ToolError, ToolReply};
+
+mod build;
+
+pub use build::{build_pg_executor, build_pg_executor_plain};
 
 /// The gate's answer for one prepared call. Canonical
 /// PG runs use the person gate (TOOL-5); `NoPersonGate`
@@ -178,6 +187,11 @@ pub struct RunToolExecutor {
 
 impl RunToolExecutor {
     /// The context this executor drives calls with.
+    /// The run's computer, when wired (TOOL-43).
+    pub fn computer(&self) -> Option<Arc<crate::run_computer::RunComputer>> {
+        self.ctx.computer.clone()
+    }
+
     pub fn context(&self) -> &Arc<RunToolContext> {
         &self.ctx
     }
@@ -952,48 +966,4 @@ impl RunToolExecutor {
     pub fn unavailable_reasons(&self) -> std::collections::HashMap<String, String> {
         self.registry.unavailable_reasons.clone()
     }
-}
-
-/// Build the per-run executor for a canonical Postgres run
-/// (TOOL-1 dispatch wiring): registry first, then the
-/// context's offered set from it.
-pub async fn build_pg_executor(
-    pool: sqlx::PgPool,
-    scope: &RunToolScope,
-    ring: Option<Arc<ContentKeyRing>>,
-    signal: rakazo_adapters::types::AbortSignal,
-    computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
-    user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>, phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
-) -> Result<Arc<RunToolExecutor>, String> {
-    let deps = ToolDeps::from_pool(pool, ring).with_computers(computers).with_user_cloud_agents(user_cloud_agents).with_phone_calls(phone_calls);
-    let mut registrar = ToolRegistrar::default();
-    register_areas(&mut registrar, &deps);
-    let ctx = Arc::new(RunToolContext::new(deps, scope.clone(), signal, BTreeSet::new()));
-    let registry = Registry::build(registrar, Arc::clone(&ctx)).await?;
-    ctx.set_offered(registry.offered.clone());
-    let approved = rakazo_db::external_effects::approved_for_run(
-        &ctx.deps.pool,
-        &scope.run.run_id,
-    )
-    .await
-    .map_err(|error| format!("approved effects load failed: {error}"))?;
-    ctx.set_approved_replays(super::replay::ApprovedReplays::new(
-        approved
-            .into_iter()
-            .map(|effect| super::replay::ApprovedReplay {
-                kind: effect.kind,
-                request: effect.request,
-                idempotency_key: effect.idempotency_key,
-            })
-            .collect(),
-    ));
-    Ok(Arc::new(RunToolExecutor::new(
-        ctx,
-        Arc::new(registry),
-        Arc::new(Occurrences::new()),
-        // TOOL-5 step 8: the person gate is installed
-        // for canonical PG runs. No reviewer yet
-        // (TOOL-7): Judge asks, as in TS without one.
-        Arc::new(super::gate::decide::PersonGate::new(None)),
-    )))
 }

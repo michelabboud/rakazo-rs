@@ -54,6 +54,13 @@ pub struct ToolDeps {
     /// shared by the tools and the recover job; absent
     /// without telephony configured.
     pub phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
+    /// The shared computer lifecycle dependencies
+    /// (TOOL-43), built once by main from the
+    /// environment; absent on paths without a sandbox.
+    pub computer_lifecycle: Option<Arc<rakazo_computers::start::ComputerDeps>>,
+    /// The concrete paired-computer gateway (ACC-24),
+    /// for browser-route issuance (TOOL-43, T43-14).
+    pub paired_computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -63,17 +70,14 @@ pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 impl ToolDeps {
     pub fn from_pool(pool: PgPool, ring: Option<Arc<ContentKeyRing>>) -> Self {
         let media_env: HashMap<String, String> = std::env::vars().collect();
-        let hosted_media = rakazo_adapters::media::factory::create_media_generation_provider(
-            &media_env,
-        )
-        .ok()
-        .flatten();
-        let render: Arc<dyn rakazo_page_kit::Render> =
-            rakazo_page_kit::HelperClient::from_env();
-        let cloud_agent = rakazo_adapters::cloud_agents::env::create_cloud_agent_connection(
-            &media_env,
-        )
-        .map(Arc::new);
+        let hosted_media =
+            rakazo_adapters::media::factory::create_media_generation_provider(&media_env)
+                .ok()
+                .flatten();
+        let render: Arc<dyn rakazo_page_kit::Render> = rakazo_page_kit::HelperClient::from_env();
+        let cloud_agent =
+            rakazo_adapters::cloud_agents::env::create_cloud_agent_connection(&media_env)
+                .map(Arc::new);
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
             pool,
@@ -87,6 +91,8 @@ impl ToolDeps {
             cloud_agent,
             user_cloud_agents: None,
             phone_calls: None,
+            computer_lifecycle: None,
+            paired_computers: None,
         }
     }
 }
@@ -109,6 +115,24 @@ impl ToolDeps {
         phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
     ) -> Self {
         self.phone_calls = phone_calls;
+        self
+    }
+
+    /// Attach the shared computer lifecycle (TOOL-43).
+    pub fn with_computer_lifecycle(
+        mut self,
+        lifecycle: Option<Arc<rakazo_computers::start::ComputerDeps>>,
+    ) -> Self {
+        self.computer_lifecycle = lifecycle;
+        self
+    }
+
+    /// Attach the concrete paired-computer gateway.
+    pub fn with_paired_computers(
+        mut self,
+        computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
+    ) -> Self {
+        self.paired_computers = computers;
         self
     }
 
@@ -311,7 +335,8 @@ impl RunToolState {
     }
 
     pub fn taint_beyond_own_computer(&self) {
-        self.tainted_beyond_own_computer.store(true, Ordering::SeqCst);
+        self.tainted_beyond_own_computer
+            .store(true, Ordering::SeqCst);
     }
 
     pub fn is_handed_off(&self) -> bool {
@@ -342,7 +367,10 @@ impl RunToolState {
     }
 
     pub fn search_result_urls(&self) -> BTreeSet<String> {
-        self.search_result_urls.lock().map(|urls| urls.clone()).unwrap_or_default()
+        self.search_result_urls
+            .lock()
+            .map(|urls| urls.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -442,6 +470,15 @@ pub struct RunToolContext {
     pub phone_read_enabled: bool,
     /// Whether `place_call` is offered (MTG-16 H5).
     pub phone_place_enabled: bool,
+    /// The run's computer (TOOL-43), started lazily by
+    /// the first computer tool; canonical runs with a
+    /// lifecycle wired only.
+    pub computer: Option<Arc<crate::run_computer::RunComputer>>,
+    /// The lease cell and renewal pause shared with the
+    /// dispatch heartbeat (TOOL-43).
+    pub computer_lease_cell:
+        Arc<std::sync::Mutex<Option<rakazo_computers::leases::ExecutionLease>>>,
+    pub computer_lease_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RunToolContext {
@@ -451,12 +488,39 @@ impl RunToolContext {
         signal: AbortSignal,
         offered: BTreeSet<String>,
     ) -> Self {
+        Self::new_with_computer_cells(
+            deps,
+            scope,
+            signal,
+            offered,
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    pub fn new_with_computer_cells(
+        deps: ToolDeps,
+        scope: RunToolScope,
+        signal: AbortSignal,
+        offered: BTreeSet<String>,
+        computer_lease_cell: Arc<
+            std::sync::Mutex<Option<rakazo_computers::leases::ExecutionLease>>,
+        >,
+        computer_lease_paused: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let trust = Arc::new(super::gate::trust::RunTrust::new(
             deps.pool.clone(),
             deps.ring.clone(),
             &scope.run,
             scope.source,
         ));
+        let computer = run_computer_for(
+            &deps,
+            &scope,
+            &signal,
+            &computer_lease_cell,
+            &computer_lease_paused,
+        );
         Self {
             deps,
             run: scope.run,
@@ -487,6 +551,9 @@ impl RunToolContext {
             cloud_agent_cleanup: scope.cloud_agent_cleanup,
             phone_read_enabled: scope.phone_read_enabled,
             phone_place_enabled: scope.phone_place_enabled,
+            computer,
+            computer_lease_cell,
+            computer_lease_paused,
         }
     }
 
@@ -495,6 +562,11 @@ impl RunToolContext {
     /// `initiallyTainted` minus the saved-turn/history
     /// parts, which `seed_turn_taint` adds at wiring).
     pub fn set_facts(&self, facts: super::facts::RunFacts) {
+        if facts.external
+            && let Some(computer) = &self.computer
+        {
+            computer.set_non_owner_chat(true);
+        }
         if facts.tainted_at_start(false, false, false) {
             self.state.taint();
             self.state.taint_beyond_own_computer();
@@ -605,7 +677,10 @@ impl RunToolContext {
     }
 
     pub fn is_offered(&self, name: &str) -> bool {
-        self.offered.lock().map(|offered| offered.contains(name)).unwrap_or(false)
+        self.offered
+            .lock()
+            .map(|offered| offered.contains(name))
+            .unwrap_or(false)
     }
 
     /// Whether this is an approved owner-computer
@@ -678,7 +753,10 @@ impl RunToolContext {
     pub async fn begin_read(&self) -> Result<Transaction<'_, Postgres>, ToolError> {
         let (tx, _membership) = self
             .tenant()
-            .begin(&self.deps.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
+            .begin(
+                &self.deps.pool,
+                rakazo_db::system_tx::Isolation::ReadCommitted,
+            )
             .await
             .map_err(|error| match error {
                 TenantError::Database(error) => {
@@ -699,7 +777,10 @@ impl RunToolContext {
         let lease = self.lease.clone().ok_or(ToolError::RunLost)?;
         let (mut tx, _membership) = self
             .tenant()
-            .begin(&self.deps.pool, rakazo_db::system_tx::Isolation::ReadCommitted)
+            .begin(
+                &self.deps.pool,
+                rakazo_db::system_tx::Isolation::ReadCommitted,
+            )
             .await
             .map_err(|error| match error {
                 TenantError::Database(error) => {
@@ -745,4 +826,59 @@ impl RunToolContext {
         }
         Ok(tx)
     }
+}
+
+/// Build the run's computer when the lifecycle is wired
+/// and the run carries a canonical lease (TOOL-43).
+/// Turn listings arrive empty here; the file tools fill
+/// them through the queue (TOOL-16).
+fn run_computer_for(
+    deps: &ToolDeps,
+    scope: &RunToolScope,
+    signal: &AbortSignal,
+    cell: &Arc<std::sync::Mutex<Option<rakazo_computers::leases::ExecutionLease>>>,
+    paused: &Arc<std::sync::atomic::AtomicBool>,
+) -> Option<Arc<crate::run_computer::RunComputer>> {
+    let lifecycle = deps.computer_lifecycle.as_ref()?;
+    let lease = scope.lease.as_ref()?;
+    if !scope.canonical {
+        return None;
+    }
+    let browser_egress = deps.paired_computers.as_ref().map(|gateway| {
+        let web_origin = (deps.env)("WEB_ORIGIN")
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| (deps.env)("RAKAZO_WEB_ORIGIN"))
+            .unwrap_or_default();
+        crate::run_computer::BrowserEgressConfig {
+            gateway: Arc::clone(gateway),
+            web_origin,
+            forward_secret: rakazo_adapters::paired_computer::forward::forward_secret(
+                &(deps.env)("ENCRYPTION_KEY").unwrap_or_default(),
+            ),
+        }
+    });
+    Some(Arc::new(crate::run_computer::RunComputer::new(
+        crate::run_computer::RunComputerSpec {
+            deps: Arc::clone(lifecycle),
+            artifacts: deps.files.clone(),
+            run_id: scope.run.run_id.clone(),
+            bot_id: scope.run.bot_id.clone(),
+            user_id: scope.run.user_id.clone(),
+            space_id: scope.run.space_id.clone(),
+            thread_id: scope.run.thread_id.clone(),
+            source_message_id: scope.run.source_message_id.clone(),
+            worker_id: lease.owner.clone(),
+            fence: lease.fence,
+            trigger: scope.run.trigger.clone(),
+            bot_owner_id: scope.run.bot_owner_id.clone(),
+            non_owner_chat: matches!(scope.source, RunSource::Outside),
+            browser_egress,
+            signal: signal.clone(),
+            current_turn: Vec::new(),
+            recent: Vec::new(),
+            recent_blocks: Vec::new(),
+            lease_cell: Arc::clone(cell),
+            lease_paused: Arc::clone(paused),
+        },
+    )))
 }

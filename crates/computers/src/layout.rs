@@ -84,7 +84,7 @@ pub async fn ensure_workspace_layout<P: SandboxProvider + ?Sized>(
 /// stored home directly, so there is nothing to copy
 /// (TS `homeIsMounted` for the local store; remote-disk
 /// homes arrive with TOOL-42).
-pub(crate) async fn home_is_mounted<P: SandboxProvider + ?Sized>(
+pub async fn home_is_mounted<P: SandboxProvider + ?Sized>(
     sandbox: &P,
     computer: &ComputerRef,
     context: &AdapterContext,

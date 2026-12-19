@@ -11,13 +11,19 @@ use sqlx::PgPool;
 
 use rakazo_adapters::tools_executor::{approval_pause_from_result, ask_info_from_result};
 use rakazo_adapters::types::AbortSignal;
-use rakazo_db::approval_settings::{AutoReviewPreference, AutoReviewUpdate, MemberScope, save_preference};
+use rakazo_db::approval_settings::{
+    AutoReviewPreference, AutoReviewUpdate, MemberScope, save_preference,
+};
 use rakazo_db::external_effects::EffectRow;
 use rakazo_worker::run_tools::context::{
     RunLease, RunScope, RunSource, RunToolContext, RunToolScope, ToolDeps,
 };
-use rakazo_worker::run_tools::execute::{RunToolExecutor, build_pg_executor};
-use rakazo_worker::run_tools::gate::decide::{CallReviewer, PersonGate, PersonGateState, ReviewOutcome};
+use rakazo_worker::run_tools::execute::{
+    RunToolExecutor, build_pg_executor_plain as build_pg_executor,
+};
+use rakazo_worker::run_tools::gate::decide::{
+    CallReviewer, PersonGate, PersonGateState, ReviewOutcome,
+};
 use rakazo_worker::run_tools::occurrence::Occurrences;
 use rakazo_worker::run_tools::registry::{Registry, ToolRegistrar, ToolSpec};
 use rakazo_worker::run_tools::reply::{Finish, PreparedCall, ToolCall};
@@ -67,12 +73,21 @@ async fn seed(pool: &PgPool, tag: &str) -> Fx {
         run_id: format!("run_{tag}_{run}"),
         attempt_id: format!("attempt_{tag}_{run}"),
     };
-    sqlx::query(r#"INSERT INTO "organization" (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#)
-        .bind(&fx.org).execute(pool).await.unwrap();
+    sqlx::query(
+        r#"INSERT INTO "organization" (id, slug, name, "createdAt") VALUES ($1, $1, $1, now())"#,
+    )
+    .bind(&fx.org)
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::query(r#"INSERT INTO "user" (id, email, name, "createdAt", "updatedAt") VALUES ($1, $2, $1, now(), now())"#)
         .bind(&fx.user).bind(format!("{}@example.test", fx.user)).execute(pool).await.unwrap();
     sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1, $2, 'S')"#)
-        .bind(&fx.space).bind(&fx.org).execute(pool).await.unwrap();
+        .bind(&fx.space)
+        .bind(&fx.org)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query(r#"INSERT INTO "member" (id, "organizationId", "userId", role, "createdAt") VALUES ($1, $2, $3, 'owner', now())"#)
         .bind(format!("member_{}", fx.user)).bind(&fx.org).bind(&fx.user).execute(pool).await.unwrap();
     sqlx::query(r#"INSERT INTO space_members (id, "spaceId", "organizationId", "userId", "createdAt") VALUES ($1, $2, $3, $4, now())"#)
@@ -145,7 +160,9 @@ fn shell_spec() -> ToolSpec {
         "run a shell command",
         Arc::new(|_, _| {
             Box::pin(async {
-                Ok(rakazo_worker::run_tools::reply::ToolReply::new(json!({"ok": true})))
+                Ok(rakazo_worker::run_tools::reply::ToolReply::new(
+                    json!({"ok": true}),
+                ))
             })
         }),
     )
@@ -157,7 +174,9 @@ fn web_fetch_spec() -> ToolSpec {
         "fetch a page",
         Arc::new(|_, _| {
             Box::pin(async {
-                Ok(rakazo_worker::run_tools::reply::ToolReply::new(json!({"ok": true})))
+                Ok(rakazo_worker::run_tools::reply::ToolReply::new(
+                    json!({"ok": true}),
+                ))
             })
         }),
     )
@@ -211,7 +230,10 @@ impl CallReviewer for StubReviewer {
         _ctx: Arc<RunToolContext>,
         _facts: &'a rakazo_worker::run_tools::gate::facts::CallFacts,
         _prepared: &'a PreparedCall,
-    ) -> rakazo_adapters::types::BoxFuture<'a, Result<ReviewOutcome, rakazo_worker::run_tools::reply::ToolError>> {
+    ) -> rakazo_adapters::types::BoxFuture<
+        'a,
+        Result<ReviewOutcome, rakazo_worker::run_tools::reply::ToolError>,
+    > {
         let outcome = self.0.clone();
         Box::pin(async move { Ok(outcome) })
     }
@@ -247,11 +269,12 @@ async fn pg_gate_pauses_with_card() {
         assert_eq!(card.name, "send_email");
         assert!(card.facts.gated);
         // Row stays intended, handler never completed it.
-        let status: String = sqlx::query_scalar(r#"SELECT status FROM external_effects WHERE id = $1"#)
-            .bind(&card.row_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let status: String =
+            sqlx::query_scalar(r#"SELECT status FROM external_effects WHERE id = $1"#)
+                .bind(&card.row_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(status, "intended");
     })
     .await;
@@ -271,8 +294,15 @@ async fn pg_gate_reviewer_and_never_mode() {
             PersonGate::new(Some(Arc::new(StubReviewer(ReviewOutcome::Pass)))),
         )
         .await;
-        let outcome = executor.execute(call("send_email", json!({}))).await.unwrap();
-        assert!(approval_pause_from_result(&outcome.value).is_none(), "pass runs: {}", outcome.value);
+        let outcome = executor
+            .execute(call("send_email", json!({})))
+            .await
+            .unwrap();
+        assert!(
+            approval_pause_from_result(&outcome.value).is_none(),
+            "pass runs: {}",
+            outcome.value
+        );
 
         let fx2 = seed(&pool, "gateflag").await;
         let (executor2, _ctx) = make_executor(
@@ -283,17 +313,32 @@ async fn pg_gate_reviewer_and_never_mode() {
             })))),
         )
         .await;
-        let outcome = executor2.execute(call("send_email", json!({}))).await.unwrap();
-        assert!(approval_pause_from_result(&outcome.value).is_some(), "flagged asks");
+        let outcome = executor2
+            .execute(call("send_email", json!({})))
+            .await
+            .unwrap();
+        assert!(
+            approval_pause_from_result(&outcome.value).is_some(),
+            "flagged asks"
+        );
 
         // Never mode: skip approvals.
         let fx3 = seed(&pool, "gatenever").await;
         let mut tx = pool.begin().await.unwrap();
         save_preference(
             &mut tx,
-            &MemberScope { user_id: &fx3.user, space_id: &fx3.space },
-            AutoReviewUpdate { enabled: None, skip_approvals: Some(true) },
-            AutoReviewPreference { enabled: true, skip_approvals: false },
+            &MemberScope {
+                user_id: &fx3.user,
+                space_id: &fx3.space,
+            },
+            AutoReviewUpdate {
+                enabled: None,
+                skip_approvals: Some(true),
+            },
+            AutoReviewPreference {
+                enabled: true,
+                skip_approvals: false,
+            },
             None,
             None,
         )
@@ -304,8 +349,15 @@ async fn pg_gate_reviewer_and_never_mode() {
             reason: "would ask".to_owned(),
         }))));
         let (executor3, _ctx) = make_executor(&pool, &fx3, flagging).await;
-        let outcome = executor3.execute(call("send_email", json!({}))).await.unwrap();
-        assert!(approval_pause_from_result(&outcome.value).is_none(), "Never mode runs: {}", outcome.value);
+        let outcome = executor3
+            .execute(call("send_email", json!({})))
+            .await
+            .unwrap();
+        assert!(
+            approval_pause_from_result(&outcome.value).is_none(),
+            "Never mode runs: {}",
+            outcome.value
+        );
     })
     .await;
 }
@@ -374,7 +426,11 @@ async fn pg_gate_plan_refusal_no_row() {
             .execute(call("web_fetch", json!({"url": "ftp://example.com/x"})))
             .await
             .unwrap();
-        let error = outcome.value.get("error").and_then(Value::as_str).unwrap_or_default();
+        let error = outcome
+            .value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         assert!(error.contains("http(s) URL"), "url refusal: {error}");
         assert_eq!(effect_count(&pool, &fx).await, 0, "no row written");
     })
@@ -434,9 +490,17 @@ async fn pg_gate_installed_in_pg_executor() {
     let _url = test_url();
     pg_test_schema::with_schema(async |pool| {
         let fx = seed(&pool, "gateinstall").await;
-        let executor = build_pg_executor(pool.clone(), &scope(&fx), None, AbortSignal::new(), None, None, None)
-            .await
-            .expect("production executor builds");
+        let executor = build_pg_executor(
+            pool.clone(),
+            &scope(&fx),
+            None,
+            AbortSignal::new(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("production executor builds");
         let catalog = executor.catalog();
         assert!(
             catalog.iter().any(|tool| tool.name == "ask_user"),
@@ -452,13 +516,12 @@ async fn pg_gate_installed_in_pg_executor() {
         let outcome = executor.execute(ask_call).await.unwrap();
         let info = ask_info_from_result(&outcome.value).expect("ask pause result");
         assert_eq!(info.question, "Which draft should I send?");
-        let effects: i64 = sqlx::query_scalar(
-            r#"SELECT count(*) FROM external_effects WHERE "runId" = $1"#,
-        )
-        .bind(&fx.run_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let effects: i64 =
+            sqlx::query_scalar(r#"SELECT count(*) FROM external_effects WHERE "runId" = $1"#)
+                .bind(&fx.run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(effects, 0, "ask_user writes no effect row");
     })
     .await;

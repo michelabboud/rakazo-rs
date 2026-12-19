@@ -14,6 +14,7 @@ pub mod fail;
 pub mod home;
 pub mod host_aware;
 pub mod layout;
+pub mod leases;
 pub mod locale;
 pub mod provider_core;
 pub mod replace;

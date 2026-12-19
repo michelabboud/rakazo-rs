@@ -35,6 +35,8 @@ async fn lost_heartbeat_leaves_run_reclaimable() {
             &Arc::new(MemoryEffectReceipts::new()),
             &None,
             &None,
+            &None,
+            &None,
             Duration::ZERO,
         ),
     )
@@ -527,6 +529,8 @@ async fn pi_tool_call_executes_through_dispatch_executor() {
             Arc::new(crate::telemetry::NoopSpanExporter),
             tools,
             None,
+            None,
+            None,
         ),
     );
 
@@ -659,6 +663,8 @@ async fn approval_gated_tool_pauses_run_with_checkpoint() {
             Arc::new(crate::telemetry::NoopSpanExporter),
             tools,
             None,
+            None,
+            None,
         ),
     );
 
@@ -771,6 +777,8 @@ async fn pg_lease_renewal_storage_error_leaves_the_run_reclaimable() {
                 &claim,
                 &build_run_tools(),
                 &Arc::new(MemoryEffectReceipts::new()),
+                &None,
+                &None,
                 &None,
                 &None,
                 Duration::from_millis(250),

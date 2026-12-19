@@ -88,6 +88,9 @@ fn computer_sleep_job_key(computer_id: &str) -> String {
 /// The idle timeout before a computer sleeps (TS
 /// `sandboxIdleMs`): `SANDBOX_IDLE_MS`, floored at 30 s, else
 /// the 10-minute default.
+/// The routine idle default (TS `DEFAULT_ROUTINE_SANDBOX_IDLE_MS`).
+const DEFAULT_ROUTINE_SANDBOX_IDLE_MS: i64 = 60_000;
+
 fn sandbox_idle_ms() -> i64 {
     match std::env::var("SANDBOX_IDLE_MS") {
         Ok(raw) => match raw.trim().parse::<i64>() {
@@ -103,6 +106,17 @@ fn sandbox_idle_ms() -> i64 {
 /// disables it. Failures only warn: the idle sweeper queues a
 /// fresh check for every running computer.
 pub async fn schedule_computer_sleep(queue: &PgJobQueue, computer_id: &str) {
+    schedule_computer_sleep_at(queue, computer_id, None).await;
+}
+
+/// The idle sleep may land no later than `not_after` (a
+/// routine run's earlier sleep, TS `scheduleComputerSleep`'s
+/// third argument).
+pub async fn schedule_computer_sleep_at(
+    queue: &PgJobQueue,
+    computer_id: &str,
+    not_after: Option<DateTime<Utc>>,
+) {
     if computer_id.is_empty() {
         return;
     }
@@ -112,7 +126,12 @@ pub async fn schedule_computer_sleep(queue: &PgJobQueue, computer_id: &str) {
     {
         return;
     }
-    let at = Utc::now() + Duration::milliseconds(sandbox_idle_ms());
+    let now = Utc::now();
+    let idle_at = now + Duration::milliseconds(sandbox_idle_ms());
+    let at = match not_after {
+        Some(not_after) if not_after < idle_at => not_after,
+        _ => idle_at,
+    };
     if let Err(error) = queue
         .enqueue(&Job {
             name: "computer.sleep".to_owned(),
@@ -129,6 +148,21 @@ pub async fn schedule_computer_sleep(queue: &PgJobQueue, computer_id: &str) {
             "computer.sleep_schedule_failed: {error}"
         );
     }
+}
+
+/// When a routine run's freshly started computer sleeps
+/// (TS `routineSleepNotAfter`): the routine idle from the
+/// environment, floored at 30 s, capped by the ordinary idle.
+pub fn routine_sleep_not_after(now: DateTime<Utc>) -> DateTime<Utc> {
+    let routine_ms = match std::env::var("ROUTINE_SANDBOX_IDLE_MS") {
+        Ok(raw) => match raw.trim().parse::<i64>() {
+            Ok(value) if value >= MIN_SANDBOX_IDLE_MS => value,
+            _ => DEFAULT_ROUTINE_SANDBOX_IDLE_MS,
+        },
+        Err(_) => DEFAULT_ROUTINE_SANDBOX_IDLE_MS,
+    };
+    let ms = routine_ms.min(sandbox_idle_ms());
+    now + Duration::milliseconds(ms)
 }
 
 /// Touch a running computer and reschedule its sleep (TS
