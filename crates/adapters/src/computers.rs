@@ -57,6 +57,14 @@ pub enum SandboxError {
     /// (HTTP 429 with the recognized limit detail, TS docker-sandbox).
     #[error("{0}")]
     ProvisionLimitReached(String),
+    /// The computer is up but its system can no longer start programs
+    /// (TS `SandboxDamagedError`): only Recover rebuilds it.
+    #[error("This computer's system is damaged. Recover the computer to rebuild it.")]
+    Damaged,
+    /// The provider cannot confirm the computer stopped, so resuming
+    /// it automatically is unsafe (TS `SandboxUnsafeStopError`).
+    #[error("{0}")]
+    UnsafeStop(String),
     #[error("{0}")]
     Other(String),
 }

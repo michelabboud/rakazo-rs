@@ -566,50 +566,13 @@ pub async fn mark_computer_gone(
 }
 
 /// Close the run of the stretch that began at `running_since`
-/// (TS `recordComputerRunEnd`). Never fails the caller: a
-/// recording failure is logged, as in TS.
+/// (TS `recordComputerRunEnd`); the record lives in
+/// `computer_runs` since TOOL-15.
 pub async fn record_computer_run_end(
     pool: &PgPool,
     computer_id: &str,
     running_since: Option<DateTime<Utc>>,
     reason: &str,
 ) {
-    let ended_at = Utc::now();
-    let result = if reason == "gone" {
-        sqlx::query(
-            r#"UPDATE computer_runs
-               SET "endedAt" = COALESCE("lastSeenAt", $3), "endReason" = $4
-               WHERE "computerId" = $1 AND "endedAt" IS NULL
-                 AND CASE WHEN $2::timestamptz IS NULL
-                      THEN "startedAt" <= $3
-                      ELSE "startedAt" = $2 END"#,
-        )
-        .bind(computer_id)
-        .bind(running_since)
-        .bind(ended_at)
-        .bind(reason)
-        .execute(pool)
-        .await
-    } else {
-        sqlx::query(
-            r#"UPDATE computer_runs SET "endedAt" = $3, "endReason" = $4
-               WHERE "computerId" = $1 AND "endedAt" IS NULL
-                 AND CASE WHEN $2::timestamptz IS NULL
-                      THEN "startedAt" <= $3
-                      ELSE "startedAt" = $2 END"#,
-        )
-        .bind(computer_id)
-        .bind(running_since)
-        .bind(ended_at)
-        .bind(reason)
-        .execute(pool)
-        .await
-    };
-    if let Err(error) = result {
-        tracing::error!(
-            computer_id = %computer_id,
-            reason = %reason,
-            "computer run record failed: {error}"
-        );
-    }
+    crate::computer_runs::record_computer_run_end(pool, computer_id, running_since, reason).await;
 }

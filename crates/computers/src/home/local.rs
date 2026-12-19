@@ -216,13 +216,10 @@ impl LocalHomeStore {
     /// behind (TS `removeStaleStaging`), and answers how
     /// many went.
     pub fn remove_stale_staging(&self, now: SystemTime) -> Result<usize, HomeError> {
-        let stale = staging::millis_since_epoch(now)
-            .saturating_sub(u128::from(staging::STALE_STAGING_MS));
-        let mut doomed = staging::stale_entries(
-            &self.root.join("staging"),
-            &staging::is_staging_name,
-            stale,
-        );
+        let stale =
+            staging::millis_since_epoch(now).saturating_sub(u128::from(staging::STALE_STAGING_MS));
+        let mut doomed =
+            staging::stale_entries(&self.root.join("staging"), &staging::is_staging_name, stale);
         doomed.extend(staging::stale_entries(
             &self.root.join("homes"),
             &|name: &str| name.starts_with('.') && name.contains(".staging-"),
@@ -251,20 +248,14 @@ fn remove_file_if_present(path: &Path) -> Result<(), HomeError> {
 }
 
 fn join_failed(error: tokio::task::JoinError) -> HomeError {
-    HomeError::Io(std::io::Error::other(format!(
-        "home work failed: {error}"
-    )))
+    HomeError::Io(std::io::Error::other(format!("home work failed: {error}")))
 }
 
 impl LocalHomeStore {
     /// Copies the home into `dest` (TS `checkout`): the
     /// same contained walk a save uses, so excluded cache
     /// and links out never land. Answers `"working"`.
-    pub async fn checkout(
-        &self,
-        home_key: &str,
-        dest: &Path,
-    ) -> Result<String, HomeError> {
+    pub async fn checkout(&self, home_key: &str, dest: &Path) -> Result<String, HomeError> {
         let src = self.bot_dir(home_key)?;
         self.wait_for_write(home_key).await;
         let store = LocalHomeStore::new(self.root.clone());
@@ -285,11 +276,7 @@ impl LocalHomeStore {
     /// a folder staged on this volume by `create_staging`
     /// is moved into place, not copied, so a save never
     /// needs room for two copies. Answers the revision.
-    pub async fn commit_path(
-        &self,
-        home_key: &str,
-        src: &Path,
-    ) -> Result<String, HomeError> {
+    pub async fn commit_path(&self, home_key: &str, src: &Path) -> Result<String, HomeError> {
         self.bot_dir(home_key)?;
         // Files staged on this volume by `create_staging`
         // are moved into place, not copied.
@@ -371,12 +358,7 @@ impl LocalHomeStore {
         Ok(content)
     }
 
-    fn write_file_sync(
-        &self,
-        home_key: &str,
-        path: &str,
-        content: &[u8],
-    ) -> Result<(), HomeError> {
+    fn write_file_sync(&self, home_key: &str, path: &str, content: &[u8]) -> Result<(), HomeError> {
         self.recover_sync(home_key)?;
         let root = self.bot_dir(home_key)?;
         let full = contained_write_path(&root, path)?;
@@ -385,11 +367,7 @@ impl LocalHomeStore {
         Ok(())
     }
 
-    fn list_sync(
-        &self,
-        home_key: &str,
-        dir: &str,
-    ) -> Result<Vec<ComputerFileEntry>, HomeError> {
+    fn list_sync(&self, home_key: &str, dir: &str) -> Result<Vec<ComputerFileEntry>, HomeError> {
         self.recover_sync(home_key)?;
         let root = self.bot_dir(home_key)?;
         let candidate = safe_join(&root, dir)?;
@@ -477,6 +455,10 @@ fn swap_home_blocking(
 }
 
 impl HomeStore for LocalHomeStore {
+    fn is_local(&self) -> bool {
+        true
+    }
+
     fn path_for(&self, home_key: &str) -> Result<PathBuf, HomeError> {
         Ok(super::paths::lexical_absolute(&self.bot_dir(home_key)?))
     }

@@ -686,6 +686,10 @@ pub enum RoutedProvider {
     Created(Arc<CreatedProvider>),
     Configured(Arc<ConfiguredSandbox>),
     HostAware(Arc<HostAwareSandbox>),
+    /// A test stub (feature `test-support`): stands in for
+    /// a routed provider in start tests.
+    #[cfg(feature = "test-support")]
+    Stub(Arc<crate::stub_provider::StubProvider>),
 }
 
 impl RoutedProvider {
@@ -706,6 +710,8 @@ impl RoutedProvider {
             },
             RoutedProvider::Configured(configured) => configured.primary.docker_supervisor(),
             RoutedProvider::HostAware(host_aware) => host_aware.docker_supervisor(),
+            #[cfg(feature = "test-support")]
+            RoutedProvider::Stub(_) => None,
         }
     }
 }

@@ -56,7 +56,7 @@ impl From<ProviderCore> for RoutedProvider {
             ProviderCore::Created(created) => RoutedProvider::Created(created),
             ProviderCore::HostAware(host_aware) => RoutedProvider::HostAware(host_aware),
             #[cfg(feature = "test-support")]
-            ProviderCore::Stub(_) => panic!("a stub core has no routed form"),
+            ProviderCore::Stub(stub) => RoutedProvider::Stub(stub),
         }
     }
 }

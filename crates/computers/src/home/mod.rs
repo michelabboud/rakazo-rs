@@ -73,7 +73,6 @@ pub struct ExportOptions<'cb> {
     pub on_oversized: Option<&'cb (dyn Fn(u64) + Send + Sync)>,
 }
 
-
 /// The store's self-description (TS `describe()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeStoreDescription {
@@ -156,6 +155,12 @@ pub trait HomeStore: Send + Sync {
 
     fn versions(&self) -> Option<&dyn HomeVersions> {
         None
+    }
+
+    /// Whether this store keeps homes on the local disk
+    /// (TS `instanceof LocalAgentHomeStore`).
+    fn is_local(&self) -> bool {
+        false
     }
 }
 

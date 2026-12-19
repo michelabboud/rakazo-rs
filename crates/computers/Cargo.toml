@@ -28,3 +28,5 @@ async-trait = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true }
+rakazo-computers = { path = ".", features = ["test-support"] }
+futures-util = "0.3"

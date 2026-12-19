@@ -2427,10 +2427,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures-util",
  "getrandom 0.3.4",
  "libc",
  "rakazo-adapters",
  "rakazo-auth",
+ "rakazo-computers",
  "rakazo-contracts",
  "rakazo-db",
  "regex",

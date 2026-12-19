@@ -1107,6 +1107,32 @@ pub fn descriptor(kind: &str) -> Option<ComputerProviderDefinition> {
     computer_providers().into_iter().find(|d| d.kind == kind)
 }
 
+/// TS `sandboxKindCapabilities`: the kind's row, or the
+/// undeclared row for a kind this build does not know.
+pub fn sandbox_kind_capabilities(kind: &str) -> SandboxKindCapabilities {
+    match descriptor(kind) {
+        Some(definition) => definition.capabilities,
+        None => SandboxKindCapabilities {
+            terminal: false,
+            in_place_update: true,
+            native_shell: false,
+            runs_on_user_machine: false,
+            screen_width: DEFAULT_SCREEN_WIDTH,
+            screen_height: DEFAULT_SCREEN_HEIGHT,
+            server_home_mount: ServerHomeMount::Never,
+            server_owns_stored_team_home: false,
+            stored_home_is_backup: false,
+            browser_vm_memory: None,
+            read_stopped_files: None,
+            max_file_bytes: None,
+            sized_usage: None,
+            offers_host_computer: None,
+            remote_disk_mount: None,
+            unavailable: None,
+        },
+    }
+}
+
 /// Registry and construction failures. `NotYetPorted` messages name the kind.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ComputerProviderError {

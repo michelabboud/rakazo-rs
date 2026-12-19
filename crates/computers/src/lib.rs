@@ -7,16 +7,22 @@
 //! `workspace-save-policy.ts` under
 //! `/home/michel/projects/rakazo`.
 
+pub mod claims;
 pub mod control;
 pub mod desktop_guard;
+pub mod fail;
 pub mod home;
 pub mod host_aware;
+pub mod layout;
+pub mod locale;
 pub mod provider_core;
 pub mod router;
 pub mod router_settings;
 pub mod services;
+pub mod start;
 #[cfg(feature = "test-support")]
 pub mod stub_provider;
+pub mod wait;
 
 pub use desktop_guard::{
     desktop_guard_applies, desktop_guard_refusal_message, protected_computer_lifecycle_refusal,

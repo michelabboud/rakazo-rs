@@ -3,6 +3,7 @@
 //! the seams the TS tests drive — describe id, provision
 //! kind/reference, ownership, billing, recorded calls.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use rakazo_adapters::computers::{
@@ -50,6 +51,21 @@ pub struct StubProvider {
     pub calls: Arc<Mutex<Vec<String>>>,
     /// Deleted machines, as `(provider, machine_id)`.
     pub delete_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// Scripted provision results, consumed in order
+    /// before delegating (TOOL-15 start tests).
+    pub provision_script: Arc<Mutex<VecDeque<Result<ComputerRef, SandboxError>>>>,
+    /// Scripted prepare results, consumed in order
+    /// before delegating (TOOL-15 start tests).
+    pub prepare_script: Arc<Mutex<VecDeque<Result<(), SandboxError>>>>,
+    /// `is_running` answer when set.
+    pub is_running_value: Option<Result<bool, SandboxError>>,
+    /// Error `stop` answers when set.
+    pub stop_error: Option<SandboxError>,
+    /// Error `destroy` answers when set.
+    pub destroy_error: Option<SandboxError>,
+    /// Runs inside `provision` before delegating (TOOL-15
+    /// mid-call row changes).
+    pub provision_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for StubProvider {
@@ -74,6 +90,12 @@ impl StubProvider {
             page_browser_value: None,
             calls: Arc::new(Mutex::new(Vec::new())),
             delete_calls: Arc::new(Mutex::new(Vec::new())),
+            provision_script: Arc::new(Mutex::new(VecDeque::new())),
+            prepare_script: Arc::new(Mutex::new(VecDeque::new())),
+            is_running_value: None,
+            stop_error: None,
+            destroy_error: None,
+            provision_hook: None,
         }
     }
 
@@ -157,6 +179,17 @@ impl SandboxProvider for StubProvider {
         request: ProvisionRequest,
         context: &AdapterContext,
     ) -> Result<ComputerRef, SandboxError> {
+        if let Some(hook) = &self.provision_hook {
+            hook();
+        }
+        if let Some(scripted) = self
+            .provision_script
+            .lock()
+            .expect("stub provision script lock")
+            .pop_front()
+        {
+            return scripted;
+        }
         let mut created = delegate!(self.provision(request, context))?;
         created.kind = self.provision_kind_value.clone();
         if let Some(provider_ref) = &self.provision_ref {
@@ -184,7 +217,10 @@ impl SandboxProvider for StubProvider {
         computer: &ComputerRef,
         context: &AdapterContext,
     ) -> Option<Result<bool, SandboxError>> {
-        delegate!(self.is_running(computer, context))
+        match &self.is_running_value {
+            Some(value) => Some(value.clone()),
+            None => delegate!(self.is_running(computer, context)),
+        }
     }
 
     async fn is_stopped(
@@ -208,6 +244,14 @@ impl SandboxProvider for StubProvider {
         computer: &ComputerRef,
         context: &AdapterContext,
     ) -> Result<(), SandboxError> {
+        if let Some(scripted) = self
+            .prepare_script
+            .lock()
+            .expect("stub prepare script lock")
+            .pop_front()
+        {
+            return scripted;
+        }
         delegate!(self.prepare(computer, context))
     }
 
@@ -362,6 +406,11 @@ impl SandboxProvider for StubProvider {
         files: Vec<PortableFile>,
         context: &AdapterContext,
     ) -> Result<(), SandboxError> {
+        self.calls.lock().expect("stub calls lock").push(format!(
+            "import:{}:{}",
+            computer.provider_ref,
+            files.len()
+        ));
         delegate!(self.import_workspace(computer, files, context))
     }
 
@@ -382,6 +431,10 @@ impl SandboxProvider for StubProvider {
         computer: &ComputerRef,
         context: &AdapterContext,
     ) -> Result<(), SandboxError> {
+        self.calls
+            .lock()
+            .expect("stub calls lock")
+            .push(format!("release_screen:{}", computer.provider_ref));
         delegate!(self.release_screen(computer, context))
     }
 
@@ -409,7 +462,14 @@ impl SandboxProvider for StubProvider {
         context: &AdapterContext,
         discard_unsaved: bool,
     ) -> Result<(), SandboxError> {
-        delegate!(self.stop(computer, context, discard_unsaved))
+        self.calls.lock().expect("stub calls lock").push(format!(
+            "stop:{}:{}",
+            computer.provider_ref, discard_unsaved
+        ));
+        match &self.stop_error {
+            Some(error) => Err(error.clone()),
+            None => delegate!(self.stop(computer, context, discard_unsaved)),
+        }
     }
 
     async fn destroy(
@@ -418,7 +478,14 @@ impl SandboxProvider for StubProvider {
         context: &AdapterContext,
         discard_unsaved: bool,
     ) -> Result<(), SandboxError> {
-        delegate!(self.destroy(computer, context, discard_unsaved))
+        self.calls.lock().expect("stub calls lock").push(format!(
+            "destroy:{}:{}",
+            computer.provider_ref, discard_unsaved
+        ));
+        match &self.destroy_error {
+            Some(error) => Err(error.clone()),
+            None => delegate!(self.destroy(computer, context, discard_unsaved)),
+        }
     }
 
     async fn delete_machine(

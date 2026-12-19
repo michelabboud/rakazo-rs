@@ -437,6 +437,8 @@ macro_rules! dispatch {
             RoutedProvider::Created(p) => p.$method($($arg),*).await,
             RoutedProvider::Configured(p) => p.$method($($arg),*).await,
             RoutedProvider::HostAware(p) => p.$method($($arg),*).await,
+            #[cfg(feature = "test-support")]
+            RoutedProvider::Stub(p) => p.$method($($arg),*).await,
         }
     };
 }
@@ -451,6 +453,8 @@ impl SandboxProvider for RoutedProvider {
             RoutedProvider::Created(p) => p.describe(),
             RoutedProvider::Configured(p) => p.describe(),
             RoutedProvider::HostAware(p) => p.describe(),
+            #[cfg(feature = "test-support")]
+            RoutedProvider::Stub(p) => p.describe(),
         }
     }
 
@@ -459,6 +463,8 @@ impl SandboxProvider for RoutedProvider {
             RoutedProvider::Created(p) => p.owns_reference(kind, provider_ref),
             RoutedProvider::Configured(p) => p.owns_reference(kind, provider_ref),
             RoutedProvider::HostAware(p) => p.owns_reference(kind, provider_ref),
+            #[cfg(feature = "test-support")]
+            RoutedProvider::Stub(p) => p.owns_reference(kind, provider_ref),
         }
     }
 
@@ -467,6 +473,8 @@ impl SandboxProvider for RoutedProvider {
             RoutedProvider::Created(p) => p.bills_while_running(kind),
             RoutedProvider::Configured(p) => p.bills_while_running(kind),
             RoutedProvider::HostAware(p) => p.bills_while_running(kind),
+            #[cfg(feature = "test-support")]
+            RoutedProvider::Stub(p) => p.bills_while_running(kind),
         }
     }
 
@@ -728,6 +736,8 @@ impl SandboxProvider for RoutedProvider {
             RoutedProvider::Created(p) => p.configure_browser_egress(),
             RoutedProvider::Configured(p) => p.configure_browser_egress(),
             RoutedProvider::HostAware(p) => p.configure_browser_egress(),
+            #[cfg(feature = "test-support")]
+            RoutedProvider::Stub(p) => p.configure_browser_egress(),
         }
     }
 
