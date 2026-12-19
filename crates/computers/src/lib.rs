@@ -17,6 +17,8 @@ pub mod layout;
 pub mod leases;
 pub mod locale;
 pub mod provider_core;
+pub mod remote_disk_sandbox;
+pub mod remote_disk_scripts;
 pub mod replace;
 pub mod router;
 pub mod router_settings;

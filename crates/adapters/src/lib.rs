@@ -38,6 +38,7 @@ pub mod plugin_preview;
 pub mod product_events;
 pub mod provider_transport;
 pub mod registry;
+pub mod remote_disk;
 pub mod safe_http;
 pub mod sandbox;
 pub mod scripted_runtime;

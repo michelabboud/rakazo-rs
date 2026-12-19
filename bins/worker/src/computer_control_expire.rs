@@ -46,12 +46,22 @@ impl ExpiryDeps {
         self.sandbox_cell
             .get_or_init(|| async {
                 let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
+                let data_dir = std::env::var("DATA_DIR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "./data".to_owned());
                 let sandbox_env = SandboxEnv::new(
                     rakazo_adapters::sandbox::provider_env::resolve_sandbox_provider(&env_map),
                     rakazo_adapters::sandbox::provider_env::sandbox_provider_options_from_env(
                         &env_map,
                     )
                     .map_err(|error| error.to_string())?,
+                )
+                .with_remote_disk_home_from_env(
+                    data_dir.into(),
+                    self.pool.clone(),
+                    self.ring.clone(),
+                    &env_map,
                 );
                 let secrets = rakazo_db::secrets::SecretStore::from_process_env()
                     .ok()

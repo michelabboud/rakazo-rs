@@ -402,6 +402,15 @@ pub(super) fn stop_profile_directories_command(profile_list: &str) -> String {
     join(&lines)
 }
 
+/// TS `quiesceBrowserProfilesCommand`: close every durable
+/// Chromium profile under one profiles root before a stop.
+pub fn quiesce_browser_profiles_command(browser_profiles_dir: &str) -> String {
+    let root = shell_quote(browser_profiles_dir);
+    stop_profile_directories_command(&format!(
+        "{root}/chromium {root}/chromium-bot-* {root}/chromium-screen-*"
+    ))
+}
+
 /// TS `stopAllDesktopBrowsersCommand`.
 pub fn stop_all_desktop_browsers_command(env: &DesktopEnv) -> String {
     stop_profile_directories_command(&format!(

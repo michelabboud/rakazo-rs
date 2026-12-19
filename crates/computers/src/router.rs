@@ -686,6 +686,12 @@ pub enum RoutedProvider {
     Created(Arc<CreatedProvider>),
     Configured(Arc<ConfiguredSandbox>),
     HostAware(Arc<HostAwareSandbox>),
+    /// The created provider wrapped for remote-disk homes.
+    RemoteDisk(Arc<crate::remote_disk_sandbox::RemoteDiskSandbox>),
+    /// Both wraps: host-aware outside, remote-disk inside.
+    HostAwareRemoteDisk(
+        Arc<HostAwareSandbox<crate::remote_disk_sandbox::RemoteDiskSandbox, CreatedProvider>>,
+    ),
     /// A test stub (feature `test-support`): stands in for
     /// a routed provider in start tests.
     #[cfg(feature = "test-support")]
@@ -710,6 +716,11 @@ impl RoutedProvider {
             },
             RoutedProvider::Configured(configured) => configured.primary.docker_supervisor(),
             RoutedProvider::HostAware(host_aware) => host_aware.docker_supervisor(),
+            RoutedProvider::RemoteDisk(remote) => match &**remote.inner() {
+                CreatedProvider::DockerSupervisor(http) => Some(http),
+                _ => None,
+            },
+            RoutedProvider::HostAwareRemoteDisk(pair) => pair.docker_supervisor(),
             #[cfg(feature = "test-support")]
             RoutedProvider::Stub(_) => None,
         }

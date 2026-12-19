@@ -8,6 +8,10 @@ pub mod local;
 pub mod object;
 pub(crate) mod object_transfer;
 pub mod paths;
+pub mod remote;
+pub mod remote_records;
+
+pub use remote::RemoteDiskHomeStore;
 pub mod policy;
 pub mod records;
 pub mod staging;
@@ -254,13 +258,33 @@ pub fn home_storage_mode(
 /// `createAgentHomeStore`): object storage when
 /// `HOME_STORAGE` is not `local` and storage is
 /// configured, otherwise homes stay on local disk under
-/// the data folder. The remote-disk wrap is TOOL-42's.
+/// the data folder; then the remote-disk wrap when
+/// `REMOTE_DISK_PROVIDER=archil` (TOOL-42), with the store
+/// just built as its migration source.
 pub fn create_home_store(
     root: PathBuf,
     pool: sqlx::PgPool,
     ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
     env: &rakazo_adapters::object_storage::EnvMap,
 ) -> Result<std::sync::Arc<dyn HomeStore>, HomeError> {
+    Ok(create_home_store_with_remote(root, pool, ring, env)?.0)
+}
+
+/// [`create_home_store`] plus the remote-disk store itself
+/// when wrapped, for the provider wiring that mounts disks
+/// (TS `deps.home instanceof RemoteDiskAgentHomeStore`).
+/// One home store plus its remote-disk wrap, when configured.
+pub type HomeStoreWithRemote = (
+    std::sync::Arc<dyn HomeStore>,
+    Option<std::sync::Arc<remote::RemoteDiskHomeStore>>,
+);
+
+pub fn create_home_store_with_remote(
+    root: PathBuf,
+    pool: sqlx::PgPool,
+    ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    env: &rakazo_adapters::object_storage::EnvMap,
+) -> Result<HomeStoreWithRemote, HomeError> {
     let local_only = home_storage_mode(env)? == HomeStorageMode::Local;
     let storage = if local_only {
         None
@@ -268,22 +292,39 @@ pub fn create_home_store(
         rakazo_adapters::object_storage::create_object_storage(env)
             .map_err(|error| HomeError::Message(error.0))?
     };
-    let Some(storage) = storage else {
-        return Ok(std::sync::Arc::new(LocalHomeStore::from_env(root)?));
+    let base: std::sync::Arc<dyn HomeStore> = if let Some(storage) = storage {
+        let Some(ring) = ring else {
+            return Err(HomeError::Message(
+                "Storing homes in object storage needs content encryption keys".into(),
+            ));
+        };
+        let local = LocalHomeStore::from_env(root.clone())?;
+        let records = records::PgHomeRecords::new(pool.clone(), ring);
+        std::sync::Arc::new(object::ObjectHomeStore::new(
+            local,
+            storage,
+            records,
+            archive::DEFAULT_HOME_ARCHIVE_LIMITS,
+        ))
+    } else {
+        std::sync::Arc::new(LocalHomeStore::from_env(root.clone())?)
     };
-    let Some(ring) = ring else {
-        return Err(HomeError::Message(
-            "Storing homes in object storage needs content encryption keys".into(),
-        ));
+    if local_only {
+        return Ok((base, None));
+    }
+    let provider = rakazo_adapters::remote_disk::archil::remote_disk_provider_from_env(env)
+        .map_err(|error| HomeError::Message(error.to_string()))?;
+    let Some(provider) = provider else {
+        return Ok((base, None));
     };
     let local = LocalHomeStore::from_env(root)?;
-    let records = records::PgHomeRecords::new(pool, ring);
-    Ok(std::sync::Arc::new(object::ObjectHomeStore::new(
+    let remote = std::sync::Arc::new(remote::RemoteDiskHomeStore::new(
         local,
-        storage,
-        records,
-        archive::DEFAULT_HOME_ARCHIVE_LIMITS,
-    )))
+        provider,
+        std::sync::Arc::new(remote_records::PgRemoteDiskRecords::new(pool)),
+        Some(base),
+    ));
+    Ok((remote.clone(), Some(remote)))
 }
 
 /// Deletes folders under `parent` in a stored home

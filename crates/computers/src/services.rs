@@ -51,6 +51,10 @@ pub struct SandboxEnv {
     /// The desktop host provider (TOOL-59); until it exists, host
     /// kinds keep their isolated provider only.
     pub host_provider: Option<Arc<CreatedProvider>>,
+    /// The deployment's remote-disk home store (TOOL-42), when
+    /// `REMOTE_DISK_PROVIDER` configures one: primary providers
+    /// for mount-capable kinds are wrapped with it.
+    pub remote_disk_home: Option<Arc<crate::home::RemoteDiskHomeStore>>,
 }
 
 impl SandboxEnv {
@@ -59,7 +63,35 @@ impl SandboxEnv {
             kind,
             options,
             host_provider: None,
+            remote_disk_home: None,
         }
+    }
+
+    pub fn with_remote_disk_home(mut self, home: Arc<crate::home::RemoteDiskHomeStore>) -> Self {
+        self.remote_disk_home = Some(home);
+        self
+    }
+
+    /// Attaches the deployment's remote-disk home store when
+    /// `REMOTE_DISK_PROVIDER` configures one (TOOL-42). A
+    /// misconfigured provider is this process's startup error
+    /// at the home-store build; secondary lazy builders keep
+    /// going without mounts instead of failing their job.
+    pub fn with_remote_disk_home_from_env(
+        mut self,
+        root: std::path::PathBuf,
+        pool: PgPool,
+        ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+        env: &rakazo_adapters::object_storage::EnvMap,
+    ) -> Self {
+        match crate::home::create_home_store_with_remote(root, pool, ring, env) {
+            Ok((_, Some(remote))) => self.remote_disk_home = Some(remote),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "remote disk home unavailable; continuing without mounts");
+            }
+        }
+        self
     }
 }
 
@@ -264,8 +296,8 @@ pub fn create_provider_from_settings(
 
 /// The primary provider for a kind, host-aware when the kind
 /// offers the host computer and a pool can say whether it is on
-/// (TS `createBaseRunSandbox`). The remote-disk wrap (TOOL-42)
-/// joins here when it lands.
+/// (TS `createBaseRunSandbox`), with the remote-disk wrap for
+/// mount-capable kinds inside that pair (TOOL-42).
 pub fn build_base_provider(
     kind: &str,
     options: &SandboxProviderOptions,
@@ -284,21 +316,39 @@ pub fn build_base_provider(
         pool,
         access_token,
     )?);
+    // The remote-disk wrap sits inside the host-aware pair
+    // (TS `createSandboxProvider`'s order).
     let offers_host = descriptor(kind)
         .map(|definition| definition.capabilities.offers_host_computer == Some(true))
         .unwrap_or(false);
     if offers_host && let (Some(pool), Some(host)) = (pool, &env.host_provider) {
         let pool = pool.clone();
-        return Ok(ProviderCore::HostAware(Arc::new(HostAwareSandbox::new(
-            created,
-            host.clone(),
-            Arc::new(move || {
-                let pool = pool.clone();
-                Box::pin(async move { host_enabled(&pool).await })
-            }),
-        ))));
+        let enabled: Arc<crate::host_aware::HostEnabledFn> = Arc::new(move || {
+            let pool = pool.clone();
+            Box::pin(async move { host_enabled(&pool).await })
+        });
+        return Ok(match &env.remote_disk_home {
+            Some(home) => ProviderCore::HostAwareRemoteDisk(Arc::new(HostAwareSandbox::new(
+                Arc::new(crate::remote_disk_sandbox::RemoteDiskSandbox::new(
+                    created,
+                    home.clone(),
+                )),
+                host.clone(),
+                enabled,
+            ))),
+            None => ProviderCore::HostAware(Arc::new(HostAwareSandbox::new(
+                created,
+                host.clone(),
+                enabled,
+            ))),
+        });
     }
-    Ok(ProviderCore::Created(created))
+    match &env.remote_disk_home {
+        Some(home) => Ok(ProviderCore::RemoteDisk(Arc::new(
+            crate::remote_disk_sandbox::RemoteDiskSandbox::new(created, home.clone()),
+        ))),
+        None => Ok(ProviderCore::Created(created)),
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -485,7 +535,10 @@ impl SandboxProvider for ConfiguredSandbox {
         computer: &ComputerRef,
         context: &AdapterContext,
     ) -> Option<Result<bool, SandboxError>> {
-        self.primary.has_mounted_home(computer, context).await.as_ref()?;
+        self.primary
+            .has_mounted_home(computer, context)
+            .await
+            .as_ref()?;
         match self.via_route(computer).await {
             Ok(provider) => provider.has_mounted_home(computer, context).await,
             Err(error) => Some(Err(error)),
@@ -636,7 +689,10 @@ impl SandboxProvider for ConfiguredSandbox {
         context: &AdapterContext,
         saved_at: Option<&str>,
     ) -> Option<Result<Option<Vec<ComputerFileEntry>>, SandboxError>> {
-        self.primary.list_stopped_files(computer, path, context, saved_at).await.as_ref()?;
+        self.primary
+            .list_stopped_files(computer, path, context, saved_at)
+            .await
+            .as_ref()?;
         match self.via_route(computer).await {
             Ok(provider) => {
                 provider
@@ -668,7 +724,10 @@ impl SandboxProvider for ConfiguredSandbox {
         max_bytes: u64,
         saved_at: Option<&str>,
     ) -> Option<Result<Option<Vec<u8>>, SandboxError>> {
-        self.primary.read_stopped_file(computer, path, context, max_bytes, saved_at).await.as_ref()?;
+        self.primary
+            .read_stopped_file(computer, path, context, max_bytes, saved_at)
+            .await
+            .as_ref()?;
         match self.via_route(computer).await {
             Ok(provider) => {
                 provider
@@ -863,9 +922,11 @@ pub async fn create_run_sandbox(
     });
     let provider_pool = pool.clone();
     let host_provider = env.host_provider.clone();
+    let remote_disk_home = env.remote_disk_home.clone();
     let create_provider: CreateProviderFn = Arc::new(move |settings: StoredSettings| {
         let pool = provider_pool.clone();
         let host_provider = host_provider.clone();
+        let remote_disk_home = remote_disk_home.clone();
         Box::pin(async move {
             let options = options_from_values(&settings.provider, &settings.values)?;
             // A signed-in grant's access token stands in for its
@@ -883,6 +944,7 @@ pub async fn create_run_sandbox(
                     kind: settings.provider.clone(),
                     options: options.clone(),
                     host_provider: host_provider.clone(),
+                    remote_disk_home: remote_disk_home.clone(),
                 },
                 token,
             )?;

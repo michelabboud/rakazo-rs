@@ -17,6 +17,7 @@ use rakazo_adapters::computers::{
 use rakazo_adapters::types::{AbortSignal, AdapterContext};
 
 use crate::host_aware::HostAwareSandbox;
+use crate::remote_disk_sandbox::RemoteDiskSandbox;
 use crate::router::RoutedProvider;
 
 /// The concrete core a `ConfiguredSandbox` routes over: a created
@@ -27,6 +28,11 @@ use crate::router::RoutedProvider;
 pub enum ProviderCore {
     Created(Arc<CreatedProvider>),
     HostAware(Arc<HostAwareSandbox>),
+    /// The created provider wrapped for remote-disk homes
+    /// (TOOL-42), inside the host-aware pair when there is one.
+    RemoteDisk(Arc<RemoteDiskSandbox>),
+    /// Both wraps: host-aware outside, remote-disk inside.
+    HostAwareRemoteDisk(Arc<HostAwareSandbox<RemoteDiskSandbox, CreatedProvider>>),
     /// A test stub (feature `test-support`): stands in for a
     /// saved-connection provider in routing tests.
     #[cfg(feature = "test-support")]
@@ -44,6 +50,11 @@ impl ProviderCore {
                 _ => None,
             },
             ProviderCore::HostAware(host_aware) => host_aware.docker_supervisor(),
+            ProviderCore::RemoteDisk(remote) => match &**remote.inner() {
+                CreatedProvider::DockerSupervisor(http) => Some(http),
+                _ => None,
+            },
+            ProviderCore::HostAwareRemoteDisk(pair) => pair.docker_supervisor(),
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(_) => None,
         }
@@ -55,6 +66,8 @@ impl From<ProviderCore> for RoutedProvider {
         match core {
             ProviderCore::Created(created) => RoutedProvider::Created(created),
             ProviderCore::HostAware(host_aware) => RoutedProvider::HostAware(host_aware),
+            ProviderCore::RemoteDisk(remote) => RoutedProvider::RemoteDisk(remote),
+            ProviderCore::HostAwareRemoteDisk(pair) => RoutedProvider::HostAwareRemoteDisk(pair),
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(stub) => RoutedProvider::Stub(stub),
         }
@@ -66,6 +79,8 @@ macro_rules! dispatch_core {
         match $self {
             ProviderCore::Created(p) => p.$method($($arg),*).await,
             ProviderCore::HostAware(p) => p.$method($($arg),*).await,
+            ProviderCore::RemoteDisk(p) => p.$method($($arg),*).await,
+            ProviderCore::HostAwareRemoteDisk(p) => p.$method($($arg),*).await,
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(p) => p.$method($($arg),*).await,
         }
@@ -81,6 +96,8 @@ impl SandboxProvider for ProviderCore {
         match self {
             ProviderCore::Created(p) => p.describe(),
             ProviderCore::HostAware(p) => p.describe(),
+            ProviderCore::RemoteDisk(p) => p.describe(),
+            ProviderCore::HostAwareRemoteDisk(p) => p.describe(),
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(p) => p.describe(),
         }
@@ -90,6 +107,8 @@ impl SandboxProvider for ProviderCore {
         match self {
             ProviderCore::Created(p) => p.owns_reference(kind, provider_ref),
             ProviderCore::HostAware(p) => p.owns_reference(kind, provider_ref),
+            ProviderCore::RemoteDisk(p) => p.owns_reference(kind, provider_ref),
+            ProviderCore::HostAwareRemoteDisk(p) => p.owns_reference(kind, provider_ref),
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(p) => p.owns_reference(kind, provider_ref),
         }
@@ -99,6 +118,8 @@ impl SandboxProvider for ProviderCore {
         match self {
             ProviderCore::Created(p) => p.bills_while_running(kind),
             ProviderCore::HostAware(p) => p.bills_while_running(kind),
+            ProviderCore::RemoteDisk(p) => p.bills_while_running(kind),
+            ProviderCore::HostAwareRemoteDisk(p) => p.bills_while_running(kind),
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(p) => p.bills_while_running(kind),
         }
@@ -361,6 +382,8 @@ impl SandboxProvider for ProviderCore {
         match self {
             ProviderCore::Created(p) => p.configure_browser_egress(),
             ProviderCore::HostAware(p) => p.configure_browser_egress(),
+            ProviderCore::RemoteDisk(p) => p.configure_browser_egress(),
+            ProviderCore::HostAwareRemoteDisk(p) => p.configure_browser_egress(),
             #[cfg(feature = "test-support")]
             ProviderCore::Stub(p) => p.configure_browser_egress(),
         }

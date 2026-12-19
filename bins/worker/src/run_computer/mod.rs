@@ -191,11 +191,25 @@ impl RunComputer {
         ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
     ) -> Result<Arc<ComputerDeps>, String> {
         let env_map: std::collections::HashMap<String, String> = std::env::vars().collect();
-        let sandbox_env = rakazo_computers::SandboxEnv::new(
+        let data_dir = std::env::var("DATA_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "./data".to_owned());
+        let (home, remote_home) = rakazo_computers::home::create_home_store_with_remote(
+            data_dir.into(),
+            pool.clone(),
+            ring.clone(),
+            &env_map,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut sandbox_env = rakazo_computers::SandboxEnv::new(
             rakazo_adapters::sandbox::provider_env::resolve_sandbox_provider(&env_map),
             rakazo_adapters::sandbox::provider_env::sandbox_provider_options_from_env(&env_map)
                 .map_err(|error| error.to_string())?,
         );
+        if let Some(remote_home) = remote_home {
+            sandbox_env = sandbox_env.with_remote_disk_home(remote_home);
+        }
         let secrets = rakazo_db::secrets::SecretStore::from_process_env()
             .ok()
             .map(Arc::new);
@@ -203,17 +217,6 @@ impl RunComputer {
             rakazo_computers::create_run_sandbox(Some(pool.clone()), secrets, &sandbox_env)
                 .await
                 .map_err(|error| error.to_string())?;
-        let data_dir = std::env::var("DATA_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "./data".to_owned());
-        let home = rakazo_computers::home::create_home_store(
-            data_dir.into(),
-            pool.clone(),
-            ring.clone(),
-            &env_map,
-        )
-        .map_err(|error| error.to_string())?;
         Ok(Arc::new(ComputerDeps {
             pool: pool.clone(),
             sandbox: Arc::new(sandbox),

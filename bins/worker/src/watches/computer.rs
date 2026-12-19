@@ -703,10 +703,20 @@ impl AdaptersWatchSandbox {
         self.routed
             .get_or_init(|| async {
                 let env: HashMap<String, String> = std::env::vars().collect();
+                let data_dir = std::env::var("DATA_DIR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "./data".to_owned());
                 let sandbox_env = rakazo_computers::SandboxEnv::new(
                     rakazo_adapters::sandbox::provider_env::resolve_sandbox_provider(&env),
                     rakazo_adapters::sandbox::provider_env::sandbox_provider_options_from_env(&env)
                         .map_err(|error| error.to_string())?,
+                )
+                .with_remote_disk_home_from_env(
+                    data_dir.into(),
+                    self.pool.clone(),
+                    rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+                    &env,
                 );
                 rakazo_computers::create_run_sandbox(
                     Some(self.pool.clone()),
