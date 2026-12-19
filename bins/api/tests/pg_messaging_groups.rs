@@ -187,6 +187,7 @@ fn event(thread_id: &str, from: &str, content: &str, handle: &str) -> MessagingI
         sender_is_bot: None,
         roster_at_secs: None,
         attachments: Vec::new(),
+        ..Default::default()
     }
 }
 

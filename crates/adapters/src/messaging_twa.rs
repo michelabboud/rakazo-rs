@@ -128,7 +128,7 @@ pub enum TeamChatMessageKind {
 
 /// TS `MessagingInboundMessage` (attachments carry no fetch closure here;
 /// bytes are fetched by the caller with platform credentials).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MessagingInboundMessage {
     #[serde(rename = "type")]
     pub message_type: String,
@@ -164,6 +164,22 @@ pub struct MessagingInboundMessage {
     pub roster_at_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessagingInboundAttachment>,
+    /// Team-room workspace (TS `workspaceId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Installation scope for workspace-mode platforms (TS
+    /// `installationId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<String>,
+    /// The conversation's key inside its workspace (TS
+    /// `conversationKey`); scoped by the installation id
+    /// once scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_bot_id: Option<String>,
 }
 
 /// One inbound attachment's metadata (TS
@@ -483,7 +499,7 @@ impl TelegramSurface {
 
 const TELEGRAM_PHOTO_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-fn telegram_media_file_id(message: &serde_json::Map<String, Value>) -> Option<String> {
+pub(crate) fn telegram_media_file_id(message: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(photos) = message.get("photo").and_then(Value::as_array)
         && let Some(last) = photos.last()
         && let Some(id) = as_record(last).and_then(|m| string_field(m, "file_id"))
@@ -502,7 +518,7 @@ fn telegram_media_file_id(message: &serde_json::Map<String, Value>) -> Option<St
     None
 }
 
-fn telegram_thread_id(chat_id: i64, message: &serde_json::Map<String, Value>) -> String {
+pub(crate) fn telegram_thread_id(chat_id: i64, message: &serde_json::Map<String, Value>) -> String {
     // Forum topics are their own conversation (TS `telegramGroupThreadId`).
     if message.get("is_topic_message") == Some(&Value::Bool(true))
         && let Some(topic) = int_field(message, "message_thread_id")
@@ -651,6 +667,7 @@ impl MessagingSurface for TelegramSurface {
             sender_is_bot: sender_is_bot.then_some(true),
             roster_at_secs: None,
             attachments: Vec::new(),
+            ..Default::default()
         })]
     }
 
@@ -919,6 +936,7 @@ impl MessagingSurface for WhatsAppSurface {
                             sender_is_bot: None,
                             roster_at_secs: None,
                             attachments: Vec::new(),
+                            ..Default::default()
                         }));
                     }
                 }

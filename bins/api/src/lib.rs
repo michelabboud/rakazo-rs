@@ -47,6 +47,8 @@ pub mod mcp_oauth;
 pub mod meeting_answers;
 pub mod messaging_groups;
 pub mod messaging_installations_pg;
+pub mod messaging_webhook_registry;
+pub mod messaging_webhooks;
 pub mod models_pg;
 pub mod monitoring;
 mod names;
