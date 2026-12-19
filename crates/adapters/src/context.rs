@@ -2398,14 +2398,11 @@ pub fn navigation_snapshots_prompt(stored: &[HistoryMessage]) -> String {
     out
 }
 
-/// Escape untrusted text for prompt-data blocks (core `escapePromptData`):
-/// `&` first, then `<` and `>`, so stored text cannot close its data boundary.
-pub fn escape_prompt_data(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
+/// Escape untrusted text for prompt-data blocks (core
+/// `escapePromptData`): `&` first, then `<` and `>`, so stored
+/// text cannot close its data boundary. Defined in core
+/// (`bot_messages::escape_prompt_data`) and re-exported here.
+pub use rakazo_core::bot_messages::escape_prompt_data;
 
 /* ------------------------------------------------------------------ */
 /* History compaction pure functions (history-compaction.ts)           */

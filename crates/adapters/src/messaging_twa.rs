@@ -158,6 +158,22 @@ pub struct MessagingInboundMessage {
     pub reply_thread_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_is_bot: Option<bool>,
+    /// When the platform reported this group's roster, epoch
+    /// seconds (TS `rosterAt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_at_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessagingInboundAttachment>,
+}
+
+/// One inbound attachment's metadata (TS
+/// `MessagingInboundAttachment` minus its fetch thunk).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MessagingInboundAttachment {
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
 }
 
 /// TS `departures` on `MessagingInboundMessage`.
@@ -184,6 +200,7 @@ pub struct MessagingOutboundStatus {
 /// TS `MessagingInboundEvent`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)] // Mirrors the TS union shape; the message stays inline.
 pub enum MessagingInboundEvent {
     Message(MessagingInboundMessage),
     Status(MessagingOutboundStatus),
@@ -632,6 +649,8 @@ impl MessagingSurface for TelegramSurface {
             }),
             reply_thread_id: None,
             sender_is_bot: sender_is_bot.then_some(true),
+            roster_at_secs: None,
+            attachments: Vec::new(),
         })]
     }
 
@@ -898,6 +917,8 @@ impl MessagingSurface for WhatsAppSurface {
                             kind: Some(TeamChatMessageKind::Direct),
                             reply_thread_id: None,
                             sender_is_bot: None,
+                            roster_at_secs: None,
+                            attachments: Vec::new(),
                         }));
                     }
                 }

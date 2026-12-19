@@ -62,6 +62,8 @@ pub mod mcp_oauth_clients;
 pub mod media_jobs;
 pub mod member_computers;
 pub mod memory_queue;
+pub mod messaging_group_turn;
+pub mod messaging_groups;
 pub mod messaging_installations;
 pub mod messaging_outbound;
 pub mod migrate;

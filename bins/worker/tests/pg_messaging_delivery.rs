@@ -214,6 +214,33 @@ async fn seed_identity(pool: &PgPool, tag: &str, space_id: &str) -> String {
     .await
     .unwrap();
     sqlx::query(
+        r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ($1,$1,'Org',now())
+           ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(space_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1,$2,'Space')
+           ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(space_id)
+    .bind(space_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO bots (id, "spaceId", "userId", name, color, "updatedAt")
+           VALUES ($1,$2,$3,'Bot','blue',now()) ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(format!("bot-{tag}"))
+    .bind(space_id)
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
         r#"INSERT INTO "messaging_identities"
              ("id", "provider", "address", "dmThreadId", "userId", "spaceId", "botId", "updatedAt")
            VALUES ($1, 'telegram', $5, $6, $2, $3, $4, now())
@@ -382,7 +409,7 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
     assert_eq!(status, "sent");
     assert_eq!(handle.as_deref(), Some("555"));
     assert_eq!(delivery_status.as_deref(), Some("delivered"));
-    let delivered_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+    let delivered_at: Option<chrono::NaiveDateTime> = sqlx::query_scalar(
         r#"SELECT "deliveredAt" FROM "messaging_outbound" WHERE "id" = 'out-l2-a'"#,
     )
     .fetch_one(&pool)
@@ -452,6 +479,13 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
 
     // --- lane 5: paused space holds the row; nothing posted.
     let paused_space = "space-paused-h11";
+    sqlx::query(
+        r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ('org-h11','org-h11','Org',now())
+           ON CONFLICT (id) DO NOTHING"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         r#"INSERT INTO "spaces" ("id", "organizationId", "name", "pausedAt")
            VALUES ($1, 'org-h11', 'Paused', now()) ON CONFLICT ("id") DO NOTHING"#,

@@ -45,6 +45,7 @@ pub mod lifecycle_mail;
 pub mod local_computer_host;
 pub mod mcp_oauth;
 pub mod meeting_answers;
+pub mod messaging_groups;
 pub mod messaging_installations_pg;
 pub mod models_pg;
 pub mod monitoring;

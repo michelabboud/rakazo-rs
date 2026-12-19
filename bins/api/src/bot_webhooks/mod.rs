@@ -213,6 +213,8 @@ async fn attempt_deliver(
             routines,
             idempotency_key,
             attachment_blocks: Vec::new(),
+            allow_parallel_run: false,
+            owner_chat: true,
         },
     )
     .await

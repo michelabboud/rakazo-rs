@@ -60,6 +60,14 @@ pub struct DeliverInput<'a> {
     /// Attachment blocks after the delivery text (none from the
     /// webhook routes; messaging and email pass theirs).
     pub attachment_blocks: Vec<Value>,
+    /// Messaging wakes share the live chat thread; keep a separate
+    /// run instead of holding the delivery as steering (TS
+    /// `allowParallelRun`).
+    pub allow_parallel_run: bool,
+    /// The target is the owner's own chat, checked again as the
+    /// delivery commits (TS `ownerChat`); without it a private-only
+    /// routine set checks the linked chat instead.
+    pub owner_chat: bool,
 }
 
 /// What one delivery committed.
@@ -159,19 +167,20 @@ fn base64url_nopad(bytes: &[u8]) -> String {
 /// The model pin one delivery's routines agree on (TS
 /// `inboundRoutineModelPin`): every routine pinned the same
 /// provider, model and thinking level, or none is pinned.
-fn agreed_model_pin(
-    routines: &[DeliverRoutine],
-) -> Option<(String, String, Option<String>)> {
-    let pin_of = |routine: &DeliverRoutine| {
-        match (&routine.model_provider, &routine.model_id) {
-            (Some(provider), Some(model)) if !model.trim().is_empty() => {
-                Some((provider.clone(), model.clone(), routine.thinking_level.clone()))
-            }
-            _ => None,
-        }
+fn agreed_model_pin(routines: &[DeliverRoutine]) -> Option<(String, String, Option<String>)> {
+    let pin_of = |routine: &DeliverRoutine| match (&routine.model_provider, &routine.model_id) {
+        (Some(provider), Some(model)) if !model.trim().is_empty() => Some((
+            provider.clone(),
+            model.clone(),
+            routine.thinking_level.clone(),
+        )),
+        _ => None,
     };
     let first = pin_of(routines.first()?)?;
-    if routines.iter().all(|routine| pin_of(routine).as_ref() == Some(&first)) {
+    if routines
+        .iter()
+        .all(|routine| pin_of(routine).as_ref() == Some(&first))
+    {
         Some(first)
     } else {
         None
@@ -207,15 +216,17 @@ fn is_conversational(trigger: &str) -> bool {
 
 /// Whether the thread is still the chat the owner's own events
 /// reach on this bot, read inside the send's transaction
-/// (TS `isOwnerChat`): the bot row is held `FOR SHARE` so a
-/// mode switch cannot commit between check and write.
-async fn is_owner_chat(
+/// (TS `isOwnerChat` when `require_bot_owner`, else
+/// `isLinkedChat`): the bot row is held `FOR SHARE` so a mode
+/// switch cannot commit between check and write.
+async fn matches_bot_chat(
     tx: &mut PgConnection,
     space_id: &str,
     bot_id: &str,
     user_id: &str,
     thread_id: &str,
     private_only: bool,
+    require_bot_owner: bool,
 ) -> Result<bool, DeliverError> {
     let bot = sqlx::query(
         r#"SELECT "conversationMode", "userId" FROM bots
@@ -229,26 +240,27 @@ async fn is_owner_chat(
         return Ok(false);
     };
     let bot_user: String = bot.get("userId");
-    let bot_private = bot.get::<Option<String>, _>("conversationMode").as_deref() == Some("private");
-    let thread = sqlx::query(
-        r#"SELECT "botId", "memberBotId", "memberUserId" FROM threads WHERE id = $1"#,
-    )
-    .bind(thread_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let bot_private =
+        bot.get::<Option<String>, _>("conversationMode").as_deref() == Some("private");
+    let thread =
+        sqlx::query(r#"SELECT "botId", "memberBotId", "memberUserId" FROM threads WHERE id = $1"#)
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some(thread) = thread else {
         return Ok(false);
     };
+    let bot_owner_ok = !require_bot_owner || bot_user == user_id;
     let shared_bot: Option<String> = thread.get("botId");
     if shared_bot.as_deref() == Some(bot_id) {
-        return Ok(!private_only && bot_user == user_id && !bot_private);
+        return Ok(!private_only && bot_owner_ok && !bot_private);
     }
     let member_bot: Option<String> = thread.get("memberBotId");
     let member_user: Option<String> = thread.get("memberUserId");
     if member_bot.as_deref() != Some(bot_id)
         || member_user.as_deref() != Some(user_id)
         || !bot_private
-        || bot_user != user_id
+        || !bot_owner_ok
     {
         return Ok(false);
     }
@@ -262,10 +274,26 @@ async fn is_owner_chat(
     Ok(member.is_some())
 }
 
+/// TS `isLinkedChat`: the bot's chat for this user, without
+/// requiring the bot to be the user's own. Used by the messaging
+/// group fan-out (MSG-12 G14).
+pub(crate) async fn is_linked_chat(
+    conn: &mut PgConnection,
+    space_id: &str,
+    bot_id: &str,
+    user_id: &str,
+    thread_id: &str,
+) -> Result<bool, DeliverError> {
+    matches_bot_chat(conn, space_id, bot_id, user_id, thread_id, false, false).await
+}
+
 /// Refuses a chat its bot's mode now hides from everyone
 /// (TS `assertBotChatOpen`): the shared chat of a private bot,
 /// or a member's chat of a shared one.
-async fn assert_bot_chat_open(tx: &mut PgConnection, thread_id: &str) -> Result<(), DeliverError> {
+pub(crate) async fn assert_bot_chat_open(
+    tx: &mut PgConnection,
+    thread_id: &str,
+) -> Result<(), DeliverError> {
     let row = sqlx::query(
         r#"SELECT b.id IS NOT NULL AS has_shared, b."conversationMode" AS shared_mode,
                   mb.id IS NOT NULL AS has_member, mb."conversationMode" AS member_mode
@@ -331,7 +359,9 @@ pub async fn deliver(
         .idempotency_key
         .map(|key| inbound_delivery_client_nonce(input.source, input.bot_id, key));
     let pin = agreed_model_pin(&routines);
-    let private_only = routines.iter().any(|routine| routine.member_user_id.is_some());
+    let private_only = routines
+        .iter()
+        .any(|routine| routine.member_user_id.is_some());
     let key = space_key(ring, input.space_id);
     let mut tx = begin(pool, "deliver an inbound event", Isolation::ReadCommitted).await?;
     // The space takes work: advisory-shared lock, then the
@@ -340,17 +370,18 @@ pub async fn deliver(
         .bind(input.space_id)
         .execute(&mut *tx)
         .await?;
-    let space_row = sqlx::query(
-        r#"SELECT "deletingAt", "pausedAt" FROM spaces WHERE id = $1"#,
-    )
-    .bind(input.space_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let space_row = sqlx::query(r#"SELECT "deletingAt", "pausedAt" FROM spaces WHERE id = $1"#)
+        .bind(input.space_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let space_gone = match &space_row {
         None => true,
         Some(row) => {
-            row.get::<Option<chrono::NaiveDateTime>, _>("deletingAt").is_some()
-                || row.get::<Option<chrono::NaiveDateTime>, _>("pausedAt").is_some()
+            row.get::<Option<chrono::NaiveDateTime>, _>("deletingAt")
+                .is_some()
+                || row
+                    .get::<Option<chrono::NaiveDateTime>, _>("pausedAt")
+                    .is_some()
         }
     };
     if space_gone {
@@ -441,22 +472,26 @@ pub async fn deliver(
     .bind(QUEUE_HOLDING_RUN_STATUSES)
     .fetch_all(&mut *tx)
     .await?;
-    let busy: Option<String> = active_rows
-        .iter()
-        .filter(|row| row.get::<String, _>("status") != "waiting_takeover")
-        .find(|row| {
-            let trigger: String = row.get("trigger");
-            is_conversational(&trigger)
-        })
-        .or_else(|| {
-            active_rows
-                .iter()
-                .find(|row| row.get::<String, _>("status") != "waiting_takeover")
-        })
-        .map(|row| row.get("id"));
-    let pin_ref = pin
-        .as_ref()
-        .map(|(provider, model, thinking)| (provider.as_str(), model.as_str(), thinking.as_deref()));
+    let busy: Option<String> = if input.allow_parallel_run {
+        None
+    } else {
+        active_rows
+            .iter()
+            .filter(|row| row.get::<String, _>("status") != "waiting_takeover")
+            .find(|row| {
+                let trigger: String = row.get("trigger");
+                is_conversational(&trigger)
+            })
+            .or_else(|| {
+                active_rows
+                    .iter()
+                    .find(|row| row.get::<String, _>("status") != "waiting_takeover")
+            })
+            .map(|row| row.get("id"))
+    };
+    let pin_ref = pin.as_ref().map(|(provider, model, thinking)| {
+        (provider.as_str(), model.as_str(), thinking.as_deref())
+    });
     let event_run_id: Option<String> = match &busy {
         None => {
             let run_nonce = client_nonce
@@ -505,17 +540,20 @@ pub async fn deliver(
             Some(busy_id.clone())
         }
     };
-    // The claim: still the owner's own chat, checked inside
-    // the transaction that writes (TS `isOwnerChat`).
-    if !is_owner_chat(
-        &mut tx,
-        input.space_id,
-        input.bot_id,
-        input.user_id,
-        input.thread_id,
-        private_only,
-    )
-    .await?
+    // The claim (TS `isOwnerChat` / `isLinkedChat`): checked inside
+    // the transaction that writes when the delivery targets the
+    // owner's chat or only private routines matched.
+    if (input.owner_chat || private_only)
+        && !matches_bot_chat(
+            &mut tx,
+            input.space_id,
+            input.bot_id,
+            input.user_id,
+            input.thread_id,
+            private_only,
+            input.owner_chat,
+        )
+        .await?
     {
         return Err(DeliverError::ChatMoved);
     }
