@@ -11,7 +11,11 @@
 
 pub mod abandoned;
 pub mod base_snapshot;
+pub mod desktop;
 pub mod desktop_actions;
+pub mod desktop_files;
+pub mod desktop_process;
+pub mod host_bridge;
 pub mod desktop_ensure;
 pub mod desktop_scripts;
 pub mod desktop_slot;
@@ -590,6 +594,36 @@ pub fn make(
             "Unknown SANDBOX_PROVIDER \"{kind}\". Use {}.",
             KNOWN_KINDS.join(" | ")
         ))));
+    }
+    if kind == "desktop" {
+        // The bridge form when the desktop app publishes its
+        // endpoint (TOOL-59); otherwise the direct form, which
+        // the factory refuses outside development and tests.
+        if let (Some(url), Some(token)) = (&options.host_computer_url, &options.host_computer_token)
+            && option_is_set(options, "hostComputerUrl")
+            && option_is_set(options, "hostComputerToken")
+        {
+            return Some(Ok(CreatedProvider::HostBridge(
+                host_bridge::HostBridgeSandbox::new(url.clone(), token.clone()),
+            )));
+        }
+        let mut host_env = std::collections::HashMap::new();
+        for name in ["NODE_ENV", "ELECTRON_RUN_AS_NODE"] {
+            if let Ok(value) = std::env::var(name) {
+                host_env.insert(name.to_owned(), value);
+            }
+        }
+        return Some(match desktop::assert_host_commands_allowed(&host_env) {
+            Ok(()) => Ok(CreatedProvider::Desktop(desktop::DesktopSandboxProvider::new(
+                options.data_dir.clone().map(std::path::PathBuf::from),
+                vec![std::path::PathBuf::from(
+                    std::env::var("HOME")
+                        .or_else(|_| std::env::var("USERPROFILE"))
+                        .unwrap_or_else(|_| "/".to_owned()),
+                )],
+            ))),
+            Err(error) => Err(error),
+        });
     }
     // The exec-based providers (TOOL-45) build here from
     // `services`; until then `decide` answers every kind it owns.

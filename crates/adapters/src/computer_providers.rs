@@ -1363,6 +1363,8 @@ pub fn option_is_set(options: &SandboxProviderOptions, option: &str) -> bool {
         "wuyingEndUserId" => options.wuying_end_user_id.is_some(),
         "wuyingMcpUrl" => options.wuying_mcp_url.is_some(),
         "wuyingMcpToken" => options.wuying_mcp_token.is_some(),
+        "hostComputerUrl" => options.host_computer_url.is_some(),
+        "hostComputerToken" => options.host_computer_token.is_some(),
         _ => false,
     }
 }
@@ -2741,6 +2743,8 @@ pub enum CreatedProvider {
     Fake(FakeSandboxProvider),
     None(NoneSandboxProvider),
     DockerSupervisor(DockerSupervisorHttp),
+    Desktop(crate::sandbox::desktop::DesktopSandboxProvider),
+    HostBridge(crate::sandbox::host_bridge::HostBridgeSandbox),
 }
 
 impl std::fmt::Debug for CreatedProvider {
@@ -2755,6 +2759,8 @@ impl CreatedProvider {
             CreatedProvider::Fake(_) => "fake",
             CreatedProvider::None(_) => "none",
             CreatedProvider::DockerSupervisor(_) => "docker",
+            CreatedProvider::Desktop(_) => "desktop",
+            CreatedProvider::HostBridge(_) => "desktop",
         }
     }
 }
@@ -2765,6 +2771,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.describe(),
             CreatedProvider::None(p) => p.describe(),
+            CreatedProvider::Desktop(p) => p.describe(),
+            CreatedProvider::HostBridge(p) => p.describe(),
             CreatedProvider::DockerSupervisor(p) => p.describe(),
         }
     }
@@ -2776,6 +2784,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.provision_kind(home_key).await,
             CreatedProvider::None(p) => p.provision_kind(home_key).await,
+            CreatedProvider::Desktop(p) => p.provision_kind(home_key).await,
+            CreatedProvider::HostBridge(p) => p.provision_kind(home_key).await,
             CreatedProvider::DockerSupervisor(p) => p.provision_kind(home_key).await,
         }
     }
@@ -2788,6 +2798,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.provision(request, context).await,
             CreatedProvider::None(p) => p.provision(request, context).await,
+            CreatedProvider::Desktop(p) => p.provision(request, context).await,
+            CreatedProvider::HostBridge(p) => p.provision(request, context).await,
             CreatedProvider::DockerSupervisor(p) => p.provision(request, context).await,
         }
     }
@@ -2800,6 +2812,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.prepare(computer, context).await,
             CreatedProvider::None(p) => p.prepare(computer, context).await,
+            CreatedProvider::Desktop(p) => p.prepare(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.prepare(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.prepare(computer, context).await,
         }
     }
@@ -2813,6 +2827,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.execute(computer, request, context).await,
             CreatedProvider::None(p) => p.execute(computer, request, context).await,
+            CreatedProvider::Desktop(p) => p.execute(computer, request, context).await,
+            CreatedProvider::HostBridge(p) => p.execute(computer, request, context).await,
             CreatedProvider::DockerSupervisor(p) => p.execute(computer, request, context).await,
         }
     }
@@ -2826,6 +2842,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.connect_screen(computer, request, context).await,
             CreatedProvider::None(p) => p.connect_screen(computer, request, context).await,
+            CreatedProvider::Desktop(p) => {
+                p.connect_screen(computer, request, context).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.connect_screen(computer, request, context).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.connect_screen(computer, request, context).await
             }
@@ -2841,6 +2863,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.connect_terminal(computer, request, context).await,
             CreatedProvider::None(p) => p.connect_terminal(computer, request, context).await,
+            CreatedProvider::Desktop(p) => {
+                p.connect_terminal(computer, request, context).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.connect_terminal(computer, request, context).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.connect_terminal(computer, request, context).await
             }
@@ -2857,6 +2885,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.send_input(computer, input, lease, context).await,
             CreatedProvider::None(p) => p.send_input(computer, input, lease, context).await,
+            CreatedProvider::Desktop(p) => {
+                p.send_input(computer, input, lease, context).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.send_input(computer, input, lease, context).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.send_input(computer, input, lease, context).await
             }
@@ -2871,6 +2905,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.observe(computer, context).await,
             CreatedProvider::None(p) => p.observe(computer, context).await,
+            CreatedProvider::Desktop(p) => p.observe(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.observe(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.observe(computer, context).await,
         }
     }
@@ -2884,6 +2920,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.act(computer, request, context).await,
             CreatedProvider::None(p) => p.act(computer, request, context).await,
+            CreatedProvider::Desktop(p) => p.act(computer, request, context).await,
+            CreatedProvider::HostBridge(p) => p.act(computer, request, context).await,
             CreatedProvider::DockerSupervisor(p) => p.act(computer, request, context).await,
         }
     }
@@ -2897,6 +2935,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.list_files(computer, path, context).await,
             CreatedProvider::None(p) => p.list_files(computer, path, context).await,
+            CreatedProvider::Desktop(p) => p.list_files(computer, path, context).await,
+            CreatedProvider::HostBridge(p) => p.list_files(computer, path, context).await,
             CreatedProvider::DockerSupervisor(p) => p.list_files(computer, path, context).await,
         }
     }
@@ -2911,6 +2951,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.read_file(computer, path, context, max_bytes).await,
             CreatedProvider::None(p) => p.read_file(computer, path, context, max_bytes).await,
+            CreatedProvider::Desktop(p) => {
+                p.read_file(computer, path, context, max_bytes).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.read_file(computer, path, context, max_bytes).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.read_file(computer, path, context, max_bytes).await
             }
@@ -2926,6 +2972,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.write_file(computer, file, context).await,
             CreatedProvider::None(p) => p.write_file(computer, file, context).await,
+            CreatedProvider::Desktop(p) => p.write_file(computer, file, context).await,
+            CreatedProvider::HostBridge(p) => p.write_file(computer, file, context).await,
             CreatedProvider::DockerSupervisor(p) => p.write_file(computer, file, context).await,
         }
     }
@@ -2939,6 +2987,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.export_workspace(computer, context, limits).await,
             CreatedProvider::None(p) => p.export_workspace(computer, context, limits).await,
+            CreatedProvider::Desktop(p) => {
+                p.export_workspace(computer, context, limits).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.export_workspace(computer, context, limits).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.export_workspace(computer, context, limits).await
             }
@@ -2954,6 +3008,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.import_workspace(computer, files, context).await,
             CreatedProvider::None(p) => p.import_workspace(computer, files, context).await,
+            CreatedProvider::Desktop(p) => {
+                p.import_workspace(computer, files, context).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.import_workspace(computer, files, context).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.import_workspace(computer, files, context).await
             }
@@ -2968,6 +3028,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.snapshot(computer, context).await,
             CreatedProvider::None(p) => p.snapshot(computer, context).await,
+            CreatedProvider::Desktop(p) => p.snapshot(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.snapshot(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.snapshot(computer, context).await,
         }
     }
@@ -2981,6 +3043,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.stop(computer, context, discard_unsaved).await,
             CreatedProvider::None(p) => p.stop(computer, context, discard_unsaved).await,
+            CreatedProvider::Desktop(p) => {
+                p.stop(computer, context, discard_unsaved).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.stop(computer, context, discard_unsaved).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.stop(computer, context, discard_unsaved).await
             }
@@ -2996,6 +3064,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.destroy(computer, context, discard_unsaved).await,
             CreatedProvider::None(p) => p.destroy(computer, context, discard_unsaved).await,
+            CreatedProvider::Desktop(p) => {
+                p.destroy(computer, context, discard_unsaved).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.destroy(computer, context, discard_unsaved).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.destroy(computer, context, discard_unsaved).await
             }
@@ -3009,6 +3083,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.keeps_home(computer).await,
             CreatedProvider::None(p) => p.keeps_home(computer).await,
+            CreatedProvider::Desktop(p) => p.keeps_home(computer).await,
+            CreatedProvider::HostBridge(p) => p.keeps_home(computer).await,
             CreatedProvider::DockerSupervisor(p) => p.keeps_home(computer).await,
         }
     }
@@ -3022,6 +3098,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.workspace_directories(computer, request, context).await,
             CreatedProvider::None(p) => p.workspace_directories(computer, request, context).await,
+            CreatedProvider::Desktop(p) => {
+                p.workspace_directories(computer, request, context).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.workspace_directories(computer, request, context).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.workspace_directories(computer, request, context).await
             }
@@ -3036,6 +3118,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.environment(computer, context).await,
             CreatedProvider::None(p) => p.environment(computer, context).await,
+            CreatedProvider::Desktop(p) => p.environment(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.environment(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.environment(computer, context).await,
         }
     }
@@ -3044,6 +3128,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.own_connection(home_key).await,
             CreatedProvider::None(p) => p.own_connection(home_key).await,
+            CreatedProvider::Desktop(p) => p.own_connection(home_key).await,
+            CreatedProvider::HostBridge(p) => p.own_connection(home_key).await,
             CreatedProvider::DockerSupervisor(p) => p.own_connection(home_key).await,
         }
     }
@@ -3056,6 +3142,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.is_running(computer, context).await,
             CreatedProvider::None(p) => p.is_running(computer, context).await,
+            CreatedProvider::Desktop(p) => p.is_running(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.is_running(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.is_running(computer, context).await,
         }
     }
@@ -3068,6 +3156,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.is_stopped(computer, context).await,
             CreatedProvider::None(p) => p.is_stopped(computer, context).await,
+            CreatedProvider::Desktop(p) => p.is_stopped(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.is_stopped(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.is_stopped(computer, context).await,
         }
     }
@@ -3080,6 +3170,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.has_mounted_home(computer, context).await,
             CreatedProvider::None(p) => p.has_mounted_home(computer, context).await,
+            CreatedProvider::Desktop(p) => p.has_mounted_home(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.has_mounted_home(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.has_mounted_home(computer, context).await,
         }
     }
@@ -3097,6 +3189,14 @@ impl SandboxProvider for CreatedProvider {
                     .await
             }
             CreatedProvider::None(p) => {
+                p.cancel_run_work(computer, computer_id, run_id, context)
+                    .await
+            }
+            CreatedProvider::Desktop(p) => {
+                p.cancel_run_work(computer, computer_id, run_id, context)
+                    .await
+            }
+            CreatedProvider::HostBridge(p) => {
                 p.cancel_run_work(computer, computer_id, run_id, context)
                     .await
             }
@@ -3119,6 +3219,14 @@ impl SandboxProvider for CreatedProvider {
                     .await
             }
             CreatedProvider::None(p) => {
+                p.inspect_background_work(computer, marker_id, context)
+                    .await
+            }
+            CreatedProvider::Desktop(p) => {
+                p.inspect_background_work(computer, marker_id, context)
+                    .await
+            }
+            CreatedProvider::HostBridge(p) => {
                 p.inspect_background_work(computer, marker_id, context)
                     .await
             }
@@ -3145,6 +3253,14 @@ impl SandboxProvider for CreatedProvider {
                 p.set_screen_control(computer, interactive, context, control_token)
                     .await
             }
+            CreatedProvider::Desktop(p) => {
+                p.set_screen_control(computer, interactive, context, control_token)
+                    .await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.set_screen_control(computer, interactive, context, control_token)
+                    .await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.set_screen_control(computer, interactive, context, control_token)
                     .await
@@ -3165,6 +3281,14 @@ impl SandboxProvider for CreatedProvider {
                     .await
             }
             CreatedProvider::None(p) => {
+                p.list_stopped_files(computer, path, context, saved_at)
+                    .await
+            }
+            CreatedProvider::Desktop(p) => {
+                p.list_stopped_files(computer, path, context, saved_at)
+                    .await
+            }
+            CreatedProvider::HostBridge(p) => {
                 p.list_stopped_files(computer, path, context, saved_at)
                     .await
             }
@@ -3192,6 +3316,14 @@ impl SandboxProvider for CreatedProvider {
                 p.read_stopped_file(computer, path, context, max_bytes, saved_at)
                     .await
             }
+            CreatedProvider::Desktop(p) => {
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at)
+                    .await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.read_stopped_file(computer, path, context, max_bytes, saved_at)
+                    .await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.read_stopped_file(computer, path, context, max_bytes, saved_at)
                     .await
@@ -3203,6 +3335,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.keep_alive(computer).await,
             CreatedProvider::None(p) => p.keep_alive(computer).await,
+            CreatedProvider::Desktop(p) => p.keep_alive(computer).await,
+            CreatedProvider::HostBridge(p) => p.keep_alive(computer).await,
             CreatedProvider::DockerSupervisor(p) => p.keep_alive(computer).await,
         }
     }
@@ -3215,6 +3349,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.release_screen(computer, context).await,
             CreatedProvider::None(p) => p.release_screen(computer, context).await,
+            CreatedProvider::Desktop(p) => p.release_screen(computer, context).await,
+            CreatedProvider::HostBridge(p) => p.release_screen(computer, context).await,
             CreatedProvider::DockerSupervisor(p) => p.release_screen(computer, context).await,
         }
     }
@@ -3228,6 +3364,12 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.page_browser(computer, request, context).await,
             CreatedProvider::None(p) => p.page_browser(computer, request, context).await,
+            CreatedProvider::Desktop(p) => {
+                p.page_browser(computer, request, context).await
+            }
+            CreatedProvider::HostBridge(p) => {
+                p.page_browser(computer, request, context).await
+            }
             CreatedProvider::DockerSupervisor(p) => {
                 p.page_browser(computer, request, context).await
             }
@@ -3242,6 +3384,8 @@ impl SandboxProvider for CreatedProvider {
         match self {
             CreatedProvider::Fake(p) => p.delete_machine(machine, signal).await,
             CreatedProvider::None(p) => p.delete_machine(machine, signal).await,
+            CreatedProvider::Desktop(p) => p.delete_machine(machine, signal).await,
+            CreatedProvider::HostBridge(p) => p.delete_machine(machine, signal).await,
             CreatedProvider::DockerSupervisor(p) => p.delete_machine(machine, signal).await,
         }
     }

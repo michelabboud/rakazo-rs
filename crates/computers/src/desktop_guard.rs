@@ -385,4 +385,112 @@ mod tests {
             None
         );
     }
+
+    /// The TS case table (`desktop-command-guard.test.ts`):
+    /// every refused command names a reason.
+    #[test]
+    fn ts_refused_table() {
+        let refused = [
+            "pkill chromium",
+            "pkill -f 'chromium --user-data-dir'",
+            "killall chrome",
+            "killall Xvfb",
+            "killall brave-browser",
+            "kill -9 -1 2>/dev/null",
+            "/usr/bin/pkill x11vnc",
+            "kill $(pgrep chromium)",
+            "ps aux | grep chrome | awk '{print $2}' | xargs kill -9",
+            "killall5 -9",
+            "sudo systemctl restart display",
+            "service chromium stop",
+            "rm -rf ~/.browser-profiles/chromium",
+            "mv /home/rakazo/.browser-profiles /tmp/old",
+            "find ~/.browser-profiles -name Cookies -delete",
+            "rm -f /tmp/.X1-lock",
+            "rm -rf /tmp/.X11-unix",
+            "printf X > ~/.browser-profiles/chromium/Cookies",
+            ": > /tmp/.X1-lock",
+            "kill -9 -1",
+            "pkill -u rakazo",
+            "killall -u rakazo",
+            "pkill dbus-daemon",
+            "xkill -all",
+            "/bin/rm -rf ~/.browser-profiles",
+            "chmod -R 000 ~/.browser-profiles",
+            "for p in $(pgrep chromium); do kill $p; done",
+            "if pgrep chromium; then pkill chromium; fi",
+            "bash -lc 'pkill chromium'",
+            "timeout 5 pkill chromium",
+            "sudo -u rakazo pkill chromium",
+            "find ~/.browser-profiles -name 'Singleton*' -exec rm {} \\;",
+            "git commit -m \"say \\\"hi\\\"\" && pkill chromium",
+            "ssh gpu-box true; systemctl restart display",
+            "ssh gpu-box 'uptime' && sudo systemctl restart display",
+            "bash -c 'true; ssh gpu-box '; systemctl restart display; echo '",
+            "ssh gpu-box \"$(systemctl restart display)\"",
+            "ssh gpu-box `systemctl restart display`",
+            "ssh -o 'ProxyCommand=systemctl restart display' gpu-box true",
+            "ssh gpu-box -o ProxyCommand='systemctl restart display' true",
+            "ssh gpu-box <<'EOF'\nsystemctl restart display\nEOF",
+            "ssh localhost systemctl restart display",
+            "ssh rakazo@127.0.0.1 'systemctl restart display'",
+            "ssh -o HostName=localhost gpu-box systemctl restart display",
+            "ssh -F ./config gpu-box systemctl restart display",
+            "ssh gpu-box true -o 'ProxyCommand=systemctl restart display'",
+            "ssh gpu-box true # '\nsystemctl restart display\n# '",
+            "ssh gpu-box true # ' ; systemctl restart display",
+            "ssh 0 systemctl restart display",
+            "ssh 2130706433 systemctl restart display",
+            "ssh ip6-localhost systemctl restart display",
+            "ssh localhost. systemctl restart display",
+            "ssh ::ffff:127.0.0.1 systemctl restart display",
+        ];
+        for command in refused {
+            assert!(
+                protected_computer_lifecycle_refusal(command).is_some(),
+                "expected refusal: {command}",
+            );
+        }
+    }
+
+    /// The TS case table: these run (no refusal).
+    #[test]
+    fn ts_allowed_table() {
+        let allowed = [
+            "cd ~ && (test -d app || git clone https://example.test/app.git)",
+            "grep -rn TODO $(grep -rln \"export function Lightbox\" src)",
+            "for n in 1 2 3; do gh issue view $n; done",
+            "eval 'ls'; source .venv/bin/activate",
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            "kill 1234",
+            "pkill -f 'node server.js'",
+            "systemctl status chromium",
+            "ls -la ~/.browser-profiles",
+            "rm -rf build dist",
+            "ssh gpu-box 'sudo systemctl daemon-reload && sudo systemctl restart llama-server'",
+            "ssh -p 2222 -i ~/.ssh/id admin@gpu-box \"systemctl restart llama-server\" && echo done",
+            "ssh gpu-box sudo systemctl restart llama-server",
+            "ssh -t admin@10.0.0.5 'sudo systemctl restart llama-server'",
+        ];
+        for command in allowed {
+            assert_eq!(
+                protected_computer_lifecycle_refusal(command),
+                None,
+                "expected allowed: {command}",
+            );
+        }
+    }
+
+    /// TS `desktopGuardApplies` cases, with the native-shell
+    /// kinds the TS table implies (desktop and wuying).
+    #[test]
+    fn guard_applies_cases() {
+        let native = |kind: &str| kind == "desktop" || kind == "wuying";
+        assert!(desktop_guard_applies(true, &["docker"], &native));
+        assert!(desktop_guard_applies(true, &["docker", "wuying"], &native));
+        assert!(!desktop_guard_applies(true, &["wuying"], &native));
+        assert!(desktop_guard_applies(true, &["docker"], &native));
+        assert!(!desktop_guard_applies(true, &["wuying"], &native));
+        assert!(!desktop_guard_applies(false, &["docker"], &native));
+    }
 }
