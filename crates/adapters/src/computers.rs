@@ -51,6 +51,13 @@ pub enum SandboxError {
     WorkspacePath,
     #[error("computer screen unavailable")]
     ScreenUnavailable,
+    /// TS `BrowserStillRunningError`: the browser did not stop.
+    #[error("browser still running")]
+    BrowserStillRunning,
+    /// TS `BrowserStoppedReleaseError`: the browser stopped
+    /// but releasing its slot failed.
+    #[error("browser stopped")]
+    BrowserStoppedRelease,
     #[error("computer size unavailable: {0}")]
     SizeUnavailable(String),
     /// Supervisor refused provisioning at the space computer limit

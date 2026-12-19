@@ -11,7 +11,13 @@
 
 pub mod abandoned;
 pub mod base_snapshot;
+pub mod desktop_actions;
+pub mod desktop_ensure;
+pub mod desktop_scripts;
+pub mod desktop_slot;
 pub mod exec_computer;
+pub mod image_computer;
+pub mod linux_desktop;
 pub mod provider_env;
 pub mod tar_stream;
 pub mod workspace_shell;
