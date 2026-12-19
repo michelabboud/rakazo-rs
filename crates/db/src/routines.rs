@@ -19,8 +19,12 @@ use crate::pg_row::column;
 use crate::pg_timestamp::{from_epoch_millis, optional_utc_timestamp, utc_timestamp};
 
 mod claim;
+mod coalesce;
+mod fire;
+mod skip;
 mod watch_claim;
 
+pub use claim::ClaimOutcome;
 pub use watch_claim::{
     EndOutcome, FireOutcome, WatchComputerRow, WatchDue, WatchSlotLock,
 };
@@ -862,21 +866,44 @@ pub fn timer_nonce(routine_id: &str, scheduled_for_ms: i64) -> Result<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DueFire {
     pub routine_id: String,
+    pub space_id: String,
+    pub thread_id: String,
+    pub bot_id: String,
     pub run_id: String,
     pub scheduled_for_ms: i64,
     pub next_run_at_ms: Option<i64>,
+    /// The occurrence joined a waiting run instead of creating one
+    /// (C3): the run was woken without a new `routine.fired` event.
+    pub coalesced: bool,
+    /// Thread signals for the runs this claim cancelled while
+    /// coalescing, notified after the commit (P1 step one).
+    pub cancelled_events: Vec<(String, i32)>,
+}
+
+/// One occurrence that moved the schedule without firing (C4/C5
+/// queued-tick skips and W4 owner skips).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkippedOccurrence {
+    pub routine_id: String,
+    pub space_id: String,
+    pub user_id: String,
+    pub next_run_at_ms: Option<i64>,
+    pub ends_at_ms: Option<i64>,
 }
 
 /// What one claim pass did: the fires, plus rows skipped without firing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoutineClaimOutcome {
     pub fires: Vec<DueFire>,
+    pub skipped: Vec<SkippedOccurrence>,
     pub skipped_past_end: u32,
     pub skipped_no_thread: u32,
-    /// Due in a space paused between selection and firing: the run
-    /// insert was refused (RKZ01), the schedule advance rolled back,
-    /// and the routine stays due for a later sweep.
+    /// Due in a paused or deleting space: nothing fired and nothing
+    /// changed; the routine stays due for a later sweep.
     pub skipped_paused: u32,
+    /// Routines of archived bots paused by this pass's own
+    /// statement (W5).
+    pub paused_archived: u32,
 }
 
 /// One `runs` row as the routine history view reads it.

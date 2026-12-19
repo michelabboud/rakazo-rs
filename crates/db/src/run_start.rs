@@ -6,9 +6,7 @@
 
 use rakazo_auth::content_crypto::ContentLocation;
 use rakazo_auth::content_rows::{ContentKeyRing, open_json_located};
-use rakazo_core::run_origin::{
-    OriginStep, is_answered_question_block, is_typed_answer_block,
-};
+use rakazo_core::run_origin::{OriginStep, is_answered_question_block, is_typed_answer_block};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 
@@ -155,13 +153,11 @@ pub async fn load_origin_steps(
         let source_role: Option<String> = match &origin.source_message_id {
             None => None,
             Some(source_id) => {
-                sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT role FROM messages WHERE id = $1",
-                )
-                .bind(source_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten()
+                sqlx::query_scalar::<_, Option<String>>("SELECT role FROM messages WHERE id = $1")
+                    .bind(source_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .flatten()
             }
         };
         let has_source = source_role.is_some();
@@ -171,12 +167,11 @@ pub async fn load_origin_steps(
         } else {
             false
         };
-        let has_answered_question =
-            if origin.trigger == "user" && !has_source {
-                origin_reply_matches(conn, ring, run, &origin, is_answered_question_block).await?
-            } else {
-                false
-            };
+        let has_answered_question = if origin.trigger == "user" && !has_source {
+            origin_reply_matches(conn, ring, run, &origin, is_answered_question_block).await?
+        } else {
+            false
+        };
         next_id = origin.delegated_from.clone();
         steps.push(OriginStep {
             present: true,
@@ -199,12 +194,18 @@ pub async fn load_origin_steps(
 /// Append the `run.started` event once for this claim
 /// (TS `loadRunRecords`): a fenced write in its own
 /// short transaction. A lost lease is an error.
+///
+/// MEM-19 L2 rides along: on the run's first start, stamp
+/// `startedAt` and — for a late recurring timer run — `lateSince`
+/// (TS `run-attempt.ts`). Resumed attempts keep the first start.
+/// A failure to read the routine is ignored.
 pub async fn append_run_started(
     pool: &PgPool,
     ring: Option<&ContentKeyRing>,
     write: &RunWrite<'_>,
     payload: &Value,
 ) -> Result<AppendedEvent, HistoryError> {
+    let first_start = first_start_late_since(pool, write.run_id).await;
     let mut tx = begin(pool, "append run.started", Isolation::ReadCommitted).await?;
     let event = match append_event_in_ref(&mut tx, ring, write, "run.started", payload).await {
         Ok(event) => event,
@@ -213,6 +214,91 @@ pub async fn append_run_started(
             return Err(error);
         }
     };
+    if let Some((started_at, late_since)) = first_start {
+        // Best effort inside the event transaction: a failed stamp
+        // rolls back to the savepoint, never the event.
+        if sqlx::query("SAVEPOINT late_since")
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        {
+            let stamped = sqlx::query(
+                r#"UPDATE runs
+                   SET "startedAt" = $2, "lateSince" = $3
+                   WHERE id = $1 AND "startedAt" IS NULL"#,
+            )
+            .bind(write.run_id)
+            .bind(started_at)
+            .bind(late_since)
+            .execute(&mut *tx)
+            .await;
+            if stamped.is_err() {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT late_since")
+                    .execute(&mut *tx)
+                    .await;
+            }
+            let _ = sqlx::query("RELEASE SAVEPOINT late_since")
+                .execute(&mut *tx)
+                .await;
+        }
+    }
     tx.commit().await.map_err(HistoryError::Storage)?;
     Ok(event)
+}
+
+/// On a run's first start: the start instant and, for a late
+/// recurring timer run, the occurrence it was due at. `None` when
+/// the run already started, is not a routine timer tick, or the
+/// routine cannot be read (L2: that failure is ignored).
+async fn first_start_late_since(
+    pool: &PgPool,
+    run_id: &str,
+) -> Option<(chrono::NaiveDateTime, Option<chrono::NaiveDateTime>)> {
+    let row = sqlx::query(
+        r#"SELECT "startedAt", trigger, "routineId", "clientNonce"
+           FROM runs WHERE id = $1"#,
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+    let started_at: Option<chrono::NaiveDateTime> = row.try_get("startedAt").ok()?;
+    if started_at.is_some() {
+        return None;
+    }
+    let now = chrono::Utc::now().naive_utc();
+    let trigger: String = row.try_get("trigger").ok()?;
+    let routine_id: Option<String> = row.try_get("routineId").ok()?;
+    let client_nonce: Option<String> = row.try_get("clientNonce").ok()?;
+    let (Some(routine_id), Some(client_nonce)) = (routine_id, client_nonce) else {
+        return Some((now, None));
+    };
+    if trigger != "routine" {
+        return Some((now, None));
+    }
+    let routine = sqlx::query(r#"SELECT crons, timezone FROM routines WHERE id = $1"#)
+        .bind(&routine_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()?;
+    let crons: Vec<String> = routine.try_get("crons").ok()?;
+    let timezone: String = routine.try_get("timezone").ok()?;
+    let refs: Vec<&str> = crons.iter().map(String::as_str).collect();
+    let late_ms = rakazo_core::routines::lateness::late_routine_run_due_at(
+        Some(&routine_id),
+        Some(&client_nonce),
+        &refs,
+        &timezone,
+        now.and_utc().timestamp_millis(),
+    );
+    Some((
+        now,
+        late_ms.map(|ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .map(|dt| dt.naive_utc())
+                .unwrap_or(now)
+        }),
+    ))
 }

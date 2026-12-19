@@ -18,13 +18,14 @@
 //! claim token + the advanced `nextRunAt`), creates its run, enqueues
 //! `run.continue`, enqueues the next wakeup, and settles the claim. On the
 //! Postgres queue kind [`tick_routines_pg`] instead claims due rows from
-//! the shared `routines` table via `RoutineRepository::claim_due` (H7
-//! slice 2: one transaction fences, advances, and creates the occurrence). The
-//! `routine.wakeup` handler is the TS job-shaped twin of the same wake:
-//! a stale `scheduledFor` (no longer the routine's `nextRunAt`) is acked
-//! as a no-op, so a duplicated wakeup can never fire the same occurrence
-//! twice. Watch/webhook/git/email triggers are out of scope here (TS
-//! `tickRoutineWatch` and the inbound sinks); cron routines only.
+//! the shared `routines` table via `RoutineRepository::claim_due` (MEM-19:
+//! one transaction per routine fences, advances, and creates the
+//! occurrence; skips, coalescing and ends included). The in-memory
+//! `routine.wakeup` handler is the TS job-shaped twin of the same wake
+//! for the memory queue kind; on Postgres [`crate::routine_clock`]'s
+//! handler claims through the same repository code, so a stale
+//! `scheduledFor` is acked as a no-op either way. Watch checks are
+//! MEM-20's tick; this path only keeps watches from firing as plain runs.
 
 use std::collections::HashMap;
 use std::sync::{
@@ -369,10 +370,13 @@ pub async fn wake_claimed(
     Ok(run_id)
 }
 
-/// One Postgres scheduler tick (H7 slice 2): the repository claims due
-/// rows under `FOR UPDATE SKIP LOCKED` and commits each occurrence's
-/// task, run and `run.continue` wake with its schedule advance in one
-/// transaction. The PG scan remains the durable driver for the next slot.
+/// One Postgres scheduler tick (MEM-19 W1): the repository claims
+/// due rows in batches of `limit` — again at once while a full
+/// batch was found — one transaction per routine, committing each
+/// occurrence's task, run and `run.continue` wake with its schedule
+/// advance. This function then runs the P1 post-commit steps
+/// (thread signals, `routine.fired`, successor wakeup). The PG scan
+/// remains the durable driver for the next slot.
 pub async fn tick_routines_pg(
     queue: &WorkerQueue,
     repo: &rakazo_db::RoutineRepository,
@@ -390,20 +394,22 @@ pub async fn tick_routines_pg(
         tracing::warn!(
             skipped_no_thread = outcome.skipped_no_thread,
             class = "routine_destination_unavailable",
-            "leaving occurrences without an eligible conversation unclaimed"
+            "leaving occurrences without a bot row unclaimed"
+        );
+    }
+    if outcome.paused_archived > 0 {
+        tracing::info!(
+            paused_archived = outcome.paused_archived,
+            "paused routines of archived bots"
         );
     }
     let mut fired = Vec::new();
     for fire in &outcome.fires {
-        if let Some(next) = fire.next_run_at_ms
-            && let Err(error) = queue.enqueue(&routine_wakeup_job(&fire.routine_id, next)).await
-        {
-            tracing::warn!(
-                routine_id = %fire.routine_id, %error,
-                "successor routine.wakeup enqueue failed; PG tick scan will still claim it"
-            );
-        }
+        crate::routine_clock::after_fire(queue, repo, fire).await;
         fired.push(fire.run_id.clone());
+    }
+    for skipped in &outcome.skipped {
+        crate::routine_clock::after_skip(queue, skipped).await;
     }
     fired
 }

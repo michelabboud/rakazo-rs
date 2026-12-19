@@ -607,7 +607,7 @@ fn watch_computer_row(row: &sqlx::postgres::PgRow, bot_id: &str) -> Result<Watch
     })
 }
 
-const ACTIVE_RUN_STATUS_TEXTS: &[&str] = &[
+pub(super) const ACTIVE_RUN_STATUS_TEXTS: &[&str] = &[
     "queued",
     "leased",
     "running",

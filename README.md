@@ -5,6 +5,10 @@
 *A mountain of TypeScript, handed over piece by piece. One blueprint, kept
 exact.*
 
+> **Warning: alpha software.** This port is still under active development
+> and is not fully tested. Expect rough edges, missing pieces, and breaking
+> changes. Do not rely on it for production use yet.
+
 **Same product. Same behavior. New engine.** This repository is a full Rust
 rewrite of [Rakazo](https://github.com/elie222/rakazo) — the personal-AI-agent
 platform with chat bots, persistent memory, routines, approvals, computer use,

@@ -75,6 +75,11 @@ async fn pg_routine_claim_fires_once_and_advances() {
     let bot = format!("bot_claim_{run}");
     let user = format!("user_claim_{run}");
     let thread = format!("thread_claim_{run}");
+    sqlx::query(r#"INSERT INTO organization (id, slug, name, "createdAt") VALUES ($1,$1,'Claim org',now()) ON CONFLICT (id) DO NOTHING"#)
+        .bind(&space)
+        .execute(&pool)
+        .await
+        .expect("seed organization");
     sqlx::query(r#"INSERT INTO spaces (id, "organizationId", name) VALUES ($1,$2,'Claim') ON CONFLICT (id) DO NOTHING"#)
         .bind(&space)
         .bind(&space)
@@ -134,7 +139,7 @@ async fn pg_routine_claim_fires_once_and_advances() {
         .execute(&pool)
         .await
         .unwrap();
-    let after_refusal: (Option<chrono::DateTime<chrono::Utc>>, i64, i64) = sqlx::query_as(
+    let after_refusal: (Option<chrono::NaiveDateTime>, i64, i64) = sqlx::query_as(
         r#"SELECT "nextRunAt", (SELECT count(*) FROM runs WHERE id = $2),
                   (SELECT count(*) FROM public.rakazo_runs WHERE run_id = $2)
            FROM routines WHERE id = $1"#,
@@ -163,11 +168,12 @@ async fn pg_routine_claim_fires_once_and_advances() {
     .unwrap();
     assert!(row.get::<bool, _>("active"), "recurring stays active");
     let next_ms = row
-        .get::<chrono::DateTime<chrono::Utc>, _>("nextRunAt")
+        .get::<chrono::NaiveDateTime, _>("nextRunAt")
+        .and_utc()
         .timestamp_millis();
     assert!(next_ms > NOW, "successor in the future: {next_ms}");
     assert_eq!(
-        row.get::<chrono::DateTime<chrono::Utc>, _>("lastRunAt").timestamp_millis(),
+        row.get::<chrono::NaiveDateTime, _>("lastRunAt").and_utc().timestamp_millis(),
         NOW,
         "lastRunAt stamped with claim time"
     );
@@ -223,7 +229,7 @@ async fn pg_routine_claim_fires_once_and_advances() {
         .await
         .unwrap();
     assert!(!row.get::<bool, _>("active"), "one-shot deactivated after firing");
-    assert!(row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("nextRunAt").is_none());
+    assert!(row.get::<Option<chrono::NaiveDateTime>, _>("nextRunAt").is_none());
     let once_runs: i64 = sqlx::query(
         r#"SELECT count(*) AS n FROM runs WHERE "routineId" = $1 AND "clientNonce" IS NULL"#,
     )
@@ -234,13 +240,13 @@ async fn pg_routine_claim_fires_once_and_advances() {
     .get("n");
     assert_eq!(once_runs, 1, "one-shot run committed without timer nonce");
 
-    // Past-end: deactivated without firing.
-    let row = sqlx::query(r#"SELECT active, "nextRunAt" FROM routines WHERE id = $1"#)
+    // Past-end (MEM-19 F1): deleted without firing, no run active.
+    let gone: Option<String> = sqlx::query_scalar(r#"SELECT id FROM routines WHERE id = $1"#)
         .bind(&past_end)
-        .fetch_one(&pool)
+        .fetch_optional(&pool)
         .await
         .unwrap();
-    assert!(!row.get::<bool, _>("active"), "past-end routine deactivated");
+    assert!(gone.is_none(), "past-end routine deleted");
 
     // Second claim at the same instant: nothing left due.
     let again = repo.claim_due(NOW, 25).await.expect("second claim");
@@ -255,6 +261,7 @@ async fn pg_routine_claim_fires_once_and_advances() {
         "DELETE FROM threads WHERE \"spaceId\" = $1",
         "DELETE FROM bots WHERE \"spaceId\" = $1",
         "DELETE FROM spaces WHERE id = $1",
+        "DELETE FROM organization WHERE id = $1",
     ] {
         let _ = sqlx::query(sql).bind(&space).execute(&pool).await;
     }
@@ -262,7 +269,7 @@ async fn pg_routine_claim_fires_once_and_advances() {
     assert!(refused.is_err(), "a failed wake must fail the claim");
     assert_eq!(
         after_refusal,
-        (Some(dt(scheduled_at)), 0, 0),
+        (Some(dt(scheduled_at).naive_utc()), 0, 0),
         "the schedule and run share the queue transaction"
     );
     assert_eq!(wake_count, 1, "occurrence wake committed with the run");

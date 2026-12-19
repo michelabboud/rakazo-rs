@@ -31,6 +31,7 @@ pub mod messaging_delivery;
 pub mod page_app_unused;
 pub mod phone_calls;
 pub mod queue;
+pub mod routine_clock;
 pub mod routines;
 pub mod run_computer;
 mod run_context;

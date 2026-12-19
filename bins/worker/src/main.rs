@@ -206,6 +206,17 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Arc::new(ApprovalStore::new()),
         Arc::new(DeadJobStore::new()),
     );
+    // MEM-19: on Postgres the wakeup job claims through the shared
+    // scan code instead of the in-memory store.
+    if let Some(repo) = &pg_routines {
+        registry.register(
+            routines::ROUTINE_WAKEUP_TASK,
+            rakazo_worker::routine_clock::routine_wakeup_handler_pg(
+                Arc::clone(&job_queue),
+                repo.clone(),
+            ),
+        );
+    }
     // PAG-17: the media deps are built in the PG block below and
     // the recovery pass spawns once the stop signal exists.
     let mut media_deps: Option<Arc<media::MediaDeps>> = None;
@@ -446,7 +457,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         .await;
                     }
                 }
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
                 while !tick_stop.is_aborted() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }

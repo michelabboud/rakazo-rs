@@ -42,11 +42,14 @@ async fn pg_private_routine_uses_its_creators_chat_and_waits_if_it_becomes_hidde
         .bind(&hidden).bind(&db.space).bind(&db.bot).bind(&db.member).bind(&run.thread_id)
         .bind(due).execute(&db.pool).await.unwrap();
         let outcome = repo.claim_due(due.timestamp_millis(), 1).await.unwrap();
-        assert_eq!(outcome.skipped_no_thread, 1);
+        // MEM-19 W4: a routine with no home chat skips the
+        // occurrence; a one-shot has no successor, so it rests.
+        assert_eq!(outcome.skipped.len(), 1);
         assert!(outcome.fires.is_empty());
-        let next: Option<chrono::NaiveDateTime> = sqlx::query_scalar(r#"SELECT "nextRunAt" FROM routines WHERE id=$1"#)
+        let (next, active): (Option<chrono::NaiveDateTime>, bool) = sqlx::query_as(r#"SELECT "nextRunAt", active FROM routines WHERE id=$1"#)
             .bind(&hidden).fetch_one(&db.pool).await.unwrap();
-        assert_eq!(next, Some(due.naive_utc()));
+        assert_eq!(next, None);
+        assert!(!active);
 
         // A waiting occurrence leaves the batch to routines that can run.
         let later = due + chrono::Duration::hours(1);

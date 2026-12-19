@@ -156,9 +156,9 @@ pub use queue::{
     JOB_QUEUE_POLICY, Job, LEASE_SECS, NACK_JOB_SQL, PgJobQueue,
 };
 pub use routines::{
-    DueFire, EndOutcome, FireOutcome, RoutineClaimOutcome, RoutinePatch, RoutineRecord,
-    RoutineRepository, RoutineRunRecord, WatchComputerRow, WatchDue, WatchSlotLock, next_run_at_ms,
-    test_run_nonce, timer_nonce, zone_offset_ms,
+    ClaimOutcome, DueFire, EndOutcome, FireOutcome, RoutineClaimOutcome, RoutinePatch,
+    RoutineRecord, RoutineRepository, RoutineRunRecord, SkippedOccurrence, WatchComputerRow,
+    WatchDue, WatchSlotLock, next_run_at_ms, test_run_nonce, timer_nonce, zone_offset_ms,
 };
 pub use row_security::{
     CURRENT_RLS_SETTINGS_SQL, ConnectionCredentials, DbContext, LOCAL_SETTINGS_SQL,

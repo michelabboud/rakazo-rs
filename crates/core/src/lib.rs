@@ -14,6 +14,7 @@ pub mod provider_transport;
 pub mod routine_events;
 pub mod routines;
 pub mod search_text;
+pub mod skill_expand;
 pub mod threads;
 pub mod zip_read;
 pub mod zip_write;
