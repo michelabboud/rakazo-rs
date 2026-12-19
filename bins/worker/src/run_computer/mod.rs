@@ -207,10 +207,17 @@ impl RunComputer {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "./data".to_owned());
+        let home = rakazo_computers::home::create_home_store(
+            data_dir.into(),
+            pool.clone(),
+            ring.clone(),
+            &env_map,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Arc::new(ComputerDeps {
             pool: pool.clone(),
             sandbox: Arc::new(sandbox),
-            home: Arc::new(rakazo_computers::home::LocalHomeStore::new(data_dir.into())),
+            home,
             limits: Arc::new(rakazo_computers::start::AllowAllLimits),
             jobs: queue,
             ring,

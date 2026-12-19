@@ -23,10 +23,11 @@ rakazo-auth = { path = "../auth" }
 sqlx = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }
+base64 = "0.22"
 sha2 = "0.10"
 async-trait = "0.1"
+futures-util = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true }
 rakazo-computers = { path = ".", features = ["test-support"] }
-futures-util = "0.3"

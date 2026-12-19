@@ -15,10 +15,10 @@ mod parts;
 
 use std::{collections::HashMap, fmt, future::Future, pin::Pin, sync::Arc};
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::Stream;
 
+pub use bytes::Bytes;
 pub use config::{ObjectStorageTarget, S3Config};
 pub use parts::PART_BYTES;
 

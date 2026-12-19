@@ -3,10 +3,15 @@
 //! walk pieces it is built from. TS `home.ts` splits the
 //! same way across `home.ts` and `workspace-save-policy.ts`.
 
+pub mod archive;
 pub mod local;
+pub mod object;
+pub(crate) mod object_transfer;
 pub mod paths;
 pub mod policy;
+pub mod records;
 pub mod staging;
+pub mod versions;
 pub mod walk;
 
 use std::future::Future;
@@ -51,6 +56,25 @@ pub enum HomeError {
     FileTooLarge(u64),
     #[error("{0}")]
     InvalidLimit(String),
+    #[error("The computer's files are too large to save")]
+    TooLargeBytes,
+    #[error("The computer has too many files to save")]
+    TooLargeFiles,
+    /// A malformed home archive (TS `HomeArchiveError`); the
+    /// message is TS's own.
+    #[error("{0}")]
+    Archive(String),
+    /// The cached copy is older than the stored revision
+    /// (TS `StaleHomeCacheError`).
+    #[error("The cached home is older than its stored revision")]
+    StaleCache,
+    /// Another save landed first (TS `HomeSaveConflictError`).
+    #[error("Agent home was saved elsewhere at the same time")]
+    SaveConflict,
+    /// A plain failure with TS's message (the lease checkpoint
+    /// being lost among them).
+    #[error("{0}")]
+    Message(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -195,6 +219,71 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 /// previous copy first, then the home, then both markers.
 pub fn remove_agent_home_at(root: &std::path::Path, home_key: &str) -> Result<(), HomeError> {
     LocalHomeStore::remove_home_at(root, home_key)
+}
+
+/// Where homes live: `HOME_STORAGE=local` keeps them
+/// under the data folder even when object storage is
+/// configured for files; `object` (the default) stores
+/// them in object storage when it is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeStorageMode {
+    Local,
+    Object,
+}
+
+/// TS `homeStorageMode`: another value is an error at
+/// start.
+pub fn home_storage_mode(
+    env: &rakazo_adapters::object_storage::EnvMap,
+) -> Result<HomeStorageMode, HomeError> {
+    let mode = env
+        .get("HOME_STORAGE")
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "object".to_owned());
+    match mode.as_str() {
+        "local" => Ok(HomeStorageMode::Local),
+        "object" => Ok(HomeStorageMode::Object),
+        _ => Err(HomeError::Message(
+            "HOME_STORAGE must be \"local\" or \"object\"".into(),
+        )),
+    }
+}
+
+/// The home store for this deployment (TS
+/// `createAgentHomeStore`): object storage when
+/// `HOME_STORAGE` is not `local` and storage is
+/// configured, otherwise homes stay on local disk under
+/// the data folder. The remote-disk wrap is TOOL-42's.
+pub fn create_home_store(
+    root: PathBuf,
+    pool: sqlx::PgPool,
+    ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    env: &rakazo_adapters::object_storage::EnvMap,
+) -> Result<std::sync::Arc<dyn HomeStore>, HomeError> {
+    let local_only = home_storage_mode(env)? == HomeStorageMode::Local;
+    let storage = if local_only {
+        None
+    } else {
+        rakazo_adapters::object_storage::create_object_storage(env)
+            .map_err(|error| HomeError::Message(error.0))?
+    };
+    let Some(storage) = storage else {
+        return Ok(std::sync::Arc::new(LocalHomeStore::from_env(root)?));
+    };
+    let Some(ring) = ring else {
+        return Err(HomeError::Message(
+            "Storing homes in object storage needs content encryption keys".into(),
+        ));
+    };
+    let local = LocalHomeStore::from_env(root)?;
+    let records = records::PgHomeRecords::new(pool, ring);
+    Ok(std::sync::Arc::new(object::ObjectHomeStore::new(
+        local,
+        storage,
+        records,
+        archive::DEFAULT_HOME_ARCHIVE_LIMITS,
+    )))
 }
 
 /// Deletes folders under `parent` in a stored home

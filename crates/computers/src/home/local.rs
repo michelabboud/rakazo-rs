@@ -98,7 +98,7 @@ impl LocalHomeStore {
 
     /// The write lock for one home (TS `withBotWrite`):
     /// writes run one after the other in arrival order.
-    async fn write_lock(&self, home_key: &str) -> OwnedMutexGuard<()> {
+    pub(crate) async fn write_lock(&self, home_key: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().expect("home locks poisoned");
             locks
@@ -117,7 +117,7 @@ impl LocalHomeStore {
 
     /// An interrupted commit is repaired at the next
     /// access: no home but a `.previous` → rename it back.
-    fn recover_sync(&self, home_key: &str) -> Result<(), HomeError> {
+    pub(crate) fn recover_sync(&self, home_key: &str) -> Result<(), HomeError> {
         let dest = self.bot_dir(home_key)?;
         let previous = Self::previous_path(&dest);
         if !path_exists(&dest) && path_exists(&previous) {
@@ -129,7 +129,7 @@ impl LocalHomeStore {
     /// Writes the revision marker and answers the revision
     /// text (TS `writeRevision`): a temp file beside the
     /// marker, renamed into place.
-    fn write_revision_sync(
+    pub(crate) fn write_revision_sync(
         &self,
         home_key: &str,
         revision: Option<String>,
@@ -152,7 +152,7 @@ impl LocalHomeStore {
     /// Deletes this host's copy: the previous copy first
     /// (a read in between would restore it as the home),
     /// then the home, then both markers (TS `removeCopy`).
-    fn remove_copy_sync(&self, home_key: &str) -> Result<(), HomeError> {
+    pub(crate) fn remove_copy_sync(&self, home_key: &str) -> Result<(), HomeError> {
         let dest = self.bot_dir(home_key)?;
         walk::remove_tree(&Self::previous_path(&dest))?;
         walk::remove_tree(&dest)?;
@@ -210,6 +210,14 @@ impl LocalHomeStore {
             Err(error) if is_missing(&error) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Whether this host has the home's directory (TS
+    /// `hasCache`): an interrupted commit is repaired first,
+    /// so a folder recreated later is not taken for the copy.
+    pub(crate) fn has_cache(&self, home_key: &str) -> Result<bool, HomeError> {
+        self.recover_sync(home_key)?;
+        Ok(self.bot_dir(home_key)?.is_dir())
     }
 
     /// Removes staging directories a killed process left
@@ -288,6 +296,35 @@ impl LocalHomeStore {
             })
             .unwrap_or(false);
         let _guard = self.write_lock(home_key).await;
+        self.swap_in(home_key, src, staged, None).await
+    }
+
+    /// Swaps a staged tree in as the home, naming the
+    /// marker `revision` (TS `replaceHome`, used by the
+    /// object store's hydrate with the stored revision).
+    /// The caller holds the home's write lock, as TS's
+    /// `replaceHome` callers do.
+    pub(crate) async fn replace_home(
+        &self,
+        home_key: &str,
+        src: &Path,
+        revision: &str,
+    ) -> Result<(), HomeError> {
+        self.bot_dir(home_key)?;
+        self.swap_in(home_key, src, true, Some(revision.to_owned()))
+            .await?;
+        Ok(())
+    }
+
+    /// The swap under the write lock: `commit_path` takes
+    /// the lock itself; `replace_home`'s caller holds it.
+    async fn swap_in(
+        &self,
+        home_key: &str,
+        src: &Path,
+        staged: bool,
+        revision: Option<String>,
+    ) -> Result<String, HomeError> {
         let dest = self.bot_dir(home_key)?;
         let parent = dest.parent().expect("home dir has a parent").to_path_buf();
         std::fs::create_dir_all(&parent)?;
@@ -299,7 +336,7 @@ impl LocalHomeStore {
         let src = src.to_path_buf();
         let inner_for_swap = inner.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            swap_home_blocking(&root, &key, &src, staged, &inner_for_swap)
+            swap_home_blocking(&root, &key, &src, staged, &inner_for_swap, revision)
         })
         .await
         .map_err(join_failed);
@@ -428,6 +465,7 @@ fn swap_home_blocking(
     src: &Path,
     staged: bool,
     staging: &Path,
+    revision: Option<String>,
 ) -> Result<String, HomeError> {
     let store = LocalHomeStore::new(root.to_path_buf());
     store.recover_sync(home_key)?;
@@ -451,7 +489,7 @@ fn swap_home_blocking(
         return Err(error.into());
     }
     walk::remove_tree(&previous)?;
-    store.write_revision_sync(home_key, None)
+    store.write_revision_sync(home_key, revision)
 }
 
 impl HomeStore for LocalHomeStore {
