@@ -141,6 +141,11 @@ pub(crate) struct Inner {
     pub pending_turn: Mutex<VecDeque<Vec<MessageBlock>>>,
     pub earlier: Mutex<EarlierFileQueue>,
     pub copies: tokio::sync::Mutex<()>,
+    /// Turn and recent listings installed by dispatch
+    /// after the turn loads (TOOL-16); the spec's own
+    /// listings (tests) stand when these are unset.
+    pub listed_current: Mutex<Option<Vec<MessageBlock>>>,
+    pub listed_recent: Mutex<Option<Vec<MaterializedFile>>>,
 }
 
 /// The computer of one run (T43-8): the machine starts
@@ -171,6 +176,8 @@ impl RunComputer {
                 pending_turn: Mutex::new(pending),
                 earlier: Mutex::new(EarlierFileQueue::default()),
                 copies: tokio::sync::Mutex::new(()),
+                listed_current: Mutex::new(None),
+                listed_recent: Mutex::new(None),
             }),
         }
     }
@@ -332,11 +339,51 @@ impl RunComputer {
         }
     }
 
+    /// The provider every computer tool file call uses.
+    pub fn sandbox(&self) -> Arc<rakazo_computers::router::RoutedProvider> {
+        Arc::clone(&self.inner.spec.deps.sandbox)
+    }
+
+    /// The adapter context a provider file call runs
+    /// under for this started computer.
+    pub fn adapter_ctx(&self, ready: &ReadyComputer) -> rakazo_adapters::types::AdapterContext {
+        files::adapter_for(&self.inner.spec, ready)
+    }
+
+    /// Install the turn's listings after the turn
+    /// loads (TOOL-16): the current turn's files copy
+    /// onto the computer at its first use, and both
+    /// listings feed the prompt note.
+    pub fn set_listings(&self, current: Vec<MessageBlock>, recent: Vec<MaterializedFile>) {
+        if !current.is_empty() {
+            self.queue_turn_files(current.clone());
+        }
+        *self.inner.listed_current.lock().expect("listed lock") = Some(current);
+        *self.inner.listed_recent.lock().expect("listed lock") = Some(recent);
+    }
+
     /// The expected file paths from the listings alone,
     /// for the turn prompt (T43-12).
     pub fn prompt_note(&self) -> Option<String> {
-        let current = files::current_turn_instruction(&self.inner.spec.current_listing());
-        let recent = files::recent_instruction(&self.inner.spec.recent);
+        let current_blocks = self
+            .inner
+            .listed_current
+            .lock()
+            .expect("listed lock")
+            .clone();
+        let current_listing = match &current_blocks {
+            Some(blocks) => files::listing_of(blocks),
+            None => self.inner.spec.current_listing(),
+        };
+        let current = files::current_turn_instruction(&current_listing);
+        let recent_files = self
+            .inner
+            .listed_recent
+            .lock()
+            .expect("listed lock")
+            .clone();
+        let recent_listing = recent_files.unwrap_or_else(|| self.inner.spec.recent.clone());
+        let recent = files::recent_instruction(&recent_listing);
         let joined = [current, recent]
             .into_iter()
             .filter(|note| !note.is_empty())

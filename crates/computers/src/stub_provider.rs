@@ -28,6 +28,9 @@ pub type BillsFn = dyn Fn(&str) -> Option<bool> + Send + Sync;
 /// Scripted export results in consumption order.
 pub type ExportScript = Arc<Mutex<VecDeque<Result<Vec<PortableFile>, SandboxError>>>>;
 
+/// One scripted stopped-snapshot read result.
+pub type StoppedRead = Result<Vec<u8>, SandboxError>;
+
 pub struct StubProvider {
     inner: FakeSandboxProvider,
     /// The describe id (TS `describe: () => ({...descriptor, id})`).
@@ -72,6 +75,11 @@ pub struct StubProvider {
     /// Runs inside `provision` before delegating (TOOL-15
     /// mid-call row changes).
     pub provision_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Scripted stopped-snapshot listing when set
+    /// (TOOL-16 file-tool tests).
+    pub stopped_list: Arc<Mutex<Option<Vec<ComputerFileEntry>>>>,
+    /// Scripted stopped-snapshot read when set.
+    pub stopped_read: Arc<Mutex<Option<StoppedRead>>>,
 }
 
 impl Default for StubProvider {
@@ -103,6 +111,8 @@ impl StubProvider {
             destroy_error: None,
             export_script: Arc::new(Mutex::new(VecDeque::new())),
             provision_hook: None,
+            stopped_list: Arc::new(Mutex::new(None)),
+            stopped_read: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -347,15 +357,15 @@ impl SandboxProvider for StubProvider {
 
     async fn list_files(
         &self,
-        _computer: &ComputerRef,
-        _path: &str,
-        _context: &AdapterContext,
+        computer: &ComputerRef,
+        path: &str,
+        context: &AdapterContext,
     ) -> Result<Vec<ComputerFileEntry>, SandboxError> {
         self.calls
             .lock()
             .expect("stub calls lock")
             .push("listFiles".to_owned());
-        Ok(Vec::new())
+        delegate!(self.list_files(computer, path, context))
     }
 
     async fn list_stopped_files(
@@ -365,6 +375,13 @@ impl SandboxProvider for StubProvider {
         context: &AdapterContext,
         saved_at: Option<&str>,
     ) -> Option<Result<Option<Vec<ComputerFileEntry>>, SandboxError>> {
+        self.calls
+            .lock()
+            .expect("stub calls lock")
+            .push("listStoppedFiles".to_owned());
+        if let Some(entries) = self.stopped_list.lock().expect("stopped lock").clone() {
+            return Some(Ok(Some(entries)));
+        }
         delegate!(self.list_stopped_files(computer, path, context, saved_at))
     }
 
@@ -386,6 +403,13 @@ impl SandboxProvider for StubProvider {
         max_bytes: u64,
         saved_at: Option<&str>,
     ) -> Option<Result<Option<Vec<u8>>, SandboxError>> {
+        self.calls
+            .lock()
+            .expect("stub calls lock")
+            .push("readStoppedFile".to_owned());
+        if let Some(result) = self.stopped_read.lock().expect("stopped lock").clone() {
+            return Some(result.map(Some));
+        }
         delegate!(self.read_stopped_file(computer, path, context, max_bytes, saved_at))
     }
 

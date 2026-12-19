@@ -401,6 +401,16 @@ pub(super) async fn handle_run_continue(
             Some(receipts),
         ));
     }
+    let history_refs: Vec<(Option<String>, bool)> = request
+        .history
+        .iter()
+        .map(|message| {
+            (
+                message.id.clone(),
+                message.role == rakazo_adapters::agent_runtime::HistoryRole::User,
+            )
+        })
+        .collect();
     let turn_wiring = crate::run_turn::TurnWiring::wire(
         &mut request,
         match store.as_ref() {
@@ -413,6 +423,41 @@ pub(super) async fn handle_run_continue(
         ctx.drain.clone(),
     )
     .await?;
+    // TOOL-16: install the turn's file listings on the
+    // run computer and note them in the prompt, the
+    // way TS assembly hands both to the lazy start.
+    if let (Some(executor), Some(scope)) = (&pg_executor, &prepared.tool_scope)
+        && !scope.computer_off
+        && let Some(computer) = executor.computer()
+        && let Some(pool) = match store.as_ref() {
+            RunStore::Pg(pg_store) => Some(pg_store.pool().clone()),
+            RunStore::Memory(_) => None,
+        }
+    {
+        let limit = rakazo_core::attachments::upload_limit_from_env(
+            std::env::var("MAX_UPLOAD_SIZE_MB").ok().as_deref(),
+        )
+        .unwrap_or(rakazo_contracts::threads_attachments::ATTACHMENT_MAX_BYTES);
+        let (current, recent) = crate::run_tools::files::turn_listings(
+            &pool,
+            content_ring.as_ref(),
+            &scope.run.space_id,
+            &scope.run.thread_id,
+            scope.run.source_message_id.as_deref(),
+            &history_refs,
+            limit,
+        )
+        .await?;
+        let has_listings = !current.is_empty() || !recent.is_empty();
+        computer.set_listings(current, recent);
+        if has_listings && let Some(note) = computer.prompt_note() {
+            request.prompt = if request.prompt.is_empty() {
+                note
+            } else {
+                format!("{}\n\n{note}", request.prompt)
+            };
+        }
+    }
     // TOOL-39 step C (T39-21/T39-22): a saved turn pinned to another
     // model than the space lock fails before the model; the routine
     // back-off is the MEM-32 seam in `run_turn::start`.

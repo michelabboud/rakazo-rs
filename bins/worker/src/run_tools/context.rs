@@ -308,6 +308,13 @@ pub struct RunToolScope {
     /// Whether this run is offered `place_call`
     /// (MTG-16 H5), computed at turn load.
     pub phone_place_enabled: bool,
+    /// The bot's computer is off for this run (TOOL-39
+    /// facts): the file tools are not offered then
+    /// (TOOL-16 T16-1).
+    pub computer_off: bool,
+    /// Whether the run's model sees images (TOOL-16
+    /// T16-6), resolved at turn load.
+    pub model_sees_images: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -470,6 +477,12 @@ pub struct RunToolContext {
     pub phone_read_enabled: bool,
     /// Whether `place_call` is offered (MTG-16 H5).
     pub phone_place_enabled: bool,
+    /// The bot's computer is off for this run (TOOL-16
+    /// T16-1), from the turn scope.
+    pub computer_off: bool,
+    /// Whether the run's model sees images (TOOL-16
+    /// T16-6), from the turn scope.
+    pub model_sees_images: bool,
     /// The run's computer (TOOL-43), started lazily by
     /// the first computer tool; canonical runs with a
     /// lifecycle wired only.
@@ -551,6 +564,8 @@ impl RunToolContext {
             cloud_agent_cleanup: scope.cloud_agent_cleanup,
             phone_read_enabled: scope.phone_read_enabled,
             phone_place_enabled: scope.phone_place_enabled,
+            computer_off: scope.computer_off,
+            model_sees_images: scope.model_sees_images,
             computer,
             computer_lease_cell,
             computer_lease_paused,
@@ -830,8 +845,9 @@ impl RunToolContext {
 
 /// Build the run's computer when the lifecycle is wired
 /// and the run carries a canonical lease (TOOL-43).
-/// Turn listings arrive empty here; the file tools fill
-/// them through the queue (TOOL-16).
+/// Turn listings arrive empty here; dispatch installs
+/// them with `set_listings` once the turn loads
+/// (TOOL-16).
 fn run_computer_for(
     deps: &ToolDeps,
     scope: &RunToolScope,

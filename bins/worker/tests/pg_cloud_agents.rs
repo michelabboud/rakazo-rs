@@ -259,6 +259,8 @@ fn make_scope(
         cloud_agent_cleanup: cleanup,
         phone_read_enabled: false,
         phone_place_enabled: false,
+        computer_off: false,
+        model_sees_images: false,
     }
 }
 

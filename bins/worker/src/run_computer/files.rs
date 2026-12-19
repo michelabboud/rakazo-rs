@@ -294,50 +294,10 @@ pub fn recent_instruction(files: &[MaterializedFile]) -> String {
 
 /// Normalize a workspace path (TS `normalizeWorkspacePath`):
 /// backslashes read as slashes, leading slashes and `.`
-/// segments drop, and `..` is refused.
+/// segments drop, and `..` is refused. The rules live in
+/// `rakazo_core::workspace_paths` (TOOL-16).
 pub fn normalize_workspace_path(value: &str) -> Result<String, String> {
-    let normalized = value.replace('\\', "/");
-    let normalized = normalized.trim_start_matches('/');
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in normalized.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            return Err("Path escapes the computer workspace".to_owned());
-        }
-        segments.push(segment);
-    }
-    Ok(segments.join("/"))
-}
-
-fn expand_home_prefix(value: &str) -> String {
-    for prefix in ["~", "/home/rakazo"] {
-        if value == prefix {
-            return "/".to_owned();
-        }
-        if let Some(rest) = value.strip_prefix(prefix)
-            && (rest.starts_with('/') || rest.starts_with('\\'))
-        {
-            return rest.to_owned();
-        }
-    }
-    value.to_owned()
-}
-
-fn strip_virtual_workspace_root(value: &str) -> Option<String> {
-    let portable = value.replace('\\', "/");
-    if portable == "/" {
-        return Some(String::new());
-    }
-    portable.strip_prefix('/').map(str::to_owned)
-}
-
-fn is_team_root_path(value: &str) -> bool {
-    value == "shared"
-        || value.starts_with("shared/")
-        || value == "bots"
-        || value.starts_with("bots/")
+    rakazo_core::workspace_paths::normalize(value).map_err(|error| error.to_string())
 }
 
 /// Where a bot's file lands (TS `resolveBotWorkspacePath`):
@@ -348,24 +308,18 @@ pub fn resolve_bot_workspace_path(
     bot_id: &str,
     raw_path: &str,
 ) -> Result<String, String> {
-    let requested = expand_home_prefix(raw_path);
-    if !scope.is_team() {
-        return Ok(requested);
-    }
-    let explicit = strip_virtual_workspace_root(&requested);
-    let normalized = normalize_workspace_path(explicit.as_deref().unwrap_or(&requested))?;
-    if explicit.is_some() || is_team_root_path(&normalized) {
-        return Ok(normalized);
-    }
-    let bot_dir = rakazo_computers::layout::team_bot_workspace_directory(bot_id);
-    Ok(if normalized.is_empty() {
-        bot_dir
-    } else {
-        format!("{bot_dir}/{normalized}")
-    })
+    let core_scope = match scope {
+        WorkspaceScope::Team => rakazo_core::workspace_paths::WorkspaceScope::Team {
+            bot_id: bot_id.to_owned(),
+        },
+        WorkspaceScope::Dedicated => rakazo_core::workspace_paths::WorkspaceScope::Own,
+    };
+    core_scope
+        .resolve(raw_path)
+        .map_err(|error| error.to_string())
 }
 
-fn adapter_for(spec: &RunComputerSpec, ready: &ReadyComputer) -> AdapterContext {
+pub(crate) fn adapter_for(spec: &RunComputerSpec, ready: &ReadyComputer) -> AdapterContext {
     let mut adapter = AdapterContext::new(
         format!("{}:computer", spec.run_id),
         spec.space_id.clone(),

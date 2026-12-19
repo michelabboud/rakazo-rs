@@ -12,6 +12,7 @@ pub mod context;
 pub mod execute;
 pub mod facts;
 pub mod feedback;
+pub mod files;
 pub mod gate;
 pub mod media;
 pub mod occurrence;
@@ -41,6 +42,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     bot_messages::register(registrar, _deps);
     cloud_agents::register(registrar, _deps);
     feedback::register(registrar, _deps);
+    files::register(registrar, _deps);
     media::register(registrar, _deps);
     phone_calls::register(registrar, _deps);
     preferences::register(registrar, _deps);

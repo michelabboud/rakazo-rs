@@ -147,6 +147,8 @@ fn scope(fx: &Fx, user: &str, thread: &str) -> RunToolScope {
         cloud_agent_cleanup: false,
         phone_read_enabled: true,
         phone_place_enabled: true,
+        computer_off: false,
+        model_sees_images: false,
     }
 }
 
