@@ -183,13 +183,18 @@ pub struct MessagingInboundMessage {
 }
 
 /// One inbound attachment's metadata (TS
-/// `MessagingInboundAttachment` minus its fetch thunk).
+/// `MessagingInboundAttachment`; its fetch thunk becomes
+/// `reference`, the platform locator the downloader in
+/// `messaging_receive::files` resolves with the bot's
+/// credentials: a Telegram file id or a Slack private URL).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MessagingInboundAttachment {
     pub name: String,
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// TS `departures` on `MessagingInboundMessage`.

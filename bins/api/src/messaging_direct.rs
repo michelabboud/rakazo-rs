@@ -3,10 +3,11 @@
 //! prepare + deliver, D1-D13): identity gates, the inbound
 //! touch, owner commands, link codes, open-signup
 //! provisioning, then one turn through
-//! `messaging_turns::append_turn` with the typed file
-//! lines of D13 (downloads and sender ordering are
-//! MSG-11). Routines a chat message starts are MSG-12's
-//! fan-out; the direct path here starts the ordinary turn.
+//! `messaging_turns::append_turn`. MSG-11 adds the intake
+//! around it (`messaging_intake`): sender ordering,
+//! downloads, the backup settle job and quiet turns.
+//! Routines a chat message starts are MSG-12's fan-out;
+//! the direct path here starts the ordinary turn.
 
 use std::sync::Arc;
 
@@ -15,11 +16,15 @@ use serde_json::json;
 use sqlx::PgPool;
 
 use rakazo_adapters::messaging_receive::SinkFailure;
+use rakazo_adapters::messaging_receive::files::InboundFileFetcher;
 use rakazo_adapters::messaging_twa::MessagingInboundMessage;
 use rakazo_auth::content_rows::ContentKeyRing;
 use rakazo_contracts::ids::Actor;
+use rakazo_contracts::threads_attachments::ATTACHMENT_MAX_BYTES;
 use rakazo_core::bot_messages::sanitize_messaging_label;
+use rakazo_core::inbound_files::VoiceTranscriber;
 use rakazo_core::messaging_commands::{MessagingCommand, parse_messaging_command};
+use rakazo_db::PgJobQueue;
 use rakazo_db::chat_blocks;
 use rakazo_db::messaging_accounts::{
     MessagingIdentity, RedeemOutcome, RedeemRequest, advance_last_inbound_at, linked_chat_thread,
@@ -27,10 +32,11 @@ use rakazo_db::messaging_accounts::{
 };
 use rakazo_db::messaging_commands::MessagingCommandsRepository;
 use rakazo_db::messaging_outbound::MessagingOutboundRepository;
-use rakazo_db::messaging_turns::{TurnError, TurnInput, append_turn};
 use rakazo_db::space_changes;
 
-use crate::messaging_receipts::{HandledCheck, MessagingReceipts};
+use crate::artifacts_pg::PgArtifactsStore;
+use crate::messaging_intake::{DirectIntake, InboundFileTokens, NoInboundFileTokens};
+use crate::messaging_receipts::MessagingReceipts;
 use crate::rpc_computer2::ComputerSupervisor;
 use crate::run_stop::{StopDeps, finish_stop};
 use crate::store::BotNameSource;
@@ -42,14 +48,21 @@ const DEFAULT_BOT_INSTRUCTIONS: &str = "You are the owner's personal agent. The 
 
 /// The direct sink's state (TS `MessagingInboundDeps` narrowed).
 pub struct MessagingDirectState {
-    pool: PgPool,
-    ring: Option<Arc<ContentKeyRing>>,
-    outbound: MessagingOutboundRepository,
-    commands: MessagingCommandsRepository,
-    receipts: Arc<MessagingReceipts>,
-    store: PgStore,
-    supervisor: Option<Arc<dyn ComputerSupervisor>>,
-    open_signup: bool,
+    pub(crate) pool: PgPool,
+    pub(crate) ring: Option<Arc<ContentKeyRing>>,
+    pub(crate) outbound: MessagingOutboundRepository,
+    pub(crate) commands: MessagingCommandsRepository,
+    pub(crate) receipts: Arc<MessagingReceipts>,
+    pub(crate) store: PgStore,
+    pub(crate) supervisor: Option<Arc<dyn ComputerSupervisor>>,
+    pub(crate) open_signup: bool,
+    pub(crate) jobs: PgJobQueue,
+    pub(crate) artifacts: Arc<PgArtifactsStore>,
+    pub(crate) intake: Arc<DirectIntake>,
+    pub(crate) fetcher: Arc<dyn InboundFileFetcher>,
+    pub(crate) tokens: Arc<dyn InboundFileTokens>,
+    pub(crate) transcriber: Option<Arc<dyn VoiceTranscriber>>,
+    pub(crate) max_upload_bytes: usize,
 }
 
 impl MessagingDirectState {
@@ -60,7 +73,14 @@ impl MessagingDirectState {
         supervisor: Option<Arc<dyn ComputerSupervisor>>,
         open_signup: bool,
     ) -> Self {
+        let max_upload_bytes = rakazo_core::attachments::upload_limit_from_env(
+            std::env::var("MAX_UPLOAD_SIZE_MB").ok().as_deref(),
+        )
+        .unwrap_or(ATTACHMENT_MAX_BYTES);
         Self {
+            artifacts: Arc::new(PgArtifactsStore::new(pool.clone())),
+            jobs: PgJobQueue::new(pool.clone()),
+            intake: Arc::new(DirectIntake::new(max_upload_bytes)),
             outbound: MessagingOutboundRepository::new(pool.clone()),
             commands: MessagingCommandsRepository::new(pool.clone()),
             store: PgStore::new(pool.clone()),
@@ -69,95 +89,58 @@ impl MessagingDirectState {
             receipts,
             supervisor,
             open_signup,
+            fetcher: Arc::new(rakazo_adapters::messaging_receive::files::RestInboundFileFetcher),
+            tokens: Arc::new(NoInboundFileTokens),
+            transcriber: None,
+            max_upload_bytes,
         }
     }
 
-    /// Handle one direct message (D1-D13). `Ok` drops and
-    /// deliveries alike answer the platform 200; failures
-    /// answer 500 so it redelivers whole (D11).
-    pub async fn handle_direct(&self, event: &MessagingInboundMessage) -> Result<(), SinkFailure> {
-        let text = [
-            event.content.as_str(),
-            event.media_url.as_deref().unwrap_or_default(),
-        ]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n");
-        let existing = load_identity(&self.pool, &event.provider, &event.from)
-            .await
-            .map_err(db_failure)?;
-        // D1: another space's installation, a deactivated
-        // person, or a paused space: drop with success.
-        if let Some(identity) = &existing {
-            if let Some(installation_space_id) = &event.installation_space_id
-                && &identity.space_id != installation_space_id
-            {
-                return Ok(());
-            }
-            if self
-                .outbound
-                .account_deactivated(&identity.user_id)
-                .await
-                .map_err(db_failure)?
-            {
-                return Ok(());
-            }
-            if self
-                .outbound
-                .space_paused(&identity.space_id)
-                .await
-                .map_err(db_failure)?
-            {
-                return Ok(());
-            }
-        }
-        // D2: the message's own time, at most now.
-        let now = Utc::now();
-        let observed_at = event
-            .sent_at_secs
-            .map(|sent| DateTime::from_timestamp(sent, 0).unwrap_or(now))
-            .map(|sent| sent.min(now))
-            .unwrap_or(now);
-        let display_name = sender_name(event);
-        let ids = match &existing {
-            Some(identity) => {
-                match self
-                    .existing_sender(event, identity, &text, observed_at, display_name.as_deref())
-                    .await?
-                {
-                    ExistingOutcome::Done => return Ok(()),
-                    ExistingOutcome::Deliver(ids) => ids,
-                }
-            }
-            None => {
-                // D8: a link code, else open signup with text.
-                if self
-                    .try_redeem(event, observed_at, display_name.as_deref())
-                    .await?
-                {
-                    return Ok(());
-                }
-                if !self.open_signup || event.installation_space_id.is_some() || text.is_empty() {
-                    return Ok(());
-                }
-                self.provision(event, observed_at, display_name.as_deref())
-                    .await?
-            }
-        };
-        self.deliver(event, &text, ids).await
+    /// The platform file downloader (MSG-11 F15); tests
+    /// inject a fake, production keeps the REST one.
+    pub fn with_file_fetcher(mut self, fetcher: Arc<dyn InboundFileFetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
+    }
+
+    /// Where the intake reads platform bot tokens from.
+    pub fn with_file_tokens(mut self, tokens: Arc<dyn InboundFileTokens>) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
+    /// Voice-note transcription (MSG-11 F8); no speech
+    /// providers are configured, so production passes None.
+    pub fn with_transcriber(mut self, transcriber: Option<Arc<dyn VoiceTranscriber>>) -> Self {
+        self.transcriber = transcriber;
+        self
+    }
+
+    /// The artifact store inbound files land in
+    /// (tests point it at a temporary root).
+    pub fn with_artifacts(mut self, artifacts: Arc<PgArtifactsStore>) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
+
+    /// The upload limit inbound files are refused by;
+    /// also sizes the download budget (tests shrink it).
+    pub fn with_upload_limit(mut self, max_upload_bytes: usize) -> Self {
+        self.max_upload_bytes = max_upload_bytes;
+        self.intake = Arc::new(DirectIntake::new(max_upload_bytes));
+        self
     }
 
     /// The linked-sender half of intake (D3-D7): the touch,
     /// commands, a re-pasted code, or the deliverable ids.
-    async fn existing_sender(
+    pub(crate) async fn existing_sender(
         &self,
         event: &MessagingInboundMessage,
         identity: &MessagingIdentity,
         text: &str,
         observed_at: DateTime<Utc>,
         display_name: Option<&str>,
+        arrival: &Arc<crate::messaging_intake::Arrival>,
     ) -> Result<ExistingOutcome, SinkFailure> {
         let command = parse_messaging_command(&event.content);
         // D3: read what YES/NO answers before the held
@@ -196,6 +179,10 @@ impl MessagingDirectState {
         // D7: STOP, then YES/NO/LEAVE, then a code.
         if command == Some(MessagingCommand::Stop) {
             if event.attachments.is_empty() && event.media_url.is_none() {
+                // F11: it acts once the messages sent before
+                // it have their arrival times, without waiting
+                // for their files.
+                arrival.wait_record_turn().await;
                 let thread_id = self.require_thread(identity).await?;
                 if let Some((stop, receipt_id)) = self
                     .commands
@@ -246,10 +233,14 @@ impl MessagingDirectState {
             space_id: identity.space_id.clone(),
             bot_id: identity.bot_id.clone(),
             thread_id,
+            identity_id: Some(identity.id.clone()),
         }))
     }
 
-    async fn require_thread(&self, identity: &MessagingIdentity) -> Result<String, SinkFailure> {
+    pub(crate) async fn require_thread(
+        &self,
+        identity: &MessagingIdentity,
+    ) -> Result<String, SinkFailure> {
         linked_chat_thread(
             &self.pool,
             &identity.space_id,
@@ -263,7 +254,7 @@ impl MessagingDirectState {
 
     /// Link-code redemption (C3): a redeemed or refused
     /// real code ends the intake; anything else falls through.
-    async fn try_redeem(
+    pub(crate) async fn try_redeem(
         &self,
         event: &MessagingInboundMessage,
         observed_at: DateTime<Utc>,
@@ -303,127 +294,9 @@ impl MessagingDirectState {
         }
     }
 
-    /// The ordinary turn (D9/D10/D12/D13): text plus one
-    /// unavailable line per file, trigger `messaging`, the
-    /// linked-chat claim inside the transaction, and the
-    /// receipt schedule after a run exists.
-    async fn deliver(
-        &self,
-        event: &MessagingInboundMessage,
-        text: &str,
-        ids: DeliverIds,
-    ) -> Result<(), SinkFailure> {
-        let mut lines: Vec<String> = Vec::new();
-        if !text.is_empty() {
-            lines.push(text.to_owned());
-        }
-        for attachment in &event.attachments {
-            lines.push(format!(
-                "[file: {} (unavailable: not received)]",
-                sanitize_messaging_label(&attachment.name)
-            ));
-        }
-        let body = lines.join("\n");
-        let blocks = if body.is_empty() {
-            json!([])
-        } else {
-            json!([{"kind": "text", "text": body}])
-        };
-        let nonce = format!("messaging:{}:{}", event.provider, event.handle);
-        let retry_blocks = blocks.clone();
-        let turn = append_turn(
-            &self.pool,
-            self.ring.as_ref(),
-            TurnInput {
-                space_id: &ids.space_id,
-                thread_id: &ids.thread_id,
-                bot_id: &ids.bot_id,
-                user_id: &ids.user_id,
-                blocks,
-                prompt: &body,
-                trigger: "messaging",
-                client_nonce: Some(&nonce),
-                create_run: true,
-                allow_parallel_run: false,
-                link_message_to_run: false,
-                model_pin: None,
-                from_group: false,
-                channel_id: None,
-                linked_chat_claim: true,
-            },
-        )
-        .await;
-        let turn = match turn {
-            Ok(turn) => turn,
-            Err(TurnError::SpaceDeleting) => return Ok(()),
-            Err(TurnError::ChatMoved) => {
-                // D10: look up once more, once.
-                let moved =
-                    linked_chat_thread(&self.pool, &ids.space_id, &ids.user_id, &ids.bot_id)
-                        .await
-                        .map_err(db_failure)?;
-                let Some(moved_thread_id) = moved.filter(|moved| *moved != ids.thread_id) else {
-                    return Err(SinkFailure("owner chat moved".into()));
-                };
-                append_turn(
-                    &self.pool,
-                    self.ring.as_ref(),
-                    TurnInput {
-                        space_id: &ids.space_id,
-                        thread_id: &moved_thread_id,
-                        bot_id: &ids.bot_id,
-                        user_id: &ids.user_id,
-                        blocks: retry_blocks,
-                        prompt: &body,
-                        trigger: "messaging",
-                        client_nonce: Some(&nonce),
-                        create_run: true,
-                        allow_parallel_run: false,
-                        link_message_to_run: false,
-                        model_pin: None,
-                        from_group: false,
-                        channel_id: None,
-                        linked_chat_claim: true,
-                    },
-                )
-                .await
-                .map_err(turn_failure)?
-            }
-            Err(error) => return Err(turn_failure(error)),
-        };
-        if let Some(seq) = turn.event_seq {
-            chat_blocks::notify_thread(&self.pool, &ids.thread_id, seq).await;
-        }
-        if let Some(run_id) = &turn.run_id {
-            chat_blocks::wake_run(&self.pool, run_id).await;
-            let pool = self.pool.clone();
-            let run_id = run_id.clone();
-            self.receipts.acknowledge(
-                &event.thread_id,
-                &event.handle,
-                Arc::new(
-                    move || -> rakazo_adapters::object_storage::BoxFuture<'static, bool> {
-                        let pool = pool.clone();
-                        let run_id = run_id.clone();
-                        Box::pin(async move { run_answered(&pool, &run_id).await })
-                    },
-                ) as HandledCheck,
-            );
-        }
-        if turn.created_run {
-            space_changes::publish(
-                &self.pool,
-                &ids.space_id,
-                rakazo_contracts::spaces::SpaceChangeKind::Runs,
-            )
-            .await;
-        }
-        Ok(())
-    }
-
     /// Enqueues this identity's waiting outbound rows
     /// (TS `delivery.send` by identity).
-    async fn send_identity(&self, identity_id: &str) {
+    pub(crate) async fn send_identity(&self, identity_id: &str) {
         let ids: Vec<String> = sqlx::query_scalar(
             r#"SELECT id FROM messaging_outbound
                WHERE "identityId" = $1 AND status = 'pending'
@@ -438,7 +311,7 @@ impl MessagingDirectState {
 
     /// Enqueues due-now send jobs for the given rows (the
     /// backup rows carry the delayed retry).
-    async fn send_rows(&self, outbound_ids: &[String]) {
+    pub(crate) async fn send_rows(&self, outbound_ids: &[String]) {
         if outbound_ids.is_empty() {
             return;
         }
@@ -477,7 +350,7 @@ impl MessagingDirectState {
     /// a bootstrapped personal one, their first bot or a
     /// fresh Assistant, and the identity row — every step
     /// resumable, a lost race returning the winner's ids.
-    async fn provision(
+    pub(crate) async fn provision(
         &self,
         event: &MessagingInboundMessage,
         observed_at: DateTime<Utc>,
@@ -500,6 +373,7 @@ impl MessagingDirectState {
                 space_id: identity.space_id,
                 bot_id: identity.bot_id,
                 thread_id,
+                identity_id: Some(identity.id),
             });
         }
         let user_id = synthetic_user_id(&event.provider, address);
@@ -563,6 +437,7 @@ impl MessagingDirectState {
                 space_id: winner.space_id,
                 bot_id: winner.bot_id,
                 thread_id: winner_thread,
+                identity_id: Some(winner.id),
             });
         }
         Ok(DeliverIds {
@@ -570,6 +445,7 @@ impl MessagingDirectState {
             space_id,
             bot_id,
             thread_id,
+            identity_id: Some(identity_id),
         })
     }
 
@@ -793,35 +669,31 @@ impl MessagingDirectState {
 
 /// The deliverable ids for one direct message (TS
 /// `ProvisionedMessagingIdentity`).
-struct DeliverIds {
-    user_id: String,
-    space_id: String,
-    bot_id: String,
-    thread_id: String,
+#[derive(Clone)]
+pub(crate) struct DeliverIds {
+    pub(crate) user_id: String,
+    pub(crate) space_id: String,
+    pub(crate) bot_id: String,
+    pub(crate) thread_id: String,
+    /// The identity row this message belongs to, once known
+    /// (the settle job's queue and payload name it).
+    pub(crate) identity_id: Option<String>,
 }
 
-enum ExistingOutcome {
+pub(crate) enum ExistingOutcome {
     Done,
     Deliver(DeliverIds),
 }
 
 /// The sender's cleaned display name (TS `senderName`).
-fn sender_name(event: &MessagingInboundMessage) -> Option<String> {
+pub(crate) fn sender_name(event: &MessagingInboundMessage) -> Option<String> {
     let label = event.from_label.as_deref()?;
     let cleaned = sanitize_messaging_label(label);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn db_failure(error: impl std::fmt::Display) -> SinkFailure {
+pub(crate) fn db_failure(error: impl std::fmt::Display) -> SinkFailure {
     SinkFailure(error.to_string())
-}
-
-fn turn_failure(error: TurnError) -> SinkFailure {
-    match error {
-        TurnError::SpaceDeleting => SinkFailure("space is paused or being deleted".into()),
-        TurnError::ChatMoved => SinkFailure("owner chat moved".into()),
-        TurnError::Db(error) => SinkFailure(error.to_string()),
-    }
 }
 
 /// TS `messagingUserId`: sha256 of the JSON `[provider,
@@ -853,7 +725,7 @@ async fn first_bot_thread(pool: &PgPool, bot_id: &str) -> Result<Option<String>,
 /// D12's answered check: the run failed or was cancelled,
 /// or it was mirrored and none of its bot replies still
 /// has an unsent or handle-less outbound row.
-async fn run_answered(pool: &PgPool, run_id: &str) -> bool {
+pub(crate) async fn run_answered(pool: &PgPool, run_id: &str) -> bool {
     let row: Option<(String, Option<DateTime<Utc>>)> =
         sqlx::query_as(r#"SELECT status, "messagingMirroredAt" FROM runs WHERE id = $1"#)
             .bind(run_id)

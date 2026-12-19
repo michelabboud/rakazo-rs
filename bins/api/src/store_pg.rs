@@ -2517,6 +2517,7 @@ impl PgStore {
                 name: row.try_get::<String, _>("name").map_err(db_err)?,
                 mime_type: row.try_get::<String, _>("mimeType").map_err(db_err)?,
                 size: i64::from(row.try_get::<i32, _>("size").map_err(db_err)?),
+                transcript: None,
             });
         }
         Ok(out)

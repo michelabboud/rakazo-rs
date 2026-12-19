@@ -9,6 +9,7 @@
 //! body-size frame.
 
 pub mod albums;
+pub mod files;
 pub mod links;
 pub mod slack;
 pub mod telegram;

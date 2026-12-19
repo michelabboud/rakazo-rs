@@ -185,7 +185,7 @@ impl ReceiptSender for FakeReceipts {
     }
 }
 
-fn state(pool: &PgPool, open_signup: bool) -> (MessagingDirectState, Arc<FakeReceipts>) {
+fn state(pool: &PgPool, open_signup: bool) -> (Arc<MessagingDirectState>, Arc<FakeReceipts>) {
     state_with_ring(pool, open_signup, None)
 }
 
@@ -193,14 +193,14 @@ fn state_with_ring(
     pool: &PgPool,
     open_signup: bool,
     ring: Option<Arc<ContentKeyRing>>,
-) -> (MessagingDirectState, Arc<FakeReceipts>) {
+) -> (Arc<MessagingDirectState>, Arc<FakeReceipts>) {
     let fake = Arc::new(FakeReceipts::default());
     let receipts = Arc::new(MessagingReceipts::with_reaction_delay(
         fake.clone(),
         Duration::from_millis(60),
     ));
     (
-        MessagingDirectState::new(pool.clone(), ring, receipts, None, open_signup),
+        Arc::new(MessagingDirectState::new(pool.clone(), ring, receipts, None, open_signup)),
         fake,
     )
 }
@@ -1117,14 +1117,26 @@ async fn same_message_twice_is_one_turn() {
         name: "photo.jpg".to_owned(),
         mime_type: "image/jpeg".to_owned(),
         size: Some(12),
+        reference: None,
     }];
     state.handle_direct(&ev).await.expect("first");
-    let blocks: String =
-        sqlx::query_scalar(r#"SELECT blocks::text FROM messages WHERE "threadId" = $1"#)
-            .bind(&p.thread)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    // MSG-11: a file message settles in its sender turn
+    // after the webhook; wait for it to land.
+    let mut blocks = String::new();
+    for _ in 0..200 {
+        if let Ok(found) = sqlx::query_scalar::<_, String>(
+            r#"SELECT blocks::text FROM messages WHERE "threadId" = $1"#,
+        )
+        .bind(&p.thread)
+        .fetch_one(&pool)
+        .await
+        {
+            blocks = found;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!blocks.is_empty(), "first delivery landed");
     assert!(
         blocks.contains("[file: photo.jpg (unavailable: not received)]"),
         "D13 file line: {blocks}"

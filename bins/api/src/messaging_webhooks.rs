@@ -405,13 +405,13 @@ impl InboundSink for SharedSink {
 /// the platform retries rather than dropping the message.
 pub struct MessagingWebhookSink {
     groups: Option<MessagingGroupsState>,
-    direct: Option<crate::messaging_direct::MessagingDirectState>,
+    direct: Option<Arc<crate::messaging_direct::MessagingDirectState>>,
 }
 
 impl MessagingWebhookSink {
     pub fn new(
         groups: Option<MessagingGroupsState>,
-        direct: Option<crate::messaging_direct::MessagingDirectState>,
+        direct: Option<Arc<crate::messaging_direct::MessagingDirectState>>,
     ) -> Self {
         Self { groups, direct }
     }
@@ -497,24 +497,38 @@ pub fn state_from_env(
         for bot in rakazo_adapters::messaging_rest::telegram_bots_from_env(&env) {
             telegram_tokens.insert(format!("telegram-{}", bot.name), bot.bot_token);
         }
+        let slack_token = env
+            .get("SLACK_BOT_TOKEN")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
         let receipts = Arc::new(crate::messaging_receipts::MessagingReceipts::new(Arc::new(
             crate::messaging_receipts::RestReceiptSender::new(
-                env.get("SLACK_BOT_TOKEN")
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty()),
-                telegram_tokens,
+                slack_token.clone(),
+                telegram_tokens.clone(),
             ),
         )));
         let open_signup = env
             .get("RAKAZO_MESSAGING_OPEN_SIGNUP")
             .is_some_and(|value| value.trim() == "true");
-        crate::messaging_direct::MessagingDirectState::new(
-            pool,
-            ring.clone(),
-            receipts,
-            supervisor.clone(),
-            open_signup,
-        )
+        let state = Arc::new(
+            crate::messaging_direct::MessagingDirectState::new(
+                pool.clone(),
+                ring.clone(),
+                receipts,
+                supervisor.clone(),
+                open_signup,
+            )
+            .with_file_tokens(Arc::new(EnvInboundFileTokens {
+                telegram_tokens,
+                slack_token,
+                pool: Some(pool),
+                secret_key: secret_key.clone(),
+            })),
+        );
+        // One direct intake per process: the shutdown
+        // path reaches it from here (MSG-11 F12).
+        let _ = DIRECT_FOR_SHUTDOWN.set(Arc::clone(&state));
+        state
     });
     let sink: Arc<dyn InboundSink> = Arc::new(SharedSink::new(Arc::new(
         MessagingWebhookSink::new(groups, direct),
@@ -542,6 +556,87 @@ pub fn state_from_env(
         team_chat_bot_id,
         Arc::new(|| chrono::Utc::now().timestamp()),
     )
+}
+
+/// The one direct intake of this process, for the
+/// shutdown hand-off (MSG-11 F12). Set by
+/// `state_from_env`; the first state wins.
+static DIRECT_FOR_SHUTDOWN: std::sync::OnceLock<
+    Arc<crate::messaging_direct::MessagingDirectState>,
+> = std::sync::OnceLock::new();
+
+/// The direct intake to hand off at shutdown, if this
+/// process built one.
+pub fn direct_for_shutdown(
+) -> Option<Arc<crate::messaging_direct::MessagingDirectState>> {
+    DIRECT_FOR_SHUTDOWN.get().cloned()
+}
+
+/// Bot tokens for inbound file downloads (MSG-11 F15):
+/// Telegram tokens keyed by provider id, the Slack env
+/// token for a plain mount, and a workspace installation's
+/// sealed credential for an installed one.
+pub struct EnvInboundFileTokens {
+    telegram_tokens: HashMap<String, String>,
+    slack_token: Option<String>,
+    pool: Option<PgPool>,
+    secret_key: Option<String>,
+}
+
+impl crate::messaging_intake::InboundFileTokens for EnvInboundFileTokens {
+    fn token<'a>(
+        &'a self,
+        provider: &'a str,
+        installation_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if provider == "telegram" || provider.starts_with("telegram-") {
+                return self.telegram_tokens.get(provider).cloned();
+            }
+            if provider != "slack" {
+                return None;
+            }
+            if let Some(installation_id) = installation_id
+                && let Some(pool) = &self.pool
+            {
+                let row: Option<String> = sqlx::query_scalar(
+                    r#"SELECT ciphertext FROM messaging_installations WHERE id = $1"#,
+                )
+                .bind(installation_id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+                if let Some(ciphertext) = row {
+                    return open_installation_credential(
+                        self.secret_key.as_deref(),
+                        installation_id,
+                        &ciphertext,
+                    );
+                }
+                return None;
+            }
+            self.slack_token.clone()
+        })
+    }
+}
+
+/// Opens one sealed installation credential (TS
+/// installation store): `plain:` rows predate sealing.
+pub(crate) fn open_installation_credential(
+    secret_key: Option<&str>,
+    row_id: &str,
+    ciphertext: &str,
+) -> Option<String> {
+    if let Some(plain) = ciphertext.strip_prefix("plain:") {
+        return Some(plain.to_owned());
+    }
+    let env_key = std::env::var("BETTER_AUTH_SECRET").ok();
+    let key = secret_key
+        .filter(|key| !key.trim().is_empty())
+        .or(env_key.as_deref())
+        .filter(|key| !key.trim().is_empty())?;
+    rakazo_auth::secret_seal::open_secret(key, row_id, ciphertext).ok()
 }
 
 /// Slack installations from the database: rows sealed

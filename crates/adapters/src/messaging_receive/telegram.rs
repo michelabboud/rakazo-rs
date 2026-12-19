@@ -241,6 +241,7 @@ fn collect_files(
             name: "photo".into(),
             mime_type: "image/jpeg".into(),
             size: int_field(last, "file_size"),
+            reference: string_field(last, "file_id").map(str::to_owned),
         });
     }
     for (key, fallback_name) in [
@@ -271,6 +272,7 @@ fn collect_files(
             name,
             mime_type,
             size: int_field(record, "file_size"),
+            reference: string_field(record, "file_id").map(str::to_owned),
         });
     }
     (files, telegram_media_file_id(message))

@@ -866,6 +866,7 @@ async fn attachment_note_and_escaping() {
         name: "voice.ogg".to_string(),
         mime_type: "audio/ogg".to_string(),
         size: Some(42),
+        reference: None,
     }];
     state.handle_channel_event(&msg).await.expect("fan-out");
     let routine_runs = runs_for(&pool, &bob.bot, "webhook").await;

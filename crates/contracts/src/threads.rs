@@ -1200,6 +1200,10 @@ pub struct SendArtifactRef {
     pub name: String,
     pub mime_type: String,
     pub size: i64,
+    /// Normalized words transcribed from an inbound audio
+    /// attachment (TS `transcript` on the stored attachment);
+    /// prompt-only, never persisted on the artifact row.
+    pub transcript: Option<String>,
 }
 
 pub fn attachment_is_image(mime_type: &str) -> bool {
@@ -1289,19 +1293,26 @@ pub fn build_user_message_blocks(
     blocks
 }
 
-/// TS `promptTextForAttachments` (bounded: no voice transcripts).
+/// TS `promptTextForAttachments`, with the voice-note
+/// transcript line of MSG-11 F8.
 pub fn prompt_text_for_attachments(text: Option<&str>, artifacts: &[SendArtifactRef]) -> String {
     let caption = text.unwrap_or("").trim();
     let notes: Vec<String> = artifacts
         .iter()
         .filter(|a| !attachment_is_image(&a.mime_type))
         .map(|a| {
-            format!(
+            let note = format!(
                 "User attached file {} ({}, {} bytes).",
                 serde_json::to_string(&a.name).unwrap_or_else(|_| "\"\"".to_string()),
                 a.mime_type,
                 a.size
-            )
+            );
+            match &a.transcript {
+                Some(transcript) if !transcript.is_empty() => {
+                    format!("{note}\n[voice note transcript: {transcript}]")
+                }
+                _ => note,
+            }
         })
         .collect();
     let mut parts = vec![caption.to_string()];
@@ -1496,6 +1507,7 @@ mod send_content_tests {
             name: "photo.png".to_string(),
             mime_type: "image/png".to_string(),
             size: 99,
+            transcript: None,
         };
         let block = attachment_block(&artifact);
         let handled = apply_image_handling(
@@ -1517,6 +1529,7 @@ mod send_content_tests {
                     name: "n.pdf".into(),
                     mime_type: "application/pdf".into(),
                     size: 7,
+                    transcript: None,
                 }]
             ),
             "cap\n\nUser attached file \"n.pdf\" (application/pdf, 7 bytes)."

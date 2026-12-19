@@ -89,7 +89,7 @@ WHERE j.id = $1 AND NOT EXISTS (\
 const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const TRY_LOCK_QUEUE_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtextextended('rakazo:job-queue:' || $1::text, 0))";
-const LOCK_QUEUE_SQL: &str =
+pub(crate) const LOCK_QUEUE_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('rakazo:job-queue:' || $1::text, 0))";
 
 /// Enqueue with Graphile replace-key semantics: an existing keyed row is

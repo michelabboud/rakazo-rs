@@ -51,6 +51,7 @@ use rakazo_worker::media;
 use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_credential_cleanup;
 use rakazo_worker::messaging_delivery;
+use rakazo_worker::messaging_settle;
 use rakazo_worker::page_app_unused;
 use rakazo_worker::phone_calls;
 use rakazo_worker::routines;
@@ -334,6 +335,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         registry.register(
             messaging_delivery::MESSAGING_REPLY_TASK,
             messaging_delivery::messaging_reply_handler(delivery),
+        );
+        // MSG-11: the direct-message backup settle job.
+        registry.register(
+            messaging_settle::SETTLE_TASK,
+            messaging_settle::settle_handler(
+                pool.clone(),
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            ),
         );
         // PAG-17: finished videos are checked by the media.poll
         // job. The deployment's hosted provider comes from the

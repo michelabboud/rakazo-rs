@@ -225,11 +225,12 @@ async fn decode_event(
                 .unwrap_or_default()
                 .to_owned();
             let size = int_field(file, "size");
-            if string_field(file, "url_private").is_some() {
+            if let Some(url_private) = string_field(file, "url_private") {
                 attachments.push(MessagingInboundAttachment {
                     name,
                     mime_type,
                     size,
+                    reference: Some(url_private.to_owned()),
                 });
             } else if let Some(url) =
                 string_field(file, "permalink").or_else(|| string_field(file, "url"))

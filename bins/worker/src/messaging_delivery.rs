@@ -562,6 +562,25 @@ impl MessagingDelivery {
         }
     }
 
+    /// F13: the Space a send job acts for (TS
+    /// `holdForSpaceOf`): its row's thread or identity.
+    async fn send_job_space(&self, outbound_id: &str) -> Result<Option<String>, String> {
+        let row = self
+            .repo
+            .load_row(outbound_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        match Lane::of(&row) {
+            Some(lane) => lane_space_id(self.repo.pool(), &lane)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
     /// TS `sendJob` + `drainLane`: sends one conversation's rows in
     /// order until empty, blocked, held, or retryable failure.
     /// `attempt` is this job's (number, max) when it is a backup job.
@@ -741,6 +760,18 @@ pub fn messaging_send_handler(delivery: Arc<MessagingDelivery>) -> JobHandler {
                 .to_owned();
             if outbound_id.is_empty() {
                 return Ok(HandlerOutcome::Ack);
+            }
+            // F13: while the Space is paused the job is put
+            // back without using an attempt.
+            let space_id = delivery.send_job_space(&outbound_id).await?;
+            if let Some(delay) = rakazo_db::space_hold::paused_hold_secs(
+                delivery.repo.pool(),
+                space_id.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            {
+                return Ok(HandlerOutcome::Hold { delay_secs: delay });
             }
             delivery
                 .send_job(

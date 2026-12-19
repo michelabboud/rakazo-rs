@@ -625,6 +625,23 @@ pub fn messaging_reply_handler(delivery: Arc<MessagingDelivery>) -> JobHandler {
             if run_id.is_empty() {
                 return Ok(HandlerOutcome::Ack);
             }
+            // F13: while the run's Space is paused the job
+            // is put back without using an attempt.
+            let space_id: Option<String> =
+                sqlx::query_scalar(r#"SELECT "spaceId" FROM runs WHERE id = $1"#)
+                    .bind(&run_id)
+                    .fetch_optional(delivery.repo.pool())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            if let Some(delay) = rakazo_db::space_hold::paused_hold_secs(
+                delivery.repo.pool(),
+                space_id.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            {
+                return Ok(HandlerOutcome::Hold { delay_secs: delay });
+            }
             delivery.deliver_run(&run_id, &ctx.queue).await
         })
     })

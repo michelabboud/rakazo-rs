@@ -90,10 +90,26 @@ async fn serve_until_shutdown(
         hub.close().await;
     }
     rakazo_api::referral_mail::stop().await; if let Some(bridge) = rakazo_api::phone_call_bridge::current_bridge() { bridge.drain().await; }
+    // MSG-11 F12: while the process is surely still up,
+    // settling direct messages' backup jobs become due
+    // just past the download grace, then HTTP drains.
+    if let Some(direct) = rakazo_api::messaging_webhooks::direct_for_shutdown() {
+        direct.prepare_hand_off().await;
+    }
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.
     let drained = drain_server(server, &mail, http_drain_timeout, AUTH_MAIL_DRAIN_TIMEOUT).await;
+    // MSG-11 F12: downloads still running got what was
+    // left of the grace during the drain; now their jobs
+    // are due now, in order, bounded like the drain.
+    if let Some(direct) = rakazo_api::messaging_webhooks::direct_for_shutdown() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            direct.hand_off_pending(),
+        )
+        .await;
+    }
     // ACC-9 P8: delivery on the way out, bounded like the HTTP drain.
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(3),

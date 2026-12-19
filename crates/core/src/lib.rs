@@ -27,6 +27,7 @@ pub mod attachments;
 pub mod call_agent;
 pub mod computers;
 pub mod effect_uncertain;
+pub mod inbound_files;
 pub mod instruction_diff;
 pub mod messages;
 pub mod messaging_commands;

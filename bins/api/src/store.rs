@@ -1627,6 +1627,7 @@ impl InMemoryStore {
                 name: artifact.name.clone(),
                 mime_type: artifact.mime_type.clone(),
                 size: artifact.size,
+                transcript: None,
             });
         }
         Ok(out)
