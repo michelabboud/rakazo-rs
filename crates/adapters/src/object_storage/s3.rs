@@ -813,7 +813,7 @@ fn xml_unescape(value: &str) -> String {
 }
 
 /// Every `<tag>…</tag>` block's inner XML, in document order.
-fn xml_blocks(xml: &str, tag: &str) -> Vec<String> {
+pub(crate) fn xml_blocks(xml: &str, tag: &str) -> Vec<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut out = Vec::new();
@@ -832,7 +832,7 @@ fn xml_blocks(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
-fn xml_value(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn xml_value(xml: &str, tag: &str) -> Option<String> {
     xml_blocks(xml, tag)
         .into_iter()
         .next()

@@ -1024,11 +1024,24 @@ fn config_refusals_name_each_wrong_setting() {
         err.to_string(),
         "OBJECT_STORAGE_PATH_STYLE must be \"true\" or \"false\""
     );
-    // Azure protocol is TOOL-48's branch; here it is refused plainly.
+    // Azure protocol is TOOL-48's branch: the S3-style secret is
+    // refused as a non-base64 account key, and a base64 key (the
+    // byte 7 repeated, as in the Azure suite) connects.
     let err = create_object_storage(&with_bucket(&[("OBJECT_STORAGE_PROTOCOL", "azure-blob")]))
         .err()
-        .expect("azure refused");
-    assert!(err.to_string().contains("Azure blob"), "got {err}");
+        .expect("azure key refused");
+    assert_eq!(
+        err.to_string(),
+        "OBJECT_STORAGE_SECRET_ACCESS_KEY must be a base64 account key"
+    );
+    let azure_ok = with_bucket(&[
+        ("OBJECT_STORAGE_PROTOCOL", "azure-blob"),
+        (
+            "OBJECT_STORAGE_SECRET_ACCESS_KEY",
+            "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==",
+        ),
+    ]);
+    assert!(create_object_storage(&azure_ok).unwrap().is_some());
     // Valid minimal S3 config connects.
     assert!(create_object_storage(&with_bucket(&[])).unwrap().is_some());
 }

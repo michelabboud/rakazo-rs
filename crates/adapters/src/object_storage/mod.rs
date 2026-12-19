@@ -4,7 +4,10 @@
 //! object-storage-common.ts`, `.../providers/object-storage/
 //! s3/s3-object-storage.ts`, `.../storage/create-object-storage.ts`.
 
+pub mod azure;
+pub mod entra;
 pub mod s3;
+pub mod shared_key;
 pub mod sigv4;
 
 mod config;
@@ -105,9 +108,9 @@ pub fn create_object_storage(env: &EnvMap) -> Result<Option<Arc<dyn ObjectStorag
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "s3".to_owned());
     match protocol.as_str() {
-        "azure-blob" => Err(ConfigError(
-            "Azure blob object storage is not available in this build".to_owned(),
-        )),
+        "azure-blob" => Ok(azure::AzureConfig::from_env(env)?.map(|config| {
+            Arc::new(azure::AzureBlobObjectStorage::new(config)) as Arc<dyn ObjectStorage>
+        })),
         "s3" => {
             refuse_entra_auth_under_other_protocol(env)?;
             Ok(S3Config::from_env(env)?

@@ -30,6 +30,8 @@ rustls = { version = "0.23", features = ["aws-lc-rs"] }
 webpki-roots = "1"
 # Lettre 0.11.26 fixes SMTP command injection and TLS downgrade issues.
 lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
+aws-lc-rs = "1"
+x509-parser = "0.16"
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rakazo-core = { path = "../core" }
 rakazo-auth = { path = "../auth" }
