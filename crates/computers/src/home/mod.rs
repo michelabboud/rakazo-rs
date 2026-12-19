@@ -162,6 +162,16 @@ pub trait HomeStore: Send + Sync {
     fn is_local(&self) -> bool {
         false
     }
+
+    /// The save limits this store copies under (TS
+    /// `saveLimits`); the shared defaults unless set.
+    fn save_limits(&self) -> rakazo_adapters::computers::WorkspaceExportLimits {
+        let limits = self::policy::WORKSPACE_SAVE_LIMITS;
+        rakazo_adapters::computers::WorkspaceExportLimits {
+            max_bytes: limits.max_bytes,
+            max_files: limits.max_files,
+        }
+    }
 }
 
 /// A fresh revision text (TS `newRevision`): `rev-<millis>-<8 hex>`.

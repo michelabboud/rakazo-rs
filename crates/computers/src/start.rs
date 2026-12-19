@@ -102,9 +102,15 @@ pub struct ExecutionLease {
 #[derive(Clone, Debug)]
 pub struct StartContext {
     pub operation_id: String,
+    /// The person asking (empty falls back to the computer's
+    /// owner in the adapter context).
+    pub user_id: String,
     pub run: Option<RunLeaseRef>,
     pub bot_id: Option<String>,
     pub lease: Option<ExecutionLease>,
+    /// A reset may hand back this person's own idle takeover
+    /// (TOOL-27); starts ignore it.
+    pub hand_back_idle_takeover: bool,
     pub signal: AbortSignal,
 }
 
@@ -161,6 +167,29 @@ impl From<rakazo_db::error::DbError> for StartError {
     }
 }
 
+/// The adapter context of a start or maintenance call
+/// (TS `context`): who asks, under what lease.
+pub(crate) fn adapter_context(cx: &StartContext, row: &ComputerRow) -> AdapterContext {
+    let mut adapter = AdapterContext::new(
+        cx.operation_id.clone(),
+        row.space_id.clone(),
+        if cx.user_id.is_empty() {
+            row.user_id.clone()
+        } else {
+            cx.user_id.clone()
+        },
+    );
+    adapter.bot_id = cx.bot_id.clone();
+    adapter.run_id = cx.run.as_ref().map(|run| run.run_id.clone());
+    adapter.screen_lease_id = match (&cx.lease, &cx.run) {
+        (Some(lease), _) => Some(format!("{}:{}", lease.run_id, lease.fence)),
+        (None, Some(run)) => Some(format!("{}:{}", run.run_id, run.fence)),
+        (None, None) => None,
+    };
+    adapter.signal = cx.signal.clone();
+    adapter
+}
+
 fn throw_if_aborted(signal: &AbortSignal) -> Result<(), StartError> {
     if signal.is_aborted() {
         Err(StartError::Cancelled)
@@ -173,13 +202,14 @@ fn throw_if_aborted(signal: &AbortSignal) -> Result<(), StartError> {
 /// `ComputerUpdate` stages recreating/restoring/reconnecting).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgressStage {
+    Saving,
     Recreating,
     Restoring,
     Reconnecting,
 }
 
 /// The progress sink of one start.
-pub type ProgressFn<'a> = &'a dyn Fn(ProgressStage) -> BoxFuture<'a, ()>;
+pub type ProgressFn<'a> = &'a (dyn Fn(ProgressStage) -> BoxFuture<'a, ()> + Sync);
 
 /// The replacement-machine cleanup job key for a stored
 /// machine (TS `machineCleanupJobKey`).
@@ -279,19 +309,7 @@ pub async fn provision<'a>(
     let existing = computer_rows::computer_row(&deps.pool, computer_id)
         .await?
         .ok_or(StartError::Storage(sqlx::Error::RowNotFound))?;
-    let mut adapter = AdapterContext::new(
-        cx.operation_id.clone(),
-        existing.space_id.clone(),
-        existing.user_id.clone(),
-    );
-    adapter.bot_id = cx.bot_id.clone();
-    adapter.run_id = cx.run.as_ref().map(|run| run.run_id.clone());
-    adapter.screen_lease_id = match (&cx.lease, &cx.run) {
-        (Some(lease), _) => Some(format!("{}:{}", lease.run_id, lease.fence)),
-        (None, Some(run)) => Some(format!("{}:{}", run.run_id, run.fence)),
-        (None, None) => None,
-    };
-    adapter.signal = cx.signal.clone();
+    let adapter = adapter_context(cx, &existing);
     let mut state = Start {
         deps,
         cx,

@@ -459,6 +459,13 @@ impl HomeStore for LocalHomeStore {
         true
     }
 
+    fn save_limits(&self) -> rakazo_adapters::computers::WorkspaceExportLimits {
+        rakazo_adapters::computers::WorkspaceExportLimits {
+            max_bytes: self.save_limits.max_bytes,
+            max_files: self.save_limits.max_files,
+        }
+    }
+
     fn path_for(&self, home_key: &str) -> Result<PathBuf, HomeError> {
         Ok(super::paths::lexical_absolute(&self.bot_dir(home_key)?))
     }

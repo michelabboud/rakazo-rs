@@ -258,7 +258,8 @@ async fn pg_computer_lifecycle_runs_and_control() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(holder, "bot");
+    // TS `RELEASED_CONTROL`: a release clears the holder.
+    assert_eq!(holder, "none");
 
     let stopped = store
         .dispatch_pg("computer", "stop", &json!({"botId": bot1}), &a)

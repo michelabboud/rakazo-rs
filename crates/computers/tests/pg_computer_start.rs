@@ -156,6 +156,8 @@ fn deps_with_home(
 fn cx(operation: &str, bot: &str) -> StartContext {
     StartContext {
         operation_id: operation.to_owned(),
+        user_id: String::new(),
+        hand_back_idle_takeover: false,
         run: None,
         bot_id: Some(bot.to_owned()),
         lease: None,

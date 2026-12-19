@@ -25,6 +25,9 @@ pub type BillsFn = dyn Fn(&str) -> Option<bool> + Send + Sync;
 
 /// One stubbed provider instance; share it behind `Arc` between
 /// the routing closures and the assertions.
+/// Scripted export results in consumption order.
+pub type ExportScript = Arc<Mutex<VecDeque<Result<Vec<PortableFile>, SandboxError>>>>;
+
 pub struct StubProvider {
     inner: FakeSandboxProvider,
     /// The describe id (TS `describe: () => ({...descriptor, id})`).
@@ -63,6 +66,9 @@ pub struct StubProvider {
     pub stop_error: Option<SandboxError>,
     /// Error `destroy` answers when set.
     pub destroy_error: Option<SandboxError>,
+    /// Scripted export results, consumed in order
+    /// before delegating (TOOL-27 save tests).
+    pub export_script: ExportScript,
     /// Runs inside `provision` before delegating (TOOL-15
     /// mid-call row changes).
     pub provision_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -95,6 +101,7 @@ impl StubProvider {
             is_running_value: None,
             stop_error: None,
             destroy_error: None,
+            export_script: Arc::new(Mutex::new(VecDeque::new())),
             provision_hook: None,
         }
     }
@@ -397,6 +404,14 @@ impl SandboxProvider for StubProvider {
         context: &AdapterContext,
         limits: Option<WorkspaceExportLimits>,
     ) -> Result<Vec<PortableFile>, SandboxError> {
+        if let Some(scripted) = self
+            .export_script
+            .lock()
+            .expect("stub export script lock")
+            .pop_front()
+        {
+            return scripted;
+        }
         delegate!(self.export_workspace(computer, context, limits))
     }
 

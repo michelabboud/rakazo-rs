@@ -16,10 +16,13 @@ pub mod host_aware;
 pub mod layout;
 pub mod locale;
 pub mod provider_core;
+pub mod replace;
 pub mod router;
 pub mod router_settings;
+pub mod save;
 pub mod services;
 pub mod start;
+pub mod stop;
 #[cfg(feature = "test-support")]
 pub mod stub_provider;
 pub mod wait;
