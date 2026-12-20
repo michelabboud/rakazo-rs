@@ -200,7 +200,13 @@ fn state_with_ring(
         Duration::from_millis(60),
     ));
     (
-        Arc::new(MessagingDirectState::new(pool.clone(), ring, receipts, None, open_signup)),
+        Arc::new(MessagingDirectState::new(
+            pool.clone(),
+            ring,
+            receipts,
+            None,
+            open_signup,
+        )),
         fake,
     )
 }
@@ -1660,4 +1666,113 @@ async fn open_signup_provisions_first_contact() {
             .await
             .unwrap();
     assert_eq!(identities, 1);
+}
+
+async fn seed_routine(pool: &PgPool, p: &Person, id: &str) {
+    sqlx::query(
+        r#"INSERT INTO routines (id, "spaceId", "botId", "userId", name, prompt, crons, timezone,
+             active, "messageProvider", "eventFilters", "updatedAt")
+           VALUES ($1,$2,$3,$4,'Watch direct','routine work',ARRAY[]::text[],'UTC',true,'telegram','{}'::jsonb,now())"#,
+    )
+    .bind(id)
+    .bind(&p.space)
+    .bind(&p.bot)
+    .bind(&p.user)
+    .execute(pool)
+    .await
+    .expect("seed routine");
+}
+
+async fn thread_runs(pool: &PgPool, thread: &str, trigger: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        r#"SELECT COUNT(*) FROM runs WHERE "threadId" = $1 AND trigger = $2"#,
+    )
+    .bind(thread)
+    .bind(trigger)
+    .fetch_one(pool)
+    .await
+    .expect("run count")
+}
+
+// MSG-12 W10: a message routine owns the direct delivery;
+// a STOP-quieted message starts nothing.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn direct_routine_beats_ordinary_turn_and_stop_quiet_skips_it() {
+    let pool = connect().await;
+    let (state, _receipts) = state(&pool, false);
+    let p = person(&pool, "droutine", "shared").await;
+    seed_routine(&pool, &p, &format!("routine_{}", uniq("dr"))).await;
+    state
+        .handle_direct(&event(&p, "h-dr1", "summarize this"))
+        .await
+        .expect("direct");
+    assert_eq!(
+        thread_runs(&pool, &p.thread, "webhook").await,
+        1,
+        "the routine started its run"
+    );
+    assert_eq!(
+        thread_runs(&pool, &p.thread, "messaging").await,
+        0,
+        "no ordinary turn once the routine starts"
+    );
+    let prompt: String = sqlx::query_scalar(
+        r#"SELECT t.prompt FROM runs r JOIN tasks t ON t.id = r."taskId"
+           WHERE r."threadId" = $1 AND r.trigger = 'webhook'"#,
+    )
+    .bind(&p.thread)
+    .fetch_one(&pool)
+    .await
+    .expect("routine prompt");
+    assert!(prompt.contains("routine work"), "routine block aboard");
+    assert!(
+        prompt.contains("[Messaging Event: telegram]"),
+        "fence label"
+    );
+    assert!(prompt.contains("\"direct\""), "direct kind in payload");
+
+    // Quieted on the settle path (an attachment message
+    // whose stop landed after it was recorded): neither the
+    // routine nor an ordinary run starts (W10). The stop
+    // row is future-dated so the check is race-free.
+    let p2 = person(&pool, "droutineq", "shared").await;
+    seed_routine(&pool, &p2, &format!("routine_{}", uniq("drq"))).await;
+    sqlx::query(
+        r#"INSERT INTO messaging_outbound
+             (id, "idempotencyKey", kind, "identityId", body, status, "providerHandle", "createdAt", "updatedAt")
+           VALUES ($1,$2,'dm',$3,'Stopped.','sent','ph-drq',now() + interval '1 hour',now())"#,
+    )
+    .bind(format!("out_{}", uniq("drq")))
+    .bind(format!("command:stop:{}:h-drq0", p2.identity))
+    .bind(&p2.identity)
+    .execute(&pool)
+    .await
+    .expect("seed stop row");
+    let mut quieted = event(&p2, "h-drq1", "summarize this");
+    quieted.attachments = vec![MessagingInboundAttachment {
+        name: "note.txt".to_owned(),
+        mime_type: "text/plain".to_owned(),
+        size: Some(4),
+        reference: Some("https://files.example.invalid/note.txt".to_owned()),
+    }];
+    state.handle_direct(&quieted).await.expect("quieted direct");
+    // The settle runs behind the downloads; wait until the
+    // quieted message has joined the chat before counting.
+    for _ in 0..40 {
+        if thread_messages(&pool, &p2.thread).await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        thread_runs(&pool, &p2.thread, "webhook").await,
+        0,
+        "a quieted message starts no routine"
+    );
+    assert_eq!(
+        thread_runs(&pool, &p2.thread, "messaging").await,
+        0,
+        "a quieted message starts no ordinary run either"
+    );
 }

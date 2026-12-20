@@ -15,7 +15,9 @@ use rakazo_core::routine_events::{
 };
 use serde_json::{Map, Value, json};
 
-use super::messaging_groups::{GroupChannelEvent, GroupTarget, MessagingGroupsRepository};
+use super::messaging_groups::{
+    GroupChannelEvent, GroupTarget, MessagingGroupsRepository, RoutineWakeEvent, WakeFile,
+};
 use crate::chat_blocks;
 use crate::error::{DbError, Result};
 use crate::inbound_routines::{
@@ -42,6 +44,68 @@ impl MessagingGroupsRepository {
         &self,
         target: &GroupTarget,
         event: &GroupChannelEvent<'_>,
+    ) -> std::result::Result<bool, DeliverError> {
+        let transcripts: Vec<(&str, &str)> = event
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                attachment
+                    .transcript
+                    .as_deref()
+                    .map(|transcript| (attachment.name.as_str(), transcript))
+            })
+            .collect();
+        let files: Vec<WakeFile<'_>> = event
+            .attachments
+            .iter()
+            .map(|attachment| WakeFile {
+                name: &attachment.name,
+                mime_type: &attachment.mime_type,
+                size: attachment.size,
+            })
+            .collect();
+        let wake = RoutineWakeEvent {
+            provider: event.provider,
+            handle: event.handle,
+            from: event.from,
+            from_label: event.from_label,
+            channel_name: event.channel_name,
+            content: event.content,
+            media_url: event.media_url,
+            is_direct: false,
+            transcripts,
+            files,
+            unavailable: Vec::new(),
+        };
+        self.wake_routines_inner(target, &wake, Vec::new(), None)
+            .await
+    }
+
+    /// The direct-message wake (TS `wakeMessageRoutines` from
+    /// `deliverDirectMessage`): the same candidates and
+    /// delivery, with the stored files' blocks aboard and
+    /// the member gate of the target chat (W1/W9/W10).
+    pub async fn wake_direct_routines(
+        &self,
+        target: &GroupTarget,
+        wake: &RoutineWakeEvent<'_>,
+        attachment_blocks: Vec<Value>,
+    ) -> std::result::Result<bool, DeliverError> {
+        self.wake_routines_inner(
+            target,
+            wake,
+            attachment_blocks,
+            Some(target.user_id.as_str()),
+        )
+        .await
+    }
+
+    async fn wake_routines_inner(
+        &self,
+        target: &GroupTarget,
+        event: &RoutineWakeEvent<'_>,
+        attachment_blocks: Vec<Value>,
+        member_user_id: Option<&str>,
     ) -> std::result::Result<bool, DeliverError> {
         let rows = sqlx::query(
             r#"SELECT r.id, r.name, r.prompt, r."modelProvider", r."modelId",
@@ -97,13 +161,8 @@ impl MessagingGroupsRepository {
         if items.is_empty() {
             return Ok(false);
         }
-        let transcripts: Vec<&str> = event
-            .attachments
-            .iter()
-            .filter_map(|attachment| attachment.transcript.as_deref())
-            .collect();
         let mut parts: Vec<&str> = vec![event.content];
-        parts.extend(transcripts);
+        parts.extend(event.transcripts.iter().map(|(_, text)| *text));
         let text = parts.join("\n");
         let whole = whole_fields("chat");
         let started: Vec<DeliverRoutine> = routines_started_by(
@@ -141,12 +200,12 @@ impl MessagingGroupsRepository {
                     bot_id: &attempt_target.bot_id,
                     thread_id: &attempt_target.thread_id,
                     user_id: &attempt_target.user_id,
-                    member_user_id: None,
+                    member_user_id,
                     prompt: &prompt,
                     source: "messaging",
                     routines: started.clone(),
                     idempotency_key: Some(&idempotency_key),
-                    attachment_blocks: Vec::new(),
+                    attachment_blocks: attachment_blocks.clone(),
                     allow_parallel_run: true,
                     owner_chat: false,
                 },
@@ -169,10 +228,21 @@ impl MessagingGroupsRepository {
                     // W9: deliver once more to where the chat moved
                     // — but never with files, which were stored for
                     // the old chat's audience.
-                    if attempt == 1 || !event.attachments.is_empty() {
+                    if attempt == 1 || !event.files.is_empty() {
                         return Err(DeliverError::ChatMoved);
                     }
-                    let Some(moved) = self.shared_thread_for_bot(&target.bot_id).await? else {
+                    let moved_found = if event.is_direct {
+                        crate::messaging_accounts::linked_chat_thread(
+                            &self.pool,
+                            &target.space_id,
+                            &target.user_id,
+                            &target.bot_id,
+                        )
+                        .await?
+                    } else {
+                        self.shared_thread_for_bot(&target.bot_id).await?
+                    };
+                    let Some(moved) = moved_found else {
                         return Err(DeliverError::ChatMoved);
                     };
                     if moved == attempt_target.thread_id {
@@ -480,13 +550,18 @@ fn messaging_event_name(provider: &str) -> String {
     }
 }
 
-/// W6 (TS `formatMessagingEventPrompt`): the fenced payload with
-/// the fields in TS order; `unavailable` stands in for an absent
-/// media URL, files and voice transcripts ride along when present.
-fn format_messaging_event_prompt(event: &GroupChannelEvent<'_>) -> String {
+/// W6 (TS `formatMessagingEventPrompt`): the fenced payload
+/// with the fields in TS order — kind `direct` or `channel`,
+/// the media URL only when present, `unavailable` lines for
+/// files that did not arrive, then files and voice
+/// transcripts (name and text) when present.
+fn format_messaging_event_prompt(event: &RoutineWakeEvent<'_>) -> String {
     let mut payload = Map::new();
     payload.insert("provider".to_owned(), json!(event.provider));
-    payload.insert("kind".to_owned(), json!("message"));
+    payload.insert(
+        "kind".to_owned(),
+        json!(if event.is_direct { "direct" } else { "channel" }),
+    );
     payload.insert("handle".to_owned(), json!(event.handle));
     payload.insert("from".to_owned(), json!(event.from));
     if let Some(label) = event.from_label {
@@ -496,37 +571,34 @@ fn format_messaging_event_prompt(event: &GroupChannelEvent<'_>) -> String {
         payload.insert("channelName".to_owned(), json!(channel));
     }
     payload.insert("content".to_owned(), json!(event.content));
-    match event.media_url {
-        Some(url) => {
-            payload.insert("mediaUrl".to_owned(), json!(url));
-        }
-        None => {
-            payload.insert("unavailable".to_owned(), json!(true));
-        }
+    if let Some(url) = event.media_url {
+        payload.insert("mediaUrl".to_owned(), json!(url));
     }
-    if !event.attachments.is_empty() {
+    if !event.unavailable.is_empty() {
+        payload.insert("unavailable".to_owned(), json!(event.unavailable));
+    }
+    if !event.files.is_empty() {
         let files: Vec<Value> = event
-            .attachments
+            .files
             .iter()
-            .map(|attachment| {
-                let mut file = Map::new();
-                file.insert("name".to_owned(), json!(attachment.name));
-                file.insert("mimeType".to_owned(), json!(attachment.mime_type));
-                if let Some(size) = attachment.size {
-                    file.insert("size".to_owned(), json!(size));
+            .map(|file| {
+                let mut entry = Map::new();
+                entry.insert("name".to_owned(), json!(file.name));
+                entry.insert("mimeType".to_owned(), json!(file.mime_type));
+                if let Some(size) = file.size {
+                    entry.insert("size".to_owned(), json!(size));
                 }
-                Value::Object(file)
+                Value::Object(entry)
             })
             .collect();
         payload.insert("files".to_owned(), Value::Array(files));
     }
-    let transcripts: Vec<Value> = event
-        .attachments
-        .iter()
-        .filter_map(|attachment| attachment.transcript.as_ref())
-        .map(|transcript| json!(transcript))
-        .collect();
-    if !transcripts.is_empty() {
+    if !event.transcripts.is_empty() {
+        let transcripts: Vec<Value> = event
+            .transcripts
+            .iter()
+            .map(|(name, transcript)| json!({ "name": name, "transcript": transcript }))
+            .collect();
         payload.insert("voiceTranscripts".to_owned(), Value::Array(transcripts));
     }
     let json_text = serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_default();

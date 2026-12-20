@@ -19,7 +19,11 @@ use rakazo_core::inbound_files::{
 };
 
 use rakazo_db::chat_blocks;
+use rakazo_db::inbound_routines::DeliverError;
 use rakazo_db::messaging_accounts::{linked_chat_thread, load_identity};
+use rakazo_db::messaging_groups::{
+    GroupTarget, MessagingGroupsRepository, RoutineWakeEvent, WakeFile,
+};
 use rakazo_db::messaging_outbound::{Lane, NewOutboundRow};
 use rakazo_db::messaging_turns::{TurnError, TurnInput, append_turn};
 use rakazo_db::queue_order::{
@@ -535,6 +539,77 @@ impl MessagingDirectState {
         stored: &StoredMedia,
         quiet: bool,
     ) -> Result<DeliverOutcome, SinkFailure> {
+        // W10: message routines own the delivery when one
+        // starts, before the ordinary turn — unless the
+        // owner's STOP already quieted this message. A lost
+        // claim counts as started, as in TS.
+        if !quiet {
+            let groups = match &self.ring {
+                Some(ring) => {
+                    MessagingGroupsRepository::with_keyring(self.pool.clone(), ring.clone())
+                }
+                None => MessagingGroupsRepository::new(self.pool.clone()),
+            };
+            let target = GroupTarget {
+                space_id: ids.space_id.clone(),
+                user_id: ids.user_id.clone(),
+                bot_id: ids.bot_id.clone(),
+                thread_id: ids.thread_id.clone(),
+            };
+            let transcripts: Vec<(&str, &str)> = stored
+                .refs
+                .iter()
+                .filter_map(|reference| {
+                    reference
+                        .transcript
+                        .as_deref()
+                        .map(|transcript| (reference.name.as_str(), transcript))
+                })
+                .collect();
+            let files: Vec<WakeFile<'_>> = stored
+                .refs
+                .iter()
+                .map(|reference| WakeFile {
+                    name: &reference.name,
+                    mime_type: &reference.mime_type,
+                    size: Some(reference.size),
+                })
+                .collect();
+            let wake = RoutineWakeEvent {
+                provider: &event.provider,
+                handle: &event.handle,
+                from: &event.from,
+                from_label: event.from_label.as_deref(),
+                channel_name: None,
+                content: &event.content,
+                media_url: event.media_url.as_deref(),
+                is_direct: true,
+                transcripts,
+                files,
+                unavailable: stored.unavailable.clone(),
+            };
+            let attachment_blocks: Vec<serde_json::Value> = stored
+                .refs
+                .iter()
+                .map(|reference| {
+                    serde_json::to_value(attachment_block(reference)).unwrap_or_default()
+                })
+                .collect();
+            match groups
+                .wake_direct_routines(&target, &wake, attachment_blocks)
+                .await
+            {
+                Ok(true) => return Ok(DeliverOutcome::Delivered(stored.unavailable.clone())),
+                Ok(false) => {}
+                Err(DeliverError::ChatMoved) => {
+                    return Ok(DeliverOutcome::Delivered(stored.unavailable.clone()));
+                }
+                Err(DeliverError::SpaceDeleting) => {
+                    return Ok(DeliverOutcome::SpaceDeleting);
+                }
+                Err(DeliverError::Db(error)) => return Err(db_failure(error)),
+            }
+        }
         let text = [
             event.content.as_str(),
             event.media_url.as_deref().unwrap_or_default(),

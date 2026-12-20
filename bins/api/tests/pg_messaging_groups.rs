@@ -936,3 +936,48 @@ async fn media_only_message_wakes_routine_only() {
     );
     cleanup(&pool, &[&alice, &bob], &group).await;
 }
+
+// Acceptance 4 (G2): a departure in one topic ends membership
+// in every topic of the same chat.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn departure_in_one_topic_ends_membership_in_all_topics() {
+    let pool = connect().await;
+    let state = MessagingGroupsState::new(pool.clone());
+    let alice = person(&pool, "g2alice", "Alice", "shared").await;
+    let chat = format!("-100{}", uniq("g2"));
+    let topic_a = format!("telegram:{chat}:77");
+    let topic_b = format!("telegram:{chat}:88");
+    state
+        .handle_channel_event(&event(&topic_a, &alice.address, "setup", "h0a"))
+        .await
+        .expect("setup a");
+    state
+        .handle_channel_event(&event(&topic_b, &alice.address, "setup", "h0b"))
+        .await
+        .expect("setup b");
+    seed_member(&pool, &topic_a, &alice, "approved").await;
+    seed_member(&pool, &topic_b, &alice, "approved").await;
+    let mut left = event(&topic_a, &alice.address, "", "h2");
+    left.departures = Some(Departures {
+        addresses: vec![alice.address.clone()],
+        bot_left: false,
+    });
+    state.handle_channel_event(&left).await.expect("departure");
+    assert_eq!(
+        member_status(&pool, &topic_a, &alice.address)
+            .await
+            .as_deref(),
+        Some("left"),
+        "departure topic"
+    );
+    assert_eq!(
+        member_status(&pool, &topic_b, &alice.address)
+            .await
+            .as_deref(),
+        Some("left"),
+        "sibling topic ends membership too"
+    );
+    cleanup(&pool, &[&alice], &topic_a).await;
+    cleanup(&pool, &[&alice], &topic_b).await;
+}

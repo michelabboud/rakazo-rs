@@ -63,6 +63,35 @@ pub struct GroupChannelEvent<'a> {
     pub attachments: &'a [GroupAttachment],
 }
 
+/// One file the wake prompt lists (TS `files` entries).
+#[derive(Clone, Debug)]
+pub struct WakeFile<'a> {
+    pub name: &'a str,
+    pub mime_type: &'a str,
+    pub size: Option<i64>,
+}
+
+/// The event a messaging routine wake reads (TS
+/// `wakeMessageRoutines` over direct and group messages):
+/// the prompt payload fields plus the transcripts and
+/// files the condition and prompt carry.
+#[derive(Clone, Debug)]
+pub struct RoutineWakeEvent<'a> {
+    pub provider: &'a str,
+    pub handle: &'a str,
+    pub from: &'a str,
+    pub from_label: Option<&'a str>,
+    pub channel_name: Option<&'a str>,
+    pub content: &'a str,
+    pub media_url: Option<&'a str>,
+    pub is_direct: bool,
+    /// (file name, transcript) per transcribed attachment.
+    pub transcripts: Vec<(&'a str, &'a str)>,
+    pub files: Vec<WakeFile<'a>>,
+    /// Lines for files that did not arrive (direct only).
+    pub unavailable: Vec<String>,
+}
+
 /// One routine-wake or ordinary-turn target: a member's linked
 /// chat (TS `target` in `messaging-channel-events.ts`).
 #[derive(Clone, Debug)]
@@ -197,6 +226,15 @@ impl MessagingGroupsRepository {
     /// sub-threads (`<threadId>:…`).
     async fn apply_departures(&self, event: &GroupChannelEvent<'_>) -> Result<()> {
         let departures = event.departures.as_ref().expect("checked by caller");
+        // G2: leaving the chat ends membership in every
+        // conversation of it; the chat is the thread's first
+        // two segments (`<provider>:<chat>`), topics included.
+        let chat = event
+            .thread_id
+            .split(':')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(":");
         let mut tx = begin_tx(
             &self.pool,
             "apply messaging departures",
@@ -213,7 +251,7 @@ impl MessagingGroupsRepository {
                      AND m.status IN ('invited', 'approved')"#,
             )
             .bind(event.provider)
-            .bind(event.thread_id)
+            .bind(&chat)
             .execute(&mut *tx)
             .await?;
         } else if !departures.addresses.is_empty() {
@@ -227,7 +265,7 @@ impl MessagingGroupsRepository {
                      AND m.status IN ('invited', 'approved')"#,
             )
             .bind(event.provider)
-            .bind(event.thread_id)
+            .bind(&chat)
             .bind(&departures.addresses)
             .execute(&mut *tx)
             .await?;
