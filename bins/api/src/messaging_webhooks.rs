@@ -113,10 +113,13 @@ pub fn router(
 
 /// The webhook routes over an explicit state (tests).
 pub fn router_with_state(state: MessagingWebhookState) -> Router {
+    let state = Arc::new(state);
+    // MSG-13 polling delivers through this state (first wins).
+    crate::telegram_polling::register_polling_state(state.clone());
     Router::new()
         .route("/api/v1/messaging/webhook/{provider}", any(webhook_h))
         .route("/api/v1/phone/webhook", axum::routing::post(sendblue_h))
-        .with_state(Arc::new(state))
+        .with_state(state)
 }
 
 async fn sendblue_h(
@@ -234,28 +237,10 @@ async fn handle_webhook(
             }
         }
         Decoded::Events(events) => {
-            // TS drains every accepted message first; a sink
-            // failure anywhere skips the delivery reports and
-            // answers 500 so the platform retries in full
-            // (V18). Reports then apply one after the other.
-            let (messages, statuses): (Vec<_>, Vec<_>) = events
-                .into_iter()
-                .partition(|event| matches!(event, MessagingInboundEvent::Message(_)));
-            let mut any_failed = false;
-            for event in messages {
-                if route_event(&state, event).await.is_err() {
-                    any_failed = true;
-                }
+            match crate::telegram_polling::route_events(&state, events).await {
+                Ok(()) => StatusCode::OK.into_response(),
+                Err(_) => failed(),
             }
-            if any_failed {
-                return failed();
-            }
-            for event in statuses {
-                if route_event(&state, event).await.is_err() {
-                    return failed();
-                }
-            }
-            StatusCode::OK.into_response()
         }
     }
 }
@@ -273,9 +258,41 @@ async fn read_capped(body: Body, cap: usize) -> Result<Vec<u8>, ()> {
     Ok(bytes)
 }
 
+impl MessagingWebhookState {
+    /// One polled Telegram update through the same decode
+    /// and sink as a webhook (MSG-13 Y5): the configured
+    /// secret header is presented by this process itself,
+    /// since the update arrived over the bot-token API.
+    /// A refusal or sink failure is an error so the poller
+    /// keeps the update for its retry.
+    pub(crate) async fn deliver_telegram_update(
+        &self,
+        config: &PlatformConfig,
+        body: &[u8],
+    ) -> Result<(), SinkFailure> {
+        let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(secret) = &config.webhook_secret {
+            headers_map.insert("x-telegram-bot-api-secret-token".to_owned(), secret.clone());
+        }
+        let mut ctx = DecodeCtx {
+            albums: &self.albums,
+            installations: self.installations.as_ref(),
+            names: self.names.as_ref(),
+            budget: Default::default(),
+            lark: &self.lark,
+            whatsapp: &self.whatsapp,
+        };
+        match decode(config, &headers_map, body, (self.now)(), &mut ctx).await {
+            Decoded::Refused(Refused { text, .. }) => Err(SinkFailure(text)),
+            Decoded::Challenge(_) | Decoded::Ignore | Decoded::Uninstalled { .. } => Ok(()),
+            Decoded::Events(events) => crate::telegram_polling::route_events(self, events).await,
+        }
+    }
+}
+
 /// W13 routing: status events and the team-chat branches
 /// first, then direct versus group.
-async fn route_event(
+pub(crate) async fn route_event(
     state: &MessagingWebhookState,
     event: MessagingInboundEvent,
 ) -> Result<(), SinkFailure> {

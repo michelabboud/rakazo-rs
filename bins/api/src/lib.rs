@@ -56,6 +56,7 @@ pub mod messaging_installations_pg;
 pub mod messaging_receipts;
 pub mod messaging_webhook_registry;
 pub mod messaging_webhooks;
+pub mod telegram_polling;
 pub mod models_pg;
 pub mod monitoring;
 mod names;

@@ -78,6 +78,9 @@ async fn serve_until_shutdown(
         .await
     };
     tokio::pin!(server);
+    // MSG-13 Y3: Telegram polling starts without holding up
+    // the server; its own init retries cover failures.
+    rakazo_api::telegram_polling::start_for_shutdown();
     let signal = tokio::select! {
         result = &mut server => return drain_server(std::future::ready(result), &mail, http_drain_timeout, AUTH_MAIL_DRAIN_TIMEOUT).await,
         signal = signals.wait() => signal?,
@@ -96,6 +99,9 @@ async fn serve_until_shutdown(
     if let Some(direct) = rakazo_api::messaging_webhooks::direct_for_shutdown() {
         direct.prepare_hand_off().await;
     }
+    // MSG-13 Y9: polling loops end before the hand-over
+    // below; after this no update is taken.
+    rakazo_api::telegram_polling::stop_for_shutdown().await;
     let _ = stop.send(());
     // Keep all signal listeners installed until exit. Later signals cannot
     // start a second drain or extend its deadline.

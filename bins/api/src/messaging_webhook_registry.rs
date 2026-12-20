@@ -269,6 +269,30 @@ impl EnvWebhookRegistry {
         }))
     }
 
+    /// Every mounted Telegram bot for polling (MSG-13): the
+    /// plain bot plus the named `TELEGRAM_BOT_TOKEN_<NAME>`
+    /// bots, each with its secret.
+    pub(crate) async fn telegram_platforms(&self) -> Vec<PlatformConfig> {
+        let mut platforms = Vec::new();
+        if let (Some(token), Some(secret)) = (
+            self.env_nonempty("TELEGRAM_BOT_TOKEN"),
+            self.env_nonempty("TELEGRAM_WEBHOOK_SECRET_TOKEN"),
+        ) && let Ok(Some(config)) = self.telegram_config("telegram", token, secret).await
+        {
+            platforms.push(config);
+        }
+        for bot in rakazo_adapters::messaging_rest::telegram_bots_from_env(&self.env) {
+            let provider = format!("telegram-{}", bot.name);
+            if let Ok(Some(config)) = self
+                .telegram_config(&provider, bot.bot_token, bot.webhook_secret)
+                .await
+            {
+                platforms.push(config);
+            }
+        }
+        platforms
+    }
+
     fn other_config(&self, provider: &str) -> Option<PlatformConfig> {
         let descriptor = rakazo_adapters::messaging_rest::descriptor(provider)?;
         if descriptor.named != rakazo_adapters::messaging_rest::NamedShape::None {
