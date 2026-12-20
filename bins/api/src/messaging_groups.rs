@@ -67,7 +67,9 @@ impl MessagingGroupsState {
             from: &message.from,
             channel_name: message.channel_name.as_deref(),
             participants: &message.participants,
-            roster_at_ms: message.roster_at_secs.map(|secs| secs * 1000),
+            roster_at_ms: message
+                .roster_at_ms
+                .or_else(|| message.roster_at_secs.map(|secs| secs * 1000)),
             departures,
             content: &message.content,
             media_url: message.media_url.as_deref(),

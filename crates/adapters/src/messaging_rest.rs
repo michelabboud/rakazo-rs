@@ -1234,7 +1234,7 @@ pub fn whatsapp_verify_challenge(
     if !constant_time_eq(presented.as_bytes(), expected_token.as_bytes()) {
         return None;
     }
-    query.get("hub.challenge").cloned()
+    Some(query.get("hub.challenge").cloned().unwrap_or_default())
 }
 
 /// Meta `x-hub-signature-256` value (`sha256=<hmac hex>`) for an app secret + body.

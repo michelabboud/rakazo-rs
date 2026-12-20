@@ -162,6 +162,10 @@ pub struct MessagingInboundMessage {
     /// seconds (TS `rosterAt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roster_at_secs: Option<i64>,
+    /// The roster time at millisecond precision when the
+    /// platform reports it that way (Sendblue `date_sent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessagingInboundAttachment>,
     /// Team-room workspace (TS `workspaceId`).

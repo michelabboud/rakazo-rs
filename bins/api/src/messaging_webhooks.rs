@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -24,7 +24,7 @@ use crate::messaging_groups::MessagingGroupsState;
 use crate::messaging_webhook_registry::{EnvWebhookRegistry, SlackBotIds, TelegramBotIdentities};
 use rakazo_adapters::messaging_receive::{
     AlbumCollector, DecodeCtx, Decoded, InboundSink, Installation, NameLookup, PlatformConfig,
-    Refused, SinkFailure, SlackInstallations, decode,
+    PlatformFamily, Refused, SinkFailure, SlackInstallations, decode,
 };
 use rakazo_adapters::messaging_twa::{
     MessagingInboundEvent, MessagingInboundMessage, MessagingOutboundStatus,
@@ -39,7 +39,7 @@ pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 /// unknown, paused, or mounted with its facts.
 pub enum ResolvedPlatform {
     Paused,
-    Platform(PlatformConfig),
+    Platform(Box<PlatformConfig>),
 }
 
 /// Mounted platforms by provider id (TS
@@ -67,6 +67,8 @@ pub struct MessagingWebhookState {
     registry: Arc<dyn WebhookRegistry>,
     sink: Arc<dyn InboundSink>,
     albums: AlbumCollector,
+    lark: rakazo_adapters::messaging_receive::lark::LarkState,
+    whatsapp: rakazo_adapters::messaging_receive::whatsapp::WhatsAppState,
     installations: Arc<dyn SlackInstallations>,
     names: Arc<dyn NameLookup>,
     channel_bots: Arc<dyn ChannelBotResolver>,
@@ -89,6 +91,8 @@ impl MessagingWebhookState {
             registry,
             sink,
             albums: AlbumCollector::new(),
+            lark: rakazo_adapters::messaging_receive::lark::LarkState::new(),
+            whatsapp: rakazo_adapters::messaging_receive::whatsapp::WhatsAppState::new(),
             installations,
             names,
             channel_bots,
@@ -120,16 +124,17 @@ async fn sendblue_h(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
-    handle_webhook(state, "sendblue", headers, req).await
+    handle_webhook(state, "sendblue", BTreeMap::new(), headers, req).await
 }
 
 async fn webhook_h(
     state: State<Arc<MessagingWebhookState>>,
     Path(provider): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
-    handle_webhook(state, &provider, headers, req).await
+    handle_webhook(state, &provider, query, headers, req).await
 }
 
 fn json_error(status: u16, message: &str) -> Response {
@@ -155,6 +160,7 @@ fn failed() -> Response {
 async fn handle_webhook(
     state: State<Arc<MessagingWebhookState>>,
     provider: &str,
+    query: BTreeMap<String, String>,
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
@@ -168,6 +174,22 @@ async fn handle_webhook(
         Ok(None) => return json_error(404, "Unknown provider"),
         Err(_) => return failed(),
     };
+
+    // WhatsApp subscription verification (V1): a GET with
+    // hub.mode=subscribe and the configured verify token
+    // answers the challenge as text; anything else is 403.
+    // Runs before the body frame: GET callbacks carry none.
+    if req.method() == axum::http::Method::GET && config.family == PlatformFamily::WhatsApp {
+        let expected = config
+            .options
+            .get("whatsappVerifyToken")
+            .map(String::as_str)
+            .unwrap_or_default();
+        return match rakazo_adapters::messaging_rest::whatsapp_verify_challenge(&query, expected) {
+            Some(challenge) => text_response(200, &challenge),
+            None => text_response(403, "Forbidden"),
+        };
+    }
 
     // The body frame (W2): a declared length over the cap
     // answers before reading; the read itself is capped.
@@ -198,6 +220,8 @@ async fn handle_webhook(
         installations: state.installations.as_ref(),
         names: state.names.as_ref(),
         budget: Default::default(),
+        lark: &state.lark,
+        whatsapp: &state.whatsapp,
     };
     match decode(&config, &headers_map, &body, (state.now)(), &mut ctx).await {
         Decoded::Refused(Refused { status, text }) => text_response(status, &text),
@@ -210,11 +234,24 @@ async fn handle_webhook(
             }
         }
         Decoded::Events(events) => {
-            for event in events {
+            // TS drains every accepted message first; a sink
+            // failure anywhere skips the delivery reports and
+            // answers 500 so the platform retries in full
+            // (V18). Reports then apply one after the other.
+            let (messages, statuses): (Vec<_>, Vec<_>) = events
+                .into_iter()
+                .partition(|event| matches!(event, MessagingInboundEvent::Message(_)));
+            let mut any_failed = false;
+            for event in messages {
                 if route_event(&state, event).await.is_err() {
-                    // The platform retries in full (W9);
-                    // anything already delivered is made
-                    // safe by the sink's own dedupe.
+                    any_failed = true;
+                }
+            }
+            if any_failed {
+                return failed();
+            }
+            for event in statuses {
+                if route_event(&state, event).await.is_err() {
                     return failed();
                 }
             }
@@ -244,7 +281,12 @@ async fn route_event(
 ) -> Result<(), SinkFailure> {
     match event {
         MessagingInboundEvent::Status(status) => state.sink.status(status).await,
-        MessagingInboundEvent::Message(message) => {
+        MessagingInboundEvent::Message(mut message) => {
+            // TS surface: a label equal to the sender id is
+            // no label at all.
+            if message.from_label.as_deref() == Some(message.from.as_str()) {
+                message.from_label = None;
+            }
             if message.installation_bot_id.is_some() && !message.is_direct {
                 let Some(installation_id) = message.installation_id.clone() else {
                     return Ok(());

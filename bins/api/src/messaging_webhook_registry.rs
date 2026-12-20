@@ -216,6 +216,7 @@ impl EnvWebhookRegistry {
                 bot_username: None,
                 bot_user_id: None,
                 bot_id: None,
+                options: Default::default(),
             });
         }
         let bot_token = self.env_nonempty("SLACK_BOT_TOKEN")?;
@@ -232,6 +233,7 @@ impl EnvWebhookRegistry {
             bot_username: None,
             bot_user_id: None,
             bot_id,
+            options: Default::default(),
         })
     }
 
@@ -263,6 +265,7 @@ impl EnvWebhookRegistry {
             bot_username,
             bot_user_id,
             bot_id: None,
+            options: Default::default(),
         }))
     }
 
@@ -278,10 +281,30 @@ impl EnvWebhookRegistry {
         if !configured {
             return None;
         }
+        let family = match provider {
+            "whatsapp" => PlatformFamily::WhatsApp,
+            "sendblue" => PlatformFamily::Sendblue,
+            "linq" => PlatformFamily::Linq,
+            "linq-whatsapp" => PlatformFamily::LinqWhatsApp,
+            "lark" => PlatformFamily::Lark,
+            _ => PlatformFamily::Other,
+        };
+        let options: std::collections::BTreeMap<String, String> = descriptor
+            .env
+            .iter()
+            .filter_map(|(name, binding)| {
+                let env_name = match binding {
+                    rakazo_adapters::messaging_rest::EnvBinding::Var { name, .. } => *name,
+                    rakazo_adapters::messaging_rest::EnvBinding::Reader(_) => return None,
+                };
+                self.env_nonempty(env_name)
+                    .map(|value| (name.to_string(), value))
+            })
+            .collect();
         Some(PlatformConfig {
             provider: provider.to_owned(),
             adapter_name: provider.to_owned(),
-            family: PlatformFamily::Other,
+            family,
             groups_enabled: true,
             workspace_mode: false,
             signing_secret: None,
@@ -290,6 +313,7 @@ impl EnvWebhookRegistry {
             bot_username: None,
             bot_user_id: None,
             bot_id: None,
+            options,
         })
     }
 }
@@ -314,7 +338,7 @@ impl WebhookRegistry for EnvWebhookRegistry {
                             return Ok(self
                                 .telegram_config("telegram", token, secret)
                                 .await?
-                                .map(ResolvedPlatform::Platform));
+                                .map(|config| ResolvedPlatform::Platform(Box::new(config))));
                         }
                         _ => None,
                     }
@@ -331,14 +355,14 @@ impl WebhookRegistry for EnvWebhookRegistry {
                                     bot.webhook_secret.clone(),
                                 )
                                 .await?
-                                .map(ResolvedPlatform::Platform));
+                                .map(|config| ResolvedPlatform::Platform(Box::new(config))));
                         }
                         None => None,
                     }
                 }
                 _ => self.other_config(provider),
             };
-            Ok(config.map(ResolvedPlatform::Platform))
+            Ok(config.map(|config| ResolvedPlatform::Platform(Box::new(config))))
         })
     }
 }

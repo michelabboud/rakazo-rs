@@ -4,7 +4,7 @@
 //! Case 11 (the archived channel bot) needs the database
 //! and is `#[ignore]`d like the other PG suites.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -34,7 +34,7 @@ const TELEGRAM_SECRET: &str = "tgsecret";
 #[derive(Clone)]
 enum FakeResolved {
     Paused,
-    Platform(PlatformConfig),
+    Platform(Box<PlatformConfig>),
 }
 
 struct FakeRegistry {
@@ -211,6 +211,7 @@ fn slack_static() -> PlatformConfig {
         bot_username: None,
         bot_user_id: None,
         bot_id: Some("B1".into()),
+        options: BTreeMap::new(),
     }
 }
 
@@ -236,6 +237,7 @@ fn telegram(provider: &str, groups_enabled: bool) -> PlatformConfig {
         bot_username: Some("rakazo_bot".into()),
         bot_user_id: Some("42".into()),
         bot_id: None,
+        options: BTreeMap::new(),
     }
 }
 
@@ -374,7 +376,10 @@ fn telegram_headers(secret: &str) -> Vec<(String, String)> {
 
 fn slack_fixture() -> Fixture {
     fixture(
-        HashMap::from([("slack".into(), FakeResolved::Platform(slack_static()))]),
+        HashMap::from([(
+            "slack".into(),
+            FakeResolved::Platform(Box::new(slack_static())),
+        )]),
         HashMap::new(),
         FakeNames::default(),
         "bot-1",
@@ -439,7 +444,7 @@ async fn telegram_secret_gate_and_unmounted_bot() {
     let fx = fixture(
         HashMap::from([(
             "telegram".into(),
-            FakeResolved::Platform(telegram("telegram", true)),
+            FakeResolved::Platform(Box::new(telegram("telegram", true))),
         )]),
         HashMap::new(),
         FakeNames::default(),
@@ -518,7 +523,10 @@ async fn slack_url_verification_challenge() {
 #[tokio::test]
 async fn slack_workspace_lifecycle() {
     let fx = fixture(
-        HashMap::from([("slack".into(), FakeResolved::Platform(slack_workspace()))]),
+        HashMap::from([(
+            "slack".into(),
+            FakeResolved::Platform(Box::new(slack_workspace())),
+        )]),
         HashMap::from([("T1".into(), installation("T1"))]),
         FakeNames::default(),
         "bot-1",
@@ -589,7 +597,10 @@ async fn mismatched_workspace_is_a_500_without_sink() {
     let mut mismatched = installation("T1");
     mismatched.workspace_id = "TOTHER".into();
     let fx = fixture(
-        HashMap::from([("slack".into(), FakeResolved::Platform(slack_workspace()))]),
+        HashMap::from([(
+            "slack".into(),
+            FakeResolved::Platform(Box::new(slack_workspace())),
+        )]),
         HashMap::from([("T1".into(), mismatched)]),
         FakeNames::default(),
         "bot-1",
@@ -684,7 +695,7 @@ fn telegram_fixture(groups_enabled: bool) -> Fixture {
     fixture(
         HashMap::from([(
             "telegram".into(),
-            FakeResolved::Platform(telegram("telegram", groups_enabled)),
+            FakeResolved::Platform(Box::new(telegram("telegram", groups_enabled))),
         )]),
         HashMap::new(),
         FakeNames::default(),
@@ -699,7 +710,10 @@ async fn slack_decode_rules() {
     names.users.insert("U9".into(), Some("Ann".into()));
     names.channels.insert("C1".into(), Some("general".into()));
     let fx = fixture(
-        HashMap::from([("slack".into(), FakeResolved::Platform(slack_static()))]),
+        HashMap::from([(
+            "slack".into(),
+            FakeResolved::Platform(Box::new(slack_static())),
+        )]),
         HashMap::new(),
         names,
         "bot-1",
@@ -887,7 +901,10 @@ async fn room_routing_kinds() {
     // Static Slack channel with the static bot configured:
     // a team-chat room on that bot.
     let fx = fixture(
-        HashMap::from([("slack".into(), FakeResolved::Platform(slack_static()))]),
+        HashMap::from([(
+            "slack".into(),
+            FakeResolved::Platform(Box::new(slack_static())),
+        )]),
         HashMap::new(),
         FakeNames {
             channels: HashMap::from([("C1".into(), Some("general".into()))]),
@@ -916,7 +933,10 @@ async fn room_routing_kinds() {
     // Installation-backed channel: the channel's current bot
     // is resolved through the dependency.
     let fx = fixture(
-        HashMap::from([("slack".into(), FakeResolved::Platform(slack_workspace()))]),
+        HashMap::from([(
+            "slack".into(),
+            FakeResolved::Platform(Box::new(slack_workspace())),
+        )]),
         HashMap::from([("T1".into(), installation("T1"))]),
         FakeNames {
             channels: HashMap::from([("C1".into(), Some("general".into()))]),
@@ -955,7 +975,7 @@ async fn room_routing_kinds() {
     let fx = fixture(
         HashMap::from([(
             "telegram-work".into(),
-            FakeResolved::Platform(telegram("telegram-work", true)),
+            FakeResolved::Platform(Box::new(telegram("telegram-work", true))),
         )]),
         HashMap::new(),
         FakeNames::default(),
@@ -997,11 +1017,15 @@ async fn unknown_paused_and_phone_equality() {
         bot_username: None,
         bot_user_id: None,
         bot_id: None,
+        options: BTreeMap::new(),
     };
     let fx = fixture(
         HashMap::from([
             ("slack".into(), FakeResolved::Paused),
-            ("sendblue".into(), FakeResolved::Platform(sendblue)),
+            (
+                "sendblue".into(),
+                FakeResolved::Platform(Box::new(sendblue)),
+            ),
         ]),
         HashMap::new(),
         FakeNames::default(),

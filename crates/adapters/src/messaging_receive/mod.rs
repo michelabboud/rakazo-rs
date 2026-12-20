@@ -10,9 +10,14 @@
 
 pub mod albums;
 pub mod files;
+pub mod lark;
 pub mod links;
+pub mod linq;
+pub mod linq_whatsapp;
+pub mod sendblue;
 pub mod slack;
 pub mod telegram;
+pub mod whatsapp;
 
 use std::collections::BTreeMap;
 
@@ -28,8 +33,13 @@ pub use albums::{AlbumCollector, AlbumKey, AlbumPart};
 pub enum PlatformFamily {
     Slack,
     Telegram,
-    /// A configured platform whose decoder is another
-    /// package's (MSG-9): nothing is verified or stored.
+    WhatsApp,
+    Sendblue,
+    Linq,
+    LinqWhatsApp,
+    Lark,
+    /// A configured platform with no decoder: nothing is
+    /// verified or stored.
     Other,
 }
 
@@ -63,6 +73,10 @@ pub struct PlatformConfig {
     pub bot_user_id: Option<String>,
     /// Slack bot user id (own-message drops, mention checks).
     pub bot_id: Option<String>,
+    /// Descriptor options beyond the fields above, by
+    /// option name (MSG-9: app secrets, phone numbers,
+    /// base URLs, verification tokens, encrypt key).
+    pub options: std::collections::BTreeMap<String, String>,
 }
 
 /// A webhook refused before any event existed.
@@ -203,6 +217,12 @@ pub struct DecodeCtx<'a> {
     pub installations: &'a dyn SlackInstallations,
     pub names: &'a dyn NameLookup,
     pub budget: DecodeBudget,
+    /// Lark per-process caches (sender names, the bot's
+    /// own id; TS adapter instance state).
+    pub lark: &'a lark::LarkState,
+    /// WhatsApp per-mount identity aliases and routes
+    /// (TS adapter state; MSG-9 identity continuity).
+    pub whatsapp: &'a whatsapp::WhatsAppState,
 }
 
 /// Verifies and decodes one webhook body into events.
@@ -218,8 +238,32 @@ pub async fn decode(
     match platform.family {
         PlatformFamily::Slack => slack::decode(platform, headers, body, now_secs, ctx).await,
         PlatformFamily::Telegram => telegram::decode(platform, headers, body, ctx).await,
+        PlatformFamily::WhatsApp => whatsapp::decode(platform, headers, body, ctx).await,
+        PlatformFamily::Sendblue => sendblue::decode(platform, headers, body).await,
+        PlatformFamily::Linq => linq::decode(platform, headers, body, now_secs).await,
+        PlatformFamily::LinqWhatsApp => {
+            linq_whatsapp::decode(platform, headers, body, now_secs).await
+        }
+        PlatformFamily::Lark => lark::decode(platform, headers, body, now_secs, ctx).await,
         PlatformFamily::Other => Decoded::Refused(Refused::failed()),
     }
+}
+
+/// The parsed JSON body, or the refusal a platform's
+/// adapter answers for unparseable input.
+pub(crate) fn json_body(body: &[u8], bad_json_text: &str) -> Result<serde_json::Value, Decoded> {
+    serde_json::from_slice(body).map_err(|_| {
+        Decoded::Refused(Refused {
+            status: 400,
+            text: bad_json_text.to_owned(),
+        })
+    })
+}
+
+/// A constant-time string compare (never the early-exit
+/// `==` on a presented secret).
+pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
+    crate::messaging_rest::constant_time_eq(left.as_bytes(), right.as_bytes())
 }
 
 /// An integer JSON field (Telegram ids and timestamps).
