@@ -58,6 +58,7 @@ use rakazo_worker::routines;
 use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
 use rakazo_worker::secret_cleanup_pg;
+use rakazo_worker::team_chat;
 use rakazo_worker::telemetry;
 use rakazo_worker::watches;
 
@@ -380,6 +381,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
             ),
         );
+        // MSG-14: the team-chat backup engage job.
+        registry.register(
+            team_chat::ENGAGE_TASK,
+            team_chat::engage_handler(
+                pool.clone(),
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            ),
+        );
         // PAG-17: finished videos are checked by the media.poll
         // job. The deployment's hosted provider comes from the
         // same env names the TS factory reads; a bad configuration
@@ -441,6 +450,15 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // MSG-4 Q17: the stalled-outbound sweep, one page per tick.
     let outbound_sweep = outbound_delivery.map(|delivery| {
         messaging_delivery::spawn_sweep_loop(delivery, Arc::clone(&job_queue), stopping.clone())
+    });
+
+    // MSG-14: the stalled team-chat sweep beside it.
+    let team_chat_sweep = job_queue.pool().map(|pool| {
+        team_chat::spawn_sweep_loop(
+            pool,
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            stopping.clone(),
+        )
     });
 
     // TOOL-32: the control-lease sweep fills gaps the per-lease
@@ -571,6 +589,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("messaging outbound sweep task panicked");
+        }
+    }
+    if let Some(team_chat_sweep) = team_chat_sweep {
+        team_chat_sweep.abort();
+        if let Err(error) = team_chat_sweep.await
+            && !error.is_cancelled()
+        {
+            error!("team chat sweep task panicked");
         }
     }
     if let Some(cloud_agent_reconcile_task) = cloud_agent_reconcile_task {

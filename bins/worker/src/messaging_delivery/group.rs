@@ -403,6 +403,7 @@ impl MessagingDelivery {
                     channel_id: None,
                     linked_chat_claim: true,
                     cross_space_sender_bot_id: Some(&identity.bot_id),
+                    team_chat_claim: None,
                 },
             )
             .await;

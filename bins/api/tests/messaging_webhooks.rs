@@ -1165,7 +1165,7 @@ async fn album_failure_is_shared_then_redelivery_succeeds() {
 #[ignore]
 #[tokio::test]
 async fn archived_channel_bot_is_replaced_once() {
-    use rakazo_api::messaging_webhooks::DbChannelBotResolver;
+    use rakazo_api::team_chat::DbChannelBotResolver;
     use sqlx::postgres::PgPoolOptions;
 
     let url = std::env::var("TEST_DATABASE_URL")

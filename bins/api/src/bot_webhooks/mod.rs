@@ -215,6 +215,7 @@ async fn attempt_deliver(
             attachment_blocks: Vec::new(),
             allow_parallel_run: false,
             owner_chat: true,
+            team_chat_claim: None,
         },
     )
     .await
@@ -223,6 +224,7 @@ async fn attempt_deliver(
         Ok(None) => DeliverAttempt::Ignored,
         Err(DeliverError::ChatMoved) => DeliverAttempt::Moved,
         Err(DeliverError::SpaceDeleting) => DeliverAttempt::SpaceDeleting,
+        Err(DeliverError::ClaimLost) => DeliverAttempt::Ignored,
         Err(DeliverError::Db(error)) => DeliverAttempt::Failed(error.to_string()),
     }
 }

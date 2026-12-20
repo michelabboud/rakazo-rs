@@ -68,6 +68,9 @@ pub struct DeliverInput<'a> {
     /// delivery commits (TS `ownerChat`); without it a private-only
     /// routine set checks the linked chat instead.
     pub owner_chat: bool,
+    /// The team-chat claim (MSG-14 B12): replaces the
+    /// owner/private claim checks inside the transaction.
+    pub team_chat_claim: Option<crate::messaging_turns::TeamChatClaim<'a>>,
 }
 
 /// What one delivery committed.
@@ -91,9 +94,25 @@ pub enum DeliverError {
     /// `OwnerChatMovedError` / `ChatMovedError`): the caller
     /// may deliver once more to the current chat.
     ChatMoved,
+    /// The team-chat claim lost: somebody else holds the
+    /// external message (TS `SendClaimLostError`).
+    ClaimLost,
     /// Storage failure.
     Db(DbError),
 }
+
+impl std::fmt::Display for DeliverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeliverError::SpaceDeleting => f.write_str("space is paused or being deleted"),
+            DeliverError::ChatMoved => f.write_str("owner chat moved"),
+            DeliverError::ClaimLost => f.write_str("team chat claim lost"),
+            DeliverError::Db(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for DeliverError {}
 
 impl From<sqlx::Error> for DeliverError {
     fn from(error: sqlx::Error) -> Self {
@@ -543,7 +562,13 @@ pub async fn deliver(
     // The claim (TS `isOwnerChat` / `isLinkedChat`): checked inside
     // the transaction that writes when the delivery targets the
     // owner's chat or only private routines matched.
-    if (input.owner_chat || private_only)
+    if let Some(claim) = &input.team_chat_claim {
+        if !crate::messaging_turns::apply_team_chat_claim(&mut tx, claim, event_run_id.as_deref())
+            .await?
+        {
+            return Err(DeliverError::ClaimLost);
+        }
+    } else if (input.owner_chat || private_only)
         && !matches_bot_chat(
             &mut tx,
             input.space_id,

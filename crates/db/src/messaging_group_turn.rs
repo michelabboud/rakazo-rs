@@ -77,7 +77,7 @@ impl MessagingGroupsRepository {
             files,
             unavailable: Vec::new(),
         };
-        self.wake_routines_inner(target, &wake, Vec::new(), None)
+        self.wake_routines_inner(target, &wake, Vec::new(), None, None)
             .await
     }
 
@@ -96,16 +96,18 @@ impl MessagingGroupsRepository {
             wake,
             attachment_blocks,
             Some(target.user_id.as_str()),
+            None,
         )
         .await
     }
 
-    async fn wake_routines_inner(
+    pub(crate) async fn wake_routines_inner(
         &self,
         target: &GroupTarget,
         event: &RoutineWakeEvent<'_>,
         attachment_blocks: Vec<Value>,
         member_user_id: Option<&str>,
+        team_chat_claim: Option<crate::messaging_turns::TeamChatClaim<'_>>,
     ) -> std::result::Result<bool, DeliverError> {
         let rows = sqlx::query(
             r#"SELECT r.id, r.name, r.prompt, r."modelProvider", r."modelId",
@@ -208,6 +210,7 @@ impl MessagingGroupsRepository {
                     attachment_blocks: attachment_blocks.clone(),
                     allow_parallel_run: true,
                     owner_chat: false,
+                    team_chat_claim,
                 },
             )
             .await;
@@ -224,6 +227,7 @@ impl MessagingGroupsRepository {
                     }
                     return Ok(true);
                 }
+                Err(DeliverError::ClaimLost) => return Ok(true),
                 Err(DeliverError::ChatMoved) => {
                     // W9: deliver once more to where the chat moved
                     // — but never with files, which were stored for

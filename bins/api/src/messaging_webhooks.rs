@@ -459,13 +459,13 @@ impl InboundSink for SharedSink {
 }
 
 /// The production sink: group events to MSG-12's handler,
-/// direct events to MSG-10's intake; team chat (MSG-14) is
-/// not wired yet and fails, so its webhooks answer 500 and
-/// the platform retries rather than dropping the message.
+/// direct events to MSG-10's intake, team-chat events to
+/// the MSG-14 bridge (one per bot and workspace).
 pub struct MessagingWebhookSink {
     groups: Option<MessagingGroupsState>,
     direct: Option<Arc<crate::messaging_direct::MessagingDirectState>>,
     pool: Option<PgPool>,
+    bridges: StdMutex<HashMap<String, Arc<crate::team_chat::TeamChatBridge>>>,
 }
 
 impl MessagingWebhookSink {
@@ -477,6 +477,7 @@ impl MessagingWebhookSink {
             groups,
             direct,
             pool: None,
+            bridges: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -491,7 +492,48 @@ impl MessagingWebhookSink {
             groups,
             direct,
             pool,
+            bridges: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// The bridge for one bot and connected workspace,
+    /// created once (TS `bridgeFor`): a static bridge
+    /// answers as the configured bot, an installation
+    /// bridge checks its installation stays active.
+    fn bridge_for(
+        &self,
+        direct: &Arc<crate::messaging_direct::MessagingDirectState>,
+        event: &MessagingInboundMessage,
+        bot_id: &str,
+    ) -> Arc<crate::team_chat::TeamChatBridge> {
+        let key = match &event.installation_id {
+            Some(installation_id) => format!("{installation_id}:{bot_id}"),
+            None => format!("static:{bot_id}"),
+        };
+        let mut bridges = self.bridges.lock().expect("bridge cache lock");
+        bridges
+            .entry(key)
+            .or_insert_with(|| {
+                let repo = match &direct.ring {
+                    Some(ring) => rakazo_db::team_chat::TeamChatRepository::with_keyring(
+                        direct.pool.clone(),
+                        Some(ring.clone()),
+                    ),
+                    None => {
+                        rakazo_db::team_chat::TeamChatRepository::new(direct.pool.clone())
+                    }
+                };
+                Arc::new(crate::team_chat::TeamChatBridge::new(
+                    Arc::new(repo),
+                    direct.clone(),
+                    bot_id.to_owned(),
+                    event.installation_id.as_ref().map(|_| {
+                        event.workspace_id.clone().unwrap_or_default()
+                    }),
+                    event.installation_id.clone(),
+                ))
+            })
+            .clone()
     }
 }
 
@@ -526,10 +568,22 @@ impl InboundSink for MessagingWebhookSink {
 
     fn team_chat<'a>(
         &'a self,
-        _event: MessagingInboundMessage,
-        _bot_id: String,
+        event: MessagingInboundMessage,
+        bot_id: String,
     ) -> BoxFuture<'a, Result<(), SinkFailure>> {
-        Box::pin(async { Err(SinkFailure("team chat is not wired yet".into())) })
+        Box::pin(async move {
+            let Some(direct) = &self.direct else {
+                return Err(SinkFailure("team chat is not wired yet".into()));
+            };
+            let bridge = self.bridge_for(direct, &event, &bot_id);
+            match crate::team_chat::handle_team_chat_inbound(&bridge, &event).await? {
+                true => Ok(()),
+                // The mapping dropped the message: the
+                // ordinary inbound path takes it (TS).
+                false if event.is_direct => self.direct(event).await,
+                false => self.group(event).await,
+            }
+        })
     }
 
     fn status<'a>(
@@ -648,7 +702,7 @@ pub fn state_from_env(
         sink,
         installations,
         Arc::new(SlackNameLookup::new()),
-        Arc::new(DbChannelBotResolver { pool }),
+        Arc::new(crate::team_chat::DbChannelBotResolver { pool }),
         team_chat_bot_id,
         Arc::new(|| chrono::Utc::now().timestamp()),
     )
@@ -930,71 +984,6 @@ impl NameLookup for SlackNameLookup {
             }
             cache.insert(cache_key, name.clone());
             Some(name)
-        })
-    }
-}
-
-/// The channel's bot for team chat (W14): the recorded
-/// bot while it is not archived; an archived channel bot
-/// is replaced by the installation bot, once, under the
-/// row lock a conditional update keeps.
-pub struct DbChannelBotResolver {
-    pool: Option<PgPool>,
-}
-
-impl DbChannelBotResolver {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool: Some(pool) }
-    }
-}
-
-impl ChannelBotResolver for DbChannelBotResolver {
-    fn resolve<'a>(
-        &'a self,
-        workspace_id: &'a str,
-        conversation_key: &'a str,
-        installation_bot_id: &'a str,
-    ) -> BoxFuture<'a, Result<String, SinkFailure>> {
-        Box::pin(async move {
-            let Some(pool) = &self.pool else {
-                return Err(SinkFailure("channel bots unavailable".into()));
-            };
-            for _attempt in 0..5 {
-                let row: Option<(String, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-                    r#"SELECT c."botId", b."archivedAt"
-                       FROM external_conversations c
-                       JOIN bots b ON b.id = c."botId"
-                       WHERE c.provider = 'slack' AND c."workspaceId" = $1
-                         AND c."externalKey" = $2"#,
-                )
-                .bind(workspace_id)
-                .bind(conversation_key)
-                .fetch_optional(pool)
-                .await
-                .map_err(|error| SinkFailure(error.to_string()))?;
-                let Some((bot_id, archived_at)) = row else {
-                    return Ok(installation_bot_id.to_owned());
-                };
-                if archived_at.is_none() {
-                    return Ok(bot_id);
-                }
-                let moved = sqlx::query(
-                    r#"UPDATE external_conversations SET "botId" = $1
-                       WHERE provider = 'slack' AND "workspaceId" = $2
-                         AND "externalKey" = $3 AND "botId" = $4"#,
-                )
-                .bind(installation_bot_id)
-                .bind(workspace_id)
-                .bind(conversation_key)
-                .bind(&bot_id)
-                .execute(pool)
-                .await
-                .map_err(|error| SinkFailure(error.to_string()))?;
-                if moved.rows_affected() == 1 {
-                    return Ok(installation_bot_id.to_owned());
-                }
-            }
-            Err(SinkFailure("channel bot kept changing".into()))
         })
     }
 }

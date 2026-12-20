@@ -29,6 +29,7 @@ pub mod member_computer_cleanup;
 pub mod messaging_credential_cleanup;
 pub mod messaging_delivery;
 pub mod messaging_settle;
+pub mod team_chat;
 pub mod page_app_unused;
 pub mod phone_calls;
 pub mod queue;

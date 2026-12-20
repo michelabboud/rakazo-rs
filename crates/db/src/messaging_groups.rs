@@ -913,6 +913,9 @@ async fn queue_invite_in_tx(
 fn deliver_error_into(error: DeliverError, _target: &GroupTarget) -> DbError {
     match error {
         DeliverError::Db(error) => error,
+        DeliverError::ClaimLost => {
+            DbError::from(SqlxError::Protocol("team chat claim lost".to_owned()))
+        }
         DeliverError::ChatMoved => DbError::from(SqlxError::Protocol("bot chat moved".to_owned())),
         DeliverError::SpaceDeleting => {
             DbError::from(SqlxError::Protocol("space deleting".to_owned()))

@@ -607,6 +607,9 @@ impl MessagingDirectState {
                 Err(DeliverError::SpaceDeleting) => {
                     return Ok(DeliverOutcome::SpaceDeleting);
                 }
+                Err(DeliverError::ClaimLost) => {
+                    return Ok(DeliverOutcome::Delivered(stored.unavailable.clone()));
+                }
                 Err(DeliverError::Db(error)) => return Err(db_failure(error)),
             }
         }
@@ -745,6 +748,7 @@ impl MessagingDirectState {
                 channel_id: None,
                 linked_chat_claim: true,
                 cross_space_sender_bot_id: None,
+                team_chat_claim: None,
             },
         )
         .await;

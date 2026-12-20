@@ -358,6 +358,7 @@ fn deliver<'a>(
                     channel_id: None,
                     linked_chat_claim: true,
                     cross_space_sender_bot_id: None,
+                    team_chat_claim: None,
                 },
             )
             .await;

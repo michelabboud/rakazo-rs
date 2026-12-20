@@ -58,6 +58,84 @@ pub struct TurnInput<'a> {
     /// in-transaction cross-space recheck (TS
     /// `crossSpaceSenderBotId`); the message rolls back with it.
     pub cross_space_sender_bot_id: Option<&'a str>,
+    /// The team-chat claim (MSG-14 B12/B15): the external
+    /// message is claimed inside this transaction, so a
+    /// routine wake and the agent run can never both take it.
+    pub team_chat_claim: Option<TeamChatClaim<'a>>,
+}
+
+/// One team-chat claim (TS `claim` in `sendUserMessage`
+/// calls): the external message moves in the run's own
+/// transaction or the whole turn rolls back.
+#[derive(Clone, Copy, Debug)]
+pub enum TeamChatClaim<'a> {
+    /// A message routine took the message (B12): it becomes
+    /// `ignored` with reason `message_routine_wake`.
+    RoutineWake(&'a str),
+    /// The agent run takes the message (B15): it becomes
+    /// `running` under `runId` from one of `from`.
+    AgentRun {
+        external_message_id: &'a str,
+        from: &'a [&'a str],
+    },
+}
+
+impl TeamChatClaim<'_> {
+    fn external_message_id(&self) -> &str {
+        match self {
+            TeamChatClaim::RoutineWake(id) => id,
+            TeamChatClaim::AgentRun {
+                external_message_id,
+                ..
+            } => external_message_id,
+        }
+    }
+}
+
+/// Applies one claim and removes the message's backup job,
+/// in the caller's transaction (TS `claim` + `cancelIn`).
+/// Answers whether the claim landed.
+pub(crate) async fn apply_team_chat_claim(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    claim: &TeamChatClaim<'_>,
+    run_id: Option<&str>,
+) -> Result<bool, DbError> {
+    let applied = match claim {
+        TeamChatClaim::RoutineWake(id) => {
+            sqlx::query(
+                r#"UPDATE external_messages
+                      SET status = 'ignored', "engagementReason" = 'message_routine_wake',
+                          "updatedAt" = now()
+                    WHERE id = $1 AND status = 'deferred'"#,
+            )
+            .bind(id)
+            .execute(&mut **tx)
+            .await?
+        }
+        TeamChatClaim::AgentRun {
+            external_message_id,
+            from,
+        } => {
+            sqlx::query(
+                r#"UPDATE external_messages
+                      SET status = 'running', "runId" = $1, "updatedAt" = now()
+                    WHERE id = $2 AND status = ANY($3)"#,
+            )
+            .bind(run_id)
+            .bind(external_message_id)
+            .bind(from)
+            .execute(&mut **tx)
+            .await?
+        }
+    };
+    if applied.rows_affected() != 1 {
+        return Ok(false);
+    }
+    sqlx::query(crate::queue::CANCEL_JOB_SQL)
+        .bind(format!("team_chat.engage:{}", claim.external_message_id()))
+        .execute(&mut **tx)
+        .await?;
+    Ok(true)
 }
 
 /// One append's outcome (TS `SendUserMessageResult`).
@@ -89,6 +167,9 @@ pub enum TurnError {
     /// whole append rolled back (TS
     /// `CrossSpaceCommunicationBlockedError`).
     CrossSpaceBlocked,
+    /// The team-chat claim lost: somebody else holds the
+    /// external message (TS `SendClaimLostError`).
+    ClaimLost,
     /// Storage failure.
     Db(DbError),
 }
@@ -119,6 +200,7 @@ impl From<DeliverError> for TurnError {
         match error {
             DeliverError::SpaceDeleting => TurnError::SpaceDeleting,
             DeliverError::ChatMoved => TurnError::ChatMoved,
+            DeliverError::ClaimLost => TurnError::ClaimLost,
             DeliverError::Db(error) => TurnError::Db(error),
         }
     }
@@ -205,6 +287,36 @@ pub async fn append_turn(
     }
     let author = reactions::load_author(&mut tx, input.user_id).await?;
     let (mut created_run, mut event_run_id) = (false, None::<String>);
+    if input.create_run && input.allow_parallel_run {
+        // A parallel run starts beside any active run (TS
+        // `allowParallelRun`): always a fresh run.
+        let run_id = reactions::create_task_run(
+            &mut tx,
+            ring,
+            input.space_id,
+            input.bot_id,
+            input.thread_id,
+            input.user_id,
+            input.prompt,
+            input.trigger,
+            &message.id,
+            input
+                .client_nonce
+                .map(|_| format!("send:{}", message.id))
+                .as_deref(),
+            input.model_pin,
+        )
+        .await?;
+        created_run = true;
+        if input.link_message_to_run {
+            sqlx::query(r#"UPDATE messages SET "runId" = $1 WHERE id = $2"#)
+                .bind(&run_id)
+                .bind(&message.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        event_run_id = Some(run_id);
+    }
     if input.create_run && !input.allow_parallel_run {
         // T4/T5: pick the busy run this turn joins or waits behind.
         struct ActiveRun {
@@ -390,6 +502,14 @@ pub async fn append_turn(
     {
         tx.rollback().await.ok();
         return Err(TurnError::ChatMoved);
+    }
+    // The team-chat claim (MSG-14 B12/B15): inside the
+    // run's transaction, after the thread lock.
+    if let Some(claim) = &input.team_chat_claim
+        && !apply_team_chat_claim(&mut tx, claim, event_run_id.as_deref()).await?
+    {
+        tx.rollback().await.ok();
+        return Err(TurnError::ClaimLost);
     }
     assert_bot_chat_open(&mut tx, input.thread_id).await?;
     // T10: the created event, inside the same transaction.
