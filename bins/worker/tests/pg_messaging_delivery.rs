@@ -5,21 +5,25 @@
 //! claim is recovered by the backup drain, and a paused space's row
 //! is held (never posted, job moved out).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use rakazo_adapters::messaging_registry::MessagingRegistry;
+use rakazo_adapters::messaging_rest::MessagingMountOptions;
 use rakazo_adapters::messaging_rest::RequestSpec;
+use rakazo_adapters::messaging_send::PlatformSender;
+use rakazo_adapters::messaging_send::http::{
+    HttpFuture, MultipartRequest, PlatformHttp, RawRequest, RawResponse,
+};
+use rakazo_core::messaging_connections::MessagingConnections;
 use rakazo_db::PgJobQueue;
+use rakazo_db::messaging_connections::PgMessagingConnections;
 use rakazo_db::messaging_outbound::{
     Lane, MessagingOutboundRepository, NewOutboundRow, SEND_MAX_ATTEMPTS,
 };
 use rakazo_worker::dispatch::HandlerOutcome;
-use rakazo_worker::messaging_delivery::{
-    EnvProviderCredentials, MessagingDelivery, MessagingTransport, MultipartRequest, RawRequest,
-    TransportFuture, TransportResponse,
-};
+use rakazo_worker::messaging_delivery::MessagingDelivery;
 use rakazo_worker::queue::WorkerQueue;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -141,8 +145,12 @@ struct LoopbackTransport {
     client: reqwest::Client,
 }
 
-impl MessagingTransport for LoopbackTransport {
-    fn execute(&self, spec: &RequestSpec, timeout: Duration) -> TransportFuture<'_> {
+impl PlatformHttp for LoopbackTransport {
+    fn execute_spec<'a>(
+        &'a self,
+        spec: &'a RequestSpec,
+        timeout: Duration,
+    ) -> HttpFuture<'a, Result<RawResponse, String>> {
         let client = self.client.clone();
         let base = self.base.clone();
         let spec = spec.clone();
@@ -163,11 +171,11 @@ impl MessagingTransport for LoopbackTransport {
                 .json(&spec.body)
                 .send()
                 .await
-                .map_err(|e| format!("loopback request failed: {e}"))?;
+                .map_err(|_| "loopback request failed".to_owned())?;
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            Ok(TransportResponse {
+            Ok(RawResponse {
                 status,
                 retry_after: None,
                 body,
@@ -178,7 +186,7 @@ impl MessagingTransport for LoopbackTransport {
         &'a self,
         request: &'a MultipartRequest,
         timeout: Duration,
-    ) -> TransportFuture<'a> {
+    ) -> HttpFuture<'a, Result<RawResponse, String>> {
         let client = self.client.clone();
         let base = self.base.clone();
         let request = request.clone();
@@ -206,11 +214,11 @@ impl MessagingTransport for LoopbackTransport {
                 .multipart(form)
                 .send()
                 .await
-                .map_err(|e| format!("loopback request failed: {e}"))?;
+                .map_err(|_| "loopback request failed".to_owned())?;
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            Ok(TransportResponse {
+            Ok(RawResponse {
                 status,
                 retry_after: None,
                 body,
@@ -222,7 +230,7 @@ impl MessagingTransport for LoopbackTransport {
         &'a self,
         request: &'a RawRequest,
         timeout: Duration,
-    ) -> TransportFuture<'a> {
+    ) -> HttpFuture<'a, Result<RawResponse, String>> {
         let client = self.client.clone();
         let base = self.base.clone();
         let request = request.clone();
@@ -241,11 +249,11 @@ impl MessagingTransport for LoopbackTransport {
                 .body(request.body)
                 .send()
                 .await
-                .map_err(|e| format!("loopback request failed: {e}"))?;
+                .map_err(|_| "loopback request failed".to_owned())?;
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            Ok(TransportResponse {
+            Ok(RawResponse {
                 status,
                 retry_after: None,
                 body,
@@ -255,18 +263,25 @@ impl MessagingTransport for LoopbackTransport {
 }
 
 fn delivery(pool: PgPool, base: &str) -> MessagingDelivery {
-    MessagingDelivery::new(
-        MessagingOutboundRepository::new(pool),
+    let source: std::collections::BTreeMap<String, String> = [
+        ("TELEGRAM_BOT_TOKEN", "test-token"),
+        ("TELEGRAM_WEBHOOK_SECRET_TOKEN", "test-webhook-secret"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let store: Arc<dyn MessagingConnections> =
+        Arc::new(PgMessagingConnections::new(pool.clone(), "test-key".into()));
+    let registry =
+        Arc::new(MessagingRegistry::new(&source, MessagingMountOptions::default(), store).unwrap());
+    let sender = Arc::new(PlatformSender::new(
+        registry,
         Arc::new(LoopbackTransport {
             base: base.to_owned(),
             client: reqwest::Client::new(),
         }),
-        Arc::new(EnvProviderCredentials::from_map(HashMap::from([(
-            "TELEGRAM_BOT_TOKEN".to_owned(),
-            "test-token".to_owned(),
-        )]))),
-        None,
-    )
+    ));
+    MessagingDelivery::new(MessagingOutboundRepository::new(pool), sender, None)
 }
 
 async fn seed_identity(pool: &PgPool, tag: &str, space_id: &str) -> String {
@@ -513,7 +528,7 @@ async fn pg_messaging_delivery_transient_then_success_with_receipt_merge() {
         vec![dm_row("out-l3-a", "msg:m3:text:0", &identity3, "refused")],
     )
     .await;
-    provider.push_script(vec![(400, None)]).await;
+    provider.push_script(vec![(403, None)]).await;
     drain
         .send_job("out-l3-a", Some((1, SEND_MAX_ATTEMPTS)), &queue)
         .await

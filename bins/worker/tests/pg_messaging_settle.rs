@@ -407,8 +407,26 @@ async fn paused_space_holds_without_attempt() {
     let send = messaging_send_handler(Arc::new(
         rakazo_worker::messaging_delivery::MessagingDelivery::new(
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool.clone()),
-            Arc::new(rakazo_worker::messaging_delivery::HttpMessagingTransport::new()),
-            Arc::new(rakazo_worker::messaging_delivery::EnvProviderCredentials::from_env()),
+            {
+                let source: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+                let registry = Arc::new(
+                    rakazo_adapters::messaging_registry::MessagingRegistry::new(
+                        &source,
+                        rakazo_adapters::messaging_rest::MessagingMountOptions::default(),
+                        Arc::new(
+                            rakazo_db::messaging_connections::PgMessagingConnections::new(
+                                pool.clone(),
+                                String::new(),
+                            ),
+                        ),
+                    )
+                    .unwrap(),
+                );
+                Arc::new(rakazo_adapters::messaging_send::PlatformSender::new(
+                    registry,
+                    Arc::new(rakazo_adapters::messaging_send::ReqwestPlatformHttp::new()),
+                ))
+            },
             None,
         ),
     ));

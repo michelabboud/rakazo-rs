@@ -390,7 +390,7 @@ async fn deliver_thread(
         Ok(None) => {}
         Err(_) => return transient_error("space pause check failed".to_owned()),
     }
-    let provider = provider_of_thread_id(&thread_id);
+    let provider = provider_of_thread_id(&thread_id).to_owned();
     let request = SendRequest {
         provider: provider.clone(),
         thread_id,

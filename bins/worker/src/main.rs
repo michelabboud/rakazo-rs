@@ -325,10 +325,32 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
             )),
         );
+        // MSG-5: the platform registry resolves env mounts,
+        // encrypted deployment connections and Slack workspaces;
+        // invalid platform configuration refuses the start the way
+        // TS composition throws (TELEGRAM_GROUPS, partial Slack trio).
+        let platform_source: std::collections::BTreeMap<String, String> =
+            std::env::vars().collect();
+        let platform_registry = Arc::new(
+            rakazo_adapters::messaging_registry::MessagingRegistry::new(
+                &platform_source,
+                rakazo_adapters::messaging_rest::MessagingMountOptions::default(),
+                Arc::new(
+                    rakazo_db::messaging_connections::PgMessagingConnections::new(
+                        pool.clone(),
+                        std::env::var("ENCRYPTION_KEY").unwrap_or_default(),
+                    ),
+                ),
+            )
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
+        );
+        let platform_sender = Arc::new(rakazo_adapters::messaging_send::PlatformSender::new(
+            platform_registry,
+            Arc::new(rakazo_adapters::messaging_send::ReqwestPlatformHttp::new()),
+        ));
         let delivery = Arc::new(messaging_delivery::MessagingDelivery::new(
             rakazo_db::messaging_outbound::MessagingOutboundRepository::new(pool.clone()),
-            Arc::new(messaging_delivery::HttpMessagingTransport::new()),
-            Arc::new(messaging_delivery::EnvProviderCredentials::from_env()),
+            platform_sender,
             rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
         ));
         registry.register(

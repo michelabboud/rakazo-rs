@@ -528,6 +528,36 @@ impl MessagingRegistry {
         }
     }
 
+    /// The active installation with this id, scoped to the provider
+    /// and caller space (R13/R15), credential opened. The sender's
+    /// authorized resolution path; `None` when nothing eligible
+    /// matches.
+    pub async fn installation_by_id(
+        &self,
+        id: &str,
+        provider: &str,
+        space_id: Option<&str>,
+    ) -> Result<Option<MessagingInstallationRecord>, RegistryError> {
+        self.store
+            .installation_by_id(id, provider, space_id)
+            .await
+            .map_err(|_| RegistryError::Unavailable)
+    }
+
+    /// The active installation for (`provider`, `workspace_id`),
+    /// scoped as [`Self::installation_by_id`].
+    pub async fn installation_by_workspace(
+        &self,
+        provider: &str,
+        workspace_id: &str,
+        space_id: Option<&str>,
+    ) -> Result<Option<MessagingInstallationRecord>, RegistryError> {
+        self.store
+            .installation_by_workspace(provider, workspace_id, space_id)
+            .await
+            .map_err(|_| RegistryError::Unavailable)
+    }
+
     /// Every Slack workspace installation row (R12's listing side),
     /// oldest first. Empty outside workspace mode.
     pub async fn slack_workspaces(
