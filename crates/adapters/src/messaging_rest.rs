@@ -828,11 +828,23 @@ pub fn telegram_groups_enabled(setting: Option<&str>) -> MessagingRestResult<boo
 }
 
 /// One extra named Telegram bot (TELEGRAM_BOT_TOKEN_<NAME> + secret pair).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` redacts both secrets (MSG-1 Access): credentials must
+/// never reach logs or test output through formatting.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TelegramBotCredentials {
     pub name: String,
     pub bot_token: String,
     pub webhook_secret: String,
+}
+
+impl std::fmt::Debug for TelegramBotCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramBotCredentials")
+            .field("name", &self.name)
+            .field("bot_token", &"<redacted>")
+            .field("webhook_secret", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Extra Telegram bots from the source map; a name without a secret stays off.
@@ -870,12 +882,27 @@ pub fn telegram_bots_from_env(env: &BTreeMap<String, String>) -> Vec<TelegramBot
 }
 
 /// One extra Photon project (PHOTON_PROJECT_ID_<NAME> + secret pair).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` redacts both secrets (MSG-1 Access).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PhotonProjectCredentials {
     pub name: String,
     pub project_id: String,
     pub project_secret: String,
     pub webhook_secret: Option<String>,
+}
+
+impl std::fmt::Debug for PhotonProjectCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhotonProjectCredentials")
+            .field("name", &self.name)
+            .field("project_id", &self.project_id)
+            .field("project_secret", &"<redacted>")
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Extra Photon projects from the source map; `<NAME>` becomes provider `photon-<name>`.
@@ -1260,7 +1287,9 @@ pub fn verify_lark_webhook(payload: &Value, verification_token: &str) -> bool {
 
 /// Parsed platform credentials (TS `MessagingEnvironmentValues`). String
 /// options are keyed by TS option name and hold cleaned values only.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// `Debug` redacts every option value (MSG-1 Access): the map is
+/// mostly secrets, so only its keys are ever printed.
+#[derive(Clone, Default, PartialEq)]
 pub struct MessagingEnvironment {
     pub api_url: Option<String>,
     /// Ingress public origin supplied by the caller, else `api_url` (TS fallback).
@@ -1269,6 +1298,19 @@ pub struct MessagingEnvironment {
     pub telegram_bots: Vec<TelegramBotCredentials>,
     pub photon_projects: Vec<PhotonProjectCredentials>,
     pub whatsapp_media_max_bytes: u64,
+}
+
+impl std::fmt::Debug for MessagingEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessagingEnvironment")
+            .field("api_url", &self.api_url)
+            .field("inbound_origin", &self.inbound_origin)
+            .field("value_keys", &self.values.keys().collect::<Vec<_>>())
+            .field("telegram_bots", &self.telegram_bots)
+            .field("photon_projects", &self.photon_projects)
+            .field("whatsapp_media_max_bytes", &self.whatsapp_media_max_bytes)
+            .finish()
+    }
 }
 
 impl MessagingEnvironment {
@@ -1334,6 +1376,9 @@ pub struct MessagingMountOptions {
     pub sendblue_base_url: Option<String>,
     pub linq_base_url: Option<String>,
     pub linq_whatsapp_base_url: Option<String>,
+    /// Bot API origin for the Telegram `getMe` link-address lookup;
+    /// production leaves this unset (the fixed Telegram origin).
+    pub telegram_base_url: Option<String>,
 }
 
 /// Telegram adapter mode (TS: auto long-polls only for the inbound owner).
@@ -1353,7 +1398,11 @@ impl TelegramMode {
 }
 
 /// Resolved per-platform configuration (the mount-time half of each TS definition).
-#[derive(Clone, Debug, PartialEq)]
+/// `Debug` redacts every credential field (MSG-1 Access): only
+/// displayable facts (line numbers, flags, origins) ever print.
+/// Public addresses are not secrets and stay visible, matching
+/// `MountedPlatform.address`.
+#[derive(Clone, PartialEq)]
 pub enum PlatformConfig {
     Sendblue {
         api_key_id: String,
@@ -1415,6 +1464,117 @@ pub enum PlatformConfig {
         webhook_secret: Option<String>,
         poll_inbound_messages: bool,
     },
+}
+
+impl std::fmt::Debug for PlatformConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = "<redacted>";
+        match self {
+            Self::Sendblue {
+                phone_number,
+                status_callback_url,
+                base_url,
+                ..
+            } => f
+                .debug_struct("Sendblue")
+                .field("api_key_id", &redacted)
+                .field("api_secret", &redacted)
+                .field("signing_secret", &redacted)
+                .field("phone_number", phone_number)
+                .field("status_callback_url", status_callback_url)
+                .field("base_url", base_url)
+                .finish(),
+            Self::Slack { .. } => f
+                .debug_struct("Slack")
+                .field("bot_token", &redacted)
+                .field("signing_secret", &redacted)
+                .finish(),
+            Self::Teams { app_type, .. } => f
+                .debug_struct("Teams")
+                .field("app_id", &redacted)
+                .field("app_password", &redacted)
+                .field("app_tenant_id", &redacted)
+                .field("app_type", app_type)
+                .finish(),
+            Self::Whatsapp {
+                bot_username,
+                media_max_bytes,
+                api_url,
+                ..
+            } => f
+                .debug_struct("Whatsapp")
+                .field("access_token", &redacted)
+                .field("phone_number_id", &redacted)
+                .field("app_secret", &redacted)
+                .field("verify_token", &redacted)
+                .field("api_url", api_url)
+                .field("bot_username", bot_username)
+                .field("media_max_bytes", media_max_bytes)
+                .finish(),
+            Self::Telegram { groups, mode, .. } => f
+                .debug_struct("Telegram")
+                .field("bot_token", &redacted)
+                .field("webhook_secret", &redacted)
+                .field("groups", groups)
+                .field("mode", mode)
+                .finish(),
+            Self::Lark { domain, .. } => f
+                .debug_struct("Lark")
+                .field("app_id", &redacted)
+                .field("app_secret", &redacted)
+                .field("verification_token", &redacted)
+                .field("encrypt_key", &redacted)
+                .field("domain", domain)
+                .finish(),
+            Self::Linq {
+                phone_number,
+                base_url,
+                ..
+            } => f
+                .debug_struct("Linq")
+                .field("api_key", &redacted)
+                .field("signing_secret", &redacted)
+                .field("phone_number", phone_number)
+                .field("base_url", base_url)
+                .finish(),
+            Self::LinqWhatsApp {
+                phone_number,
+                allowed_markets,
+                base_url,
+                signing_secrets,
+                allowed_recipients,
+                ..
+            } => f
+                .debug_struct("LinqWhatsApp")
+                .field("api_key", &redacted)
+                .field(
+                    "signing_secrets",
+                    &signing_secrets.iter().map(|_| redacted).collect::<Vec<_>>(),
+                )
+                .field("phone_number", phone_number)
+                .field("allowed_markets", allowed_markets)
+                .field(
+                    "allowed_recipients",
+                    &allowed_recipients.as_ref().map(|_| "<redacted>"),
+                )
+                .field("base_url", base_url)
+                .finish(),
+            Self::Photon {
+                poll_inbound_messages,
+                webhook_secret,
+                ..
+            } => f
+                .debug_struct("Photon")
+                .field("project_id", &redacted)
+                .field("project_secret", &redacted)
+                .field(
+                    "webhook_secret",
+                    &webhook_secret.as_ref().map(|_| "<redacted>"),
+                )
+                .field("poll_inbound_messages", poll_inbound_messages)
+                .finish(),
+        }
+    }
 }
 
 /// One mounted platform (TS `MessagingPlatform` descriptor half; `adapter`

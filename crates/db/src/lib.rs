@@ -64,6 +64,7 @@ pub mod member_computers;
 pub mod memory_queue;
 pub mod messaging_accounts;
 pub mod messaging_commands;
+pub mod messaging_connections;
 pub mod messaging_delivery_status;
 pub mod messaging_group_turn;
 pub mod messaging_groups;

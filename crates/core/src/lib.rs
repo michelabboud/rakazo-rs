@@ -31,6 +31,7 @@ pub mod inbound_files;
 pub mod instruction_diff;
 pub mod messages;
 pub mod messaging_commands;
+pub mod messaging_connections;
 pub mod node;
 pub mod phone_numbers;
 pub mod realtime_voice;

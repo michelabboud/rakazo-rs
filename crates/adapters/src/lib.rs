@@ -22,6 +22,8 @@ pub mod mailer;
 pub mod media;
 pub mod memory_providers;
 pub mod messaging_receive;
+pub mod messaging_registry;
+pub mod messaging_settings;
 pub mod messaging_rest;
 pub mod messaging_twa;
 pub mod models;
