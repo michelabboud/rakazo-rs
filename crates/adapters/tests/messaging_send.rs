@@ -27,8 +27,8 @@ use rakazo_adapters::messaging_send::{
     PlatformSender, ReqwestPlatformHttp, SendError, SendFile, SendRequest,
 };
 use rakazo_core::messaging_connections::{
-    MessagingConnections, MessagingConnectionsFuture,
-    MessagingInstallationRecord, MessagingInstallationSummary, ProviderConfigRecord,
+    MessagingConnections, MessagingConnectionsFuture, MessagingInstallationRecord,
+    MessagingInstallationSummary, ProviderConfigRecord,
 };
 
 const TOKENS: [&str; 8] = [
@@ -1240,7 +1240,7 @@ async fn paused_linq_whatsapp_and_live_text_compat() {
     assert_eq!(sent.handle, "lw-msg-1");
     let calls = http.calls();
     assert!(
-        calls[0].url.contains("/chats/+37250000007/messages"),
+        calls[0].url.contains("/chats/%2B37250000007/messages"),
         "{}",
         calls[0].url
     );

@@ -14,12 +14,15 @@
 //! and structural splitting stay MSG-25.
 
 pub mod http;
+pub mod lark;
+pub mod linq;
+pub mod linq_whatsapp;
 pub mod sendblue;
 pub mod slack;
 pub mod telegram;
 pub mod whatsapp;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -132,6 +135,12 @@ pub struct HistoryMessage {
     pub sent_at_ms: Option<i64>,
 }
 
+/// Tenant-token cache state (MSG-6 L9 in `lark.rs`).
+pub(super) struct LarkTokenState {
+    pub(super) token: Option<String>,
+    pub(super) expires_at: Option<Instant>,
+}
+
 /// Per-channel Slack name cache state (P16 in `slack.rs`).
 pub(super) struct SlackNameState {
     pub(super) name: Option<String>,
@@ -144,6 +153,8 @@ pub struct PlatformSender {
     registry: Arc<MessagingRegistry>,
     http: Arc<dyn PlatformHttp>,
     slack_names: Mutex<HashMap<String, Arc<tokio::sync::Mutex<SlackNameState>>>>,
+    lark_token_state: tokio::sync::Mutex<LarkTokenState>,
+    lark_direct_chats: Mutex<HashSet<String>>,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -153,6 +164,11 @@ impl PlatformSender {
             registry,
             http,
             slack_names: Mutex::new(HashMap::new()),
+            lark_token_state: tokio::sync::Mutex::new(LarkTokenState {
+                token: None,
+                expires_at: None,
+            }),
+            lark_direct_chats: Mutex::new(HashSet::new()),
             clock: Arc::new(Instant::now),
         }
     }
@@ -241,14 +257,22 @@ impl PlatformSender {
                 self.sendblue_send(&resolved, request.body, request.address, request.file)
                     .await
             }
-            "linq-whatsapp" => {
-                self.linq_whatsapp_text(
+            "linq" => {
+                self.linq_send(
                     &resolved,
                     request.body,
-                    request.address,
+                    request.file,
                     request.idempotency_key,
                 )
                 .await
+            }
+            "linq-whatsapp" => {
+                self.linq_whatsapp_send(&resolved, request.body, request.idempotency_key)
+                    .await
+            }
+            "lark" => {
+                self.lark_send(&resolved, request.body, request.idempotency_key)
+                    .await
             }
             _ => Err(SendError::transient(format!(
                 "provider {provider} has no live send path"
@@ -301,7 +325,14 @@ impl PlatformSender {
             (PlatformConfig::Sendblue { phone_number, .. }, _) => Ok(
                 crate::messaging_rest::encode_sendblue_thread_id(phone_number, Some(address), None),
             ),
-            (PlatformConfig::LinqWhatsApp { .. }, _) => Ok(address.to_owned()),
+            (PlatformConfig::Linq { .. }, _) => Ok(crate::messaging_rest::encode_linq_thread_id(
+                "",
+                Some(address),
+            )),
+            (PlatformConfig::LinqWhatsApp { .. }, _) => Err(SendError::permanent(
+                "Linq WhatsApp is reply-only; wait for an inbound customer message before sending.",
+            )),
+            (PlatformConfig::Lark { .. }, _) => self.lark_open_direct(mount, address).await,
             _ => Err(SendError::transient(format!(
                 "Unknown messaging provider: {provider}"
             ))),
@@ -328,6 +359,7 @@ impl PlatformSender {
 
     async fn typing_receipt(&self, resolved: &ResolvedThread) -> Result<(), SendError> {
         match resolved.mount.provider.as_str() {
+            "linq" => self.linq_typing(resolved).await,
             "telegram" => self.telegram_typing(resolved).await,
             "sendblue" => self.sendblue_typing(resolved).await,
             _ => Ok(()),
@@ -422,43 +454,21 @@ impl PlatformSender {
             .can_send_direct(provider, address, last_inbound_at)
             .await
     }
+}
 
-    /// Linq WhatsApp text compat (MSG-6 replaces): the adapter
-    /// posts text parts only, files dropped (MSG-4's reading).
-    async fn linq_whatsapp_text(
-        &self,
-        resolved: &ResolvedThread,
-        body: &str,
-        address: Option<&str>,
-        idempotency_key: Option<&str>,
-    ) -> Result<SentMessage, SendError> {
-        let PlatformConfig::LinqWhatsApp {
-            api_key, base_url, ..
-        } = &resolved.mount.config
-        else {
-            return Err(SendError::transient("provider configuration unavailable"));
-        };
-        let chat_id = address
-            .map(str::to_owned)
-            .unwrap_or_else(|| suffix(&resolved.native_thread_id).to_owned());
-        let spec = crate::messaging_rest::linq_whatsapp_post_message(
-            base_url.as_deref(),
-            api_key,
-            &chat_id,
-            body,
-            idempotency_key,
-        )
-        .map_err(|_| SendError::transient("linq-whatsapp message cannot be built"))?;
-        let resp = self
-            .http
-            .execute_spec(&spec, http::DEFAULT_SEND_TIMEOUT)
-            .await
-            .map_err(|_| SendError::transient("provider request failed"))?;
-        whatsapp::classify_whatsapp(&resp).map(|answer| SentMessage {
-            handle: spec.response_handle(&answer).unwrap_or_default(),
-            transport: None,
-        })
+/// Percent-encodes a URL path segment (chat ids ride paths):
+/// unreserved bytes pass, everything else is `%XX`.
+pub(super) fn pct_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
     }
+    out
 }
 
 /// Registry failures onto send errors (P1): paused stays paused,
