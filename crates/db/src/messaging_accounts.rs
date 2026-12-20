@@ -36,7 +36,7 @@ pub struct MessagingIdentity {
     pub bot_id: String,
 }
 
-fn identity_from(row: &sqlx::postgres::PgRow) -> Result<MessagingIdentity> {
+pub(crate) fn identity_from(row: &sqlx::postgres::PgRow) -> Result<MessagingIdentity> {
     Ok(MessagingIdentity {
         id: column(row, "id")?,
         provider: column(row, "provider")?,
@@ -53,7 +53,7 @@ fn identity_from(row: &sqlx::postgres::PgRow) -> Result<MessagingIdentity> {
     })
 }
 
-const IDENTITY_COLUMNS: &str = r#"id, provider, address, "displayName", "dmThreadId",
+pub(crate) const IDENTITY_COLUMNS: &str = r#"id, provider, address, "displayName", "dmThreadId",
     "lastInboundAt", "outboundSinceInbound", "capReleaseHandle", "installationId",
     "userId", "spaceId", "botId""#;
 
@@ -131,7 +131,7 @@ pub async fn shared_bot_messaging_identity(
 
 /// Whether a person may link a chat app to a bot now,
 /// holding the bot row `FOR SHARE` (TS `lockLinkableBot`).
-async fn lock_linkable_bot(
+pub async fn lock_linkable_bot(
     tx: &mut PgConnection,
     bot_id: &str,
     space_id: &str,
@@ -162,6 +162,37 @@ async fn lock_linkable_bot(
     .fetch_optional(&mut *tx)
     .await?;
     Ok(member.is_some())
+}
+
+/// `shared_bot_messaging_identity` inside a caller's
+/// transaction (the connection-accept write, A22).
+pub async fn shared_bot_messaging_identity_in(
+    tx: &mut PgConnection,
+    bot_id: &str,
+) -> Result<Option<MessagingIdentity>> {
+    let bot: Option<(String, String)> =
+        sqlx::query_as(r#"SELECT "userId", "conversationMode" FROM bots WHERE id = $1"#)
+            .bind(bot_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((owner_user_id, mode)) = bot else {
+        return Ok(None);
+    };
+    if mode == "private" {
+        return Ok(None);
+    }
+    let row = sqlx::query(sqlx::AssertSqlSafe(
+        format!(
+            r#"SELECT {IDENTITY_COLUMNS} FROM messaging_identities
+           WHERE "botId" = $1 AND "userId" = $2"#
+        )
+        .as_str(),
+    ))
+    .bind(bot_id)
+    .bind(&owner_user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    row.as_ref().map(identity_from).transpose()
 }
 
 /// Advances `lastInboundAt` monotonically (TS
@@ -271,6 +302,7 @@ fn strip_start_command(text: &str) -> Option<&str> {
 }
 
 /// One redemption's result (TS `RedeemedMessagingLink`).
+#[derive(Debug)]
 pub struct RedeemedLink {
     pub identity_id: String,
     pub user_id: String,
@@ -282,6 +314,7 @@ pub struct RedeemedLink {
 
 /// How a presented code ended (TS returns the link, the
 /// string `"refused"`, or `null`).
+#[derive(Debug)]
 pub enum RedeemOutcome {
     Linked(RedeemedLink),
     /// A real code that could not link now: a link attempt
@@ -368,7 +401,7 @@ pub async fn redeem_link_code(pool: &PgPool, request: RedeemRequest<'_>) -> Resu
     outcome
 }
 
-fn is_unique_violation(error: &DbError) -> bool {
+pub(crate) fn is_unique_violation(error: &DbError) -> bool {
     match error {
         DbError::Sqlx(sqlx_error) => sqlx_error
             .as_database_error()

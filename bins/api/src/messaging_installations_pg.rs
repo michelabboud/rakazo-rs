@@ -32,7 +32,9 @@ const PROVIDER: &str = "slack";
 const INSTALL_SESSION_MINUTES: i64 = 15;
 
 fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 /// Everything the Postgres installations routes need.
@@ -68,8 +70,8 @@ impl InstallPgDeps {
             env_nonempty("SLACK_SIGNING_SECRET"),
         ) {
             (Some(client_id), Some(client_secret), Some(_signing)) => {
-                let api_url = env_nonempty("API_URL")
-                    .unwrap_or_else(|| "http://127.0.0.1:3100".to_owned());
+                let api_url =
+                    env_nonempty("API_URL").unwrap_or_else(|| "http://127.0.0.1:3100".to_owned());
                 let mut config = SlackInstallConfig::new(client_id, client_secret);
                 config.redirect_uri = format!(
                     "{}/api/v1/messaging/install/slack/callback",
@@ -97,9 +99,9 @@ impl InstallPgDeps {
 /// answers everything as before.
 pub fn messaging_router(pool: &Option<PgPool>) -> Router {
     match pool {
-        Some(pool) => crate::rpc_messaging2::router_without_installations().merge(router(
-            Arc::new(InstallPgDeps::from_env(pool.clone())),
-        )),
+        Some(pool) => crate::rpc_messaging2::router_without_installations_and_accounts()
+            .merge(router(Arc::new(InstallPgDeps::from_env(pool.clone()))))
+            .merge(crate::messaging_accounts_pg::router(pool.clone())),
         None => crate::rpc_messaging2::router(),
     }
 }
@@ -196,7 +198,9 @@ fn parse_input<T: DeserializeOwned>(body: &Bytes) -> Result<T, RpcError> {
 }
 
 fn require_actor(actor: Option<Extension<ActorContext>>) -> Result<ActorContext, RpcError> {
-    actor.map(|Extension(ctx)| ctx).ok_or_else(RpcError::unauthorized)
+    actor
+        .map(|Extension(ctx)| ctx)
+        .ok_or_else(RpcError::unauthorized)
 }
 
 fn db_error(error: rakazo_db::error::DbError) -> RpcError {
@@ -235,27 +239,26 @@ async fn installations_list(
         );
     }
     let user_id = ctx.actor.user_id.as_str();
-    let listed = match rakazo_db::messaging_installations::list_installations(
-        &deps.pool,
-        user_id,
-        PROVIDER,
-    )
-    .await
-    {
-        Ok(listed) => listed,
-        Err(err) => return error_response(db_error(err)),
-    };
-    let mut bots =
-        match rakazo_db::messaging_installations::own_bots(&deps.pool, user_id).await {
-            Ok(bots) => bots,
+    let listed =
+        match rakazo_db::messaging_installations::list_installations(&deps.pool, user_id, PROVIDER)
+            .await
+        {
+            Ok(listed) => listed,
             Err(err) => return error_response(db_error(err)),
         };
+    let mut bots = match rakazo_db::messaging_installations::own_bots(&deps.pool, user_id).await {
+        Ok(bots) => bots,
+        Err(err) => return error_response(db_error(err)),
+    };
     // Current bots first, then by space name (I16); the
     // stable sort keeps name order within each group.
     let current: std::collections::HashSet<&str> =
         listed.iter().map(|row| row.bot_id.as_str()).collect();
     bots.sort_by(|a, b| {
-        match (current.contains(a.id.as_str()), current.contains(b.id.as_str())) {
+        match (
+            current.contains(a.id.as_str()),
+            current.contains(b.id.as_str()),
+        ) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             _ => a
@@ -284,8 +287,7 @@ async fn installations_list(
             bot_id: Id::new(row.bot_id.clone()).expect("bot id from the database"),
             bot_name: row.bot_name.clone(),
             bots: Some(
-                bots
-                    .iter()
+                bots.iter()
                     .filter(|bot| bot.space_id == row.space_id)
                     .map(bot_choice)
                     .collect(),
@@ -350,13 +352,7 @@ async fn installations_start(
     let digest = install_state_digest(&state);
     let expires_at = chrono::Utc::now() + chrono::Duration::minutes(INSTALL_SESSION_MINUTES);
     if let Err(err) = rakazo_db::messaging_installations::create_session(
-        &deps.pool,
-        &digest,
-        PROVIDER,
-        &space_id,
-        user_id,
-        &bot_row,
-        expires_at,
+        &deps.pool, &digest, PROVIDER, &space_id, user_id, &bot_row, expires_at,
     )
     .await
     {
@@ -407,10 +403,7 @@ async fn installations_complete(
     let user_id = ctx.actor.user_id.as_str();
     let digest = install_state_digest(&parsed.state);
     let claimed = match rakazo_db::messaging_installations::claim_session(
-        &deps.pool,
-        &digest,
-        user_id,
-        PROVIDER,
+        &deps.pool, &digest, user_id, PROVIDER,
     )
     .await
     {
@@ -421,10 +414,7 @@ async fn installations_complete(
         return error_response(refused());
     };
     let available = match rakazo_db::messaging_installations::bot_still_available(
-        &deps.pool,
-        user_id,
-        &space_id,
-        &bot_id,
+        &deps.pool, user_id, &space_id, &bot_id,
     )
     .await
     {
@@ -583,7 +573,10 @@ async fn installations_set_bot(
 
 /// The Slack callback (I24): see the browser back to the
 /// web app's callback page with the query unchanged.
-async fn slack_callback(State(deps): State<Arc<InstallPgDeps>>, RawQuery(query): RawQuery) -> Response {
+async fn slack_callback(
+    State(deps): State<Arc<InstallPgDeps>>,
+    RawQuery(query): RawQuery,
+) -> Response {
     let base = format!(
         "{}/messaging/slack/callback",
         deps.web_origin.trim_end_matches('/')

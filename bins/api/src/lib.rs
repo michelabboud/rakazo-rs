@@ -51,6 +51,7 @@ pub mod messaging_handoff;
 pub mod messaging_intake;
 pub mod messaging_media;
 pub mod messaging_groups;
+pub mod messaging_accounts_pg;
 pub mod messaging_installations_pg;
 pub mod messaging_receipts;
 pub mod messaging_webhook_registry;
