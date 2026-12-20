@@ -54,6 +54,10 @@ pub struct TurnInput<'a> {
     /// The T9 claim: the delivery must still reach this
     /// chat inside the transaction (TS `isLinkedChat`).
     pub linked_chat_claim: bool,
+    /// A sender bot in another space (MSG-7 peer fanout): the
+    /// in-transaction cross-space recheck (TS
+    /// `crossSpaceSenderBotId`); the message rolls back with it.
+    pub cross_space_sender_bot_id: Option<&'a str>,
 }
 
 /// One append's outcome (TS `SendUserMessageResult`).
@@ -81,6 +85,10 @@ pub enum TurnError {
     /// The chat moved under the read target (T9 claim or
     /// the open-chat check): roll back, deliver elsewhere.
     ChatMoved,
+    /// The cross-space sender may not reach this bot; the
+    /// whole append rolled back (TS
+    /// `CrossSpaceCommunicationBlockedError`).
+    CrossSpaceBlocked,
     /// Storage failure.
     Db(DbError),
 }
@@ -180,6 +188,21 @@ pub async fn append_turn(
         input.client_nonce,
     )
     .await?;
+    // The cross-space recheck rides the transaction (TS
+    // sendUserMessage): a revocation between the caller's
+    // pre-check and here still rolls the message back.
+    if let Some(sender_bot) = input.cross_space_sender_bot_id
+        && !crate::messaging_commands::cross_space_communication_allowed(
+            &mut tx,
+            sender_bot,
+            input.bot_id,
+        )
+        .await
+        .map_err(TurnError::from)?
+    {
+        tx.rollback().await.ok();
+        return Err(TurnError::CrossSpaceBlocked);
+    }
     let author = reactions::load_author(&mut tx, input.user_id).await?;
     let (mut created_run, mut event_run_id) = (false, None::<String>);
     if input.create_run && !input.allow_parallel_run {

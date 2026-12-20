@@ -141,8 +141,7 @@ fn is_reaction(role: &str, reply_to: Option<&str>, reply_quotes: &Value, blocks:
     }
     let block = &blocks[0];
     text_field(block, "kind") == Some("text")
-        && text_field(block, "text")
-            .is_some_and(|text| MESSAGE_REACTIONS.contains(&text))
+        && text_field(block, "text").is_some_and(|text| MESSAGE_REACTIONS.contains(&text))
 }
 
 /// TS `waitsOnAnotherMember`.
@@ -160,22 +159,20 @@ async fn waits_on_another_member(
     let Some(run_id) = run_id else {
         return Ok(false);
     };
-    let all_questions = blocks.iter().all(|block| {
-        text_field(block, "kind") == Some("ask") && is_text_answerable_ask(block)
-    });
-    let any_open = blocks
+    let all_questions = blocks
         .iter()
-        .any(|block| text_field(block, "kind") == Some("ask") && text_field(block, "status") != Some("answered"));
+        .all(|block| text_field(block, "kind") == Some("ask") && is_text_answerable_ask(block));
+    let any_open = blocks.iter().any(|block| {
+        text_field(block, "kind") == Some("ask") && text_field(block, "status") != Some("answered")
+    });
     if !all_questions || !any_open {
         return Ok(false);
     }
-    let row = sqlx::query(
-        r#"SELECT "userId", status FROM runs WHERE id = $1 AND "spaceId" = $2"#,
-    )
-    .bind(run_id)
-    .bind(space_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row = sqlx::query(r#"SELECT "userId", status FROM runs WHERE id = $1 AND "spaceId" = $2"#)
+        .bind(run_id)
+        .bind(space_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     Ok(row.is_some_and(|row| {
         row.get::<String, _>("status") == "waiting_input"
             && row.get::<String, _>("userId") != answered_by
@@ -374,7 +371,8 @@ pub async fn retire_waiting_question_in(
     // the cancel in the same transaction).
     for (message_id, edited) in &questions {
         let edited_value = Value::Array(edited.clone());
-        let sealed_text = crate::run_history::seal_blocks(ring, space_id, thread_id, message_id, &edited_value);
+        let sealed_text =
+            crate::run_history::seal_blocks(ring, space_id, thread_id, message_id, &edited_value);
         let sealed_blocks: Value =
             serde_json::from_str(&sealed_text).unwrap_or_else(|_| edited_value.clone());
         sqlx::query("UPDATE messages SET blocks = $1 WHERE id = $2")
@@ -409,6 +407,9 @@ pub async fn retire_waiting_question_in(
     if cancelled.rows_affected() != 1 {
         return Ok(false);
     }
+    // MSG-7 R20: the typed-answer retirement is a cancellation
+    // transition; its reply job is due now, in this transaction.
+    crate::run_cancellation::schedule_reply_job(tx, run_id, "cancelled").await?;
     sqlx::query(
         r#"DELETE FROM external_effects
            WHERE "runId" = $1 AND kind = 'runtime_checkpoint' AND status = 'runtime_checkpoint'"#,
@@ -461,13 +462,13 @@ pub async fn handle_text_send_in(
         return Ok(outcome);
     }
     let targeted_run: Option<String> = match input.reply_to_message_id {
-        Some(reply_to) => sqlx::query_scalar(
-            r#"SELECT "runId" FROM messages WHERE id = $1 AND "threadId" = $2"#,
-        )
-        .bind(reply_to)
-        .bind(input.thread_id)
-        .fetch_optional(&mut *tx)
-        .await?,
+        Some(reply_to) => {
+            sqlx::query_scalar(r#"SELECT "runId" FROM messages WHERE id = $1 AND "threadId" = $2"#)
+                .bind(reply_to)
+                .bind(input.thread_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        }
         None => None,
     };
     let waiting = sqlx::query(

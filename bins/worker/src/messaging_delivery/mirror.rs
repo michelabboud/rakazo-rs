@@ -2,13 +2,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use rakazo_adapters::messaging_rest::{PLATFORM_DESCRIPTORS, split_outbound_body};
-use rakazo_contracts::ids::RunStatus;
 use rakazo_db::content_read::{ContentSource, open_json};
 use rakazo_db::messaging_outbound::{Lane, NewOutboundRow};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 
 use super::MessagingDelivery;
+use super::asks::{ExtractOptions, extract_artifact_ids, extract_text};
+use super::run_source::{Decision, RunContext};
 use crate::{
     dispatch::{HandlerOutcome, JobHandler},
     queue::WorkerQueue,
@@ -20,10 +21,11 @@ pub fn reply_job_key(run_id: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// deliverRun materialization (TS messaging-delivery.ts `deliverRun` /
-// `recordDirectRun`, terminal 1:1 path). Channel/team-chat/delegated
-// lanes and file attachments remain deferred; a channel source stays
-// in the app instead of posting to a direct chat (TS keeps it too).
+// deliverRun materialization (TS messaging-delivery.ts
+// `deliverRun` / `recordDirectRun` / `recordReplies`, MSG-7):
+// the dispatch lives in `run_source`, group posts in
+// `group`, ask text in `asks`. Team-chat answers are
+// MSG-16's; their call sites here record nothing yet.
 // ---------------------------------------------------------------------------
 
 fn code_skip_ranges(text: &str) -> Vec<(usize, usize)> {
@@ -163,9 +165,11 @@ pub fn page_links_as_titles(text: &str, link: Option<PageLinkRenderer<'_>>) -> S
 }
 
 /// Pages the run's replies already link by name (TS `linkedPageIds`).
-fn linked_page_ids(blocks_per_message: &[Value]) -> std::collections::HashSet<String> {
+pub(super) fn linked_page_ids(
+    opened: &[(String, Value, Option<String>)],
+) -> std::collections::HashSet<String> {
     let mut ids = std::collections::HashSet::new();
-    for blocks in blocks_per_message {
+    for (_, blocks, _) in opened {
         let Some(blocks) = blocks.as_array() else {
             continue;
         };
@@ -199,67 +203,28 @@ fn linked_page_ids(blocks_per_message: &[Value]) -> std::collections::HashSet<St
     ids
 }
 
-/// TS `extractText` for the terminal 1:1 path (asks off): text with
-/// page links titled, products as lines, app cards as one line, page
-/// blocks as their link/title when not already linked.
+/// TS `extractText` for the 1:1 path with app cards (the
+/// pre-MSG-7 terminal shape; the full options live in
+/// `asks::extract_text`).
 pub(super) fn extract_outbound_text(
     blocks: &Value,
     linked_pages: &std::collections::HashSet<String>,
     page_link: Option<PageLinkRenderer<'_>>,
     app_url: Option<&str>,
 ) -> String {
-    let Some(blocks) = blocks.as_array() else {
-        return String::new();
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for block in blocks {
-        match block.get("kind").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    parts.push(page_links_as_titles(text, page_link));
-                }
-            }
-            Some("products") => parts.extend(rakazo_core::messages::product_text::product_text_lines(block)),
-            Some("app") => {
-                parts.push(match app_url {
-                    Some(url) => format!("A connected app sent a card. Open it in the app: {url}"),
-                    None => "A connected app sent a card. (Open it in the app.)".to_owned(),
-                });
-            }
-            Some("page") => {
-                let title = block.get("title").and_then(Value::as_str);
-                let page_id = block.get("pageId").and_then(Value::as_str);
-                if let (Some(title), Some(page_id)) = (title, page_id)
-                    && !linked_pages.contains(page_id)
-                {
-                    parts.push(match page_link {
-                        Some(render) => render(title, page_id),
-                        None => title.to_owned(),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    parts.join("\n").trim().to_owned()
+    extract_text(
+        blocks,
+        linked_pages,
+        &ExtractOptions {
+            asks: false,
+            app_cards: true,
+            app_url,
+            page_link,
+        },
+    )
 }
 
-pub(super) fn count_artifact_refs(blocks: &Value) -> usize {
-    let Some(blocks) = blocks.as_array() else {
-        return 0;
-    };
-    blocks
-        .iter()
-        .filter(|b| {
-            matches!(
-                b.get("kind").and_then(Value::as_str),
-                Some("image") | Some("file") | Some("attachment")
-            )
-        })
-        .count()
-}
-
-fn random_outbound_id() -> String {
+pub(super) fn random_outbound_id() -> String {
     let mut bytes = [0u8; 12];
     if getrandom::fill(&mut bytes).is_ok() {
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -285,7 +250,7 @@ fn encode_uri_component(value: &str) -> String {
 }
 
 impl MessagingDelivery {
-    async fn open_blocks(
+    pub(super) async fn open_blocks(
         &self,
         pool: &PgPool,
         space_id: &str,
@@ -317,186 +282,149 @@ impl MessagingDelivery {
         Ok(blocks)
     }
 
-    /// TS `deliverRun` (terminal 1:1 path): records the run's bot
-    /// messages into the linked DM lane (one row per platform part),
-    /// stamps the run mirrored, and drains the lane now. Missing
-    /// identity/source, channel sources, and non-terminal runs stay
-    /// in the app (Ack, nothing recorded).
-    pub async fn deliver_run(
+    /// TS `recordReplies` (R12): record each reply's parts
+    /// together under the lane lock; a reply whose first
+    /// part is already recorded gets no more parts, but its
+    /// files are still recorded. Returns the created row ids.
+    pub(super) async fn record_replies(
         &self,
-        run_id: &str,
-        queue: &WorkerQueue,
-    ) -> Result<HandlerOutcome, String> {
-        let pool = self.repo.pool().clone();
-        let run_row = sqlx::query(
-            "SELECT bot_id, thread_id, status FROM public.rakazo_runs WHERE run_id = $1",
-        )
-        .bind(run_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let Some(run_row) = run_row else {
-            return Ok(HandlerOutcome::Ack);
-        };
-        let bot_id: String = run_row.try_get("bot_id").map_err(|e| e.to_string())?;
-        let thread_id: String = run_row.try_get("thread_id").map_err(|e| e.to_string())?;
-        let status: String = run_row
-            .try_get("status")
-            .map_err(|_| "stored run status lookup failed".to_owned())?;
-        let status = crate::run_store::status_parse(&status).map_err(|e| e.to_string())?;
-        if !matches!(
-            status,
-            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
-        ) {
-            // Non-terminal asks/progress delivery is deferred; the
-            // terminal reply job covers the ended run.
-            return Ok(HandlerOutcome::Ack);
+        pool: &PgPool,
+        lane: &Lane,
+        replies: &[(Vec<NewOutboundRow>, Vec<NewOutboundRow>)],
+    ) -> Result<Vec<String>, String> {
+        let first_keys: Vec<String> = replies
+            .iter()
+            .filter_map(|(parts, _)| parts.first())
+            .map(|row| row.idempotency_key.clone())
+            .collect();
+        if first_keys.is_empty()
+            && replies
+                .iter()
+                .all(|(parts, files)| parts.is_empty() && files.is_empty())
+        {
+            return Ok(Vec::new());
         }
-        let thread_row = sqlx::query(
-            r#"SELECT "spaceId", "userId", "memberUserId" FROM "threads" WHERE "id" = $1"#,
+        // Delivery rows span spaces; as the runtime login a bare
+        // transaction sees nothing (S5 audit, T5).
+        let mut tx = rakazo_db::system_tx::begin(
+            pool,
+            "record messaging outbound rows",
+            rakazo_db::system_tx::Isolation::ReadCommitted,
         )
-        .bind(&thread_id)
-        .fetch_optional(&pool)
         .await
         .map_err(|e| e.to_string())?;
-        let Some(thread_row) = thread_row else {
-            return Ok(HandlerOutcome::Ack);
+        let recorded: HashSet<String> = if first_keys.is_empty() {
+            HashSet::new()
+        } else {
+            sqlx::query_scalar(
+                r#"SELECT "idempotencyKey" FROM "messaging_outbound" WHERE "idempotencyKey" = ANY($1)"#,
+            )
+            .bind(&first_keys)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect()
         };
-        let space_id: String = thread_row.try_get("spaceId").map_err(|e| e.to_string())?;
-        let thread_user: String = thread_row.try_get("userId").map_err(|e| e.to_string())?;
-        let member_user: Option<String> = thread_row
-            .try_get("memberUserId")
-            .map_err(|e| e.to_string())?;
-
-        let conversation_mode: Option<String> =
-            sqlx::query_scalar(r#"SELECT "conversationMode" FROM "bots" WHERE "id" = $1"#)
-                .bind(&bot_id)
-                .fetch_optional(&pool)
+        let mut filtered: Vec<NewOutboundRow> = Vec::new();
+        for (parts, files) in replies {
+            let split = parts
+                .first()
+                .map(|row| recorded.contains(&row.idempotency_key))
+                .unwrap_or(false);
+            if !split {
+                filtered.extend(parts.clone());
+            }
+            filtered.extend(files.clone());
+        }
+        let created = if filtered.is_empty() {
+            Vec::new()
+        } else {
+            self.repo
+                .record_in(&mut tx, lane, &filtered, false)
                 .await
-                .map_err(|e| e.to_string())?;
-        let is_private = match conversation_mode.as_deref() {
-            Some("private") => true,
-            Some("shared") => false,
-            None => return Ok(HandlerOutcome::Ack),
-            Some(_) => return Err("stored bot has invalid conversation mode".to_owned()),
+                .map_err(|e| e.to_string())?
         };
-        if member_user.is_none() && is_private {
-            return Ok(HandlerOutcome::Ack);
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(created)
+    }
+
+    /// TS `recordDirectRun` (R5-R9): one row per platform
+    /// part, then one per file, into the linked DM lane.
+    /// `only_asks` sends only the questions the run waits
+    /// on; `unsolicited` never reaches a reply-only platform.
+    async fn record_direct_run(
+        &self,
+        pool: &PgPool,
+        ctx: &RunContext,
+        progress: bool,
+        only_asks: bool,
+        unsolicited: bool,
+    ) -> Result<Option<Lane>, String> {
+        let is_private = match ctx.conversation_mode.as_str() {
+            "private" => true,
+            "shared" => false,
+            "" => return Ok(None),
+            _ => return Err("stored bot has invalid conversation mode".to_owned()),
+        };
+        if ctx.member_user_id.is_none() && is_private {
+            return Ok(None);
         }
-        let target_user = member_user.as_deref().unwrap_or(thread_user.as_str());
+        let target_user = ctx
+            .member_user_id
+            .as_deref()
+            .unwrap_or(ctx.thread_user_id.as_str());
         let Some(identity) = self
             .repo
-            .load_identity_by_bot_user(&bot_id, target_user)
+            .load_identity_by_bot_user(&ctx.bot_id, target_user)
             .await
             .map_err(|e| e.to_string())?
         else {
-            return Ok(HandlerOutcome::Ack);
+            return Ok(None);
         };
-        if identity.user_id != thread_user {
-            return Ok(HandlerOutcome::Ack);
+        if identity.user_id != ctx.user_id {
+            return Ok(None);
         }
-
-        // A channel reply stays in the originating app.
-        let source = sqlx::query(
-            r#"SELECT "id", "blocks" FROM "messages"
-               WHERE "runId" = $1 AND "role" = 'user' ORDER BY "seq" ASC LIMIT 1"#,
-        )
-        .bind(run_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        if let Some(source) = source {
-            let source_id: String = source.try_get("id").map_err(|e| e.to_string())?;
-            let stored: Value = source
-                .try_get("blocks")
-                .map_err(|_| "source blocks lookup failed".to_owned())?;
-            let blocks = self
-                .open_blocks(&pool, &space_id, &thread_id, &source_id, stored)
-                .await?;
-            let has_channel = blocks.as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|b| b.get("kind").and_then(Value::as_str) == Some("channel_message"))
-            });
-            if has_channel {
-                tracing::debug!(
-                    run_id,
-                    "messaging.reply: channel source stays in app (deferred)"
-                );
-                return Ok(HandlerOutcome::Ack);
-            }
-        }
-
-        let bot_messages = sqlx::query(
-            r#"SELECT "id", "blocks" FROM "messages"
-               WHERE "runId" = $1 AND "role" = 'bot' ORDER BY "seq" ASC"#,
-        )
-        .bind(run_id)
-        .fetch_all(&pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let mut opened: Vec<(String, Value)> = Vec::new();
-        for message in &bot_messages {
-            let message_id: String = message.try_get("id").map_err(|e| e.to_string())?;
-            let stored: Value = message
-                .try_get("blocks")
-                .map_err(|_| "message blocks lookup failed".to_owned())?;
-            let blocks = self
-                .open_blocks(&pool, &space_id, &thread_id, &message_id, stored)
-                .await?;
-            opened.push((message_id, blocks));
-        }
-        let linked = linked_page_ids(&opened.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>());
-
         let descriptor = PLATFORM_DESCRIPTORS
             .iter()
             .find(|d| d.id == identity.provider.as_str());
+        if unsolicited && descriptor.is_some_and(|d| d.capabilities.reply_only) {
+            return Ok(None);
+        }
         let outbound_spec = descriptor.and_then(|d| d.outbound);
-        let markdown = outbound_spec.map(|s| s.markdown).unwrap_or(false);
-        let web_origin = std::env::var("WEB_ORIGIN")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| v.trim_end_matches('/').to_owned());
-        let page_link = |title: &str, page_id: &str| -> String {
-            match &web_origin {
-                Some(origin) => {
-                    let href = format!(
-                        "{origin}{}",
-                        rakazo_contracts::artifacts::page_web_app_url(page_id, Some(&space_id))
-                    );
-                    if markdown {
-                        format!("[{title}]({href})")
-                    } else {
-                        format!("{title} ({href})")
-                    }
-                }
-                None => title.to_owned(),
-            }
-        };
-        let app_url = web_origin
-            .as_ref()
-            .map(|origin| format!("{origin}/app/{}", encode_uri_component(&bot_id)));
+        let markdown = outbound_spec.map(|spec| spec.markdown).unwrap_or(false);
+        let takes_files = descriptor.is_some_and(|d| d.capabilities.files) && !only_asks;
 
-        // One row per message part; a reply whose first part is
-        // already recorded keeps no further parts (recordReplies
-        // split guard). File rows are deferred (logged, in-app only).
-        let mut rows: Vec<NewOutboundRow> = Vec::new();
-        let mut first_keys: Vec<String> = Vec::new();
-        let mut per_message_parts: Vec<(String, Vec<NewOutboundRow>)> = Vec::new();
-        for (message_id, blocks) in &opened {
-            let body = extract_outbound_text(blocks, &linked, Some(&page_link), app_url.as_deref());
-            let parts = split_outbound_body(outbound_spec.as_ref(), &body);
-            let files = count_artifact_refs(blocks);
-            if files > 0 {
-                tracing::warn!(
-                    run_id,
-                    message_id,
-                    files,
-                    "messaging.reply: file attachments deferred; text parts still recorded"
-                );
-            }
-            let part_rows: Vec<NewOutboundRow> = parts
-                .iter()
+        let opened = self.load_bot_messages(pool, ctx, &ctx.run_id).await?;
+        let linked = linked_page_ids(&opened);
+        let asks = !ctx.terminal();
+        let origin = web_origin();
+        let page_link = |title: &str, page_id: &str| -> String {
+            render_page_link(title, page_id, &ctx.space_id, markdown, origin.as_deref())
+        };
+        let app_url = origin
+            .as_ref()
+            .map(|o| format!("{o}/app/{}", encode_uri_component(&ctx.bot_id)));
+
+        let mut rows_by_message: Vec<(Vec<NewOutboundRow>, Vec<NewOutboundRow>)> = Vec::new();
+        for (message_id, blocks, _) in &opened {
+            let body_blocks = if only_asks {
+                serde_json::Value::Array(super::asks::ask_blocks(blocks))
+            } else {
+                blocks.clone()
+            };
+            let body = extract_text(
+                &body_blocks,
+                &linked,
+                &ExtractOptions {
+                    asks,
+                    app_cards: true,
+                    app_url: app_url.as_deref(),
+                    page_link: Some(&page_link),
+                },
+            );
+            let parts: Vec<NewOutboundRow> = split_outbound_body(outbound_spec.as_ref(), &body)
+                .into_iter()
                 .enumerate()
                 .map(|(index, part)| NewOutboundRow {
                     id: random_outbound_id(),
@@ -508,101 +436,259 @@ impl MessagingDelivery {
                     kind: "dm".to_owned(),
                     identity_id: Some(identity.id.clone()),
                     thread_id: None,
-                    body: part.clone(),
+                    body: part,
                     source_message_id: Some(message_id.clone()),
                 })
                 .collect();
-            if let Some(first) = part_rows.first() {
-                first_keys.push(first.idempotency_key.clone());
-            }
-            per_message_parts.push((message_id.clone(), part_rows));
-        }
-        for (_, part_rows) in &per_message_parts {
-            rows.extend(part_rows.iter().cloned());
+            let files: Vec<NewOutboundRow> = if takes_files {
+                extract_artifact_ids(blocks)
+                    .into_iter()
+                    .map(|artifact_id| NewOutboundRow {
+                        id: random_outbound_id(),
+                        idempotency_key: format!("msg:{message_id}:file:{artifact_id}"),
+                        kind: "dm".to_owned(),
+                        identity_id: Some(identity.id.clone()),
+                        thread_id: None,
+                        body: String::new(),
+                        source_message_id: Some(message_id.clone()),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            rows_by_message.push((parts, files));
         }
 
-        let mut created: Vec<String> = Vec::new();
-        if !rows.is_empty() {
-            // Delivery rows span spaces; as the runtime login a bare
-            // transaction sees nothing (S5 audit, T5).
-            let mut tx = rakazo_db::system_tx::begin(
-                &pool,
-                "record messaging outbound rows",
-                rakazo_db::system_tx::Isolation::ReadCommitted,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let recorded: HashSet<String> = if first_keys.is_empty() {
-                HashSet::new()
-            } else {
-                let keys: Vec<String> = sqlx::query_scalar(
-                    r#"SELECT "idempotencyKey" FROM "messaging_outbound" WHERE "idempotencyKey" = ANY($1)"#,
-                )
-                .bind(&first_keys)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .collect();
-                keys.into_iter().collect()
-            };
-            let filtered: Vec<NewOutboundRow> = per_message_parts
+        // R9: progress sends only the interim messages
+        // before the first sending non-progress message.
+        let sends = |rows: &(Vec<NewOutboundRow>, Vec<NewOutboundRow>)| {
+            !rows.0.is_empty() || !rows.1.is_empty()
+        };
+        let replies: &[(Vec<NewOutboundRow>, Vec<NewOutboundRow>)] = if progress {
+            let held = opened
                 .iter()
-                .flat_map(|(_, part_rows)| {
-                    let split = part_rows
-                        .first()
-                        .map(|r| recorded.contains(&r.idempotency_key))
-                        .unwrap_or(false);
-                    if split { Vec::new() } else { part_rows.clone() }
-                })
-                .collect();
-            if !filtered.is_empty() {
-                created = self
-                    .repo
-                    .record_in(&mut tx, &Lane::Dm(identity.id.clone()), &filtered, false)
+                .zip(&rows_by_message)
+                .position(|((_, _, nonce), rows)| {
+                    sends(rows)
+                        && !nonce
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("user-progress:"))
+                });
+            match held {
+                Some(index) => &rows_by_message[..index],
+                None => &rows_by_message,
+            }
+        } else {
+            &rows_by_message
+        };
+        if !replies.iter().any(sends) {
+            return Ok(None);
+        }
+        let lane = Lane::Dm(identity.id.clone());
+        self.record_replies(pool, &lane, replies).await?;
+        Ok(Some(lane))
+    }
+
+    /// MSG-16 call site: a team-chat run's answer and
+    /// asks. Records nothing until that package lands.
+    pub(super) async fn record_team_chat(&self, _ctx: &RunContext) -> Result<Option<Lane>, String> {
+        Ok(None)
+    }
+
+    /// MSG-16 call site: a delegated run's team-chat reply.
+    pub(super) async fn record_delegated_reply(
+        &self,
+        _ctx: &RunContext,
+    ) -> Result<Option<Lane>, String> {
+        Ok(None)
+    }
+
+    /// TS `deliverRun` (MSG-7): decide by trigger and origin
+    /// where the run's replies go, record them, stamp the
+    /// run mirrored, cancel its reply job, and drain the
+    /// lanes now (R1-R4, R17).
+    pub async fn deliver_run(
+        &self,
+        run_id: &str,
+        queue: &WorkerQueue,
+    ) -> Result<HandlerOutcome, String> {
+        self.deliver_run_opts(run_id, queue, false).await
+    }
+
+    /// TS `deliverRun(runId, { progress: true })` (R9).
+    pub async fn deliver_run_progress(
+        &self,
+        run_id: &str,
+        queue: &WorkerQueue,
+    ) -> Result<HandlerOutcome, String> {
+        self.deliver_run_opts(run_id, queue, true).await
+    }
+
+    async fn deliver_run_opts(
+        &self,
+        run_id: &str,
+        queue: &WorkerQueue,
+        progress: bool,
+    ) -> Result<HandlerOutcome, String> {
+        let pool = self.repo.pool().clone();
+        let Some(ctx) = self.load_run_context(&pool, run_id).await? else {
+            return Ok(HandlerOutcome::Ack);
+        };
+        let decision = self.resolve_decision(&pool, &ctx, progress).await?;
+        let lane = match decision {
+            Decision::Direct {
+                only_asks,
+                unsolicited,
+                also_delegated,
+            } => {
+                let lane = self
+                    .record_direct_run(&pool, &ctx, progress, only_asks, unsolicited)
+                    .await?;
+                if also_delegated {
+                    self.record_delegated_reply(&ctx).await?;
+                }
+                lane
+            }
+            Decision::Group { channel_block } => {
+                self.record_channel_run(&pool, &ctx, &channel_block).await?
+            }
+            Decision::TeamChat => self.record_team_chat(&ctx).await?,
+            Decision::DelegatedReply => self.record_delegated_reply(&ctx).await?,
+            Decision::None => None,
+        };
+
+        if !progress {
+            if matches!(ctx.trigger.as_str(), "messaging" | "helper_result") {
+                // R17: stamp both run rows.
+                if let Err(error) =
+                    sqlx::query(r#"UPDATE runs SET "messagingMirroredAt" = now() WHERE id = $1"#)
+                        .bind(run_id)
+                        .execute(&pool)
+                        .await
+                {
+                    tracing::warn!(error = %error, run_id, "messaging mirrored stamp failed");
+                }
+                if let Err(error) = sqlx::query(
+                    "UPDATE public.rakazo_runs SET messaging_mirrored_at = now() WHERE run_id = $1",
+                )
+                .bind(run_id)
+                .execute(&pool)
+                .await
+                {
+                    tracing::warn!(error = %error, run_id, "messaging mirrored stamp failed");
+                }
+            }
+            if ctx.terminal()
+                && matches!(
+                    ctx.trigger.as_str(),
+                    "messaging" | "bot_message" | "helper_result"
+                )
+            {
+                queue
+                    .cancel(&reply_job_key(run_id))
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            tx.commit().await.map_err(|e| e.to_string())?;
         }
-
-        // TS stamps messagingMirroredAt for messaging-trigger runs
-        // once recording was attempted against a linked identity.
-        if sqlx::query(
-            "UPDATE public.rakazo_runs SET messaging_mirrored_at = now() WHERE run_id = $1",
-        )
-        .bind(run_id)
-        .execute(&pool)
-        .await
-        .is_err()
-        {
-            tracing::warn!(
-                class = "database",
-                run_id,
-                "messaging mirrored stamp failed"
-            );
-        }
-
-        // Drain the lane now (TS `send(lanes)`); failures stay with
-        // the backup jobs record_in scheduled.
-        let drain_id = match created.first() {
-            Some(id) => Some(id.clone()),
-            None => match rows.first() {
-                Some(row) => self
-                    .repo
-                    .id_by_idempotency_key(&row.idempotency_key)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                None => None,
-            },
-        };
-        if let Some(drain_id) = drain_id
-            && let Err(error) = self.send_job(&drain_id, None, queue).await
-        {
-            tracing::warn!(error = %error, run_id, "messaging.reply direct drain failed; backup job remains");
+        if let Some(lane) = lane {
+            self.send_lanes(&[lane]).await;
         }
         Ok(HandlerOutcome::Ack)
     }
+
+    /// TS `drainAll` (the `messaging.deliver` job, R18):
+    /// send every lane that has waiting rows.
+    pub async fn drain_all_lanes(&self) {
+        let pool = self.repo.pool();
+        let rows = sqlx::query(
+            r#"SELECT DISTINCT "identityId", "threadId" FROM "messaging_outbound"
+               WHERE status IN ('pending', 'retry')"#,
+        )
+        .fetch_all(pool)
+        .await;
+        let Ok(rows) = rows else {
+            return;
+        };
+        let lanes: Vec<Lane> = rows
+            .iter()
+            .filter_map(|row| {
+                let identity_id: Option<String> = row.try_get("identityId").ok().flatten();
+                let thread_id: Option<String> = row.try_get("threadId").ok().flatten();
+                match (identity_id, thread_id) {
+                    (Some(id), _) => Some(Lane::Dm(id)),
+                    (None, Some(thread)) => Some(Lane::Thread(thread)),
+                    (None, None) => None,
+                }
+            })
+            .collect();
+        self.send_lanes(&lanes).await;
+    }
+}
+
+/// The web origin for outbound links (TS `deps.webOrigin`).
+pub(super) fn web_origin() -> Option<String> {
+    std::env::var("WEB_ORIGIN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().trim_end_matches('/').to_owned())
+}
+
+/// TS `pageLink`: a page link rendered for the platform
+/// (markdown link where the platform formats, else title
+/// and address).
+pub(super) fn render_page_link(
+    title: &str,
+    page_id: &str,
+    space_id: &str,
+    markdown: bool,
+    origin: Option<&str>,
+) -> String {
+    match origin {
+        Some(origin) => {
+            let href = format!(
+                "{origin}{}",
+                rakazo_contracts::artifacts::page_web_app_url(page_id, Some(space_id))
+            );
+            if markdown {
+                format!("[{title}]({href})")
+            } else {
+                format!("{title} ({href})")
+            }
+        }
+        None => title.to_owned(),
+    }
+}
+
+/// F13: while the run's Space is paused the job is put
+/// back without using an attempt (shared by the reply,
+/// progress and deliver handlers).
+async fn run_space_hold(
+    delivery: &Arc<MessagingDelivery>,
+    run_id: &str,
+) -> Result<Option<i64>, String> {
+    let space_id: Option<String> =
+        sqlx::query_scalar(r#"SELECT "spaceId" FROM runs WHERE id = $1"#)
+            .bind(run_id)
+            .fetch_optional(delivery.repo.pool())
+            .await
+            .map_err(|e| e.to_string())?;
+    rakazo_db::space_hold::paused_hold_secs(delivery.repo.pool(), space_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn payload_run_id(job_payload: &Value) -> String {
+    job_payload
+        .get("runId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            job_payload
+                .get("json")
+                .and_then(|j| j.get("runId"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// The `messaging.reply` job handler (TS `background-job-handlers.ts`).
@@ -610,39 +696,51 @@ pub fn messaging_reply_handler(delivery: Arc<MessagingDelivery>) -> JobHandler {
     Arc::new(move |ctx, job| {
         let delivery = Arc::clone(&delivery);
         Box::pin(async move {
-            let run_id = job
-                .payload
-                .get("runId")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    job.payload
-                        .get("json")
-                        .and_then(|j| j.get("runId"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("")
-                .to_owned();
+            let run_id = payload_run_id(&job.payload);
             if run_id.is_empty() {
                 return Ok(HandlerOutcome::Ack);
             }
-            // F13: while the run's Space is paused the job
-            // is put back without using an attempt.
-            let space_id: Option<String> =
-                sqlx::query_scalar(r#"SELECT "spaceId" FROM runs WHERE id = $1"#)
-                    .bind(&run_id)
-                    .fetch_optional(delivery.repo.pool())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if let Some(delay) = rakazo_db::space_hold::paused_hold_secs(
-                delivery.repo.pool(),
-                space_id.as_deref(),
-            )
-            .await
-            .map_err(|e| e.to_string())?
-            {
+            if let Some(delay) = run_space_hold(&delivery, &run_id).await? {
                 return Ok(HandlerOutcome::Hold { delay_secs: delay });
             }
             delivery.deliver_run(&run_id, &ctx.queue).await
+        })
+    })
+}
+
+/// The `messaging.progress` job handler (R9/R18; only
+/// finishes jobs queued by earlier releases).
+pub fn messaging_progress_handler(delivery: Arc<MessagingDelivery>) -> JobHandler {
+    Arc::new(move |ctx, job| {
+        let delivery = Arc::clone(&delivery);
+        Box::pin(async move {
+            let run_id = payload_run_id(&job.payload);
+            if run_id.is_empty() {
+                return Ok(HandlerOutcome::Ack);
+            }
+            if let Some(delay) = run_space_hold(&delivery, &run_id).await? {
+                return Ok(HandlerOutcome::Hold { delay_secs: delay });
+            }
+            delivery.deliver_run_progress(&run_id, &ctx.queue).await
+        })
+    })
+}
+
+/// The `messaging.deliver` job handler (R18): the reply
+/// for the given run if any, then every waiting lane.
+pub fn messaging_deliver_handler(delivery: Arc<MessagingDelivery>) -> JobHandler {
+    Arc::new(move |ctx, job| {
+        let delivery = Arc::clone(&delivery);
+        Box::pin(async move {
+            let run_id = payload_run_id(&job.payload);
+            if !run_id.is_empty() {
+                if let Some(delay) = run_space_hold(&delivery, &run_id).await? {
+                    return Ok(HandlerOutcome::Hold { delay_secs: delay });
+                }
+                delivery.deliver_run(&run_id, &ctx.queue).await?;
+            }
+            delivery.drain_all_lanes().await;
+            Ok(HandlerOutcome::Ack)
         })
     })
 }

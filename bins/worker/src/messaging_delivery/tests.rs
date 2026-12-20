@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
+use super::asks::extract_artifact_ids;
 use super::deliver::{connect_invite_pair, file_artifact_id, is_unsolicited_direct_key};
-use super::mirror::{count_artifact_refs, extract_outbound_text};
+use super::mirror::extract_outbound_text;
 use super::*;
 #[test]
 fn unsolicited_and_special_keys_classify() {
@@ -67,5 +68,5 @@ fn extract_text_products_and_linked_pages() {
         text,
         "Intro Pg\nWidget (Large): $5, out of stock (Shop) (https://x.test/w)\nSolo Page\nA connected app sent a card. (Open it in the app.)"
     );
-    assert_eq!(count_artifact_refs(&blocks), 1);
+    assert_eq!(extract_artifact_ids(&blocks), vec!["a1".to_owned()]);
 }

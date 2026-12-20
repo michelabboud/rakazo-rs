@@ -52,8 +52,6 @@ pub use handlers::{
     default_registry_with_exporter, enqueue_run, register_background_handlers,
     run_continue_handler, run_continue_handler_with_computers, run_continue_handler_with_tools,
 };
-pub(crate) use handlers::messaging_reply_job;
-use handlers::enqueue_messaging_reply;
 pub(crate) use handlers::err_string;
 
 use crate::telemetry::{
@@ -712,9 +710,10 @@ pub(super) async fn handle_run_continue(
                                 true => {
                                     fence += 1;
                                     fence_shared.store(fence, Ordering::SeqCst);
-                                    if prepared.saved_thread {
-                                        enqueue_messaging_reply(ctx, &run_id).await;
-                                    }
+                                    // MSG-7 R20: the reply job was
+                                    // written in the settlement
+                                    // transaction; no post-commit
+                                    // enqueue here.
                                     // TOOL-22: delegated outcome after commit (sweep retries).
                                     if let (RunStore::Pg(pg_store), Some(final_text)) = (&**store, text.as_deref().filter(|t| !t.trim().is_empty())) {
                                         crate::bot_outcomes::dispatch_completed_return(pg_store.pool(), content_ring.as_ref(), &run_id, final_text, pg_executor.as_deref()).await;

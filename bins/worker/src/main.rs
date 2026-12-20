@@ -360,7 +360,17 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         outbound_delivery = Some(Arc::clone(&delivery));
         registry.register(
             messaging_delivery::MESSAGING_REPLY_TASK,
-            messaging_delivery::messaging_reply_handler(delivery),
+            messaging_delivery::messaging_reply_handler(Arc::clone(&delivery)),
+        );
+        // MSG-7: the previous releases' progress and
+        // whole-outbox jobs, drained by this one.
+        registry.register(
+            messaging_delivery::MESSAGING_PROGRESS_TASK,
+            messaging_delivery::messaging_progress_handler(Arc::clone(&delivery)),
+        );
+        registry.register(
+            messaging_delivery::MESSAGING_DELIVER_TASK,
+            messaging_delivery::messaging_deliver_handler(delivery),
         );
         // MSG-11: the direct-message backup settle job.
         registry.register(

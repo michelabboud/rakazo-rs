@@ -7,16 +7,16 @@ use std::sync::Arc;
 
 use rakazo_db::Job;
 
-use super::{HandlerRegistry, JobContext, JobHandler, RUN_CONTINUE_TASK, SpanExporter};
+use super::LEASE_RENEW_INTERVAL;
 use super::handle_run_continue;
+use super::{HandlerRegistry, JobContext, JobHandler, RUN_CONTINUE_TASK, SpanExporter};
 use crate::cleanup::{ApprovalStore, DeadJobStore, SecretStore};
 use crate::queue::{QueueError, WorkerQueue};
 use crate::routines::RoutineStore;
 use crate::run_store::{RunRecord, RunStore};
-use rakazo_db::ClaimedJob;
-use rakazo_adapters::tools_executor::MemoryEffectReceipts;
-use super::LEASE_RENEW_INTERVAL;
 use crate::runtime::WorkerRuntime;
+use rakazo_adapters::tools_executor::MemoryEffectReceipts;
+use rakazo_db::ClaimedJob;
 
 pub fn default_registry(store: Arc<RunStore>, runtime: WorkerRuntime) -> HandlerRegistry {
     default_registry_with_exporter(store, runtime, Arc::new(crate::telemetry::NoopSpanExporter))
@@ -89,27 +89,6 @@ pub fn register_background_handlers(
     );
 }
 
-/// H11: schedule the durable messaging reply for a terminal run
-/// (TS executor schedules `messaging.reply` at run end). PG only —
-/// the reply handler is registered only against Postgres; in memory
-/// mode the job would never be claimed, so it is not enqueued.
-pub(crate) fn messaging_reply_job(run_id: &str) -> Job {
-    Job {
-        name: crate::messaging_delivery::MESSAGING_REPLY_TASK.to_owned(),
-        payload: serde_json::json!({ "runId": run_id }),
-        queue_name: None,
-        available_at: None,
-        max_attempts: None,
-        replace_key: Some(crate::messaging_delivery::reply_job_key(run_id)),
-    }
-}
-
-pub(super) async fn enqueue_messaging_reply(ctx: &JobContext, run_id: &str) {
-    if let Err(error) = ctx.queue.enqueue(&messaging_reply_job(run_id)).await {
-        tracing::warn!(%error, run_id, "messaging.reply enqueue failed");
-    }
-}
-
 pub fn run_continue_handler(
     store: Arc<RunStore>,
     runtime: WorkerRuntime,
@@ -162,8 +141,8 @@ pub fn run_continue_handler_with_tools(
     let memory_receipts = Arc::new(MemoryEffectReceipts::new());
     // H1b: sealed mirror prompts open under the env-derived ring when
     // encryption is configured; plaintext mode passes values through.
-    let content_ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
-        .map(std::sync::Arc::new);
+    let content_ring =
+        rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new);
     Arc::new(move |ctx: JobContext, job: ClaimedJob| {
         let store = Arc::clone(&store);
         let runtime = runtime.clone();
@@ -219,4 +198,3 @@ pub async fn enqueue_run(
 pub(crate) fn err_string(message: impl std::fmt::Display) -> String {
     message.to_string()
 }
-

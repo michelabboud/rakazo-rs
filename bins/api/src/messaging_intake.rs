@@ -415,6 +415,7 @@ pub(crate) fn turn_error_text(error: TurnError) -> String {
     match error {
         TurnError::SpaceDeleting => "space is paused or being deleted".into(),
         TurnError::ChatMoved => "owner chat moved".into(),
+        TurnError::CrossSpaceBlocked => "cross-space sender blocked".into(),
         TurnError::Db(error) => error.to_string(),
     }
 }

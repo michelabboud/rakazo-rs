@@ -61,7 +61,7 @@ pub async fn settle_canonical_run(
     error: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     debug_assert!(FINAL_STATUSES.contains(&outcome));
-    sqlx::query_scalar(
+    let settled: bool = sqlx::query_scalar(
         r#"WITH canonical AS (
                UPDATE runs r
                SET status = $2, error = $3, "completedAt" = statement_timestamp(),
@@ -82,7 +82,49 @@ pub async fn settle_canonical_run(
     .bind(outcome)
     .bind(error)
     .fetch_one(&mut *conn)
-    .await
+    .await?;
+    if settled {
+        schedule_reply_job(conn, run_id, outcome).await?;
+    }
+    Ok(settled)
+}
+
+/// MSG-7 R20: a terminal transition schedules the messaging
+/// reply delivery in the same transaction (the TS DB function's
+/// replacement): only the three chat triggers, 90 s out for
+/// completed/failed and due now for cancelled, under the
+/// per-run replace key the direct delivery cancels (R17).
+pub(crate) async fn schedule_reply_job(
+    conn: &mut PgConnection,
+    run_id: &str,
+    outcome: &str,
+) -> Result<(), sqlx::Error> {
+    let trigger: Option<String> = sqlx::query_scalar(r#"SELECT trigger FROM runs WHERE id = $1"#)
+        .bind(run_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if !matches!(
+        trigger.as_deref(),
+        Some("messaging" | "bot_message" | "helper_result")
+    ) {
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    let available_at = if outcome == "cancelled" {
+        now
+    } else {
+        now + chrono::Duration::seconds(90)
+    };
+    sqlx::query(crate::queue::ENQUEUE_JOB_SQL)
+        .bind("messaging.reply")
+        .bind(serde_json::json!({ "runId": run_id }))
+        .bind(None::<&str>)
+        .bind(available_at)
+        .bind(None::<i32>)
+        .bind(format!("messaging.reply:{run_id}"))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// The caller has already authorized the run and locked its thread. A run the worker
@@ -156,6 +198,8 @@ pub async fn cancel_locked_thread_run(
         .bind(space_id)
         .execute(conn)
         .await?;
+    } else {
+        schedule_reply_job(conn, run_id, "cancelled").await?;
     }
     Ok(cancelled)
 }

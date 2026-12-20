@@ -6,7 +6,7 @@ use rakazo_db::public_tasks::TASK_FAILURE_MESSAGE;
 use rakazo_db::queue::LEASE_SECS;
 use sqlx::{PgPool, QueryBuilder};
 
-use crate::dispatch::{RUN_CONTINUE_TASK, messaging_reply_job};
+use crate::dispatch::RUN_CONTINUE_TASK;
 use crate::run_context::{Cancellation, ContextError};
 use crate::run_store::RunStore;
 
@@ -43,7 +43,8 @@ enum FailureTarget<'a> {
 pub(crate) fn runtime_failure_message(error: &AgentRuntimeError) -> String {
     use rakazo_adapters::PiRunErrorKind;
     use rakazo_adapters::context::{
-        MODEL_CONTEXT_TOO_SMALL_ERROR, MODEL_REQUIRED_CONTEXT_ERROR, VERBATIM_TOOL_RESULT_TOO_LARGE_ERROR,
+        MODEL_CONTEXT_TOO_SMALL_ERROR, MODEL_REQUIRED_CONTEXT_ERROR,
+        VERBATIM_TOOL_RESULT_TOO_LARGE_ERROR,
     };
     use rakazo_adapters::pi_runtime::{
         LOCAL_MODEL_BASE_URL_ERROR, LOCAL_MODEL_LIMIT_ERROR, MODEL_BASE_URL_ERROR,
@@ -53,25 +54,45 @@ pub(crate) fn runtime_failure_message(error: &AgentRuntimeError) -> String {
     let AgentRuntimeError::Failed(message) = error;
     if matches!(
         message.as_str(),
-        MODEL_CONTEXT_TOO_SMALL_ERROR | MODEL_REQUIRED_CONTEXT_ERROR
-        | VERBATIM_TOOL_RESULT_TOO_LARGE_ERROR | MODEL_OUTPUT_LIMIT_ERROR | MODEL_OUTPUT_CUT_ERROR
-        | MODEL_BASE_URL_ERROR | LOCAL_MODEL_BASE_URL_ERROR | LOCAL_MODEL_LIMIT_ERROR
-        | MODEL_KEY_MISSING_ERROR | MODEL_CONNECTION_ERROR | MODEL_PROVIDER_ERROR
+        MODEL_CONTEXT_TOO_SMALL_ERROR
+            | MODEL_REQUIRED_CONTEXT_ERROR
+            | VERBATIM_TOOL_RESULT_TOO_LARGE_ERROR
+            | MODEL_OUTPUT_LIMIT_ERROR
+            | MODEL_OUTPUT_CUT_ERROR
+            | MODEL_BASE_URL_ERROR
+            | LOCAL_MODEL_BASE_URL_ERROR
+            | LOCAL_MODEL_LIMIT_ERROR
+            | MODEL_KEY_MISSING_ERROR
+            | MODEL_CONNECTION_ERROR
+            | MODEL_PROVIDER_ERROR
     ) {
         return message.clone();
     }
-    if PiRunErrorKind::ALL.iter().any(|kind| kind.user_message() == message) {
+    if PiRunErrorKind::ALL
+        .iter()
+        .any(|kind| kind.user_message() == message)
+    {
         return message.clone();
     }
 
     // The scripted runtime can still emit status-prefixed provider errors.
-    let status = message.split_once(": ").map(|(code, _)| code)
-        .or_else(|| message.strip_prefix("The model provider returned HTTP ")?.strip_suffix('.'))
+    let status = message
+        .split_once(": ")
+        .map(|(code, _)| code)
+        .or_else(|| {
+            message
+                .strip_prefix("The model provider returned HTTP ")?
+                .strip_suffix('.')
+        })
         .and_then(|code| code.parse::<u16>().ok())
         .filter(|code| (400..=599).contains(code));
     classify_failure(status, message).map_or_else(
-        || status.map_or_else(|| TASK_FAILURE_MESSAGE.into(),
-            |code| format!("The model provider returned HTTP {code}.")),
+        || {
+            status.map_or_else(
+                || TASK_FAILURE_MESSAGE.into(),
+                |code| format!("The model provider returned HTTP {code}."),
+            )
+        },
         |kind| kind.user_message().into(),
     )
 }
@@ -84,10 +105,14 @@ pub(crate) async fn settle_context_error(
 ) -> Result<bool, String> {
     match (store, error) {
         (RunStore::Pg(store), ContextError::Cancelled(reason)) => {
-            let settled = cancel_pg_run(store.pool(), run_id, fence, *reason).await
+            let settled = cancel_pg_run(store.pool(), run_id, fence, *reason)
+                .await
                 .map_err(|error| error.to_string())?;
-            if !settled && store.transition_fenced(run_id, RunStatus::Queued, fence).await
-                .map_err(|error| error.to_string())?
+            if !settled
+                && store
+                    .transition_fenced(run_id, RunStatus::Queued, fence)
+                    .await
+                    .map_err(|error| error.to_string())?
             {
                 return Err("conversation eligibility changed; retrying".into());
             }
@@ -108,7 +133,10 @@ async fn cancel_pg_run(
         thread_payload["reason"] = serde_json::json!(reason.class());
     }
     let active = rakazo_core::runs::run_state::run_status_sources(RunStatus::Cancelled);
-    let active: Vec<_> = active.iter().map(|status| crate::run_store::status_str(*status)).collect();
+    let active: Vec<_> = active
+        .iter()
+        .map(|status| crate::run_store::status_str(*status))
+        .collect();
     rakazo_db::run_cancellation::cancel_ineligible_attempt(
         pool,
         run_id,
@@ -175,7 +203,8 @@ pub async fn run_reconciliation_loop(
         }
         // TOOL-22: ended delegated runs whose outcome never
         // landed go back to their requesters in the same pass.
-        if let Err(error) = crate::bot_outcomes::reconcile_bot_outcomes(&pool, ring.as_ref()).await {
+        if let Err(error) = crate::bot_outcomes::reconcile_bot_outcomes(&pool, ring.as_ref()).await
+        {
             tracing::warn!(error = %error, "bot outcome sweep failed; retrying next tick");
         }
     }
@@ -193,9 +222,8 @@ async fn settle_pg_failures(
         rakazo_db::system_tx::Isolation::ReadCommitted,
     )
     .await?;
-    let mut candidates = QueryBuilder::new(
-        "SELECT r.run_id, r.fence FROM public.rakazo_runs r WHERE ",
-    );
+    let mut candidates =
+        QueryBuilder::new("SELECT r.run_id, r.fence FROM public.rakazo_runs r WHERE ");
     match target {
         FailureTarget::Attempt { run_id, fence } => {
             candidates
@@ -218,17 +246,17 @@ async fn settle_pg_failures(
         }
     }
     candidates.push(" FOR UPDATE OF r SKIP LOCKED");
-    let candidate_rows: Vec<(String, i64)> = candidates
-        .build_query_as()
-        .fetch_all(&mut *tx)
-        .await?;
+    let candidate_rows: Vec<(String, i64)> =
+        candidates.build_query_as().fetch_all(&mut *tx).await?;
 
     // One savepoint per run (T5): a poison row (for example a paused
     // space refusing the canonical settle) rolls back only itself and
     // never blocks the rest of the sweep.
     let mut settled = 0usize;
     for (run_id, fence) in &candidate_rows {
-        sqlx::query("SAVEPOINT settle_run").execute(&mut *tx).await?;
+        sqlx::query("SAVEPOINT settle_run")
+            .execute(&mut *tx)
+            .await?;
         let outcome = settle_one_failed_run(&mut tx, run_id, *fence, message).await;
         match outcome {
             Ok(true) => {
@@ -284,17 +312,9 @@ async fn settle_one_failed_run(
     if updated.rows_affected() == 0 {
         return Ok(false);
     }
+    // MSG-7 R20: settle_canonical_run scheduled the reply job
+    // in this same transaction (90 s out for a failure).
     rakazo_db::run_cancellation::settle_canonical_run(tx, run_id, "failed", Some(message)).await?;
-    let reply = messaging_reply_job(run_id);
-    sqlx::query(rakazo_db::ENQUEUE_JOB_SQL)
-        .bind(reply.name)
-        .bind(reply.payload)
-        .bind(reply.queue_name)
-        .bind(reply.available_at)
-        .bind(reply.max_attempts)
-        .bind(reply.replace_key)
-        .execute(&mut **tx)
-        .await?;
     Ok(true)
 }
 
@@ -315,15 +335,39 @@ mod tests {
     #[test]
     fn runtime_errors_give_actionable_fixed_sentences() {
         for (provider_error, expected) in [
-            ("402: insufficient quota", "Add credits or update billing on the model provider, then retry."),
-            ("429: insufficient_quota", "Add credits or update billing on the model provider, then retry."),
-            ("401: invalid API key", "Update the model provider API key in Settings, then retry."),
-            ("404: model_not_found", "Choose a model that is available on this connection, then retry."),
-            ("400: context_length_exceeded", "Shorten the request or choose a model with a larger context window."),
-            ("429: rate limit", "Wait for the model provider's rate limit to reset, then retry."),
-            ("cut off by max output tokens", "Increase the model's output token limit or ask for a shorter answer."),
+            (
+                "402: insufficient quota",
+                "Add credits or update billing on the model provider, then retry.",
+            ),
+            (
+                "429: insufficient_quota",
+                "Add credits or update billing on the model provider, then retry.",
+            ),
+            (
+                "401: invalid API key",
+                "Update the model provider API key in Settings, then retry.",
+            ),
+            (
+                "404: model_not_found",
+                "Choose a model that is available on this connection, then retry.",
+            ),
+            (
+                "400: context_length_exceeded",
+                "Shorten the request or choose a model with a larger context window.",
+            ),
+            (
+                "429: rate limit",
+                "Wait for the model provider's rate limit to reset, then retry.",
+            ),
+            (
+                "cut off by max output tokens",
+                "Increase the model's output token limit or ask for a shorter answer.",
+            ),
         ] {
-            assert_eq!(runtime_failure_message(&AgentRuntimeError::Failed(provider_error.into())), expected);
+            assert_eq!(
+                runtime_failure_message(&AgentRuntimeError::Failed(provider_error.into())),
+                expected
+            );
         }
     }
 
