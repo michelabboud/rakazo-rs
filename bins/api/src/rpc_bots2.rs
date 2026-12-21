@@ -1943,15 +1943,7 @@ async fn bots_import_groups(
 /// `INBOUND_EMAIL_DOMAIN`, env.ts `inboundEmailFromEnv`; the memory
 /// store's `RAKAZO_INBOUND_EMAIL_DOMAIN` seam name is the fallback).
 fn pg_inbound_email_domain() -> Option<String> {
-    std::env::var("INBOUND_EMAIL_DOMAIN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("RAKAZO_INBOUND_EMAIL_DOMAIN")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .map(|v| v.trim().to_lowercase())
+    rakazo_db::bot_mail_send::inbound_domain()
 }
 
 /// Published inbound origin for webhook URLs (TS

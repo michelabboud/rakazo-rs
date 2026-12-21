@@ -117,6 +117,15 @@ async fn setup(pool: &PgPool, tag: &str, with_address: bool) -> Fx {
         .await
         .expect("bot");
     }
+    sqlx::query(
+        r#"UPDATE "user" SET "emailVerified" = TRUE, "botEmailRepliesEnabled" = TRUE,
+           "botEmailAllowedRecipients" = ARRAY['Person@example.com','ann@sender.test','bee@sender.test','eve@sender.test','a@b.test']
+           WHERE id = $1"#,
+    )
+    .bind(&owner)
+    .execute(pool)
+    .await
+    .expect("sender rights");
     if with_address {
         sqlx::query(
             r#"INSERT INTO bot_email_addresses (name, "botId") VALUES ($1,$2)
@@ -208,6 +217,9 @@ fn plain_store(pool: &PgPool) -> Arc<PgMailStore> {
             Vec::new(),
             Some("mail.test".to_owned()),
         )
+        .with_email_provider(Some(std::sync::Arc::new(
+            rakazo_adapters::mailer::EmulatorEmail::new(),
+        )))
         .with_deployment_labs(Vec::new()),
     )
 }
@@ -707,11 +719,16 @@ fn sealed_ring() -> Arc<ContentKeyRing> {
 }
 
 fn sealed_store(pool: &PgPool, ring: Arc<ContentKeyRing>) -> Arc<PgMailStore> {
-    Arc::new(PgMailStore::with_parts(
-        BotMailRepository::with_keyring(pool.clone(), Some(ring)),
-        Vec::new(),
-        Some("mail.test".to_owned()),
-    ))
+    Arc::new(
+        PgMailStore::with_parts(
+            BotMailRepository::with_keyring(pool.clone(), Some(ring)),
+            Vec::new(),
+            Some("mail.test".to_owned()),
+        )
+        .with_email_provider(Some(std::sync::Arc::new(
+            rakazo_adapters::mailer::EmulatorEmail::new(),
+        ))),
+    )
 }
 
 /// Seeds one sealed incoming row under `key_space`'s

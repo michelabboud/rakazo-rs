@@ -1,10 +1,9 @@
 //! Postgres-backed `mail.*` procedures (MSG-18): the
 //! mailbox, threads, thread and state procedures plus
-//! send-as-record over `BotMailRepository`. The lab
-//! gate (person or deployment `mail`) and the TS error
+//! send over `BotMailRepository` (the shared send core
+//! with reserve, transport and limits). The lab gate
+//! (person or deployment `mail`) and the TS error
 //! texts come from `apps/api/src/routes/mail.ts`.
-//! Transport delivery and the daily send limits are
-//! MSG-19: send here records the row only.
 
 use std::sync::Arc;
 
@@ -20,20 +19,13 @@ use rakazo_contracts::artifacts::{
     GetMailThreadInput, ListMailThreadsInput, MailMailbox, MailProviderKind, MailThreadDetail,
     SendMailInput, SetMailThreadStateInput,
 };
-use rakazo_db::bot_mail::{
-    BotMailRepository, mailbox_address, new_row_id, thread_labels, to_mail_message,
-};
+use rakazo_db::bot_mail::{BotMailRepository, mailbox_address, thread_labels, to_mail_message};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::auth_guard::{ActorContext, SignedInGuard, signed_in_guard};
 use crate::rpc::RpcError;
 use axum::middleware;
-
-const MAX_REFERENCES: usize = 20;
-const RECIPIENTS_MAX: usize = 10;
-const TEXT_MAX_CHARS: usize = 20_000;
-const SUBJECT_MAX_CHARS: usize = 500;
 
 fn not_found(message: impl Into<String>) -> RpcError {
     RpcError {
@@ -75,34 +67,35 @@ fn deployment_labs_from_env() -> Vec<String> {
     }
 }
 
-/// The inbound domain (TS `inboundEmailFromEnv`).
-fn inbound_domain() -> Option<String> {
-    std::env::var("INBOUND_EMAIL_DOMAIN")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            std::env::var("RAKAZO_INBOUND_EMAIL_DOMAIN")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .map(|value| value.trim().to_lowercase())
-}
-
 /// Postgres-backed mail store.
 #[derive(Clone)]
 pub struct PgMailStore {
     repo: Arc<BotMailRepository>,
     deployment_labs: Vec<String>,
     inbound_domain: Option<String>,
+    email_provider: Option<rakazo_adapters::mailer::SharedMailer>,
 }
 
 impl PgMailStore {
     pub fn new(pool: PgPool) -> Self {
+        let domain = rakazo_db::bot_mail_send::inbound_domain();
+        let provider = std::env::var("BOT_EMAIL_SMTP_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .and_then(|url| {
+                rakazo_adapters::mailer::configured_bot_email_provider(
+                    Some(&url),
+                    domain.as_deref(),
+                )
+                .ok()
+                .flatten()
+            });
         Self::with_parts(
             BotMailRepository::with_keyring(pool, ContentKeyRing::from_process_env().map(Arc::new)),
             deployment_labs_from_env(),
-            inbound_domain(),
+            domain,
         )
+        .with_email_provider(provider)
     }
 
     pub fn with_parts(
@@ -114,7 +107,17 @@ impl PgMailStore {
             repo: Arc::new(repo),
             deployment_labs,
             inbound_domain,
+            email_provider: None,
         }
+    }
+
+    /// Attach the delivery provider (tests inject a local one).
+    pub fn with_email_provider(
+        mut self,
+        provider: Option<rakazo_adapters::mailer::SharedMailer>,
+    ) -> Self {
+        self.email_provider = provider;
+        self
     }
 
     /// Override the deployment labs (tests observe the
@@ -326,164 +329,101 @@ fn sid(value: &str) -> rakazo_contracts::ids::Id {
         .unwrap_or_else(|_| rakazo_contracts::ids::Id::new("x").expect("static id"))
 }
 
-/// One recipient, domain lowercased (TS
-/// `BotEmailRecipientSchema`); `None` when not an
-/// email address.
-fn normalize_recipient(address: &str) -> Option<String> {
-    let at = address.rfind('@')?;
-    let (local, domain) = address.split_at(at);
-    let domain = &domain[1..];
-    if local.is_empty()
-        || local.len() > 64
-        || domain.is_empty()
-        || domain.len() > 255
-        || address.contains(char::is_whitespace)
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain.contains("..")
-    {
-        return None;
-    }
-    Some(format!("{local}@{}", domain.to_lowercase()))
-}
-
 impl PgMailStore {
-    /// Send as record (TS `sendBotEmailCore` minus the
-    /// transport and, until MSG-19, the allowance
-    /// reserve): validate, derive the subject and
-    /// threading, record the sealed row, publish.
+    /// Send through the shared core (TS
+    /// `sendBotEmailCore`): checks, allowance reserve,
+    /// sealed record, transport, publish.
     async fn send(&self, actor: &ActorContext, input: &Value) -> Result<Value, RpcError> {
         let parsed: SendMailInput =
             serde_json::from_value(input.clone()).map_err(|_| RpcError::validation_failed())?;
         let bot = self
             .require_owned_bot(actor, parsed.mailbox_id.as_str())
             .await?;
-        let Some(domain) = self.inbound_domain.as_deref() else {
-            return Err(RpcError::bad_request("This server can't send email."));
-        };
-        let cc_input = parsed.cc.clone().unwrap_or_default();
-        if parsed.to.is_empty() {
-            return Err(RpcError::bad_request("Name at least one recipient."));
-        }
-        if parsed.to.len() + cc_input.len() > RECIPIENTS_MAX {
-            return Err(RpcError::bad_request("Send to at most 10 people at once."));
-        }
-        let mut to = Vec::with_capacity(parsed.to.len());
-        for address in &parsed.to {
-            match normalize_recipient(address) {
-                Some(normalized) => to.push(normalized),
-                None => {
-                    return Err(RpcError::bad_request(format!(
-                        "Invalid recipient: {address}"
-                    )));
-                }
-            }
-        }
-        let mut cc = Vec::with_capacity(cc_input.len());
-        for address in &cc_input {
-            match normalize_recipient(address) {
-                Some(normalized) => cc.push(normalized),
-                None => {
-                    return Err(RpcError::bad_request(format!(
-                        "Invalid recipient: {address}"
-                    )));
-                }
-            }
-        }
-        let text = parsed.text.trim();
-        if text.is_empty() || text.encode_utf16().count() > TEXT_MAX_CHARS {
-            return Err(RpcError::bad_request(
-                "The email body is empty or exceeds the maximum length.",
-            ));
-        }
-        let Some(address_name) = bot.address_name.as_deref() else {
-            return Err(not_found("You don't have an email address yet."));
-        };
-        let from_address = format!("{address_name}@{domain}");
-        let original = match &parsed.in_reply_to_message_id {
-            Some(message_id) => Some(
-                self.repo
-                    .message_for_reply(actor.actor.space_id.as_str(), &bot.id, message_id.as_str())
-                    .await
-                    .map_err(storage)?
-                    .ok_or_else(|| not_found("No email with that id in your inbox."))?,
-            ),
-            None => None,
-        };
-        let raw_subject = match parsed.subject.as_deref().map(str::trim) {
-            Some(subject) if !subject.is_empty() => subject.to_owned(),
-            _ => match &original {
-                Some(original) if original.subject.to_lowercase().starts_with("re:") => {
-                    original.subject.clone()
-                }
-                Some(original) => format!("Re: {}", original.subject),
-                None => String::new(),
-            },
-        };
-        let collapsed: String = raw_subject
-            .chars()
-            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-            .collect();
-        let subject: String = collapsed.chars().take(SUBJECT_MAX_CHARS).collect();
-        if subject.is_empty() {
-            return Err(RpcError::bad_request("Give the email a subject."));
-        }
-        let references: Vec<String> = match &original {
-            Some(original) => {
-                let mut refs = original.references.clone().unwrap_or_default();
-                if let Some(message_id) = &original.message_id {
-                    refs.push(message_id.clone());
-                }
-                refs.iter()
-                    .skip(refs.len().saturating_sub(MAX_REFERENCES))
-                    .cloned()
-                    .collect()
-            }
-            None => Vec::new(),
-        };
-        let row_id = new_row_id();
-        let clean_domain = domain.trim().to_lowercase();
-        let message_id = format!("<{row_id}@{clean_domain}>");
-        let thread_id: Option<String> = original.as_ref().map(|original| {
-            original
-                .thread_id
+        let send_input = rakazo_db::bot_mail_send::SendBotEmailInput {
+            space_id: actor.actor.space_id.as_str().to_owned(),
+            user_id: actor.actor.user_id.as_str().to_owned(),
+            bot_id: bot.id.clone(),
+            bot_space_id: actor.actor.space_id.as_str().to_owned(),
+            bot_user_id: actor.actor.user_id.as_str().to_owned(),
+            bot_name: bot.name.clone(),
+            to: parsed
+                .to
+                .iter()
+                .map(|a| {
+                    rakazo_contracts::bots_email::normalize_bot_email_recipient(a)
+                        .unwrap_or_else(|| a.clone())
+                })
+                .collect(),
+            cc: parsed
+                .cc
                 .clone()
-                .unwrap_or_else(|| original.id.clone())
-        });
-        let key = format!("sent:mail:{row_id}");
-        self.repo
-            .record_sent(
-                &row_id,
-                actor.actor.space_id.as_str(),
-                &bot.id,
-                &from_address,
-                &bot.name,
-                &to,
-                &cc,
-                &subject,
-                text,
-                thread_id.as_deref(),
-                &message_id,
-                &references,
-                &key,
+                .unwrap_or_default()
+                .iter()
+                .map(|a| {
+                    rakazo_contracts::bots_email::normalize_bot_email_recipient(a)
+                        .unwrap_or_else(|| a.clone())
+                })
+                .collect(),
+            subject: parsed
+                .subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            text: parsed.text.trim().to_owned(),
+            in_reply_to_message_id: parsed
+                .in_reply_to_message_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            idempotency_key: None,
+            secrets: Vec::new(),
+        };
+        let outcome = self
+            .repo
+            .send_bot_email(
+                self.email_provider.as_ref(),
+                self.inbound_domain.as_deref(),
+                &send_input,
             )
             .await
             .map_err(storage)?;
+        let sent = match outcome {
+            Ok(sent) => sent,
+            Err(refusal) => {
+                return Err(match refusal.code {
+                    "forbidden" => RpcError {
+                        code: "FORBIDDEN",
+                        message: refusal.message,
+                        status: 403,
+                    },
+                    "no_address" | "reply_not_found" => not_found(refusal.message),
+                    "interrupted" => RpcError {
+                        code: "CONFLICT",
+                        message: refusal.message,
+                        status: 409,
+                    },
+                    "send_failed" => RpcError {
+                        code: "INTERNAL_SERVER_ERROR",
+                        message: refusal.message,
+                        status: 500,
+                    },
+                    _ => RpcError::bad_request(refusal.message),
+                });
+            }
+        };
         rakazo_db::space_changes::publish(
             self.repo.pool(),
             actor.actor.space_id.as_str(),
             rakazo_contracts::spaces::SpaceChangeKind::Mail,
         )
         .await;
-        let effective_thread = thread_id.unwrap_or_else(|| row_id.clone());
         Ok(json!({
-            "id": row_id,
-            "threadId": effective_thread,
-            "messageId": message_id,
-            "from": from_address,
-            "to": to,
-            "cc": cc,
+            "id": sent.id,
+            "threadId": sent.thread_id,
+            "messageId": sent.message_id,
+            "from": sent.from,
+            "to": sent.to,
+            "cc": sent.cc,
         }))
     }
 }

@@ -605,6 +605,7 @@ async fn make_executor(
         team_chat_broadcast,
         team_chat_links,
         team_chat_delete,
+        email_inbox: false, email_send: false, email_claim: false,
     };
     let ctx = Arc::new(RunToolContext::new(
         deps,

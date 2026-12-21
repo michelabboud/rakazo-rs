@@ -144,6 +144,7 @@ fn ctx(pool: &PgPool, fx: &Fx) -> Arc<RunToolContext> {
         team_chat_broadcast: false,
         team_chat_links: false,
         team_chat_delete: false,
+        email_inbox: false, email_send: false, email_claim: false,
         },
         AbortSignal::new(),
         Default::default(),

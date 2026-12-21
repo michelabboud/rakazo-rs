@@ -556,6 +556,7 @@ async fn pg_turn_wiring_capture_save_requeue() {
         team_chat_broadcast: false,
         team_chat_links: false,
         team_chat_delete: false,
+        email_inbox: false, email_send: false, email_claim: false,
         };
 
         let mut request = AgentRunRequest {

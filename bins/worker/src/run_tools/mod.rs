@@ -28,6 +28,7 @@ pub mod replay;
 pub mod reply;
 pub mod schema;
 pub mod screen;
+pub mod email;
 pub mod team_chat;
 pub mod user_computer;
 
@@ -52,6 +53,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     preferences::register(registrar, _deps);
     screen::register(registrar, _deps);
     team_chat::register(registrar, _deps);
+    email::register(registrar, _deps);
     user_computer::register(registrar, _deps);
     // areas:end
     let _ = registrar;

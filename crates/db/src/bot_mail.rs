@@ -88,7 +88,7 @@ where
 }
 
 impl MessageRow {
-    fn from_row(row: &sqlx::postgres::PgRow, label_ids: Vec<String>) -> Self {
+    pub(crate) fn from_row(row: &sqlx::postgres::PgRow, label_ids: Vec<String>) -> Self {
         Self {
             id: col::<String>(row, "id").unwrap_or_default(),
             bot_id: col::<String>(row, "botId").unwrap_or_default(),
@@ -771,7 +771,7 @@ impl BotMailRepository {
     }
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     use std::io::Read as _;
     let mut buffer = vec![0u8; bytes];
     std::fs::File::open("/dev/urandom")

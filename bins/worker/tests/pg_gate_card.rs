@@ -142,6 +142,7 @@ fn scope(fx: &Fx, trigger: &str) -> RunToolScope {
         team_chat_broadcast: false,
         team_chat_links: false,
         team_chat_delete: false,
+        email_inbox: false, email_send: false, email_claim: false,
     }
 }
 
@@ -255,6 +256,7 @@ fn ctx_lease_scope(ctx: &RunToolContext) -> RunToolScope {
         team_chat_broadcast: false,
         team_chat_links: false,
         team_chat_delete: false,
+        email_inbox: false, email_send: false, email_claim: false,
     }
 }
 

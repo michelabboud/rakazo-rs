@@ -25,55 +25,36 @@ pub struct ToolDeps {
     pub pool: PgPool,
     pub ring: Option<Arc<ContentKeyRing>>,
     pub queue: Arc<PgJobQueue>,
-    /// The shared artifact file store (PAG-19): run-made files
-    /// land in the same layout the API reads.
+    /// Shared artifact file store (PAG-19).
     pub files: rakazo_db::artifact_files::ArtifactFiles,
     pub env: EnvFn,
-    /// The paired-computer gateway (ACC-24); absent on
-    /// memory and test paths without one.
+    /// Paired-computer gateway (ACC-24), when wired.
     pub computers: Option<Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>>,
-    /// The deployment's hosted media provider (PAG-15
-    /// factory over the shared env; a bad configuration
-    /// refuses the worker start in main, so an error here
-    /// reads as none).
+    /// Hosted media provider (PAG-15); bad config reads as none.
     pub hosted_media: Option<Arc<dyn rakazo_adapters::media::MediaProvider>>,
     /// How connection media providers reach the network.
     pub media_transport: Arc<dyn rakazo_adapters::media::MediaTransport>,
-    /// The render helper client (PAG-5): picture edits run
-    /// through it; unconfigured, every call is unavailable.
+    /// Render helper client (PAG-5); unconfigured is unavailable.
     pub render: Arc<dyn rakazo_page_kit::Render>,
-    /// The deployment's cloud-agent connection
-    /// (TOOL-24, from the environment; rotated keys
-    /// fail closed for existing agents).
+    /// Cloud-agent connection (TOOL-24, from env).
     pub cloud_agent: Option<Arc<rakazo_adapters::cloud_agents::CloudAgentConnection>>,
-    /// A person's own cloud-agent environments
-    /// (TOOL-26 seam, defined by TOOL-24); absent
-    /// until that package wires an implementation.
+    /// A person's own cloud-agent environments (TOOL-26).
     pub user_cloud_agents: Option<Arc<dyn rakazo_adapters::cloud_agents::UserCloudAgents>>,
-    /// The deployment's phone-call service (MTG-16),
-    /// shared by the tools and the recover job; absent
-    /// without telephony configured.
+    /// Phone-call service (MTG-16), when configured.
     pub phone_calls: Option<Arc<rakazo_db::phone_call_service::PhoneCallService>>,
-    /// The shared computer lifecycle dependencies
-    /// (TOOL-43), built once by main from the
-    /// environment; absent on paths without a sandbox.
+    /// Computer lifecycle dependencies (TOOL-43), when wired.
     pub computer_lifecycle: Option<Arc<rakazo_computers::start::ComputerDeps>>,
-    /// The concrete paired-computer gateway (ACC-24),
-    /// for browser-route issuance (TOOL-43, T43-14).
+    /// Concrete paired-computer gateway (ACC-24).
     pub paired_computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
-    /// The purchase check counted before a screen
-    /// press (TOOL-18 T18-7; BIL-18 lands the real one).
+    /// Purchase check before a screen press (TOOL-18).
     pub payment_gate: Arc<dyn super::screen::PaymentCheck>,
-    /// Resolves the browser's saved-value fills
-    /// (TOOL-19 contract; ORG-24/BIL-17 register
-    /// theirs). Absent, every fill is unavailable.
+    /// Browser saved-value fills (TOOL-19), when registered.
     pub fill_values: Option<Arc<dyn super::browser::fill::FillValues>>,
-    /// The platform sender the team-chat tools send
-    /// through (MSG-17), built from the environment as
-    /// in main; absent when the configuration is
-    /// invalid (main refuses that start) or in tests
-    /// that inject their own.
+    /// Platform sender for team-chat tools (MSG-17), from env.
     pub messaging_sender: Option<Arc<rakazo_adapters::messaging_send::PlatformSender>>,
+    /// The bot-email delivery provider (MSG-19), from
+    /// the environment; absent when unconfigured.
+    pub email_provider: Option<rakazo_adapters::mailer::SharedMailer>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -112,6 +93,7 @@ impl ToolDeps {
                 Arc::new(rakazo_adapters::messaging_send::ReqwestPlatformHttp::new()),
             ))
         });
+        let email_provider = std::env::var("BOT_EMAIL_SMTP_URL").ok().filter(|v| !v.trim().is_empty()).and_then(|url| rakazo_adapters::mailer::configured_bot_email_provider(Some(&url), rakazo_db::bot_mail_send::inbound_domain().as_deref()).ok().flatten());
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
             pool,
@@ -129,7 +111,7 @@ impl ToolDeps {
             paired_computers: None,
             payment_gate: Arc::new(super::screen::NoPaymentCheck),
             fill_values: None,
-            messaging_sender,
+            messaging_sender, email_provider,
         }
     }
 }
@@ -180,6 +162,15 @@ impl ToolDeps {
         sender: Option<Arc<rakazo_adapters::messaging_send::PlatformSender>>,
     ) -> Self {
         self.messaging_sender = sender;
+        self
+    }
+
+    /// Attach the bot-email provider (MSG-19).
+    pub fn with_email_provider(
+        mut self,
+        provider: Option<rakazo_adapters::mailer::SharedMailer>,
+    ) -> Self {
+        self.email_provider = provider;
         self
     }
 
@@ -373,19 +364,18 @@ pub struct RunToolScope {
     /// (TOOL-19 T19-1): a graphical computer with a
     /// page browser, not off. Computed at turn load.
     pub page_browser_allowed: bool,
-    /// Whether `broadcast_team_chat_reply` is offered
-    /// (MSG-17 C2): the platform supports it, the waking
-    /// message is addressed and has a reply thread.
-    /// Computed at turn load.
+    /// `broadcast_team_chat_reply` offered (MSG-17 C2).
     pub team_chat_broadcast: bool,
-    /// Whether `get_team_chat_message_link` is offered
-    /// (MSG-17 C2): the platform supports links in this
-    /// conversation. Computed at turn load.
+    /// `get_team_chat_message_link` offered (MSG-17 C2).
     pub team_chat_links: bool,
-    /// Whether `delete_team_chat_message` is offered
-    /// (MSG-17 C2): the platform supports deleting.
-    /// Computed at turn load.
+    /// `delete_team_chat_message` offered (MSG-17 C2).
     pub team_chat_delete: bool,
+    /// Mailbox read and delete offered (MSG-19).
+    pub email_inbox: bool,
+    /// `send_email` offered (MSG-19).
+    pub email_send: bool,
+    /// `claim_email_address` offered (MSG-19).
+    pub email_claim: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -563,15 +553,18 @@ pub struct RunToolContext {
     /// Whether the page browser tools are offered
     /// (TOOL-19 T19-1), from the turn scope.
     pub page_browser_allowed: bool,
-    /// Whether `broadcast_team_chat_reply` is offered
-    /// (MSG-17 C2), from the turn scope.
+    /// `broadcast_team_chat_reply` offered (MSG-17 C2).
     pub team_chat_broadcast: bool,
-    /// Whether `get_team_chat_message_link` is offered
-    /// (MSG-17 C2), from the turn scope.
+    /// `get_team_chat_message_link` offered (MSG-17 C2).
     pub team_chat_links: bool,
-    /// Whether `delete_team_chat_message` is offered
-    /// (MSG-17 C2), from the turn scope.
+    /// `delete_team_chat_message` offered (MSG-17 C2).
     pub team_chat_delete: bool,
+    /// Mailbox read and delete offered (MSG-19).
+    pub email_inbox: bool,
+    /// `send_email` offered (MSG-19).
+    pub email_send: bool,
+    /// `claim_email_address` offered (MSG-19).
+    pub email_claim: bool,
     /// Screen state between this run's screen calls
     /// (TOOL-18): control fence, owed look, last
     /// frame, unchanged streak.
@@ -664,7 +657,7 @@ impl RunToolContext {
             page_browser_allowed: scope.page_browser_allowed,
             team_chat_broadcast: scope.team_chat_broadcast,
             team_chat_links: scope.team_chat_links,
-            team_chat_delete: scope.team_chat_delete,
+            team_chat_delete: scope.team_chat_delete, email_inbox: scope.email_inbox, email_send: scope.email_send, email_claim: scope.email_claim,
             screen: std::sync::Mutex::new(super::screen::ScreenState::default()),
             computer,
             computer_lease_cell,
