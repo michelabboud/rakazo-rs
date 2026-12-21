@@ -29,6 +29,7 @@ pub mod attachments;
 pub mod call_agent;
 pub mod computers;
 pub mod effect_uncertain;
+pub mod inbound_email;
 pub mod inbound_files;
 pub mod team_chat;
 pub mod team_chat_judge;

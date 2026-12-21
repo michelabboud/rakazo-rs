@@ -95,6 +95,7 @@ pub mod rpc_connections_pg;
 pub(crate) mod rpc_devices_pg;
 mod rpc_effects;
 pub mod rpc_groups_pg;
+pub mod email_inbound;
 pub mod mail_pg;
 pub mod rpc_mail2;
 pub mod rpc_mcp2;
