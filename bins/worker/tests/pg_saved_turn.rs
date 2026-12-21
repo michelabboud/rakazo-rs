@@ -542,6 +542,7 @@ async fn pg_turn_wiring_capture_save_requeue() {
         media_images_enabled: false,
         media_video_enabled: false,
         has_teammates: false,
+        agent_connections_enabled: false,
         has_groups: false,
         group_reply_optional: false,
         cloud_agent_configured: false,

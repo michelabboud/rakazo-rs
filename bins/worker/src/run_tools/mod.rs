@@ -6,6 +6,7 @@
 
 pub mod approval_rules;
 pub mod ask_user;
+pub mod agent_connections;
 pub mod bot_messages;
 pub mod browser;
 pub mod cloud_agents;
@@ -41,6 +42,7 @@ pub use registry::{Registry, ToolRegistrar};
 /// no lines of its own.
 pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     // areas:start
+    agent_connections::register(registrar, _deps);
     approval_rules::register(registrar, _deps);
     ask_user::register(registrar, _deps);
     bot_messages::register(registrar, _deps);

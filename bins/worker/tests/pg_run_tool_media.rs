@@ -245,6 +245,7 @@ fn scope(fx: &Fx, trigger: &str, images_enabled: bool, video_enabled: bool) -> R
         media_images_enabled: images_enabled,
         media_video_enabled: video_enabled,
         has_teammates: false,
+        agent_connections_enabled: false,
         has_groups: false,
         group_reply_optional: false,
         cloud_agent_configured: false,

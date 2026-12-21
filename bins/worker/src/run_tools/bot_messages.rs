@@ -30,12 +30,12 @@ const MESSAGE_BOT_DESCRIPTION: &str = "Send an update, question or result to ano
 const HANDOFF_DESCRIPTION: &str = "Transfer a genuinely distinct next stage to another current group member, or return a completed stage to the member that handed it to you when that member is coordinating the work. In a group, stay in that group. Outside a group, supply group_id from your groups list to coordinate there. Appends a visible handoff and starts that bot asynchronously. Never hand back unfinished work; otherwise post results in the shared thread.";
 const POST_DESCRIPTION: &str = "Post a message as yourself in one of your groups. Wakes no member; use handoff_to_bot for that.";
 
-const PRIVATE_CHAT_STAYS: &str = "This is a member's private chat, so nothing from it goes to a group, another bot in a group, or a connected agent. Nothing was sent.";
+pub(super) const PRIVATE_CHAT_STAYS: &str = "This is a member's private chat, so nothing from it goes to a group, another bot in a group, or a connected agent. Nothing was sent.";
 const FILES_NOT_YET: &str = "files can't be sent yet. Nothing was sent.";
 const FILES_NOT_YET_POSTED: &str = "files can't be sent yet. Nothing was posted.";
 
 /// TS `String(args.x)` for the scalar shapes a model sends.
-fn string_arg(value: Option<&Value>) -> Option<String> {
+pub(super) fn string_arg(value: Option<&Value>) -> Option<String> {
     match value {
         Some(Value::String(text)) => Some(text.clone()),
         Some(Value::Number(number)) => Some(number.to_string()),
@@ -89,7 +89,7 @@ fn file_paths(args: &Value) -> Result<Vec<String>, ToolError> {
     Ok(paths)
 }
 
-fn run_ref(ctx: &RunToolContext) -> BotRunRef {
+pub(super) fn run_ref(ctx: &RunToolContext) -> BotRunRef {
     BotRunRef {
         id: ctx.run.run_id.clone(),
         space_id: ctx.run.space_id.clone(),
@@ -100,7 +100,7 @@ fn run_ref(ctx: &RunToolContext) -> BotRunRef {
     }
 }
 
-fn sender(ctx: &RunToolContext) -> BotSender {
+pub(super) fn sender(ctx: &RunToolContext) -> BotSender {
     BotSender {
         id: ctx.run.bot_id.clone(),
         name: ctx.run.bot_name.clone(),

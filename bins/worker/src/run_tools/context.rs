@@ -327,6 +327,9 @@ pub struct RunToolScope {
     /// Another bot the run may message exists (MSG-27 B2):
     /// the teammates fact is non-empty.
     pub has_teammates: bool,
+    /// Waste no words: the agent-connection offer fact
+    /// (MSG-28 G2), computed at turn load.
+    pub agent_connections_enabled: bool,
     /// The bot belongs to another threaded group (MSG-27
     /// B2: `post_to_group` needs one).
     pub has_groups: bool,
@@ -525,6 +528,9 @@ pub struct RunToolContext {
     pub media_video_enabled: bool,
     /// Another bot the run may message exists (MSG-27 B2).
     pub has_teammates: bool,
+    /// Waste no words: the agent-connection offer fact
+    /// (MSG-28 G2), computed at turn load.
+    pub agent_connections_enabled: bool,
     /// The bot belongs to another threaded group (MSG-27 B2).
     pub has_groups: bool,
     /// The group send named nobody (MSG-27 B2).
@@ -644,6 +650,7 @@ impl RunToolContext {
             media_images_enabled: scope.media_images_enabled,
             media_video_enabled: scope.media_video_enabled,
             has_teammates: scope.has_teammates,
+            agent_connections_enabled: scope.agent_connections_enabled,
             has_groups: scope.has_groups,
             group_reply_optional: scope.group_reply_optional,
             cloud_agent_configured: scope.cloud_agent_configured,

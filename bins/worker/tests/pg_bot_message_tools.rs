@@ -192,6 +192,7 @@ fn scope(fx: &Fx, k: &ScopeKnobs) -> RunToolScope {
         media_images_enabled: false,
         media_video_enabled: false,
         has_teammates: k.has_teammates,
+        agent_connections_enabled: false,
         has_groups: k.has_groups,
         group_reply_optional: k.group_reply_optional,
         cloud_agent_configured: k.cloud_agent_configured,
