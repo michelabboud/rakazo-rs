@@ -58,6 +58,7 @@ pub mod groups;
 pub mod home_rows;
 pub mod inbound_mail;
 pub mod inbound_mail_files;
+pub mod push_registrations;
 pub mod inbound_routines;
 pub mod integration_provider_configs;
 pub mod invitation_limits;
