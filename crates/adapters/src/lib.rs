@@ -17,6 +17,7 @@ pub mod connectors;
 pub mod context;
 pub mod email;
 pub mod experiments;
+pub mod expo_push;
 pub mod fake_sandbox;
 pub mod mailer;
 pub mod media;

@@ -54,6 +54,7 @@ use rakazo_worker::messaging_delivery;
 use rakazo_worker::messaging_settle;
 use rakazo_worker::page_app_unused;
 use rakazo_worker::phone_calls;
+use rakazo_worker::push_delivery;
 use rakazo_worker::routines;
 use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
@@ -292,6 +293,17 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         registry.register(
             messaging_credential_cleanup::CREDENTIAL_CLEANUP_TASK,
             messaging_credential_cleanup::messaging_credential_cleanup_handler(pool.clone()),
+        );
+        // MSG-22: Expo receipt checks drop tokens whose device
+        // is gone. The client sends EXPO_ACCESS_TOKEN when set.
+        registry.register(
+            push_delivery::RECEIPT_TASK,
+            push_delivery::receipt_handler(
+                pool.clone(),
+                rakazo_adapters::expo_push::ExpoClient::new(
+                    std::env::var("EXPO_ACCESS_TOKEN").ok().filter(|value| !value.trim().is_empty()),
+                ),
+            ),
         );
         registry.register(
             member_computer_cleanup::MEMBER_COMPUTER_CLEANUP_TASK,

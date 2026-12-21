@@ -16,6 +16,8 @@ pub mod bots_rpc;
 pub mod bots_secrets;
 pub mod bots_template;
 pub mod browser_egress;
+pub mod markdown_plain;
+pub(crate) mod markdown_plain_scan;
 pub mod runs;
 pub mod survey_text;
 pub mod threads;

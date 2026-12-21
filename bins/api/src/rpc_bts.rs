@@ -586,6 +586,48 @@ async fn threads_send(
             })
             .await;
     }
+    // MSG-22: a member's message alerts the rest of the Space.
+    // Not awaited: the reply does not wait on anyone's devices.
+    // PG only: the notice reads live rows.
+    if let (BtsStore::Postgres(store), Some(message)) = (&state.store, &message)
+        && rakazo_core::messages::reactions::member_message_alerts(
+            message.call_id.as_deref(),
+            &message.blocks,
+            message.reply_to_message_id.as_deref(),
+        )
+    {
+        let pool = store.pool().clone();
+        let sender = rakazo_db::chat_notices::ExpoPushSender::new(
+            rakazo_adapters::expo_push::ExpoClient::new(
+                std::env::var("EXPO_ACCESS_TOKEN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty()),
+            ),
+            Arc::new(rakazo_db::queue::PgJobQueue::new(pool.clone())),
+        );
+        let encryption_key = std::env::var("ENCRYPTION_KEY").unwrap_or_default();
+        let space_id = ctx.actor.space_id.as_str().to_owned();
+        let thread_id = message.thread_id.clone();
+        let message_id = message.id.clone();
+        let author_user_id = ctx.actor.user_id.as_str().to_owned();
+        let text = input.text.as_deref().unwrap_or("").trim().to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = crate::member_notices::notify_member_message(
+                &pool,
+                &encryption_key,
+                &sender,
+                &space_id,
+                &thread_id,
+                &author_user_id,
+                &text,
+                Some(&message_id),
+            )
+            .await
+            {
+                tracing::error!(class = "notification", error = %error, "member message notification");
+            }
+        });
+    }
     match respond(output) {
         Ok(response) => response,
         Err(err) => error_response(err),
@@ -648,8 +690,7 @@ async fn spaces_list(
 ) -> Response {
     run_rpc(async {
         let ctx = require_actor(&actor)?;
-        let input: Option<rakazo_contracts::spaces::SpacesListInput> =
-            parse(&body, "spaces.list")?;
+        let input: Option<rakazo_contracts::spaces::SpacesListInput> = parse(&body, "spaces.list")?;
         let avatar_files = input.is_some_and(|input| input.avatar_files == Some(true));
         let output: SpaceNavigation = match &state.store {
             BtsStore::Memory(store) => {
@@ -707,14 +748,12 @@ async fn spaces_create(
             // sealed first memory document; audit and the
             // roster signal follow the commit (M5, M6).
             BtsStore::Postgres(store) => {
-                let masters = crate::auth_home_pg::home_master_keys(|name| {
-                    std::env::var_os(name)
-                })
-                .map_err(|error| {
-                    crate::rpc_orgs_pg::space_error(
-                        rakazo_db::spaces::SpaceError::Database(error),
-                    )
-                })?;
+                let masters = crate::auth_home_pg::home_master_keys(|name| std::env::var_os(name))
+                    .map_err(|error| {
+                        crate::rpc_orgs_pg::space_error(rakazo_db::spaces::SpaceError::Database(
+                            error,
+                        ))
+                    })?;
                 let created = rakazo_db::spaces::create_for_member(
                     store.pool(),
                     &rakazo_db::spaces::NewSpace {
@@ -737,16 +776,11 @@ async fn spaces_create(
                         .with_label(Some(&created.name)),
                 );
                 rakazo_db::audit_events::record(store.pool(), &event).await;
-                rakazo_db::change_signals::roster(
-                    store.pool(),
-                    &[],
-                    &[ctx.actor.user_id.as_str()],
-                );
+                rakazo_db::change_signals::roster(store.pool(), &[], &[ctx.actor.user_id.as_str()]);
                 Space {
-                    id: rakazo_contracts::ids::Id::new(created.id)
-                        .unwrap_or_else(|_| {
-                            rakazo_contracts::ids::Id::new("unknown").expect("non-empty")
-                        }),
+                    id: rakazo_contracts::ids::Id::new(created.id).unwrap_or_else(|_| {
+                        rakazo_contracts::ids::Id::new("unknown").expect("non-empty")
+                    }),
                     name: created.name,
                     is_default: false,
                     has_content: false,

@@ -3,4 +3,5 @@
 
 pub mod attachments;
 pub mod live;
+pub mod reactions;
 pub mod product_text;

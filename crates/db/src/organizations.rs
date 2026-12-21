@@ -118,9 +118,7 @@ impl Organizations {
             // they land in their own (owner space first).
             let landed = if own.iter().any(|m| m.space_id == default_space) {
                 default_space.to_owned()
-            } else if let Some(owned) =
-                own.iter().find(|m| is_owner_role(&m.space_role))
-            {
+            } else if let Some(owned) = own.iter().find(|m| is_owner_role(&m.space_role)) {
                 owned.space_id.clone()
             } else if let Some(first) = own.first() {
                 first.space_id.clone()
@@ -144,8 +142,7 @@ impl Organizations {
                 id: id_of(&org_id),
                 name: row.try_get("name")?,
                 role: shown,
-                can_manage: shown
-                    == rakazo_contracts::spaces::OrganizationRole::Owner,
+                can_manage: shown == rakazo_contracts::spaces::OrganizationRole::Owner,
                 default_space_id: id_of(&landed),
                 space_ids,
                 member_count: counts.get(&org_id).copied().unwrap_or(0),
@@ -417,6 +414,51 @@ pub async fn hidden_personal_id(
     .fetch_one(&mut *conn)
     .await?;
     Ok(if has_other { Some(personal) } else { None })
+}
+
+/// Chats unread for this person that the inbox lists (MSG-22),
+/// ported from `countUnreadInboxChats`: every chat in each Space
+/// of the home organization, plus Spaces shared as a guest. The
+/// badge on home pushes (`deliverChatNotice`) reads this count.
+pub async fn count_unread_inbox_chats(
+    conn: &mut PgConnection,
+    user_id: &str,
+    space_id: &str,
+) -> OrgResult<i64> {
+    let organization_id = home_organization_id(conn, user_id, space_id).await?;
+    let row = sqlx::query(
+        r#"WITH member_spaces AS (
+             SELECT m."spaceId" FROM space_members m
+             JOIN member o ON o."organizationId" = m."organizationId" AND o."userId" = m."userId"
+             WHERE m."userId" = $1
+               AND (m."organizationId" = $2 OR o.role = 'guest')
+           )
+           SELECT count(*)::int AS count FROM threads t
+           JOIN member_spaces m ON m."spaceId" = t."spaceId"
+           JOIN thread_reads r ON r."threadId" = t.id AND r."userId" = $1
+           WHERE r.unread
+             AND (r."snoozedUntil" IS NULL OR r."snoozedUntil" <= now())
+             AND t."externalConversationId" IS NULL
+             AND (
+               EXISTS (SELECT 1 FROM bots b WHERE b.id = t."botId"
+                 AND b."spaceId" = t."spaceId" AND b."archivedAt" IS NULL
+                 AND b."conversationMode" = 'shared')
+               OR (t."memberUserId" = r."userId" AND EXISTS (SELECT 1 FROM bots b
+                 WHERE b.id = t."memberBotId" AND b."spaceId" = t."spaceId"
+                 AND b."archivedAt" IS NULL AND b."conversationMode" = 'private'))
+               OR EXISTS (SELECT 1 FROM chat_groups g WHERE g.id = t."groupId"
+                 AND g."spaceId" = t."spaceId" AND g."archivedAt" IS NULL
+                 AND (SELECT count(*) FROM chat_group_members gm
+                      JOIN bots b ON b.id = gm."botId"
+                      WHERE gm."groupId" = g.id AND b."archivedAt" IS NULL) >= $3)
+             )"#,
+    )
+    .bind(user_id)
+    .bind(&organization_id)
+    .bind(GROUP_MEMBER_MIN as i64)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(i64::from(row.try_get::<i32, _>("count")?))
 }
 
 /// Organizations with unread inbox chats (B9), ported
