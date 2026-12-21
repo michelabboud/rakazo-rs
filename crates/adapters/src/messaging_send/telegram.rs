@@ -8,6 +8,9 @@
 
 use serde_json::{Value, json};
 
+use crate::messaging_format::telegram::{
+    is_markdown_parse_error, telegram_formatted, telegram_plain,
+};
 use crate::messaging_registry::ResolvedThread;
 use crate::messaging_rest::{PlatformConfig, RequestSpec};
 
@@ -124,18 +127,49 @@ impl PlatformSender {
                 .telegram_file(resolved, &token, &target, body, file)
                 .await;
         }
-        let mut payload = json!({ "chat_id": target.chat_id, "text": body });
+        let formatted = telegram_formatted(body);
+        let mut payload = json!({
+            "chat_id": target.chat_id,
+            "text": formatted.as_deref().unwrap_or(body),
+        });
+        if formatted.is_some() {
+            payload["parse_mode"] = json!("MarkdownV2");
+        }
         if let Some(topic) = target.topic_id {
             payload["message_thread_id"] = json!(topic);
         }
         if let Some(biz) = &target.business_connection_id {
             payload["business_connection_id"] = json!(biz);
         }
-        let resp = self
+        let mut resp = self
             .http()
             .execute_spec(&api_spec(&token, "sendMessage", payload), timeout())
             .await
             .map_err(|_| SendError::transient("provider request failed"))?;
+        if formatted.is_some()
+            && resp.status == 400
+            && is_markdown_parse_error(
+                resp.body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        {
+            // Telegram rejected the formatting: the same
+            // part goes once more as plain text (F14).
+            let mut plain = json!({ "chat_id": target.chat_id, "text": telegram_plain(body) });
+            if let Some(topic) = target.topic_id {
+                plain["message_thread_id"] = json!(topic);
+            }
+            if let Some(biz) = &target.business_connection_id {
+                plain["business_connection_id"] = json!(biz);
+            }
+            resp = self
+                .http()
+                .execute_spec(&api_spec(&token, "sendMessage", plain), timeout())
+                .await
+                .map_err(|_| SendError::transient("provider request failed"))?;
+        }
         let answer = classify_telegram(&resp)?;
         Ok(SentMessage {
             handle: sent_handle(&answer),
@@ -165,33 +199,79 @@ impl PlatformSender {
         } else {
             ("sendDocument", "document")
         };
-        let mut fields = vec![("chat_id".to_owned(), target.chat_id.clone())];
-        if let Some(topic) = target.topic_id {
-            fields.push(("message_thread_id".to_owned(), topic.to_string()));
-        }
-        if let Some(biz) = &target.business_connection_id {
-            fields.push(("business_connection_id".to_owned(), biz.clone()));
-        }
-        if !body.trim().is_empty() {
-            fields.push(("caption".to_owned(), body.chars().take(1024).collect()));
-        }
-        let resp = self
+        let has_caption = !body.trim().is_empty();
+        let formatted_caption = if has_caption {
+            telegram_formatted(body)
+        } else {
+            None
+        };
+        let make_fields = |caption: Option<String>, parse_mode: bool| {
+            let mut fields = vec![("chat_id".to_owned(), target.chat_id.clone())];
+            if let Some(topic) = target.topic_id {
+                fields.push(("message_thread_id".to_owned(), topic.to_string()));
+            }
+            if let Some(biz) = &target.business_connection_id {
+                fields.push(("business_connection_id".to_owned(), biz.clone()));
+            }
+            if let Some(caption) = caption {
+                fields.push(("caption".to_owned(), caption));
+            }
+            if parse_mode {
+                fields.push(("parse_mode".to_owned(), "MarkdownV2".to_owned()));
+            }
+            fields
+        };
+        let make_request = |fields: Vec<(String, String)>| MultipartRequest {
+            provider: "telegram".into(),
+            url: format!("https://api.telegram.org/bot{token}/{method}"),
+            headers: Vec::new(),
+            text_fields: fields,
+            file_field: field.to_owned(),
+            file_name: file.name.clone(),
+            file_mime: file.mime_type.clone(),
+            file_bytes: file.data.clone(),
+        };
+        let caption_text = if has_caption {
+            Some(
+                formatted_caption
+                    .as_deref()
+                    .unwrap_or(body)
+                    .chars()
+                    .take(1024)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mut resp = self
             .http()
             .execute_multipart(
-                &MultipartRequest {
-                    provider: "telegram".into(),
-                    url: format!("https://api.telegram.org/bot{token}/{method}"),
-                    headers: Vec::new(),
-                    text_fields: fields,
-                    file_field: field.to_owned(),
-                    file_name: file.name.clone(),
-                    file_mime: file.mime_type.clone(),
-                    file_bytes: file.data.clone(),
-                },
+                &make_request(make_fields(caption_text, formatted_caption.is_some())),
                 timeout(),
             )
             .await
             .map_err(|_| SendError::transient("provider request failed"))?;
+        if formatted_caption.is_some()
+            && resp.status == 400
+            && is_markdown_parse_error(
+                resp.body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        {
+            // The caption's formatting was rejected: send
+            // the file once more with the plain caption.
+            let plain_caption: String = telegram_plain(body).chars().take(1024).collect();
+            resp = self
+                .http()
+                .execute_multipart(
+                    &make_request(make_fields(Some(plain_caption), false)),
+                    timeout(),
+                )
+                .await
+                .map_err(|_| SendError::transient("provider request failed"))?;
+        }
         let answer = classify_telegram(&resp)?;
         Ok(SentMessage {
             handle: sent_handle(&answer),

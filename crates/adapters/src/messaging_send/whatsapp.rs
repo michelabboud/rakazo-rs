@@ -7,6 +7,7 @@
 
 use serde_json::Value;
 
+use crate::messaging_format::whatsapp::whatsapp_formatted;
 use crate::messaging_registry::ResolvedThread;
 use crate::messaging_rest::{
     PlatformConfig, whatsapp_media_upload_url, whatsapp_send_media, whatsapp_send_text,
@@ -121,12 +122,13 @@ impl PlatformSender {
         if let Some(file) = file {
             return self.whatsapp_file(&access, &to, body, file).await;
         }
+        let rendered = whatsapp_formatted(body);
         let spec = whatsapp_send_text(
             &access.token,
             access.api_url.as_deref(),
             &access.phone_number_id,
             &to,
-            body,
+            &rendered,
         );
         let resp = self
             .http()
@@ -187,8 +189,10 @@ impl PlatformSender {
                 "WhatsApp API did not return a media ID for upload",
             ));
         }
+        let rendered_caption;
         let caption = if media_type != "audio" && !body.is_empty() {
-            Some(body)
+            rendered_caption = whatsapp_formatted(body);
+            Some(rendered_caption.as_str())
         } else {
             None
         };

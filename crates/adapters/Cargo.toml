@@ -35,6 +35,8 @@ aws-lc-rs = "1"
 x509-parser = "0.16"
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+comrak = { version = "1.4", default-features = false }
+unicode-segmentation = "1"
 rakazo-core = { path = "../core" }
 rakazo-auth = { path = "../auth" }
 rakazo-contracts = { path = "../contracts" }

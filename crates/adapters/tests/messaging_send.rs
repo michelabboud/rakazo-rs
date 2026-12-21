@@ -424,7 +424,7 @@ async fn text_requests_are_exact_per_platform() {
     );
     assert_eq!(
         calls[0].body,
-        json!({ "chat_id": "42", "text": "hi bot", "message_thread_id": 7 })
+        json!({ "chat_id": "42", "text": "hi bot", "parse_mode": "MarkdownV2", "message_thread_id": 7 })
     );
 
     http.push(resp(
@@ -442,7 +442,7 @@ async fn text_requests_are_exact_per_platform() {
     );
     assert_eq!(
         calls[1].body,
-        json!({ "chat_id": "-100123", "text": "group" })
+        json!({ "chat_id": "-100123", "text": "group", "parse_mode": "MarkdownV2" })
     );
 
     // WhatsApp: thread carries phoneNumberId:userWaId.
@@ -672,6 +672,80 @@ async fn permanent_taxonomy_one_request_each() {
     assert!(!err.permanent, "sendblue has no permanent class");
     assert_clean(&err);
     assert_eq!(http.calls().len(), 1);
+}
+
+/// MSG-25 F14: a MarkdownV2 parse rejection resends the
+/// same part once as plain text; any other 400 does not.
+#[tokio::test]
+async fn telegram_markdown_parse_error_resends_plain_once() {
+    let http = RecordingHttp::new();
+    http.push(resp(
+        400,
+        json!({ "ok": false, "error_code": 400, "description": "Bad Request: can't parse entities: Character '*' is reserved" }),
+    ));
+    http.push(resp(
+        200,
+        json!({ "ok": true, "result": { "message_id": 99 } }),
+    ));
+    let sender = make_sender(&telegram_env(), FakeStore::new(), http.clone());
+    let sent = sender
+        .send(&send("telegram:42", "**hi** [x](https://e.com)"))
+        .await
+        .unwrap();
+    assert_eq!(sent.handle, "99");
+    let calls = http.calls();
+    assert_eq!(calls.len(), 2, "parse rejection resends once");
+    assert_eq!(
+        calls[0].body,
+        json!({ "chat_id": "42", "text": "*hi* [x](https://e.com)", "parse_mode": "MarkdownV2" })
+    );
+    assert_eq!(
+        calls[1].body,
+        json!({ "chat_id": "42", "text": "hi x (https://e.com)" })
+    );
+
+    // Caption path: the same fallback without parse_mode.
+    let http = RecordingHttp::new();
+    http.push(resp(
+        400,
+        json!({ "ok": false, "error_code": 400, "description": "Bad Request: can't parse caption entities: x" }),
+    ));
+    http.push(resp(
+        200,
+        json!({ "ok": true, "result": { "message_id": 100 } }),
+    ));
+    let sender = make_sender(&telegram_env(), FakeStore::new(), http.clone());
+    let file = SendFile {
+        name: "pic.png".into(),
+        mime_type: "image/png".into(),
+        data: vec![7u8; 10],
+    };
+    let sent = sender
+        .send(&file_req("telegram:42", "**look**", &file))
+        .await
+        .unwrap();
+    assert_eq!(sent.handle, "100");
+    let calls = http.calls();
+    assert_eq!(calls.len(), 2, "caption parse rejection resends once");
+    assert!(
+        calls[0]
+            .text_fields
+            .iter()
+            .any(|(k, v)| k == "parse_mode" && v == "MarkdownV2")
+    );
+    assert!(
+        calls[0]
+            .text_fields
+            .iter()
+            .any(|(k, v)| k == "caption" && v == "*look*")
+    );
+    assert!(!calls[1].text_fields.iter().any(|(k, _)| k == "parse_mode"));
+    assert!(
+        calls[1]
+            .text_fields
+            .iter()
+            .any(|(k, v)| k == "caption" && v == "look")
+    );
 }
 
 fn file_req<'a>(thread_id: &'a str, body: &'a str, file: &'a SendFile) -> SendRequest<'a> {

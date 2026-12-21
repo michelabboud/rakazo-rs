@@ -113,8 +113,8 @@ impl MessagingCapabilities {
 pub enum SplitKind {
     /// Declared limits but the part goes whole when short; splitter applies past the limit.
     PlainUtf16(usize),
-    MarkdownUtf16(usize),
-    LarkPostBytes,
+    /// Markdown split per platform (MSG-25 `splitMarkdown`).
+    Markdown(crate::messaging_format::FormatPlatform),
     LinqSms,
 }
 
@@ -268,8 +268,8 @@ pub const SLACK_DESCRIPTOR: PlatformDescriptor = PlatformDescriptor {
         delete_own_message: true,
         ..caps(true, true, Some(Receipt::Reaction))
     },
-    outbound: Some(OutboundSpec::markdown(Some(SplitKind::MarkdownUtf16(
-        SLACK_MARKDOWN_LIMIT,
+    outbound: Some(OutboundSpec::markdown(Some(SplitKind::Markdown(
+        crate::messaging_format::FormatPlatform::Slack,
     )))),
     webhook: WebhookShape::SlackSigningSecret,
     named: NamedShape::None,
@@ -306,8 +306,8 @@ pub const WHATSAPP_DESCRIPTOR: PlatformDescriptor = PlatformDescriptor {
         files: true,
         ..caps(true, false, None)
     },
-    outbound: Some(OutboundSpec::markdown(Some(SplitKind::MarkdownUtf16(
-        WHATSAPP_TEXT_LIMIT,
+    outbound: Some(OutboundSpec::markdown(Some(SplitKind::Markdown(
+        crate::messaging_format::FormatPlatform::WhatsApp,
     )))),
     webhook: WebhookShape::WhatsAppHubChallenge,
     named: NamedShape::None,
@@ -336,7 +336,9 @@ pub const TELEGRAM_DESCRIPTOR: PlatformDescriptor = PlatformDescriptor {
         attachment_limit_bytes: Some(TELEGRAM_UPLOAD_MAX_BYTES),
         photo_max_bytes: Some(TELEGRAM_PHOTO_MAX_BYTES),
         photo_types: &TELEGRAM_PHOTO_TYPES,
-        ..OutboundSpec::markdown(Some(SplitKind::MarkdownUtf16(TELEGRAM_TEXT_LIMIT)))
+        ..OutboundSpec::markdown(Some(SplitKind::Markdown(
+            crate::messaging_format::FormatPlatform::Telegram,
+        )))
     }),
     webhook: WebhookShape::TelegramSecretToken,
     named: NamedShape::TelegramBots,
@@ -352,7 +354,9 @@ pub const LARK_DESCRIPTOR: PlatformDescriptor = PlatformDescriptor {
         PlatformDescriptor::var("larkDomain", "LARK_DOMAIN", false),
     ],
     capabilities: caps(true, false, None),
-    outbound: Some(OutboundSpec::markdown(Some(SplitKind::LarkPostBytes))),
+    outbound: Some(OutboundSpec::markdown(Some(SplitKind::Markdown(
+        crate::messaging_format::FormatPlatform::Lark,
+    )))),
     webhook: WebhookShape::LarkVerificationToken,
     named: NamedShape::None,
 };
@@ -768,12 +772,8 @@ pub fn split_outbound_body(outbound: Option<&OutboundSpec>, body: &str) -> Vec<S
         return vec![body.to_owned()];
     };
     match kind {
-        SplitKind::PlainUtf16(limit) | SplitKind::MarkdownUtf16(limit) => {
-            split_plain_text(body, limit, &utf16_len)
-        }
-        SplitKind::LarkPostBytes => split_plain_text(body, LARK_POST_BYTE_LIMIT, &|s: &str| {
-            lark_post_content(s).len()
-        }),
+        SplitKind::PlainUtf16(limit) => split_plain_text(body, limit, &utf16_len),
+        SplitKind::Markdown(platform) => crate::messaging_format::split_markdown(body, platform),
         SplitKind::LinqSms => split_linq_reply(body),
     }
 }
@@ -3593,7 +3593,9 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .split,
-            Some(SplitKind::MarkdownUtf16(12_000))
+            Some(SplitKind::Markdown(
+                crate::messaging_format::FormatPlatform::Slack
+            ))
         );
         let telegram = *descriptor("telegram").unwrap().outbound.as_ref().unwrap();
         assert_eq!(telegram.attachment_limit_bytes, Some(50_000_000));
