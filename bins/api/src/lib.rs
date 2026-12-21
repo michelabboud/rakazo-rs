@@ -129,6 +129,7 @@ pub mod rpc_rrsm;
 pub(crate) mod rpc_search_pg;
 pub mod rpc_skills2;
 pub(crate) mod rpc_space_settings_pg;
+pub mod external_conversations_pg;
 pub mod rpc_thread_answers_pg;
 pub mod rpc_thread_reads_pg;
 pub mod rpc_thread_runs_pg;

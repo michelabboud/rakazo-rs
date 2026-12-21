@@ -53,6 +53,7 @@ pub mod departures;
 pub mod device_connections;
 pub mod device_invocations;
 pub mod effect_receipts;
+pub mod external_conversations;
 pub mod error;
 pub mod external_effects;
 pub mod feedback_reports;

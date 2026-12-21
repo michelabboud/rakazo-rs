@@ -10,12 +10,12 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::post;
-use axum::Router;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -179,10 +179,19 @@ async fn answer_with(
             status: 409,
         });
     }
-    let card = &input.answer;
+    answer_card(state, actor, &chat.thread_id, &input.answer).await
+}
+
+/// The card answer commit at a known thread (TS `answerCard`);
+/// the caller has already validated the card.
+pub(crate) async fn answer_card(
+    state: &ThreadAnswersPgState,
+    actor: &Actor,
+    thread_id: &str,
+    card: &CardAnswer,
+) -> Result<Value, RpcError> {
     let approval_branch = ApprovalAnswers;
-    let approval_branches: [&dyn rakazo_db::run_input::answer::CardBranch; 1] =
-        [&approval_branch];
+    let approval_branches: [&dyn rakazo_db::run_input::answer::CardBranch; 1] = [&approval_branch];
     let answered = answer_run_input(
         &state.pool,
         state.ring.as_ref(),
@@ -190,7 +199,7 @@ async fn answer_with(
         &AnswerInput {
             answer_message_id: None,
             space_id: actor.space_id.as_str(),
-            thread_id: &chat.thread_id,
+            thread_id,
             run_id: &card.run_id,
             message_id: &card.message_id,
             answered_by: actor.user_id.as_str().to_owned(),
@@ -255,10 +264,7 @@ async fn answer_with(
     };
     if let Some(audit) = &answered.audit {
         let mut metadata = serde_json::Map::new();
-        metadata.insert(
-            "decision".to_owned(),
-            Value::String(audit.decision.clone()),
-        );
+        metadata.insert("decision".to_owned(), Value::String(audit.decision.clone()));
         metadata.insert(
             "effectKind".to_owned(),
             Value::String(audit.effect_kind.clone()),
@@ -276,12 +282,7 @@ async fn answer_with(
             .with_user_space(Some(actor.user_id.as_str()), Some(actor.space_id.as_str()));
         rakazo_db::security_events::record(&state.pool, &event).await;
     }
-    rakazo_db::chat_blocks::notify_thread(
-        &state.pool,
-        &answered.thread_id,
-        answered.seq,
-    )
-    .await;
+    rakazo_db::chat_blocks::notify_thread(&state.pool, &answered.thread_id, answered.seq).await;
     rakazo_db::chat_blocks::wake_run(&state.pool, &answered.run_id).await;
     Ok(json!({ "ok": true }))
 }

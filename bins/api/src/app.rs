@@ -664,6 +664,7 @@ fn build_router(
         state.pool.is_none(),
         state.pool.is_none(),
         state.pool.is_none(),
+        state.pool.is_none(),
     );
     // Routines use the same actor and bot store as conversations.
     let rrsm_router = match &bts_store {
@@ -737,7 +738,11 @@ fn build_router(
             })),
         rpc_bts::BtsStore::Postgres(pg) => misc_store
             .with_pg_thread_search(pg.clone())
-            .with_pg_pool(pg.pool().clone()),
+            .with_pg_pool(pg.pool().clone())
+            .with_pg_ring(
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env()
+                    .map(std::sync::Arc::new),
+            ),
     };
     // ACC-1: capture the events pool before `state` moves into the main router; it mounts the call-events layers below.
     let events_pool = state.pool.clone();

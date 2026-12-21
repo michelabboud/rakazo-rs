@@ -120,7 +120,7 @@ pub fn fixture_actor() -> Actor {
     }
 }
 
-fn conflict(message: impl Into<String>) -> RpcError {
+pub(crate) fn conflict(message: impl Into<String>) -> RpcError {
     RpcError {
         code: "CONFLICT",
         message: message.into(),
@@ -137,7 +137,7 @@ fn forbidden() -> RpcError {
 }
 
 /// TS `IsolationError`: another scope's record answers as not found.
-fn isolation_not_found() -> RpcError {
+pub(crate) fn isolation_not_found() -> RpcError {
     RpcError {
         code: "NOT_FOUND",
         message: "Resource not found".into(),
@@ -145,12 +145,12 @@ fn isolation_not_found() -> RpcError {
     }
 }
 
-fn parse<T: DeserializeOwned>(input: &Value, procedure: &str) -> Result<T, RpcError> {
+pub(crate) fn parse<T: DeserializeOwned>(input: &Value, procedure: &str) -> Result<T, RpcError> {
     serde_json::from_value(input.clone())
         .map_err(|err| RpcError::bad_request(format!("{procedure} input is invalid: {err}")))
 }
 
-fn require(cond: bool, message: &str) -> Result<(), RpcError> {
+pub(crate) fn require(cond: bool, message: &str) -> Result<(), RpcError> {
     if cond {
         Ok(())
     } else {
@@ -378,6 +378,9 @@ pub struct Misc2Store {
     /// PG paths (T6); absent in memory mode, where the seeded store
     /// answers.
     pg_pool: Option<sqlx::PgPool>,
+    /// Content ring for sealed blocks on the Postgres external
+    /// conversation paths (MSG-26).
+    pg_ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
 }
 
 fn seed_presets() -> Vec<McpSourcePreset> {
@@ -650,6 +653,7 @@ impl Misc2Store {
             thread_search: None,
             pg_thread_search: None,
             pg_pool: None,
+            pg_ring: None,
             inner: Mutex::new(inner),
         }
     }
@@ -677,6 +681,14 @@ impl Misc2Store {
     /// procedures (T6 landing).
     pub fn with_pg_pool(mut self, pool: sqlx::PgPool) -> Self {
         self.pg_pool = Some(pool);
+        self
+    }
+
+    pub fn with_pg_ring(
+        mut self,
+        ring: Option<std::sync::Arc<rakazo_auth::content_rows::ContentKeyRing>>,
+    ) -> Self {
+        self.pg_ring = ring;
         self
     }
 
@@ -2021,6 +2033,40 @@ impl Misc2Store {
             ("trustedLinkSites", "list") => self.pg_trusted_list(actor).await,
             ("trustedLinkSites", "trust") => self.pg_trusted_trust(actor, input).await,
             ("trustedLinkSites", "remove") => self.pg_trusted_remove(actor, input).await,
+            ("externalConversations", "botChoices") => {
+                crate::external_conversations_pg::bot_choices(
+                    self.pg_pool.as_ref().expect("pg_pool wired"),
+                    actor,
+                    input,
+                )
+                .await
+            }
+            ("externalConversations", "updatePolicy") => {
+                crate::external_conversations_pg::update_policy(
+                    self.pg_pool.as_ref().expect("pg_pool wired"),
+                    actor,
+                    input,
+                )
+                .await
+            }
+            ("externalConversations", "asks") => {
+                crate::external_conversations_pg::asks(
+                    self.pg_pool.as_ref().expect("pg_pool wired"),
+                    self.pg_ring.as_deref(),
+                    actor,
+                    input,
+                )
+                .await
+            }
+            ("externalConversations", "answer") => {
+                crate::external_conversations_pg::answer(
+                    self.pg_pool.as_ref().expect("pg_pool wired"),
+                    self.pg_ring.clone(),
+                    actor,
+                    input,
+                )
+                .await
+            }
             _ => Err(RpcError::not_found(&format!("{domain}/{procedure}"))),
         }
     }
@@ -2391,7 +2437,7 @@ pub fn router_with_guard(store: Arc<Misc2Store>, guard: SignedInGuard) -> Router
 }
 
 fn build_router(store: Arc<Misc2Store>, guard: Option<SignedInGuard>) -> Router {
-    const NESTED: [(&str, &str, &str); 35] = [
+    const NESTED: [(&str, &str, &str); 36] = [
         ("/rpc/capabilities/list", "capabilities", "list"),
         (
             "/rpc/capabilities/sourcePresets",
@@ -2445,6 +2491,11 @@ fn build_router(store: Arc<Misc2Store>, guard: Option<SignedInGuard>) -> Router 
             "externalConversations",
             "answer",
         ),
+        (
+            "/rpc/externalConversations/asks",
+            "externalConversations",
+            "asks",
+        ),
         ("/rpc/scratchpad/list", "scratchpad", "list"),
         ("/rpc/scratchpad/create", "scratchpad", "create"),
         ("/rpc/scratchpad/update", "scratchpad", "update"),
@@ -2472,9 +2523,17 @@ fn build_router(store: Arc<Misc2Store>, guard: Option<SignedInGuard>) -> Router 
         ("/rpc/trustedLinkSites/trust", "trustedLinkSites", "trust"),
         ("/rpc/trustedLinkSites/remove", "trustedLinkSites", "remove"),
     ];
+    // `asks` is served by the registry-fill router in
+    // memory mode and by the PG dispatch here (MSG-26):
+    // mount it only behind a wired pool, where the fill
+    // router excludes it.
+    let include_asks = store.pg_pool.is_some();
     let state = MiscState { store };
     let mut authed = Router::new();
     for (path, domain, procedure) in NESTED {
+        if procedure == "asks" && domain == "externalConversations" && !include_asks {
+            continue;
+        }
         authed = authed.route(path, procedure_route(procedure, domain));
     }
     let authed = authed.with_state(state);
@@ -2553,7 +2612,7 @@ async fn handle_envelope(
     let result = match (domain, procedure, store.pg_thread_search.as_deref()) {
         ("search", "query", Some(pg)) => pg_search_query(pg, actor, &input).await,
         _ if store.pg_pool.is_some()
-            && matches!(domain, "scratchpad" | "trustedLinkSites") =>
+            && matches!(domain, "scratchpad" | "trustedLinkSites" | "externalConversations") =>
         {
             // Postgres twins for the example area (T6).
             store.dispatch_pg(actor, domain, procedure, &input).await

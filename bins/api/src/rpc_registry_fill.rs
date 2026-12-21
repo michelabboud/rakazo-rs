@@ -114,12 +114,12 @@ use crate::{
 
 /// Router over fresh in-memory stores (no auth guard: typed 401s).
 pub fn router() -> Router {
-    build_router(FillState::fresh(), None, true, true, true)
+    build_router(FillState::fresh(), None, true, true, true, true)
 }
 
 /// Router with the `signedIn` guard over fresh in-memory stores.
 pub fn router_with_guard(guard: SignedInGuard) -> Router {
-    build_router(FillState::fresh(), Some(guard), true, true, true)
+    build_router(FillState::fresh(), Some(guard), true, true, true, true)
 }
 
 /// Router over caller-supplied stores (no auth guard: typed 401s).
@@ -128,13 +128,13 @@ pub fn router_with_guard(guard: SignedInGuard) -> Router {
 /// `threads.exportMarkdown` read the same rows `rpc_bts`/`rpc_bots2`
 /// write.
 pub fn router_with_store(bts: Arc<InMemoryStore>, fill: Arc<FillStore>) -> Router {
-    build_router(FillState::fresh().with_stores(bts, fill), None, true, true, true)
+    build_router(FillState::fresh().with_stores(bts, fill), None, true, true, true, true)
 }
 
 /// Router with the `signedIn` guard over a caller-built [`FillState`]
 /// (tests point the updater client at a stub sidecar this way).
 pub fn router_with_guard_state(state: FillState, guard: SignedInGuard) -> Router {
-    build_router(state, Some(guard), true, true, true)
+    build_router(state, Some(guard), true, true, true, true)
 }
 
 /// Router with the `signedIn` guard, caller stores, and the shared
@@ -148,6 +148,7 @@ pub fn router_with_guard_and_store_and_auth(
     build_router(
         FillState::fresh().with_stores(bts, fill).with_auth(auth),
         Some(guard),
+        true,
         true,
         true,
         true,
@@ -166,6 +167,7 @@ pub(crate) fn router_with_store_and_auth(
         true,
         true,
         true,
+        true,
     )
 }
 
@@ -181,6 +183,7 @@ pub(crate) fn router_with_store_and_auth_pg(
     include_export: bool,
     include_updater: bool,
     include_providers: bool,
+    include_asks: bool,
 ) -> Router {
     build_router(
         FillState::fresh().with_stores(bts, fill).with_auth(auth),
@@ -188,6 +191,7 @@ pub(crate) fn router_with_store_and_auth_pg(
         include_export,
         include_updater,
         include_providers,
+        include_asks,
     )
 }
 
@@ -197,7 +201,7 @@ pub fn router_with_guard_and_store(
     fill: Arc<FillStore>,
     guard: SignedInGuard,
 ) -> Router {
-    build_router(FillState::fresh().with_stores(bts, fill), Some(guard), true, true, true)
+    build_router(FillState::fresh().with_stores(bts, fill), Some(guard), true, true, true, true)
 }
 
 /// Shared state for every fill procedure: the BTS store (owned by
@@ -296,6 +300,7 @@ fn build_router(
     include_export: bool,
     include_updater: bool,
     include_providers: bool,
+    include_asks: bool,
 ) -> Router {
     let router = Router::new()
         .route("/rpc/releaseFreshness", post(release_freshness))
@@ -325,10 +330,6 @@ fn build_router(
         .route("/rpc/deployment/get", post(deployment_get))
         .route("/rpc/deployment/update", post(deployment_update))
         .route("/rpc/devices/grant", post(devices_grant))
-        .route(
-            "/rpc/externalConversations/asks",
-            post(external_conversations_asks),
-        )
         .route("/rpc/integrationSetup/get", post(integration_setup_get))
         .route("/rpc/integrationSetup/save", post(integration_setup_save))
         .route("/rpc/marketplace/catalog", post(marketplace_catalog))
@@ -364,6 +365,15 @@ fn build_router(
         router
     };
     // TOOL-60: Postgres serves the updater trio from its own mount.
+    // MSG-26: Postgres serves the asks from the misc2 PG mount.
+    let router = if include_asks {
+        router.route(
+            "/rpc/externalConversations/asks",
+            post(external_conversations_asks),
+        )
+    } else {
+        router
+    };
     let router = if include_updater {
         router
             .route("/rpc/updater/status", post(updater_status))
