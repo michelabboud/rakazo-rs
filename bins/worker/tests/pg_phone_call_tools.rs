@@ -152,6 +152,9 @@ fn scope(fx: &Fx, user: &str, thread: &str) -> RunToolScope {
         graphical_tools_allowed: false,
         in_computer_mode: false,
         page_browser_allowed: false,
+        team_chat_broadcast: false,
+        team_chat_links: false,
+        team_chat_delete: false,
     }
 }
 

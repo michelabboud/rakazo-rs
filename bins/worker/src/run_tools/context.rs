@@ -68,6 +68,12 @@ pub struct ToolDeps {
     /// (TOOL-19 contract; ORG-24/BIL-17 register
     /// theirs). Absent, every fill is unavailable.
     pub fill_values: Option<Arc<dyn super::browser::fill::FillValues>>,
+    /// The platform sender the team-chat tools send
+    /// through (MSG-17), built from the environment as
+    /// in main; absent when the configuration is
+    /// invalid (main refuses that start) or in tests
+    /// that inject their own.
+    pub messaging_sender: Option<Arc<rakazo_adapters::messaging_send::PlatformSender>>,
 }
 
 /// Read one process environment variable (injected so tests
@@ -85,6 +91,27 @@ impl ToolDeps {
         let cloud_agent =
             rakazo_adapters::cloud_agents::env::create_cloud_agent_connection(&media_env)
                 .map(Arc::new);
+        let platform_source: std::collections::BTreeMap<String, String> = media_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let messaging_sender = rakazo_adapters::messaging_registry::MessagingRegistry::new(
+            &platform_source,
+            rakazo_adapters::messaging_rest::MessagingMountOptions::default(),
+            Arc::new(
+                rakazo_db::messaging_connections::PgMessagingConnections::new(
+                    pool.clone(),
+                    std::env::var("ENCRYPTION_KEY").unwrap_or_default(),
+                ),
+            ),
+        )
+        .ok()
+        .map(|registry| {
+            Arc::new(rakazo_adapters::messaging_send::PlatformSender::new(
+                Arc::new(registry),
+                Arc::new(rakazo_adapters::messaging_send::ReqwestPlatformHttp::new()),
+            ))
+        });
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
             pool,
@@ -102,6 +129,7 @@ impl ToolDeps {
             paired_computers: None,
             payment_gate: Arc::new(super::screen::NoPaymentCheck),
             fill_values: None,
+            messaging_sender,
         }
     }
 }
@@ -142,6 +170,16 @@ impl ToolDeps {
         computers: Option<Arc<rakazo_adapters::paired_computer::PairedComputers>>,
     ) -> Self {
         self.paired_computers = computers;
+        self
+    }
+
+    /// Attach the platform sender (MSG-17) for the
+    /// team-chat tools.
+    pub fn with_messaging_sender(
+        mut self,
+        sender: Option<Arc<rakazo_adapters::messaging_send::PlatformSender>>,
+    ) -> Self {
+        self.messaging_sender = sender;
         self
     }
 
@@ -335,6 +373,19 @@ pub struct RunToolScope {
     /// (TOOL-19 T19-1): a graphical computer with a
     /// page browser, not off. Computed at turn load.
     pub page_browser_allowed: bool,
+    /// Whether `broadcast_team_chat_reply` is offered
+    /// (MSG-17 C2): the platform supports it, the waking
+    /// message is addressed and has a reply thread.
+    /// Computed at turn load.
+    pub team_chat_broadcast: bool,
+    /// Whether `get_team_chat_message_link` is offered
+    /// (MSG-17 C2): the platform supports links in this
+    /// conversation. Computed at turn load.
+    pub team_chat_links: bool,
+    /// Whether `delete_team_chat_message` is offered
+    /// (MSG-17 C2): the platform supports deleting.
+    /// Computed at turn load.
+    pub team_chat_delete: bool,
 }
 
 /// Per-attempt mutable tool state, shared by every call of
@@ -512,6 +563,15 @@ pub struct RunToolContext {
     /// Whether the page browser tools are offered
     /// (TOOL-19 T19-1), from the turn scope.
     pub page_browser_allowed: bool,
+    /// Whether `broadcast_team_chat_reply` is offered
+    /// (MSG-17 C2), from the turn scope.
+    pub team_chat_broadcast: bool,
+    /// Whether `get_team_chat_message_link` is offered
+    /// (MSG-17 C2), from the turn scope.
+    pub team_chat_links: bool,
+    /// Whether `delete_team_chat_message` is offered
+    /// (MSG-17 C2), from the turn scope.
+    pub team_chat_delete: bool,
     /// Screen state between this run's screen calls
     /// (TOOL-18): control fence, owed look, last
     /// frame, unchanged streak.
@@ -602,6 +662,9 @@ impl RunToolContext {
             graphical_tools_allowed: scope.graphical_tools_allowed,
             in_computer_mode: scope.in_computer_mode,
             page_browser_allowed: scope.page_browser_allowed,
+            team_chat_broadcast: scope.team_chat_broadcast,
+            team_chat_links: scope.team_chat_links,
+            team_chat_delete: scope.team_chat_delete,
             screen: std::sync::Mutex::new(super::screen::ScreenState::default()),
             computer,
             computer_lease_cell,

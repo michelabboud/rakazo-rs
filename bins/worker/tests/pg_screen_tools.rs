@@ -285,6 +285,9 @@ fn scope(fx: &Fx, knobs: &Knobs) -> RunToolScope {
         graphical_tools_allowed: knobs.graphical,
         in_computer_mode: knobs.in_computer,
         page_browser_allowed: false,
+        team_chat_broadcast: false,
+        team_chat_links: false,
+        team_chat_delete: false,
     }
 }
 

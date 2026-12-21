@@ -575,7 +575,8 @@ impl Loader<'_> {
             outside,
             computers,
         )
-        .await?; let (phone_read_enabled, phone_place_enabled) = crate::run_tools::phone_calls::offer_flags(self.conn, &crate::run_tools::phone_calls::OfferInput { user_id: &self.scope.user_id, space_id: &self.scope.space_id, bot_owner_id: &self.scope.owner_id, group_id: self.scope.group_id.as_deref(), outside, non_owner_chat, trigger: &self.scope.trigger, owner_started: facts.owner_started, voice_call: facts.voice_call() }).await.map_err(|_| ContextError::Storage)?; let tool_scope = {
+        .await?; let (phone_read_enabled, phone_place_enabled) = crate::run_tools::phone_calls::offer_flags(self.conn, &crate::run_tools::phone_calls::OfferInput { user_id: &self.scope.user_id, space_id: &self.scope.space_id, bot_owner_id: &self.scope.owner_id, group_id: self.scope.group_id.as_deref(), outside, non_owner_chat, trigger: &self.scope.trigger, owner_started: facts.owner_started, voice_call: facts.voice_call() }).await.map_err(|_| ContextError::Storage)?;
+        let (team_chat_broadcast, team_chat_links, team_chat_delete) = crate::run_tools::team_chat::offer_flags(self.conn, &crate::run_tools::team_chat::OfferInput { thread_id: &self.scope.thread_id, space_id: &self.scope.space_id, bot_id: &self.scope.bot_id, run_id: &run.run_id }).await.map_err(|_| ContextError::Storage)?; let tool_scope = {
             let scope = &self.scope;
             let lease = match (&scope.lease_owner, scope.lease_fence) {
                 (Some(owner), Some(fence)) if scope.canonical_run => {
@@ -620,7 +621,7 @@ impl Loader<'_> {
                 user_computer_screen: facts.user_computer_screen,
                 media_images_enabled,
                 media_video_enabled,
-                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup, phone_read_enabled, phone_place_enabled, computer_off: facts.computer_off, model_sees_images: false, graphical_tools_allowed: crate::run_tools::screen::lease::graphical_tools_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off, false).await, in_computer_mode: false, page_browser_allowed: crate::run_tools::browser::page_browser_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off).await,
+                has_teammates: !facts.teammates.is_empty(), has_groups, group_reply_optional, cloud_agent_configured, cloud_agent_cleanup, phone_read_enabled, phone_place_enabled, computer_off: facts.computer_off, model_sees_images: false, graphical_tools_allowed: crate::run_tools::screen::lease::graphical_tools_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off, false).await, in_computer_mode: false, page_browser_allowed: crate::run_tools::browser::page_browser_allowed(self.conn, &scope.space_id, &scope.bot_id, facts.computer_off).await, team_chat_broadcast, team_chat_links, team_chat_delete,
             }
         };
         let Scope {

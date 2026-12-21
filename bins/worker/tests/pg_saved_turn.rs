@@ -553,6 +553,9 @@ async fn pg_turn_wiring_capture_save_requeue() {
         graphical_tools_allowed: false,
         in_computer_mode: false,
         page_browser_allowed: false,
+        team_chat_broadcast: false,
+        team_chat_links: false,
+        team_chat_delete: false,
         };
 
         let mut request = AgentRunRequest {

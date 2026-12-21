@@ -28,6 +28,7 @@ pub mod replay;
 pub mod reply;
 pub mod schema;
 pub mod screen;
+pub mod team_chat;
 pub mod user_computer;
 
 pub use context::{RunSource, RunToolContext, RunToolScope, ToolDeps};
@@ -50,6 +51,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     phone_calls::register(registrar, _deps);
     preferences::register(registrar, _deps);
     screen::register(registrar, _deps);
+    team_chat::register(registrar, _deps);
     user_computer::register(registrar, _deps);
     // areas:end
     let _ = registrar;
