@@ -183,13 +183,13 @@ pub(super) fn linked_page_ids(
             let converted = page_links_as_titles(text, None);
             let mut rest = text;
             while let Some(start) = rest.find("](page:") {
-                let after = &rest[start + 8..];
+                let after = &rest[start + 7..];
                 let id_end = after
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                     .unwrap_or(after.len());
                 let id = &after[..id_end];
                 if !id.is_empty() && id.len() <= 64 && after[id_end..].starts_with(')') {
-                    let link_text = &rest[start..start + 8 + id_end + 1];
+                    let link_text = &rest[start..start + 7 + id_end + 1];
                     let before = text.matches(link_text).count();
                     let after_count = converted.matches(link_text).count();
                     if after_count < before {
@@ -489,18 +489,17 @@ impl MessagingDelivery {
         Ok(Some(lane))
     }
 
-    /// MSG-16 call site: a team-chat run's answer and
-    /// asks. Records nothing until that package lands.
-    pub(super) async fn record_team_chat(&self, _ctx: &RunContext) -> Result<Option<Lane>, String> {
-        Ok(None)
+    /// MSG-16: a team-chat run's answer and asks.
+    pub(super) async fn record_team_chat(&self, ctx: &RunContext) -> Result<Option<Lane>, String> {
+        self.record_team_chat_run(ctx).await
     }
 
-    /// MSG-16 call site: a delegated run's team-chat reply.
+    /// MSG-16: a delegated run's team-chat reply.
     pub(super) async fn record_delegated_reply(
         &self,
-        _ctx: &RunContext,
+        ctx: &RunContext,
     ) -> Result<Option<Lane>, String> {
-        Ok(None)
+        self.record_delegated_reply_run(ctx).await
     }
 
     /// TS `deliverRun` (MSG-7): decide by trigger and origin

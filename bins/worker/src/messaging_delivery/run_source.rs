@@ -354,7 +354,7 @@ impl MessagingDelivery {
     /// TS `loadRunOrigin`: follow the delegation chain at
     /// most two steps with the run's bot, space and person.
     /// Returns the origin run's context fields.
-    async fn resolve_origin(
+    pub(super) async fn resolve_origin(
         &self,
         pool: &PgPool,
         ctx: &RunContext,

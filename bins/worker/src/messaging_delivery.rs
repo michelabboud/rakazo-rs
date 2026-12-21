@@ -556,6 +556,7 @@ mod asks;
 mod group;
 mod mirror;
 mod run_source;
+mod team;
 
 pub use mirror::{
     PageLinkRenderer, messaging_deliver_handler, messaging_progress_handler,
