@@ -109,6 +109,13 @@ impl PgPushStore {
                 end_session(&self.pool, user_id, session_id, None)
                     .await
                     .map_err(Self::storage)?;
+                // MSG-23 E8: this session's live status cards
+                // end with it; the follower ends them on the
+                // phone through its usual retries.
+                rakazo_db::work_activity::session_ended(&self.pool, user_id, session_id)
+                    .await
+                    .map_err(Self::storage)?;
+                rakazo_db::work_activity::publish_work_activity(&self.pool, user_id).await;
             }
             None => {
                 remove(&self.pool, user_id, None)

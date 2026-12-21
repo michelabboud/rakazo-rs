@@ -21,6 +21,7 @@ pub(crate) mod markdown_plain_scan;
 pub mod runs;
 pub mod survey_text;
 pub mod threads;
+pub mod work_activity;
 pub mod threads_attachments;
 pub mod threads_events;
 pub mod threads_external;

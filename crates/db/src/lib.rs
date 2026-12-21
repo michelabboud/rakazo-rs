@@ -36,6 +36,8 @@ pub mod branch_db;
 pub mod browser_egress;
 pub mod change_signals;
 pub mod chat_blocks;
+pub mod work_activity;
+pub mod work_activity_state;
 pub mod chat_notices;
 pub mod cloud_agents;
 pub mod computer_control;

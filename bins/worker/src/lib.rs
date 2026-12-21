@@ -47,3 +47,4 @@ pub mod runtime;
 pub mod secret_cleanup_pg;
 pub mod telemetry;
 pub mod watches;
+pub mod work_activity;

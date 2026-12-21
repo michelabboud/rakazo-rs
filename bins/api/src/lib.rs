@@ -99,6 +99,7 @@ pub mod rpc_groups_pg;
 pub mod email_inbound;
 pub mod mail_pg;
 pub mod rpc_push_pg;
+pub mod rpc_work_activity_pg;
 pub mod rpc_mail2;
 pub mod rpc_mcp2;
 pub(crate) mod rpc_me_pg;

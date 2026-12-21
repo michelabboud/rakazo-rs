@@ -63,6 +63,7 @@ use rakazo_worker::team_chat;
 use rakazo_worker::team_chat_ambient;
 use rakazo_worker::telemetry;
 use rakazo_worker::watches;
+use rakazo_worker::work_activity;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -231,6 +232,10 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // MSG-4: the outbound sweep loop spawns once the stop signal
     // exists, from the delivery built in the PG block below.
     let mut outbound_delivery: Option<Arc<messaging_delivery::MessagingDelivery>> = None;
+    // MSG-23: the live status card follower spawns once the
+    // stop signal exists, from the follower built in the PG
+    // block below (off until an APNs provider exists).
+    let mut work_activity_follower: Option<(sqlx::PgPool, Arc<work_activity::WorkFollower>)> = None;
     // H11: durable messaging delivery runs only against Postgres
     // (the outbound rows and lane locks live there). Unregistered in
     // memory mode, so messaging.send work stays queued for a capable
@@ -309,6 +314,20 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             member_computer_cleanup::MEMBER_COMPUTER_CLEANUP_TASK,
             member_computer_cleanup::member_computer_cleanup_handler(pool.clone()),
         );
+        // MSG-23: live status cards. MTG-15 has not landed
+        // its HTTP/2 APNs client, so no provider is built
+        // and the follower stays off (feature off).
+        if let Some(provider) = work_activity::activity_push_provider() {
+            work_activity_follower = Some((
+                pool.clone(),
+                Arc::new(work_activity::WorkFollower::new(
+                    pool.clone(),
+                    std::env::var("ENCRYPTION_KEY").unwrap_or_default(),
+                    rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+                    provider,
+                )),
+            ));
+        }
         // TOOL-24: the cloud-agent poll job over
         // Postgres; the run tools write intents, this
         // job reconciles them against the provider.
@@ -489,6 +508,11 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         messaging_delivery::spawn_sweep_loop(delivery, Arc::clone(&job_queue), stopping.clone())
     });
 
+    // MSG-23: the live status card follower beside the sweeps.
+    let work_activity_task = work_activity_follower.map(|(pool, follower)| {
+        tokio::spawn(work_activity::run_follow_loop(pool, follower, stopping.clone()))
+    });
+
     // MSG-14: the stalled team-chat sweep beside it.
     let team_chat_sweep = job_queue.pool().map(|pool| {
         team_chat::spawn_sweep_loop(
@@ -626,6 +650,14 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("messaging outbound sweep task panicked");
+        }
+    }
+    if let Some(work_activity_task) = work_activity_task {
+        work_activity_task.abort();
+        if let Err(error) = work_activity_task.await
+            && !error.is_cancelled()
+        {
+            error!("work activity follower task panicked");
         }
     }
     if let Some(team_chat_sweep) = team_chat_sweep {
