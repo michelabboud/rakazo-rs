@@ -550,7 +550,7 @@ async fn pg_event_replay_advances_past_unreadable_payloads() {
             .bind(&corrupt_id).bind(f.alice.space_id.as_str()).bind(&bot.id)
             .bind(&first.thread_id).bind(json!({"$sealed": false})).fetch_one(&f.pool).await.unwrap();
 
-        let source = PgEventSource::new(f.pool.clone(), f.pool.clone(), None);
+        let source = PgEventSource::new(f.pool.clone(), Arc::new(rakazo_db::realtime::Realtime::new(f.pool.clone())), None);
         let batch = source.events_after(Some(&f.alice), &first.thread_id, -1).await.unwrap();
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].payload["messageId"], first.id);
@@ -574,7 +574,7 @@ async fn pg_event_replay_advances_past_unreadable_payloads() {
         let source_with = |digits: &str| {
             let reader = ContentKeyRing::from_env(&|name|
                 (name == "ENCRYPTION_KEY").then(|| digits.repeat(32))).unwrap();
-            PgEventSource::new(f.pool.clone(), f.pool.clone(), Some(Arc::new(reader)))
+            PgEventSource::new(f.pool.clone(), Arc::new(rakazo_db::realtime::Realtime::new(f.pool.clone())), Some(Arc::new(reader)))
         };
         // A key that no longer exists will not come back.
         let batch = source_with("51").events_after(Some(&f.alice), &first.thread_id, -1).await.unwrap();

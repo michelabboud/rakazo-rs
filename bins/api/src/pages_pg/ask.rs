@@ -11,18 +11,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
 use axum::body::Body;
+use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use futures_util::StreamExt;
-use rakazo_contracts::account::{
-    AI_CONSENT_REQUIRED, AiConsentQuery, AiDataUse,
-};
-use rakazo_contracts::artifacts::{
-    PAGE_ASK_MAX_LENGTH, PageAskEvent, PageAskRpcInput,
-};
+use rakazo_contracts::account::{AI_CONSENT_REQUIRED, AiConsentQuery, AiDataUse};
+use rakazo_contracts::artifacts::{PAGE_ASK_MAX_LENGTH, PageAskEvent, PageAskRpcInput};
 use rakazo_contracts::ids::Actor;
 use rakazo_contracts::threads::{
     StructuredMentionTarget, ThreadSendInput, ThreadSendMention, ThreadTarget,
@@ -70,7 +66,11 @@ pub(crate) enum AskRefusal {
     /// The page's private chat moved.
     ChatMoved,
     /// A send refusal with its own status and code.
-    Denied { status: u16, message: String, code: &'static str },
+    Denied {
+        status: u16,
+        message: String,
+        code: &'static str,
+    },
     Storage,
 }
 
@@ -93,7 +93,11 @@ impl AskRefusal {
                 message: "This chat changed. Open it again to send.".to_string(),
                 status: 409,
             },
-            AskRefusal::Denied { status, message, code } => RpcError {
+            AskRefusal::Denied {
+                status,
+                message,
+                code,
+            } => RpcError {
                 code,
                 message,
                 status,
@@ -120,7 +124,11 @@ impl AskRefusal {
                 error: "This chat changed. Open it again to send.".to_string(),
                 code: "CHAT_MOVED".to_string(),
             },
-            AskRefusal::Denied { status, message, code } => AppError::Client {
+            AskRefusal::Denied {
+                status,
+                message,
+                code,
+            } => AppError::Client {
                 status,
                 error: message,
                 code: code.to_string(),
@@ -215,11 +223,7 @@ fn consent_refused(recipients: &[rakazo_contracts::account::AiRecipient]) -> boo
     recipients.iter().any(|recipient| !recipient.allowed)
 }
 
-async fn read_task(
-    state: &PagesPgState,
-    actor: &Actor,
-    task_id: &str,
-) -> Option<PublicTask> {
+async fn read_task(state: &PagesPgState, actor: &Actor, task_id: &str) -> Option<PublicTask> {
     // The owner-scoped read (TS `readPublicTask`): the
     // caller's own task in their space, group chats
     // included — the public-API grants scope to shared
@@ -275,30 +279,28 @@ async fn own_sent_task(
     sent_task_id: &str,
 ) -> Option<(String, Option<i64>)> {
     if let Some(run_id) = run_id {
-        let owned = sqlx::query(
-            "SELECT task_id FROM rakazo_runs WHERE run_id = $1 AND user_id = $2",
-        )
-        .bind(run_id)
-        .bind(actor.user_id.as_str())
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
+        let owned =
+            sqlx::query("SELECT task_id FROM rakazo_runs WHERE run_id = $1 AND user_id = $2")
+                .bind(run_id)
+                .bind(actor.user_id.as_str())
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten();
         if let Some(task_id) =
             owned.and_then(|row| row.try_get::<Option<String>, _>("task_id").ok().flatten())
         {
             return Some((task_id, seq));
         }
     }
-    let named = sqlx::query(
-        "SELECT task_id FROM rakazo_runs WHERE task_id = $1 AND user_id = $2 LIMIT 1",
-    )
-    .bind(sent_task_id)
-    .bind(actor.user_id.as_str())
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten();
+    let named =
+        sqlx::query("SELECT task_id FROM rakazo_runs WHERE task_id = $1 AND user_id = $2 LIMIT 1")
+            .bind(sent_task_id)
+            .bind(actor.user_id.as_str())
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
     named.map(|_| (sent_task_id.to_string(), seq))
 }
 
@@ -361,19 +363,18 @@ pub(crate) async fn ask_events(
     let Some((chat_bot, chat_group)) = chat else {
         return Err(AskRefusal::NotAllowed);
     };
-    let used: Vec<String> = sqlx::query(
-        "SELECT abilities FROM page_versions WHERE \"pageId\" = $1 AND version = $2",
-    )
-    .bind(page_id)
-    .bind(summary.current_version)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|err| {
-        tracing::warn!(error = %err, "ask versions read failed");
-        AskRefusal::Storage
-    })?
-    .and_then(|row| row.try_get("abilities").ok())
-    .unwrap_or_default();
+    let used: Vec<String> =
+        sqlx::query("SELECT abilities FROM page_versions WHERE \"pageId\" = $1 AND version = $2")
+            .bind(page_id)
+            .bind(summary.current_version)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "ask versions read failed");
+                AskRefusal::Storage
+            })?
+            .and_then(|row| row.try_get("abilities").ok())
+            .unwrap_or_default();
     if !used.iter().any(|word| word == "ask") {
         return Err(AskRefusal::NotAllowed);
     }
@@ -415,14 +416,13 @@ pub(crate) async fn ask_events(
             }
         })?;
     if let Some(member) = &summary.member_user_id {
-        let shown: Option<String> = sqlx::query_scalar(
-            "SELECT \"memberUserId\" FROM threads WHERE id = $1",
-        )
-        .bind(&thread_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|_| AskRefusal::Storage)?
-        .flatten();
+        let shown: Option<String> =
+            sqlx::query_scalar("SELECT \"memberUserId\" FROM threads WHERE id = $1")
+                .bind(&thread_id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|_| AskRefusal::Storage)?
+                .flatten();
         if shown.as_deref() != Some(member.as_str()) {
             return Err(AskRefusal::ChatMoved);
         }
@@ -514,9 +514,7 @@ async fn follow_task(
 ) {
     let send = |event: PageAskEvent| {
         let sender = sender.clone();
-        async move {
-            sender.send(Ok(event)).await.is_ok()
-        }
+        async move { sender.send(Ok(event)).await.is_ok() }
     };
     if !send(PageAskEvent::Working).await {
         return;
@@ -531,14 +529,12 @@ async fn follow_task(
     while !decided {
         let link = sent_message_link(&state, &thread_id, &nonce_key).await;
         if let Some((Some(run_id), seq)) = &link {
-            let run_row = sqlx::query(
-                "SELECT user_id, task_id FROM rakazo_runs WHERE run_id = $1",
-            )
-            .bind(run_id)
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten();
+            let run_row = sqlx::query("SELECT user_id, task_id FROM rakazo_runs WHERE run_id = $1")
+                .bind(run_id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten();
             if let Some(row) = run_row {
                 decided = true;
                 let owner = row.try_get::<Option<String>, _>("user_id").ok().flatten();
@@ -574,7 +570,10 @@ async fn follow_task(
         (Some(current), Some(_)) if !task_settled(current.status) => current.output.clone(),
         _ => String::new(),
     };
-    if task.as_ref().is_some_and(|current| task_settled(current.status)) {
+    if task
+        .as_ref()
+        .is_some_and(|current| task_settled(current.status))
+    {
         let _ = send(outcome(task.as_ref(), &earlier_output)).await;
         return;
     }
@@ -606,7 +605,10 @@ async fn follow_task(
                 }
             }
             task = read_task(&state, &actor, &task_id).await;
-            if task.as_ref().is_none_or(|current| task_settled(current.status)) {
+            if task
+                .as_ref()
+                .is_none_or(|current| task_settled(current.status))
+            {
                 let _ = send(outcome(task.as_ref(), &earlier_output)).await;
                 return;
             }
@@ -631,7 +633,11 @@ async fn follow_task(
                     }
                     Ok(Err(_)) => {
                         // Lagged or closed: re-read from the cursor.
-                        match state.events.events_after(Some(&actor), &thread_id, cursor).await {
+                        match state
+                            .events
+                            .events_after(Some(&actor), &thread_id, cursor)
+                            .await
+                        {
                             Ok(replayed) => {
                                 cursor = replayed.scanned_through;
                                 pending.extend(replayed.events);
@@ -646,7 +652,11 @@ async fn follow_task(
             SubscribeFeed::Wake(receiver) => {
                 match tokio::time::timeout(heartbeat_left, receiver.recv()).await {
                     Ok(Ok(())) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        match state.events.events_after(Some(&actor), &thread_id, cursor).await {
+                        match state
+                            .events
+                            .events_after(Some(&actor), &thread_id, cursor)
+                            .await
+                        {
                             Ok(replayed) => {
                                 cursor = replayed.scanned_through;
                                 pending.extend(replayed.events);
@@ -656,6 +666,26 @@ async fn follow_task(
                         false
                     }
                     Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
+                    Err(_) => true,
+                }
+            }
+            SubscribeFeed::Realtime(subscription) => {
+                match tokio::time::timeout(heartbeat_left, subscription.recv()).await {
+                    Ok(Some(_)) => {
+                        match state
+                            .events
+                            .events_after(Some(&actor), &thread_id, cursor)
+                            .await
+                        {
+                            Ok(replayed) => {
+                                cursor = replayed.scanned_through;
+                                pending.extend(replayed.events);
+                            }
+                            Err(_) => return,
+                        }
+                        false
+                    }
+                    Ok(None) => return,
                     Err(_) => true,
                 }
             }
@@ -687,10 +717,7 @@ async fn follow_task(
 pub(crate) fn ask_text(raw: &str, nonce: &str) -> Option<String> {
     let text = raw.trim();
     let units = |value: &str| value.encode_utf16().count();
-    if text.is_empty()
-        || units(text) > PAGE_ASK_MAX_LENGTH
-        || !(8..=100).contains(&units(nonce))
-    {
+    if text.is_empty() || units(text) > PAGE_ASK_MAX_LENGTH || !(8..=100).contains(&units(nonce)) {
         return None;
     }
     Some(text.to_string())
@@ -834,7 +861,10 @@ mod tests {
             }
         );
         assert_eq!(
-            outcome(Some(&task(TaskStatus::Completed, "earlier\n\nalpha\n\nbeta")), "earlier"),
+            outcome(
+                Some(&task(TaskStatus::Completed, "earlier\n\nalpha\n\nbeta")),
+                "earlier"
+            ),
             PageAskEvent::Answer {
                 text: "alpha\n\nbeta".to_string()
             }
@@ -867,4 +897,3 @@ mod tests {
         );
     }
 }
-

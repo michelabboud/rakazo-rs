@@ -1,3 +1,12 @@
+use axum::{
+    Json,
+    body::Body,
+    http::{HeaderMap, StatusCode, header::RETRY_AFTER},
+    response::IntoResponse,
+};
+use serde_json::{Value, json};
+
+use super::http_middleware::DATABASE_RETRY_AFTER_SECONDS;
 use super::*;
 
 #[test]
@@ -179,7 +188,9 @@ async fn wrap_synthesizes_not_found_and_retry_after() {
             get(|| async {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"code": "SERVICE_UNAVAILABLE", "message": "db down", "status": 503})),
+                    Json(
+                        json!({"code": "SERVICE_UNAVAILABLE", "message": "db down", "status": 503}),
+                    ),
                 )
             }),
         )

@@ -25,9 +25,7 @@ use rakazo_db::work_activity::{
     delete_start, live_sessions, load_cards, load_starts, open_card_token, open_start_token,
     record_card_update, release_start, state_digest, work_snapshot,
 };
-use serde_json::Value;
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
 
 /// Work this new may be a message the phone just sent, which
 /// starts its own card a moment later (TS `START_GRACE_MS`).
@@ -469,47 +467,36 @@ impl WorkFollower {
 /// over the realtime fan-out, plus the api's
 /// `work-activity:<userId>` topic): thread commits name their
 /// thread; the api names a person directly after register or
-/// session changes. Reconnects on listener loss.
+/// session changes. Both ride the shared listener's prefix
+/// subscriptions (MSG-24); a reconnect's catch-up wakes are
+/// payloads on these same topics.
 pub async fn run_follow_loop(pool: PgPool, follower: Arc<WorkFollower>, stopping: AbortSignal) {
+    let realtime = rakazo_db::realtime::Realtime::new(pool);
+    let mut threads = realtime.subscribe_prefix("thread:");
+    let mut work = realtime.subscribe_prefix("work-activity:");
     while !stopping.is_aborted() {
-        let mut listener = match PgListener::connect_with(&pool).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(class = "work_activity", error = %error, "work activity listener connect failed");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+        // A bounded wait so shutdown lands promptly
+        // (AbortSignal has no async wait).
+        let next = tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                biased;
+                Some((topic, _payload)) = threads.recv() => Some(topic),
+                Some((topic, _payload)) = work.recv() => Some(topic),
+                else => None,
             }
-        };
-        if listener.listen("rakazo_events").await.is_err() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        let Ok(Some(topic)) = next else {
             continue;
-        }
-        loop {
-            if stopping.is_aborted() {
-                return;
-            }
-            // A bounded recv so shutdown lands promptly
-            // (AbortSignal has no async wait).
-            let note = match tokio::time::timeout(Duration::from_millis(500), listener.recv()).await
-            {
-                Err(_elapsed) => continue,
-                Ok(Ok(note)) => note,
-                Ok(Err(error)) => {
-                    tracing::warn!(class = "work_activity", error = %error, "work activity listener lost");
-                    break;
-                }
-            };
-            let Ok(envelope) = serde_json::from_str::<Value>(note.payload()) else {
-                continue;
-            };
-            let Some(topic) = envelope.get("topic").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(thread_id) = topic.strip_prefix("thread:") {
+        };
+        if let Some(thread_id) = topic.strip_prefix("thread:") {
+            if !thread_id.is_empty() {
                 follower.thread_changed(thread_id);
-            } else if let Some(user_id) = topic.strip_prefix("work-activity:") {
-                follower.user_changed(user_id);
             }
+        } else if let Some(user_id) = topic.strip_prefix("work-activity:")
+            && !user_id.is_empty()
+        {
+            follower.user_changed(user_id);
         }
     }
 }

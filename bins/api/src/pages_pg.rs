@@ -76,7 +76,7 @@ impl PagesPgState {
             store: std::sync::Arc::new(crate::store_pg::PgStore::new(pool.clone())),
             events: std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
                 pool.clone(),
-                pool.clone(),
+                std::sync::Arc::new(rakazo_db::realtime::Realtime::new(pool.clone())),
                 rakazo_auth::content_rows::ContentKeyRing::from_process_env()
                     .map(std::sync::Arc::new),
             )),

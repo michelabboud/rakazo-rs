@@ -146,8 +146,7 @@ fn post_request(body: &str) -> String {
 #[tokio::test]
 async fn sse_framing_and_cursor_replay_over_http() {
     let source = seeded().await;
-    let state =
-        ThreadsStreamState::new(source).with_heartbeat_interval(Duration::from_secs(60));
+    let state = ThreadsStreamState::new(source).with_heartbeat_interval(Duration::from_secs(60));
     let (addr, server) = spawn(threads_subscribe_router(state)).await;
 
     let body = read_for(
@@ -179,8 +178,7 @@ async fn sse_framing_and_cursor_replay_over_http() {
 async fn heartbeat_frames_and_live_publish_over_http() {
     let source = seeded().await;
     let live_source = Arc::clone(&source);
-    let state =
-        ThreadsStreamState::new(source).with_heartbeat_interval(Duration::from_millis(40));
+    let state = ThreadsStreamState::new(source).with_heartbeat_interval(Duration::from_millis(40));
     let (addr, server) = spawn(threads_subscribe_router(state)).await;
 
     tokio::spawn(async move {
@@ -239,10 +237,8 @@ async fn unknown_thread_and_bad_cursor_are_refused_before_streaming() {
 #[tokio::test]
 async fn revoked_session_ends_stream_at_recheck() {
     let source = Arc::new(InMemoryEventSource::new());
-    let state = ThreadsStreamState::new(
-        Arc::clone(&source) as Arc<dyn EventSource>,
-    )
-    .with_heartbeat_interval(Duration::from_millis(30))
+    let state = ThreadsStreamState::new(Arc::clone(&source) as Arc<dyn EventSource>)
+        .with_heartbeat_interval(Duration::from_millis(30))
         .with_session_recheck_interval(Duration::from_millis(10))
         .with_still_authorized(Arc::new(|| Box::pin(async { false })));
     let resolved = ResolvedThread {

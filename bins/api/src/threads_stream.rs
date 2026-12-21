@@ -220,6 +220,9 @@ pub fn events_after(mut events: Vec<ProductEvent>, cursor: i64) -> Vec<ProductEv
 pub enum SubscribeFeed {
     Broadcast(broadcast::Receiver<ProductEvent>),
     Wake(broadcast::Receiver<()>),
+    /// The shared `rakazo_events` listener (MSG-24): every
+    /// payload is a wake; the follow loop re-reads.
+    Realtime(rakazo_db::realtime::Subscription),
 }
 
 /// Readable events and the last sequence inspected, including skipped rows.
@@ -277,10 +280,7 @@ pub trait EventSource: Send + Sync {
             let (space_id, bot_id) = match events.events.first() {
                 Some(first) => (
                     first.space_id.clone(),
-                    target
-                        .bot_id
-                        .clone()
-                        .unwrap_or_else(|| thread_id.clone()),
+                    target.bot_id.clone().unwrap_or_else(|| thread_id.clone()),
                 ),
                 None => (thread_id.clone(), thread_id.clone()),
             };
@@ -337,10 +337,7 @@ impl EventSource for InMemoryEventSource {
             let (space_id, bot_id) = match events.first() {
                 Some(first) => (
                     first.space_id.clone(),
-                    target
-                        .bot_id
-                        .clone()
-                        .unwrap_or_else(|| thread_id.clone()),
+                    target.bot_id.clone().unwrap_or_else(|| thread_id.clone()),
                 ),
                 None => (thread_id.clone(), thread_id.clone()),
             };
@@ -553,6 +550,10 @@ async fn recv_feed(feed: &mut SubscribeFeed) -> FeedWake {
             Ok(event) => FeedWake::Event(Box::new(event)),
             Err(broadcast::error::RecvError::Lagged(_)) => FeedWake::Lagged,
             Err(broadcast::error::RecvError::Closed) => FeedWake::Closed,
+        },
+        SubscribeFeed::Realtime(subscription) => match subscription.recv().await {
+            Some(_) => FeedWake::Wake,
+            None => FeedWake::Closed,
         },
         SubscribeFeed::Wake(receiver) => match receiver.recv().await {
             Ok(()) => FeedWake::Wake,

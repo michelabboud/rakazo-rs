@@ -187,7 +187,7 @@ impl Fixture {
     fn subscribe_router(&self, viewer: &Actor) -> Router {
         let mut state = ThreadsStreamState::new(Arc::new(PgEventSource::new(
             self.pool.clone(),
-            self.pool.clone(),
+            Arc::new(rakazo_db::realtime::Realtime::new(self.pool.clone())),
             None,
         )))
         .with_session_recheck_interval(Duration::ZERO)
@@ -711,7 +711,7 @@ async fn subscribe_replay_storage_outage_is_retryable() {
     use crate::threads_stream::ResolvedThread;
     let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/replay_outage_fixture").unwrap();
     pool.close().await;
-    let mut state = ThreadsStreamState::new(Arc::new(PgEventSource::new(pool.clone(), pool, None)));
+    let mut state = ThreadsStreamState::new(Arc::new(PgEventSource::new(pool.clone(), Arc::new(rakazo_db::realtime::Realtime::new(pool.clone())), None)));
     state.resolve_thread = Arc::new(|_, _| {
         Box::pin(async {
             Ok(Some(ResolvedThread {

@@ -3,30 +3,20 @@
 
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
 use axum::{
-    Json, Router,
-    body::Body,
-    extract::{DefaultBodyLimit, MatchedPath},
-    http::{
-        HeaderMap, Request, StatusCode,
-        header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER},
-    },
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
+    Router,
+    extract::DefaultBodyLimit,
+    middleware,
     routing::post,
 };
-use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
 use crate::{
-    auth_guard::{AuthGuardError, ProductSessionGuard, TrustedOrigins, require_product_session},
+    auth_guard::{ProductSessionGuard, TrustedOrigins, require_product_session},
     health, public_api, rpc, rpc_bts, threads_stream,
 };
 
@@ -57,11 +47,21 @@ impl AppState {
                 .connect_lazy(url)
                 .ok()
         });
-        Self { database_url, pool, device_hub: None, paired_computers: None }
+        Self {
+            database_url,
+            pool,
+            device_hub: None,
+            paired_computers: None,
+        }
     }
 
     pub fn without_database() -> Self {
-        Self { database_url: None, pool: None, device_hub: None, paired_computers: None }
+        Self {
+            database_url: None,
+            pool: None,
+            device_hub: None,
+            paired_computers: None,
+        }
     }
 }
 
@@ -150,6 +150,7 @@ pub fn router_with_bts(
         Some(event_source),
         threads_state,
         public_api::PublicApiState::empty(),
+        None,
     )
 }
 
@@ -227,7 +228,12 @@ fn live_router_with_client_ip(
     );
     // H8: the subscribe replay source follows the selected store — PG
     // events + LISTEN wakeups in Postgres mode, the in-memory log else.
-    let event_source_dyn: std::sync::Arc<dyn crate::threads_stream::EventSource> = match &pg {
+    // MSG-24: one shared Realtime listener for the process,
+    // serving threads wakeups and the notifications stream.
+    let (event_source_dyn, shared_realtime): (
+        std::sync::Arc<dyn crate::threads_stream::EventSource>,
+        Option<std::sync::Arc<rakazo_db::realtime::Realtime>>,
+    ) = match &pg {
         Some(_) => {
             let pool = state
                 .pool
@@ -244,13 +250,17 @@ fn live_router_with_client_ip(
                 .expect("realtime pool options parse");
             let ring = rakazo_auth::content_rows::ContentKeyRing::from_process_env()
                 .map(std::sync::Arc::new);
-            std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
-                pool,
-                realtime_pool,
-                ring,
-            ))
+            let realtime = std::sync::Arc::new(rakazo_db::realtime::Realtime::new(realtime_pool));
+            (
+                std::sync::Arc::new(crate::threads_stream::PgEventSource::new(
+                    pool,
+                    std::sync::Arc::clone(&realtime),
+                    ring,
+                )),
+                Some(realtime),
+            )
         }
-        None => event_source.clone(),
+        None => (event_source.clone(), None),
     };
     let mut threads_state = threads_stream::ThreadsStreamState::new(event_source_dyn);
     threads_state.resolve_thread =
@@ -289,6 +299,7 @@ fn live_router_with_client_ip(
         pg.is_none().then_some(event_source),
         threads_state,
         public_state,
+        shared_realtime,
     )
     .layer(middleware::from_fn_with_state(
         client_ip,
@@ -488,7 +499,10 @@ pub fn session_actor_resolver(
 pub fn session_actor_resolver_with_pg(
     auth: crate::auth_routes::AuthStore,
     store: std::sync::Arc<crate::store::InMemoryStore>,
-    pg: Option<(std::sync::Arc<crate::store_pg::PgStore>, std::sync::Arc<crate::auth_store_pg::PgAuthStore>)>,
+    pg: Option<(
+        std::sync::Arc<crate::store_pg::PgStore>,
+        std::sync::Arc<crate::auth_store_pg::PgAuthStore>,
+    )>,
 ) -> crate::auth_guard::ActorResolver {
     let pg_auth = auth.pg_backend().or_else(|| pg.map(|(_, auth)| auth));
     crate::auth_guard::ActorResolver::from_fn(move |shape| {
@@ -571,68 +585,6 @@ pub fn session_actor_resolver_with_pg(
     })
 }
 
-const SESSION_STORAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-
-async fn session_storage_unavailable(pool: &PgPool) -> bool {
-    // The auth store erases the database error type. Probe the same pool without session data.
-    match tokio::time::timeout(
-        SESSION_STORAGE_PROBE_TIMEOUT,
-        sqlx::query("SELECT 1").execute(pool),
-    )
-    .await
-    {
-        Ok(Ok(_)) => false,
-        Ok(Err(error)) => database_unavailable(&error),
-        Err(_) => true,
-    }
-}
-
-pub(crate) fn database_unavailable(error: &sqlx::Error) -> bool {
-    // PostgreSQL codes from the TypeScript outage classifier.
-    matches!(
-        error,
-        sqlx::Error::Io(_)
-            | sqlx::Error::Tls(_)
-            | sqlx::Error::PoolTimedOut
-            | sqlx::Error::PoolClosed
-    ) || error
-        .as_database_error()
-        .and_then(|error| error.code())
-        .is_some_and(|code| {
-            matches!(
-                code.as_ref(),
-                "25006"
-                    | "53300"
-                    | "57P01"
-                    | "57P02"
-                    | "57P03"
-                    | "08000"
-                    | "08001"
-                    | "08003"
-                    | "08004"
-                    | "08006"
-            )
-        })
-}
-
-fn auth_lookup_failure(operation: &'static str, unavailable: bool) -> AuthGuardError {
-    if unavailable {
-        tracing::warn!(
-            operation,
-            failure_class = "storage_unavailable",
-            "authentication lookup failed"
-        );
-        AuthGuardError::StorageUnavailable
-    } else {
-        tracing::error!(
-            operation,
-            failure_class = "internal",
-            "authentication lookup failed"
-        );
-        AuthGuardError::Internal
-    }
-}
-
 /// H1 served search: BTS thread-history scan behind the misc2 provider
 /// seam. The Postgres arm runs the bounded scan on a blocking thread
 /// (current-thread test runtimes fall back to no hits).
@@ -651,20 +603,36 @@ fn build_router(
     event_source: Option<std::sync::Arc<threads_stream::InMemoryEventSource>>,
     threads_state: threads_stream::ThreadsStreamState,
     public_state: public_api::PublicApiState,
+    shared_realtime: Option<std::sync::Arc<rakazo_db::realtime::Realtime>>,
 ) -> Router {
     let supervisor: std::sync::Arc<dyn crate::rpc_computer2::ComputerSupervisor> =
         match crate::rpc_computer2::HttpComputerSupervisor::from_env() {
             Some(supervisor) => std::sync::Arc::new(supervisor),
             None => std::sync::Arc::new(crate::rpc_computer2::FakeSupervisor::new()),
         };
-    let product_mail_pool = match &bts_store { rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()), _ => None };
+    let product_mail_pool = match &bts_store {
+        rpc_bts::BtsStore::Postgres(p) => Some(p.pool().clone()),
+        _ => None,
+    };
     // BIL-9: billing built once in the PG branch (U1/U2 stop the start).
-    let billing_pg = product_mail_pool.as_ref().map(|pool| crate::billing_pg::provider::build_from_process(
-        pool.clone(), crate::browser_egress_routes::web_origin_from_env(), guard.as_ref().map(|g| g.resolver())));
-    let account_auth = auth.as_ref().map(|(store, _)| store.clone()); let mcp_limits = auth.as_ref().map(|(_, limits)| limits.clone());
+    let billing_pg = product_mail_pool.as_ref().map(|pool| {
+        crate::billing_pg::provider::build_from_process(
+            pool.clone(),
+            crate::browser_egress_routes::web_origin_from_env(),
+            guard.as_ref().map(|g| g.resolver()),
+        )
+    });
+    let account_auth = auth.as_ref().map(|(store, _)| store.clone());
+    let mcp_limits = auth.as_ref().map(|(_, limits)| limits.clone());
     let (auth_store, auth_router) = match auth {
         Some((store, limits)) => {
-            let router = crate::auth_routes::auth_router_with_limits_and_production_deletion(store.clone(), limits, state.pool.clone(), supervisor.clone(), &billing_pg);
+            let router = crate::auth_routes::auth_router_with_limits_and_production_deletion(
+                store.clone(),
+                limits,
+                state.pool.clone(),
+                supervisor.clone(),
+                &billing_pg,
+            );
             (store, router)
         }
         None => {
@@ -672,7 +640,14 @@ fn build_router(
             let router = crate::auth_routes::auth_router(store.clone());
             (store, router)
         }
-    }; let mcp_oauth = product_mail_pool.clone().and_then(|pool| crate::mcp_oauth::McpOAuth::from_process(pool, &auth_store.base_url())); let mcp_limits = mcp_limits.unwrap_or_else(|| crate::auth_rate_limit::AuthRateLimits::from_process(&auth_store).expect("sign-in rate limits"));
+    };
+    let mcp_oauth = product_mail_pool
+        .clone()
+        .and_then(|pool| crate::mcp_oauth::McpOAuth::from_process(pool, &auth_store.base_url()));
+    let mcp_limits = mcp_limits.unwrap_or_else(|| {
+        crate::auth_rate_limit::AuthRateLimits::from_process(&auth_store)
+            .expect("sign-in rate limits")
+    });
     let bots2_router = crate::rpc_bots2::router_with_auth(bots2_store, auth_store.clone());
     let bts_router = rpc_bts::router_with_state(rpc_bts::BtsState {
         store: bts_store.clone(),
@@ -680,8 +655,16 @@ fn build_router(
     });
     // meetings.ask reads transcripts from the same store as the meetings router.
     let meetings_store = std::sync::Arc::new(crate::rpc_meetings2::Meetings2Store::new_seeded());
-    let fill_store = crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone());
-    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(store.clone(), std::sync::Arc::new(fill_store), std::sync::Arc::new(auth_store.clone()), state.pool.is_none(), state.pool.is_none(), state.pool.is_none());
+    let fill_store =
+        crate::rpc_registry_fill::FillStore::new().with_meetings_store(meetings_store.clone());
+    let fill_router = crate::rpc_registry_fill::router_with_store_and_auth_pg(
+        store.clone(),
+        std::sync::Arc::new(fill_store),
+        std::sync::Arc::new(auth_store.clone()),
+        state.pool.is_none(),
+        state.pool.is_none(),
+        state.pool.is_none(),
+    );
     // Routines use the same actor and bot store as conversations.
     let rrsm_router = match &bts_store {
         rpc_bts::BtsStore::Postgres(pg_store) => {
@@ -719,11 +702,15 @@ fn build_router(
         None => crate::rpc_computer2::router(),
     };
     let artifacts_router = match &bts_store {
-        rpc_bts::BtsStore::Postgres(pg_store) => crate::rpc_artifacts2::router_pg(pg_store.pool().clone()),
+        rpc_bts::BtsStore::Postgres(pg_store) => {
+            crate::rpc_artifacts2::router_pg(pg_store.pool().clone())
+        }
         rpc_bts::BtsStore::Memory(_) => crate::rpc_artifacts2::router(),
     };
     let subscribe_router = match &guard {
-        Some(guard) => threads_stream::threads_subscribe_router_with_session(threads_state, guard.resolver()),
+        Some(guard) => {
+            threads_stream::threads_subscribe_router_with_session(threads_state, guard.resolver())
+        }
         None => threads_stream::threads_subscribe_router(threads_state),
     };
     let mcp_store = crate::rpc_mcp2::McpStore::new_seeded();
@@ -731,18 +718,30 @@ fn build_router(
         rpc_bts::BtsStore::Memory(memory) => mcp_store.with_memory_assignments(memory.clone()),
         rpc_bts::BtsStore::Postgres(_) => mcp_store,
     };
-    if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store && let Some(secret) = auth_store.secret() {
+    if let rpc_bts::BtsStore::Postgres(pg_store) = &bts_store
+        && let Some(secret) = auth_store.secret()
+    {
         crate::referral_mail::start_if_enabled(pg_store.pool().clone(), secret.clone());
-        crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(pg_store.pool().clone(), secret)); crate::local_computer_host::spawn_startup_clear(pg_store.pool().clone());
+        crate::product_mail::install(crate::product_mail::WelcomeMail::from_env(
+            pg_store.pool().clone(),
+            secret,
+        ));
+        crate::local_computer_host::spawn_startup_clear(pg_store.pool().clone());
     }
     let misc_store = crate::rpc_misc2::Misc2Store::new_seeded();
     let misc_store = match bts_store {
-        rpc_bts::BtsStore::Memory(memory) => misc_store.with_memory_space_policy(memory.clone())
-            .with_thread_search(std::sync::Arc::new(move |actor, query| memory.search_thread_messages(actor, query))),
-        rpc_bts::BtsStore::Postgres(pg) => misc_store.with_pg_thread_search(pg.clone()).with_pg_pool(pg.pool().clone()),
+        rpc_bts::BtsStore::Memory(memory) => misc_store
+            .with_memory_space_policy(memory.clone())
+            .with_thread_search(std::sync::Arc::new(move |actor, query| {
+                memory.search_thread_messages(actor, query)
+            })),
+        rpc_bts::BtsStore::Postgres(pg) => misc_store
+            .with_pg_thread_search(pg.clone())
+            .with_pg_pool(pg.pool().clone()),
     };
     // ACC-1: capture the events pool before `state` moves into the main router; it mounts the call-events layers below.
-    let events_pool = state.pool.clone(); let phone_state = crate::phone_call_http::PhoneCallPgState::from_pool(events_pool.clone());
+    let events_pool = state.pool.clone();
+    let phone_state = crate::phone_call_http::PhoneCallPgState::from_pool(events_pool.clone());
     let live_devices = crate::device_connect::live_devices(state.paired_computers.clone());
     let (device_hub, paired_computers) = (state.device_hub.clone(), state.paired_computers.clone());
     let main = Router::new()
@@ -753,40 +752,156 @@ fn build_router(
     let router = main
         .merge(subscribe_router)
         .merge(public_api::public_api_router(public_state))
-        .merge(crate::bot_avatar_files::mount(state.pool.clone(), std::sync::Arc::new(auth_store.clone())))
-        .merge(Router::new().nest("/api/auth", auth_router.merge(crate::mcp_oauth::auth_router(mcp_oauth.clone(), auth_store.clone(), mcp_limits))))
+        .merge(crate::bot_avatar_files::mount(
+            state.pool.clone(),
+            std::sync::Arc::new(auth_store.clone()),
+        ))
+        .merge(Router::new().nest(
+            "/api/auth",
+            auth_router.merge(crate::mcp_oauth::auth_router(
+                mcp_oauth.clone(),
+                auth_store.clone(),
+                mcp_limits,
+            )),
+        ))
         .merge(crate::rpc_account::router_with_store(std::sync::Arc::new(
             account_store,
         )))
         .merge(crate::audit_export::mounted(&events_pool, &guard))
-        .merge(crate::home_store_adapters::export_mounted(&events_pool, auth_store.clone(), match &guard { Some(guard) => guard.resolver(), None => crate::auth_guard::ActorResolver::none() }))
-        .merge(crate::paired_devices::mounted(&events_pool, &guard, live_devices.clone()))
-        .merge(crate::device_connect::mounted_env(&events_pool, &device_hub))
-        .merge(crate::browser_egress_routes::mounted(&events_pool, &guard, &paired_computers))
+        .merge(crate::home_store_adapters::export_mounted(
+            &events_pool,
+            auth_store.clone(),
+            match &guard {
+                Some(guard) => guard.resolver(),
+                None => crate::auth_guard::ActorResolver::none(),
+            },
+        ))
+        .merge(crate::paired_devices::mounted(
+            &events_pool,
+            &guard,
+            live_devices.clone(),
+        ))
+        .merge(crate::device_connect::mounted_env(
+            &events_pool,
+            &device_hub,
+        ))
+        .merge(crate::browser_egress_routes::mounted(
+            &events_pool,
+            &guard,
+            &paired_computers,
+        ))
         .merge(rrsm_router)
         .merge(crate::rpc_memory2::router())
-        .merge(match &product_mail_pool { Some(pool) => crate::rpc_mcp2::router_with_store_without_connections(std::sync::Arc::new(mcp_store)).merge(crate::rpc_connections_pg::router(pool.clone(), auth_store.secret(), crate::browser_egress_routes::web_origin_from_env())), None => crate::rpc_mcp2::router_with_store(std::sync::Arc::new(mcp_store)) })
-        .merge(crate::rpc_thread_reads_pg::mount(state.pool.clone(), std::sync::Arc::new(threads_store)))
-        .merge(crate::rpc_thread_runs_pg::mount(state.pool.clone(), supervisor.clone()))
-        .merge(crate::rpc_thread_answers_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::screen_target::mount(state.pool.clone())).merge(crate::rpc_reactions_pg::mount(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::bot_webhooks::router(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new))).merge(crate::rpc_updater_pg::mount(state.pool.clone())).merge(crate::local_computer_host::mount(state.pool.clone()))
+        .merge(match &product_mail_pool {
+            Some(pool) => crate::rpc_mcp2::router_with_store_without_connections(
+                std::sync::Arc::new(mcp_store),
+            )
+            .merge(crate::rpc_connections_pg::router(
+                pool.clone(),
+                auth_store.secret(),
+                crate::browser_egress_routes::web_origin_from_env(),
+            )),
+            None => crate::rpc_mcp2::router_with_store(std::sync::Arc::new(mcp_store)),
+        })
+        .merge(crate::rpc_thread_reads_pg::mount(
+            state.pool.clone(),
+            std::sync::Arc::new(threads_store),
+        ))
+        .merge(crate::rpc_thread_runs_pg::mount(
+            state.pool.clone(),
+            supervisor.clone(),
+        ))
+        .merge(crate::rpc_thread_answers_pg::mount(
+            state.pool.clone(),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new),
+        ))
+        .merge(crate::screen_target::mount(state.pool.clone()))
+        .merge(crate::rpc_reactions_pg::mount(
+            state.pool.clone(),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new),
+        ))
+        .merge(crate::bot_webhooks::router(
+            state.pool.clone(),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new),
+        ))
+        .merge(crate::rpc_updater_pg::mount(state.pool.clone()))
+        .merge(crate::local_computer_host::mount(state.pool.clone()))
         .merge(computer_router)
-        .merge(match &product_mail_pool { Some(pool) => crate::rpc_orgs_pg::router(crate::rpc_orgs_pg::OrgsPgState::new(pool.clone(), crate::browser_egress_routes::web_origin_from_env(), crate::auth_routes::AuthMailQueue::current(), auth_store.secret().unwrap_or_default(), auth_store.email_enabled()).with_supervisor(supervisor.clone())), None => crate::rpc_orgs::router() })
-        .merge(match &product_mail_pool { Some(_) => crate::rpc_models2::router_with_store_without_saved_paths(std::sync::Arc::new(crate::rpc_models2::Models2Store::new_seeded())), None => crate::rpc_models2::router() }).merge(crate::rpc_models_pg::mount(product_mail_pool.clone()))
-        .merge(crate::messaging_installations_pg::messaging_router(&events_pool))
-        .merge(crate::messaging_webhooks::router(state.pool.clone(), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new), Some(supervisor.clone())))
-        .merge(match &product_mail_pool { Some(pool) => crate::rpc_pages_pg::router(pool.clone(), auth_store.secret(), crate::browser_egress_routes::web_origin_from_env()), None => crate::rpc_pages2::router() })
+        .merge(match &product_mail_pool {
+            Some(pool) => crate::rpc_orgs_pg::router(
+                crate::rpc_orgs_pg::OrgsPgState::new(
+                    pool.clone(),
+                    crate::browser_egress_routes::web_origin_from_env(),
+                    crate::auth_routes::AuthMailQueue::current(),
+                    auth_store.secret().unwrap_or_default(),
+                    auth_store.email_enabled(),
+                )
+                .with_supervisor(supervisor.clone()),
+            ),
+            None => crate::rpc_orgs::router(),
+        })
+        .merge(match &product_mail_pool {
+            Some(_) => crate::rpc_models2::router_with_store_without_saved_paths(
+                std::sync::Arc::new(crate::rpc_models2::Models2Store::new_seeded()),
+            ),
+            None => crate::rpc_models2::router(),
+        })
+        .merge(crate::rpc_models_pg::mount(product_mail_pool.clone()))
+        .merge(crate::messaging_installations_pg::messaging_router(
+            &events_pool,
+        ))
+        .merge(crate::messaging_webhooks::router(
+            state.pool.clone(),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new),
+            Some(supervisor.clone()),
+        ))
+        .merge(match &product_mail_pool {
+            Some(pool) => crate::rpc_pages_pg::router(
+                pool.clone(),
+                auth_store.secret(),
+                crate::browser_egress_routes::web_origin_from_env(),
+            ),
+            None => crate::rpc_pages2::router(),
+        })
         .merge(crate::rpc_misc2::router_with_store(std::sync::Arc::new(
             misc_store,
         )))
         .merge(crate::rpc_skills2::router())
         .merge(crate::rpc_meetings2::router_with_store(meetings_store))
-        .merge(match &state.pool { Some(pool) => crate::rpc_mail2::router_pg(pool.clone()), None => crate::rpc_mail2::router() }) .merge(crate::email_inbound::mounted(state.pool.clone()))
+        .merge(match &state.pool {
+            Some(pool) => crate::rpc_mail2::router_pg(pool.clone()),
+            None => crate::rpc_mail2::router(),
+        })
+        .merge(match (&state.pool, &shared_realtime) {
+            (Some(pool), Some(realtime)) => crate::notifications_stream::router_pg(
+                std::sync::Arc::clone(realtime),
+                pool.clone(),
+            ),
+            _ => Router::new(),
+        })
+        .merge(crate::email_inbound::mounted(state.pool.clone()))
         .merge(crate::rpc_routines2::router())
-        .merge(crate::rpc_groups_pg::mount(state.pool.clone(), supervisor.clone(), std::sync::Arc::new(rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new()))), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new)))
-        .merge(match &product_mail_pool { Some(_) => crate::rpc_voice2::router_with_phone_pg(crate::rpc_phone_calls_pg::router(phone_state.clone())), None => crate::rpc_voice2::router() })
+        .merge(crate::rpc_groups_pg::mount(
+            state.pool.clone(),
+            supervisor.clone(),
+            std::sync::Arc::new(
+                rakazo_db::secrets::SecretStore::from_process_env()
+                    .unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new())),
+            ),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new),
+        ))
+        .merge(match &product_mail_pool {
+            Some(_) => crate::rpc_voice2::router_with_phone_pg(crate::rpc_phone_calls_pg::router(
+                phone_state.clone(),
+            )),
+            None => crate::rpc_voice2::router(),
+        })
         .merge(artifacts_router)
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))
-        .merge(crate::rpc_billing2::router_for_mode(billing_store, billing_pg.is_some()))
+        .merge(crate::rpc_billing2::router_for_mode(
+            billing_store,
+            billing_pg.is_some(),
+        ))
         .merge(crate::monitoring::router(
             crate::monitoring::MonitorState::from_env_with_auth(auth_store.clone()),
         ))
@@ -795,13 +910,26 @@ fn build_router(
             crate::app_association::AppAssociation::from_env(),
         ))
         .merge(crate::dev_emails::mounted_from_env())
-        .merge(crate::product_mail::routes_from(product_mail_pool.clone(), auth_store.secret()))
+        .merge(crate::product_mail::routes_from(
+            product_mail_pool.clone(),
+            auth_store.secret(),
+        ))
         .merge(bts_router)
         .merge(bots2_router)
-        .merge(fill_router).merge(crate::rpc_providers_pg::mount(state.pool.clone(), std::sync::Arc::new(auth_store.clone()), std::sync::Arc::new(rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new()))), rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new)));
+        .merge(fill_router)
+        .merge(crate::rpc_providers_pg::mount(
+            state.pool.clone(),
+            std::sync::Arc::new(auth_store.clone()),
+            std::sync::Arc::new(
+                rakazo_db::secrets::SecretStore::from_process_env()
+                    .unwrap_or_else(|_| rakazo_db::secrets::SecretStore::with_key(String::new())),
+            ),
+            rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(std::sync::Arc::new),
+        ));
     // ACC-1: call-events layers (after_call + account area), still
     // inside the session guard layered just below.
-    let page_app_secret = auth_store.secret(); let router = crate::call_events::mount_events(router, &events_pool, auth_store, live_devices);
+    let page_app_secret = auth_store.secret();
+    let router = crate::call_events::mount_events(router, &events_pool, auth_store, live_devices);
     // Layer once after all mounts so new routes require an actor by default.
     let router = match guard {
         Some(guard) => router.route_layer(middleware::from_fn_with_state(
@@ -811,189 +939,32 @@ fn build_router(
         None => router,
     };
     // BIL-9: webhook + return sit outside the guard (U3).
-    let router = crate::billing_pg::merge_public(router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)), &billing_pg).merge(match &product_mail_pool { Some(pool) => crate::pages_pg::app_routes::router(crate::pages_pg::PagesPgState::new(pool.clone(), page_app_secret, crate::browser_egress_routes::web_origin_from_env())), None => Router::new() }).merge(crate::phone_call_http::mounted(phone_state));
+    let router = crate::billing_pg::merge_public(
+        router.merge(crate::mcp_oauth::metadata_router(mcp_oauth)),
+        &billing_pg,
+    )
+    .merge(match &product_mail_pool {
+        Some(pool) => crate::pages_pg::app_routes::router(crate::pages_pg::PagesPgState::new(
+            pool.clone(),
+            page_app_secret,
+            crate::browser_egress_routes::web_origin_from_env(),
+        )),
+        None => Router::new(),
+    })
+    .merge(crate::phone_call_http::mounted(phone_state));
     router
         .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BYTES))
         .layer(middleware::from_fn(request_id_and_tracing))
         .layer(middleware::from_fn(wrap_rpc_error_envelope))
 }
 
-static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+mod http_middleware;
+mod session_probe;
 
-/// Passes an incoming `x-request-id` through or mints one, echoes it on the
-/// response, and logs one tracing line per request (method, path, status).
-async fn request_id_and_tracing(req: Request<Body>, next: Next) -> Response {
-    let request_id = req
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let n = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            format!("req-{}-{n}", std::process::id())
-        });
-    let method = req.method().to_string();
-    let path = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(MatchedPath::as_str)
-        .unwrap_or("<unmatched>")
-        .to_owned();
-    let mut response = next.run(req).await;
-    if let Ok(value) = HeaderValue::from_str(&request_id) {
-        response.headers_mut().insert("x-request-id", value);
-    }
-    tracing::info!(%method, %path, status = response.status().as_u16(), request_id = %request_id, "request");
-    response
-}
-
-/// TS `DATABASE_RETRY_AFTER_SECONDS` (`rpc-errors.ts`): a 503 from a
-/// database outage asks the client to retry soon (mobile reads the
-/// `Retry-After` header off every error, `api.ts` `httpError`).
-const DATABASE_RETRY_AFTER_SECONDS: &str = "5";
-
-pub(crate) fn set_database_retry_after(headers: &mut HeaderMap) {
-    headers
-        .entry(RETRY_AFTER)
-        .or_insert(HeaderValue::from_static(DATABASE_RETRY_AFTER_SECONDS));
-}
-
-/// True when a client-visible message embeds serde/parse detail instead
-/// of TS's generic validation text (wave7 F5). Replace it with
-/// [`crate::rpc::VALIDATION_FAILED_MESSAGE`].
-fn is_validation_leak(message: &str) -> bool {
-    message.starts_with("Input validation failed:")
-        || message.starts_with("Request body is not valid JSON:")
-        || message.contains(" input is invalid:")
-}
-
-/// Aligns a bare or already-wrapped error object with the TS wire rules:
-/// generic validation message, and `status` equal to the HTTP status
-/// actually answered (web reads the body status, mobile the HTTP one).
-/// Returns whether anything changed.
-fn normalize_error_object(
-    obj: &mut Map<String, Value>,
-    http_status: u16,
-    procedure: Option<&str>,
-) -> bool {
-    let mut changed = false;
-    let message = obj.get("message").and_then(Value::as_str);
-    let redact = message.is_some_and(is_validation_leak);
-    if (redact || message == Some(rpc::VALIDATION_FAILED_MESSAGE))
-        && let Some(procedure) = procedure
-    {
-        tracing::warn!(rpc_procedure = procedure, "RPC input validation failed");
-    }
-    if redact {
-        obj.insert(
-            "message".to_owned(),
-            Value::String(crate::rpc::VALIDATION_FAILED_MESSAGE.to_owned()),
-        );
-        changed = true;
-    }
-    if obj.get("status") != Some(&json!(http_status)) {
-        obj.insert("status".to_owned(), json!(http_status));
-        changed = true;
-    }
-    changed
-}
-
-/// Normalize RPC errors at the served boundary while preserving error data
-/// and passing successful and streaming responses through.
-async fn wrap_rpc_error_envelope(req: Request<Body>, next: Next) -> Response {
-    let path = req.uri().path().to_string();
-    let matched_path = req.extensions().get::<MatchedPath>().cloned();
-    let procedure = matched_path
-        .as_ref()
-        .and_then(|path| path.as_str().strip_prefix("/rpc/"));
-    let response = next.run(req).await;
-    if !path.starts_with("/rpc/")
-        || !(response.status().is_client_error() || response.status().is_server_error())
-    {
-        return response;
-    }
-    let status = response.status();
-    let (mut parts, body) = response.into_parts();
-    let bytes = match axum::body::to_bytes(body, MAX_RPC_REQUEST_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            tracing::warn!("rpc error body unreadable");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"json": {"code": "INTERNAL_SERVER_ERROR", "message": "Internal Server Error", "status": 500}})),
-            )
-                .into_response();
-        }
-    };
-    if status == StatusCode::SERVICE_UNAVAILABLE {
-        set_database_retry_after(&mut parts.headers);
-    }
-    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
-    let rebuilt: Option<Value> = match &parsed {
-        Some(Value::Object(obj)) if obj.contains_key("code") => {
-            let mut inner = obj.clone();
-            normalize_error_object(&mut inner, status.as_u16(), procedure);
-            if !inner.contains_key("message") {
-                inner.insert(
-                    "message".to_owned(),
-                    Value::String(
-                        StatusCode::from_u16(status.as_u16())
-                            .ok()
-                            .and_then(|s| s.canonical_reason())
-                            .unwrap_or("Error")
-                            .to_owned(),
-                    ),
-                );
-            }
-            Some(json!({ "json": inner }))
-        }
-        Some(Value::Object(obj)) => match obj.get("json").and_then(Value::as_object).cloned() {
-            Some(mut inner) if inner.contains_key("code") => {
-                if normalize_error_object(&mut inner, status.as_u16(), procedure) {
-                    let mut outer = obj.clone();
-                    outer.insert("json".to_owned(), Value::Object(inner));
-                    Some(Value::Object(outer))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    let synthesized: Option<Value> = if rebuilt.is_none() && parsed.is_none_or(|v| !v.is_object()) {
-        // Axum's empty-body 404/405 for unmatched /rpc/* paths (3+-segment
-        // procedures no static router owns) gets the typed envelope the
-        // generic dispatcher already answers for 2-segment paths.
-        match status {
-            StatusCode::NOT_FOUND => Some(json!({"json": {
-                "code": "NOT_FOUND",
-                "message": format!("Procedure {} not found", path.trim_start_matches("/rpc/")),
-                "status": 404,
-            }})),
-            StatusCode::METHOD_NOT_ALLOWED => Some(json!({"json": {
-                "code": "METHOD_NOT_SUPPORTED",
-                "message": "Method not allowed",
-                "status": 405,
-            }})),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    match rebuilt.or(synthesized) {
-        Some(value) => {
-            let body = serde_json::to_vec(&value).expect("envelope serializes");
-            parts.headers.remove(CONTENT_LENGTH);
-            parts
-                .headers
-                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Response::from_parts(parts, Body::from(body))
-        }
-        None => Response::from_parts(parts, Body::from(bytes)),
-    }
-}
+use http_middleware::request_id_and_tracing;
+pub(crate) use http_middleware::{set_database_retry_after, wrap_rpc_error_envelope};
+pub(crate) use session_probe::database_unavailable;
+use session_probe::{auth_lookup_failure, session_storage_unavailable};
 
 #[cfg(test)]
 mod tests;

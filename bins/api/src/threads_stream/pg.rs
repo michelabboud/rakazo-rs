@@ -1,89 +1,40 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use rakazo_contracts::{
     ids::Actor,
     threads_events::{ProductEvent, validate_product_event},
 };
-use tokio::sync::{Mutex, broadcast};
+use rakazo_db::realtime::Realtime;
 
 use crate::{app::subscribe_target_lookup_failure, conversation_scope::conversation_visible_sql};
 
 use super::{EventBatch, EventSource, SourceFuture, SubscribeError, SubscribeFeed};
 
 /// Postgres `events` replay source (H8; TS `followThreadEvents` +
-/// `notifications/realtime.ts`): a dedicated LISTEN connection on
-/// `rakazo_events` demultiplexes `{topic:"thread:<id>",payload:"{cursor}"}`
-/// notifications into per-thread wakeups; payloads themselves are always
-/// re-read from the `events` table in batches of 200 past the last inspected
-/// sequence. A later notification catches up from a missed wake.
+/// `notifications/realtime.ts`): the process-shared realtime
+/// listener (MSG-24) wakes this thread's follower; payloads are
+/// always re-read from the `events` table in batches of 200 past
+/// the last inspected sequence. The listener's catch-up payload
+/// after a reconnect wakes the follower too (Z4).
 pub struct PgEventSource {
     pool: sqlx::PgPool,
-    realtime_pool: sqlx::PgPool,
+    realtime: Arc<Realtime>,
     ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
-    wakes: Arc<Mutex<HashMap<String, broadcast::Sender<()>>>>,
-    demux_started: std::sync::Once,
 }
 
 /// TS catch-up batch (`eventsAfter` limit in event-stream.ts).
 const PG_EVENT_BATCH: i64 = 200;
-/// Per-thread wakeup channel capacity; wakes coalesce (a backlog is
-/// found by re-query, not by counting pings).
-const PG_WAKE_CAPACITY: usize = 64;
 
 impl PgEventSource {
     pub fn new(
         pool: sqlx::PgPool,
-        realtime_pool: sqlx::PgPool,
+        realtime: Arc<Realtime>,
         ring: Option<Arc<rakazo_auth::content_rows::ContentKeyRing>>,
     ) -> Self {
         Self {
             pool,
-            realtime_pool,
+            realtime,
             ring,
-            wakes: Arc::new(Mutex::new(HashMap::new())),
-            demux_started: std::sync::Once::new(),
-        }
-    }
-
-    fn ensure_demux(&self) {
-        let wakes = Arc::clone(&self.wakes);
-        let realtime_pool = self.realtime_pool.clone();
-        self.demux_started.call_once(move || {
-            tokio::spawn(async move {
-                while !realtime_pool.is_closed() {
-                    if Self::demux(&wakes, &realtime_pool).await.is_err()
-                        && !realtime_pool.is_closed()
-                    {
-                        tracing::warn!("realtime listener disconnected");
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            });
-        });
-    }
-
-    async fn demux(
-        wakes: &Arc<Mutex<HashMap<String, broadcast::Sender<()>>>>,
-        realtime_pool: &sqlx::PgPool,
-    ) -> Result<(), sqlx::Error> {
-        let mut listener = sqlx::postgres::PgListener::connect_with(realtime_pool).await?;
-        listener.listen("rakazo_events").await?;
-        loop {
-            let notification = listener.recv().await?;
-            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(notification.payload())
-            else {
-                continue;
-            };
-            let Some(topic) = parsed.get("topic").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let Some(thread_id) = topic.strip_prefix("thread:") else {
-                continue;
-            };
-            let senders = wakes.lock().await;
-            if let Some(sender) = senders.get(thread_id) {
-                let _ = sender.send(());
-            }
         }
     }
 
@@ -212,19 +163,12 @@ impl EventSource for PgEventSource {
         cursor: i64,
     ) -> SourceFuture<'a, Result<(EventBatch, SubscribeFeed), SubscribeError>> {
         Box::pin(async move {
-            self.ensure_demux();
-            // Register the wakeup receiver BEFORE the snapshot query:
-            // a commit racing the query arrives by NOTIFY wakeup and is
+            // Subscribe BEFORE the snapshot query: a commit
+            // racing the query arrives by NOTIFY wakeup and is
             // picked up by the follow loop's re-query.
-            let receiver = {
-                let mut wakes = self.wakes.lock().await;
-                wakes
-                    .entry(thread_id.to_owned())
-                    .or_insert_with(|| broadcast::channel(PG_WAKE_CAPACITY).0)
-                    .subscribe()
-            };
+            let subscription = self.realtime.subscribe(&format!("thread:{thread_id}"));
             let replay = self.fetch_after(actor, thread_id, cursor).await?;
-            Ok((replay, SubscribeFeed::Wake(receiver)))
+            Ok((replay, SubscribeFeed::Realtime(subscription)))
         })
     }
 }
