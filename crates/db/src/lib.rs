@@ -76,6 +76,7 @@ pub mod messaging_outbound_ops;
 pub mod messaging_turns;
 pub mod team_chat;
 pub mod team_chat_agent;
+pub mod team_chat_ambient;
 pub mod team_chat_sweep;
 pub mod migrate;
 pub mod model_connections;

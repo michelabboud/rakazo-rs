@@ -29,6 +29,7 @@ pub mod computers;
 pub mod effect_uncertain;
 pub mod inbound_files;
 pub mod team_chat;
+pub mod team_chat_judge;
 pub mod instruction_diff;
 pub mod messages;
 pub mod messaging_commands;

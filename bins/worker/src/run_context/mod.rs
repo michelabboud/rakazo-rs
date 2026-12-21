@@ -3,6 +3,8 @@
 mod blocks;
 mod history;
 mod instructions;
+
+pub(crate) use instructions::current_time_plain;
 mod model_settings;
 mod pg;
 mod reply;
@@ -33,7 +35,9 @@ pub(crate) enum ContextError {
     OriginUnauthorized,
     #[error("stored conversation data could not be read")]
     Row,
-    #[error("The saved model settings could not be read. Reconnect the model provider in Settings.")]
+    #[error(
+        "The saved model settings could not be read. Reconnect the model provider in Settings."
+    )]
     ModelSettings,
     #[error(transparent)]
     Content(#[from] ContentReadError),
@@ -329,12 +333,11 @@ pub(crate) async fn prepare(
             // opens; the loader only reads the flag.
             let seam_configured = match user_cloud_agents {
                 Some(seam) => {
-                    let ids = sqlx::query(
-                        "SELECT space_id, user_id FROM rakazo_runs WHERE run_id = $1",
-                    )
-                    .bind(&record.run_id)
-                    .fetch_optional(store.pool())
-                    .await;
+                    let ids =
+                        sqlx::query("SELECT space_id, user_id FROM rakazo_runs WHERE run_id = $1")
+                            .bind(&record.run_id)
+                            .fetch_optional(store.pool())
+                            .await;
                     match ids {
                         Ok(Some(row)) => {
                             use sqlx::Row as _;
@@ -350,7 +353,15 @@ pub(crate) async fn prepare(
                 }
                 None => false,
             };
-            pg::load(store.pool(), record, ring, key.as_deref(), computers, seam_configured).await?
+            pg::load(
+                store.pool(),
+                record,
+                ring,
+                key.as_deref(),
+                computers,
+                seam_configured,
+            )
+            .await?
         }
         RunStore::Memory(_) => {
             if record.prompt.starts_with(CIPHERTEXT_PREFIX) {

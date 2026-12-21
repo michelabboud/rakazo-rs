@@ -178,7 +178,7 @@ fn conversation_of(row: &sqlx::postgres::PgRow) -> Result<ConversationRow, sqlx:
     })
 }
 
-fn message_of(row: &sqlx::postgres::PgRow) -> Result<ExternalMessageRow, sqlx::Error> {
+pub(crate) fn message_of(row: &sqlx::postgres::PgRow) -> Result<ExternalMessageRow, sqlx::Error> {
     Ok(ExternalMessageRow {
         id: column(row, "id")?,
         conversation_id: column(row, "externalConversationId")?,

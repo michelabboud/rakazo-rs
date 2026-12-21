@@ -201,6 +201,24 @@ pub(super) fn current_time(
     previous: Option<DateTime<Utc>>,
     may_default_zone: bool,
 ) -> String {
+    format!(
+        "<current_time>\n{}\n</current_time>",
+        current_time_lines(now, zone, previous, may_default_zone).join(" ")
+    )
+}
+
+/// The same anchor without the turn tags, for instructions
+/// that lead with it (the team-chat judge, MSG-15).
+pub(crate) fn current_time_plain(now: DateTime<Utc>, zone: Option<&str>) -> String {
+    current_time_lines(now, zone, None, false).join(" ")
+}
+
+fn current_time_lines(
+    now: DateTime<Utc>,
+    zone: Option<&str>,
+    previous: Option<DateTime<Utc>>,
+    may_default_zone: bool,
+) -> Vec<String> {
     let local = zone.and_then(|zone| local_time(now, zone).map(|text| (zone, text)));
     let iso = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut lines = vec![match &local {
@@ -238,7 +256,7 @@ pub(super) fn current_time(
     if local.is_none() && may_default_zone {
         lines.push("If the user asks for something at a clock time and they have not given their time zone, use UTC and say so instead of asking first.".into());
     }
-    format!("<current_time>\n{}\n</current_time>", lines.join(" "))
+    lines
 }
 
 #[cfg(test)]

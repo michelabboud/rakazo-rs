@@ -59,6 +59,7 @@ use rakazo_worker::run_failure::run_reconciliation_loop;
 use rakazo_worker::runtime;
 use rakazo_worker::secret_cleanup_pg;
 use rakazo_worker::team_chat;
+use rakazo_worker::team_chat_ambient;
 use rakazo_worker::telemetry;
 use rakazo_worker::watches;
 
@@ -191,6 +192,9 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         paired_computers
             .as_ref()
             .map(|c| Arc::clone(c) as Arc<dyn rakazo_adapters::paired_computer::UserDeviceGateway>);
+    // MSG-15: the ambient judge shares the run runtime.
+    let judge_runtime: Arc<dyn rakazo_adapters::AgentRuntime> =
+        Arc::new(worker_runtime.clone());
     let mut registry = dispatch::default_registry_with_computers(
         Arc::clone(&store),
         worker_runtime,
@@ -387,6 +391,27 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             team_chat::engage_handler(
                 pool.clone(),
                 rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+            ),
+        );
+        // MSG-15: the ambient decision job.
+        registry.register(
+            team_chat_ambient::AMBIENT_TASK,
+            team_chat_ambient::ambient_handler(
+                pool.clone(),
+                rakazo_auth::content_rows::ContentKeyRing::from_process_env().map(Arc::new),
+                Some(Arc::new(team_chat_ambient::ModelJudge::from_env(
+                    pool.clone(),
+                    Arc::clone(&judge_runtime),
+                    Arc::new(
+                        rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(
+                            |error| {
+                                tracing::warn!("secret store not configured: {error}");
+                                rakazo_db::secrets::SecretStore::with_key(String::new())
+                            },
+                        ),
+                    ),
+                    &|key| std::env::var(key).ok(),
+                ))),
             ),
         );
         // PAG-17: finished videos are checked by the media.poll

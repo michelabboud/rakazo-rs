@@ -139,10 +139,11 @@ async fn record(
     conversation_id: &str,
 ) -> String {
     let repo = TeamChatRepository::new(pool.clone());
+    let workspace = format!("T1-{}", uniq("ws"));
     let conversation = repo
         .upsert_conversation(&rakazo_db::team_chat::UpsertConversation {
             provider: "slack",
-            workspace_id: "T1",
+            workspace_id: &workspace,
             conversation_key: "C1",
             conversation_id,
             display_name: Some("general"),
