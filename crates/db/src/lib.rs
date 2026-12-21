@@ -26,6 +26,8 @@ pub mod audit_events;
 pub mod audit_log;
 pub mod billing;
 pub mod bot_lifecycle;
+pub mod bot_mail;
+pub mod bot_mail_rows;
 pub mod bot_messages;
 pub mod bot_outcomes;
 pub mod bot_sections;

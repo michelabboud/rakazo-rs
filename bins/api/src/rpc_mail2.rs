@@ -2259,6 +2259,17 @@ pub fn router_with_store(store: Arc<Mail2Store>) -> Router {
     build_router(store, None)
 }
 
+/// Postgres-backed `mail.*` router without the auth
+/// guard layer (MSG-18).
+pub fn router_pg(pool: sqlx::PgPool) -> Router {
+    crate::mail_pg::router_with_guard(pool, None)
+}
+
+/// Postgres-backed `mail.*` router with the guard.
+pub fn router_with_guard_pg(pool: sqlx::PgPool, guard: SignedInGuard) -> Router {
+    crate::mail_pg::router_with_guard(pool, Some(guard))
+}
+
 /// Router with the `signedIn` guard layered over these procedures.
 pub fn router_with_guard(store: Arc<Mail2Store>, guard: SignedInGuard) -> Router {
     build_router(store, Some(guard))

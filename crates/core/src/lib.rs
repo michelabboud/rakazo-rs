@@ -13,6 +13,7 @@ pub mod primitives;
 pub mod provider_transport;
 pub mod routine_events;
 pub mod routines;
+pub mod search_match;
 pub mod search_text;
 pub mod skill_expand;
 pub mod threads;
