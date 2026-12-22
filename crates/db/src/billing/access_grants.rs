@@ -90,7 +90,7 @@ pub async fn create_access_grant(
     credit_cents: i64,
     free_months: i64,
     byok_tier: Option<&str>,
-    created_by: &str,
+    created_by: Option<&str>,
 ) -> Result<AccessGrant, AccountError> {
     let inserted = sqlx::query(
         r#"INSERT INTO access_grants

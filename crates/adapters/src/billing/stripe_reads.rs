@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use rakazo_contracts::billing::{BillingCancellationReason, ByokInterval, ByokTier};
 
 use super::stripe_client::{HttpMethod, StripeClient, Sleeper, encode_stripe_form, encode_uri_component};
+use super::BillingInvoiceRefund;
 use super::{
     BillingByokCheckoutRequest, BillingByokPlanChange, BillingCheckoutRequest,
     BillingCreditCheckoutRequest, BillingCreditPurchase, BillingDescriptor, BillingError,
@@ -722,6 +723,22 @@ impl BillingProvider for StripeBillingProvider {
         since: DateTime<Utc>,
     ) -> BillingFuture<'a, Vec<BillingPlanPayment>> {
         Box::pin(self.list_plan_payments(customer_id, since))
+    }
+
+    fn refund_invoice<'a>(
+        &'a self,
+        customer_id: String,
+        reference: Option<String>,
+        confirm: bool,
+        amount_minor: Option<i64>,
+    ) -> BillingFuture<'a, Option<BillingInvoiceRefund>> {
+        Box::pin(super::stripe_invoice_refund::refund_invoice(
+            self,
+            customer_id,
+            reference,
+            confirm,
+            amount_minor,
+        ))
     }
 
     fn get_customer_subscription<'a>(

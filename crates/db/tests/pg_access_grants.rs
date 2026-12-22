@@ -132,7 +132,7 @@ async fn mode_of(pool: &PgPool, org: &str) -> Option<String> {
 async fn create_grant_is_pending_and_listed() {
     with_database(|pool| async move {
         seed_user(&pool, "admin_1", "admin@example.test").await;
-        let grant = create_access_grant(&pool, "new@example.test", 2500, 1, None, "admin_1")
+        let grant = create_access_grant(&pool, "new@example.test", 2500, 1, None, Some("admin_1"))
             .await
             .unwrap();
         assert!(grant.id.starts_with("grant_"));
@@ -164,7 +164,7 @@ async fn create_grant_is_pending_and_listed() {
 async fn revoke_pending_grant() {
     with_database(|pool| async move {
         seed_user(&pool, "admin_1", "admin@example.test").await;
-        let grant = create_access_grant(&pool, "new@example.test", 100, 0, None, "admin_1")
+        let grant = create_access_grant(&pool, "new@example.test", 100, 0, None, Some("admin_1"))
             .await
             .unwrap();
         let revoked = revoke_access_grant(&pool, &grant.id).await.unwrap();
@@ -185,7 +185,7 @@ async fn revoke_applied_or_unknown_grant() {
     with_database(|pool| async move {
         seed_user(&pool, "admin_1", "admin@example.test").await;
         seed_org(&pool, "org_1").await;
-        let grant = create_access_grant(&pool, "new@example.test", 100, 0, None, "admin_1")
+        let grant = create_access_grant(&pool, "new@example.test", 100, 0, None, Some("admin_1"))
             .await
             .unwrap();
         apply_access_grants(&pool, "org_1", "new@example.test").await.unwrap();
@@ -212,7 +212,7 @@ async fn apply_funds_credits_and_free_months() {
     with_database(|pool| async move {
         seed_user(&pool, "admin_1", "admin@example.test").await;
         seed_org(&pool, "org_1").await;
-        let grant = create_access_grant(&pool, "new@example.test", 2500, 2, None, "admin_1")
+        let grant = create_access_grant(&pool, "new@example.test", 2500, 2, None, Some("admin_1"))
             .await
             .unwrap();
         let before = Utc::now();
@@ -253,7 +253,7 @@ async fn credits_only_grant_skips_free_period() {
         .await
         .unwrap();
         let until_before = byok_free_until(&pool, "org_1").await.unwrap();
-        create_access_grant(&pool, "new@example.test", 500, 0, None, "admin_1")
+        create_access_grant(&pool, "new@example.test", 500, 0, None, Some("admin_1"))
             .await
             .unwrap();
         apply_access_grants(&pool, "org_1", "new@example.test").await.unwrap();
@@ -271,7 +271,7 @@ async fn free_months_only_grant() {
     with_database(|pool| async move {
         seed_user(&pool, "admin_1", "admin@example.test").await;
         seed_org(&pool, "org_1").await;
-        create_access_grant(&pool, "new@example.test", 0, 1, Some("pro"), "admin_1")
+        create_access_grant(&pool, "new@example.test", 0, 1, Some("pro"), Some("admin_1"))
             .await
             .unwrap();
         apply_access_grants(&pool, "org_1", "new@example.test").await.unwrap();
@@ -309,7 +309,7 @@ async fn new_signup_free_months_grant() {
         seed_user(&pool, "admin_1", "admin@example.test").await;
         seed_org(&pool, "org_new").await;
         assert_eq!(balance_micros(&pool, "org_new").await, None);
-        create_access_grant(&pool, "new@example.test", 0, 1, None, "admin_1")
+        create_access_grant(&pool, "new@example.test", 0, 1, None, Some("admin_1"))
             .await
             .unwrap();
         let before = Utc::now();
@@ -359,7 +359,7 @@ async fn double_apply_is_idempotent() {
     with_database(|pool| async move {
         seed_user(&pool, "admin_1", "admin@example.test").await;
         seed_org(&pool, "org_1").await;
-        create_access_grant(&pool, "new@example.test", 700, 0, None, "admin_1")
+        create_access_grant(&pool, "new@example.test", 700, 0, None, Some("admin_1"))
             .await
             .unwrap();
         apply_access_grants(&pool, "org_1", "new@example.test").await.unwrap();

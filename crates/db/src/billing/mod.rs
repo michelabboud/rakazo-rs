@@ -22,6 +22,7 @@ pub mod credit_grant;
 pub mod credit_lots;
 pub mod credit_purchase;
 pub mod deployment;
+pub mod invoice_credits;
 pub mod partner_sales;
 pub mod plan_limit_credentials;
 pub mod routine_run_health;

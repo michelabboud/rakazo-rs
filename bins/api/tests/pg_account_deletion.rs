@@ -1561,6 +1561,7 @@ async fn admin_command() {
             encryption_key: None,
             inbound_origin: None,
             api_url: None,
+            billing_provider: None,
         };
         // Preview: names the command, changes nothing.
         let preview = rakazo_api::admin::account_delete::run(&ctx, "user_1@example.test", false)

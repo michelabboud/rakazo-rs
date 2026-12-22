@@ -7,18 +7,26 @@
 //! `apps/api/src/cli/admin.ts` (P6/P7 wrapper) and
 //! `cli/admin/commands.ts` (P1–P4).
 
+pub mod access;
 pub mod account;
 pub mod args;
+pub mod backfill;
+pub mod cancel;
+pub mod caps;
 mod bot_email_policy;
 mod bot_webhook_key;
 pub mod account_delete;
+pub mod refund;
 
 use std::error::Error;
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use serde_json::Value;
 use sqlx::PgPool;
+
+use rakazo_adapters::billing::{BillingProvider, StripeBillingProvider, billing_config_from_env};
 
 use args::{Command, Invocation};
 
@@ -37,6 +45,11 @@ pub struct AdminContext {
     pub inbound_origin: Option<String>,
     /// `API_URL`.
     pub api_url: Option<String>,
+    /// The billing provider for the billing commands,
+    /// when Stripe is configured (BIL-20
+    /// `adminBillingProvider`: Stripe only, never the
+    /// emulator). Tests set it directly.
+    pub billing_provider: Option<Arc<dyn BillingProvider>>,
 }
 
 /// What a command reports: text for a person, JSON for a
@@ -197,6 +210,17 @@ async fn execute(invocation: Invocation) -> Executed {
             )));
         }
     };
+    let billing_env = crate::billing_pg::provider::BillingProviderEnv::from_process();
+    let billing_provider = match billing_config_from_env(
+        billing_env.stripe_secret_key.as_deref(),
+        billing_env.stripe_webhook_secret.as_deref(),
+        billing_env.stripe_price_id.as_deref(),
+    ) {
+        Ok(Some(config)) => {
+            Some(Arc::new(StripeBillingProvider::new(config)) as Arc<dyn BillingProvider>)
+        }
+        _ => None,
+    };
     let ctx = AdminContext {
         pool: pool.clone(),
         database_url,
@@ -206,6 +230,7 @@ async fn execute(invocation: Invocation) -> Executed {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .map(|value| value.trim().to_owned()),
+        billing_provider,
     };
     let outcome = match &invocation.command {
         Command::BotEmailPolicy {
@@ -221,6 +246,42 @@ async fn execute(invocation: Invocation) -> Executed {
         Command::AccountDelete { email, confirm } => {
             account_delete::run(&ctx, email, *confirm).await
         }
+        Command::CreditCapSet { email, cap_micros } => {
+            caps::run_set(&ctx, email, *cap_micros).await
+        }
+        Command::CreditCapClear { email } => caps::run_clear(&ctx, email).await,
+        Command::CreditCapStatus { email } => caps::run_status(&ctx, email).await,
+        Command::ComputerAllowanceGrant {
+            organization_id,
+            extra_cents,
+        } => caps::run_allowance_grant(&ctx, organization_id, *extra_cents).await,
+        Command::ComputerAllowanceStatus { organization_id } => {
+            caps::run_allowance_status(&ctx, organization_id).await
+        }
+        Command::AccessGrant {
+            email,
+            free_months,
+            tier,
+        } => access::run(&ctx, email, *free_months, *tier).await,
+        Command::BillingCancel {
+            email,
+            organization_id,
+            confirm,
+        } => cancel::run(&ctx, email, organization_id.as_deref(), *confirm).await,
+        Command::BillingRefund {
+            email,
+            invoice,
+            full,
+            confirm,
+        } => refund::run(&ctx, email, invoice.as_deref(), *full, *confirm).await,
+        Command::BillingAnalyticsBackfill { dry_run } => {
+            backfill::run_analytics(&ctx, *dry_run).await
+        }
+        Command::BillingModelCreditRequeue {
+            started_after,
+            started_before,
+            dry_run,
+        } => backfill::run_requeue(&ctx, *started_after, *started_before, *dry_run).await,
     };
     pool.close().await;
     match outcome {

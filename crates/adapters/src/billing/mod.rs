@@ -16,6 +16,7 @@ pub mod partner_program;
 pub mod stripe_client;
 pub mod stripe_prices;
 pub mod stripe_purchases;
+pub mod stripe_invoice_refund;
 pub mod stripe_reads;
 pub mod stripe_webhook;
 pub mod stripe_writes;
@@ -33,7 +34,7 @@ pub use stripe_client::{
     HttpMethod, HttpRequest, HttpResponse, HttpTransport, HttpTransportError, ReqwestTransport,
     StripeClient,
 };
-pub use stripe_reads::{StripeBillingConfig, StripeBillingProvider};
+pub use stripe_reads::{StripeBillingConfig, StripeBillingProvider, billing_config_from_env};
 pub use stripe_webhook::{WebhookOutcome, parse_stripe_webhook, sign_stripe_webhook};
 
 /// One provider call as a boxed future (the adapters'

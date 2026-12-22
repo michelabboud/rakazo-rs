@@ -267,7 +267,7 @@ async fn create_h(
                 credit_cents,
                 free_months,
                 None,
-                actor.user_id.as_str(),
+                Some(actor.user_id.as_str()),
             )
             .await
             .map_err(|e| internal(ServiceError::from(e)))?;

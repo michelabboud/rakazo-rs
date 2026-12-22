@@ -512,7 +512,7 @@ async fn status_applies_grant_once() {
     with_database(|pool| async move {
         seed_account(&pool, "org_1", "user_1", "one@example.test", true, "owner").await;
         let (_emu, svc) = service(pool.clone(), true);
-        rakazo_db::billing::create_access_grant(&pool, "one@example.test", 700, 0, None, "user_1")
+        rakazo_db::billing::create_access_grant(&pool, "one@example.test", 700, 0, None, Some("user_1"))
             .await
             .unwrap();
         let app = app_for(&svc, actor("user_1", "space-org_1", "one@example.test"));

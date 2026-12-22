@@ -5,6 +5,12 @@
 //! `bot-email-policy.ts` argument rules, unified here as
 //! `bot email-policy …` commands per the OPS-3 plan.
 
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+
+use rakazo_contracts::billing::ByokTier;
+
+use super::account::{AccountTarget, target as account_target};
+
 /// The Rust twin of the `bot email-policy` actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmailPolicyAction {
@@ -44,6 +50,57 @@ pub enum Command {
     AccountDelete {
         email: String,
         confirm: bool,
+    },
+    /// `credit-cap set <email> <total-usd>`.
+    CreditCapSet {
+        email: String,
+        cap_micros: i64,
+    },
+    /// `credit-cap clear <email>`.
+    CreditCapClear {
+        email: String,
+    },
+    /// `credit-cap status <email>`.
+    CreditCapStatus {
+        email: String,
+    },
+    /// `computer-allowance grant <organization-id> <extra-usd>`.
+    ComputerAllowanceGrant {
+        organization_id: String,
+        extra_cents: i64,
+    },
+    /// `computer-allowance status <organization-id>`.
+    ComputerAllowanceStatus {
+        organization_id: String,
+    },
+    /// `access grant <email> <free-months> [tier]`.
+    AccessGrant {
+        email: String,
+        free_months: i64,
+        tier: Option<ByokTier>,
+    },
+    /// `billing cancel <email> [<organization-id>] [--confirm]`.
+    BillingCancel {
+        email: String,
+        organization_id: Option<String>,
+        confirm: bool,
+    },
+    /// `billing refund <email> [<invoice>] [--full] [--confirm]`.
+    BillingRefund {
+        email: String,
+        invoice: Option<String>,
+        full: bool,
+        confirm: bool,
+    },
+    /// `billing analytics-backfill [--dry-run]`.
+    BillingAnalyticsBackfill {
+        dry_run: bool,
+    },
+    /// `billing model-credit-requeue <started-after> [<started-before>] [--dry-run]`.
+    BillingModelCreditRequeue {
+        started_after: DateTime<Utc>,
+        started_before: Option<DateTime<Utc>>,
+        dry_run: bool,
     },
 }
 
@@ -106,6 +163,56 @@ static COMMANDS: &[CommandDef] = &[
         usage: "<email> [--confirm]",
         flags: &["confirm"],
     },
+    CommandDef {
+        path: &["credit-cap", "set"],
+        usage: "<email> <total-usd>",
+        flags: &[],
+    },
+    CommandDef {
+        path: &["credit-cap", "clear"],
+        usage: "<email>",
+        flags: &[],
+    },
+    CommandDef {
+        path: &["credit-cap", "status"],
+        usage: "<email>",
+        flags: &[],
+    },
+    CommandDef {
+        path: &["computer-allowance", "grant"],
+        usage: "<organization-id> <extra-usd>",
+        flags: &[],
+    },
+    CommandDef {
+        path: &["computer-allowance", "status"],
+        usage: "<organization-id>",
+        flags: &[],
+    },
+    CommandDef {
+        path: &["access", "grant"],
+        usage: "<email> <free-months> [tier]",
+        flags: &[],
+    },
+    CommandDef {
+        path: &["billing", "cancel"],
+        usage: "<email> [<organization-id>] [--confirm]",
+        flags: &["confirm"],
+    },
+    CommandDef {
+        path: &["billing", "refund"],
+        usage: "<email> [<invoice>] [--full] [--confirm]",
+        flags: &["confirm", "full"],
+    },
+    CommandDef {
+        path: &["billing", "analytics-backfill"],
+        usage: "[--dry-run]",
+        flags: &["dry-run"],
+    },
+    CommandDef {
+        path: &["billing", "model-credit-requeue"],
+        usage: "<started-after> [<started-before>] [--dry-run]",
+        flags: &["dry-run"],
+    },
 ];
 
 /// The usage text (P2): header line, then one line per
@@ -120,6 +227,107 @@ pub fn usage_text() -> String {
         "Usage: rakazo_admin <command> [--json]\n  {}\n",
         rows.join("\n  ")
     )
+}
+
+/// The email form of an account target (BIL-20
+/// commands take an email; ids are usage errors).
+fn arg_email(value: &str) -> Option<String> {
+    match account_target(value) {
+        Some(AccountTarget::Email(email)) => Some(email),
+        _ => None,
+    }
+}
+
+/// `^(0|[1-9]\d{0,4})(\.\d{1,6})?$` read as
+/// microdollars, at most $10,000 (CLI-16).
+fn cap_micros(text: &str) -> Option<i64> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    if whole.is_empty()
+        || whole.len() > 5
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || (whole.len() > 1 && whole.starts_with('0'))
+    {
+        return None;
+    }
+    let fraction_micros = match fraction {
+        Some(fraction)
+            if (1..=6).contains(&fraction.len())
+                && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let padded = format!("{fraction:0<6}");
+            padded.parse::<i64>().ok()?
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    let micros = whole.parse::<i64>().ok()? * 1_000_000 + fraction_micros;
+    (micros <= 10_000_000_000).then_some(micros)
+}
+
+/// `^(?:0|[1-9]\d{0,4})(?:\.\d{1,2})?$` read as
+/// cents, from one cent to $10,000 (CLI-17).
+fn allowance_cents(text: &str) -> Option<i64> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    if whole.is_empty()
+        || whole.len() > 5
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || (whole.len() > 1 && whole.starts_with('0'))
+    {
+        return None;
+    }
+    let fraction_cents = match fraction {
+        Some(fraction)
+            if (1..=2).contains(&fraction.len())
+                && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let padded = format!("{fraction:0<2}");
+            padded.parse::<i64>().ok()?
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    let cents = whole.parse::<i64>().ok()? * 100 + fraction_cents;
+    (1..=1_000_000).contains(&cents).then_some(cents)
+}
+
+/// `^\d{1,2}$` read as free months, 1 to 12.
+fn free_months(text: &str) -> Option<i64> {
+    if text.is_empty() || text.len() > 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let months: i64 = text.parse().ok()?;
+    (1..=12).contains(&months).then_some(months)
+}
+
+fn byok_tier(text: &str) -> Option<ByokTier> {
+    match text {
+        "standard" => Some(ByokTier::Standard),
+        "pro" => Some(ByokTier::Pro),
+        "max" => Some(ByokTier::Max),
+        "ultra" => Some(ByokTier::Ultra),
+        _ => None,
+    }
+}
+
+/// An ISO instant (`...Z`, naive datetime, or date
+/// at UTC midnight); anything else is a usage error.
+fn iso_instant(text: &str) -> Option<DateTime<Utc>> {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    if let Ok(parsed) = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S") {
+        return Some(parsed.and_utc());
+    }
+    if let Ok(parsed) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        return parsed.and_hms_opt(0, 0, 0).map(|naive| naive.and_utc());
+    }
+    None
 }
 
 /// `^[A-Za-z0-9_-]{1,128}$` (P5 ids, W1 bot ids).
@@ -137,12 +345,7 @@ fn parse_limit(value: &str) -> Option<u32> {
     let bytes = value.as_bytes();
     let well_formed = match bytes.len() {
         1 => bytes[0].is_ascii_digit(),
-        2..=4 => {
-            bytes[0] != b'0'
-                && bytes
-                    .iter()
-                    .all(|byte| byte.is_ascii_digit())
-        }
+        2..=4 => bytes[0] != b'0' && bytes.iter().all(|byte| byte.is_ascii_digit()),
         _ => false,
     };
     if !well_formed {
@@ -170,15 +373,17 @@ pub fn parse(argv: &[String]) -> Option<Invocation> {
         .filter(|arg| arg.starts_with('-'))
         .collect();
 
-    let def = COMMANDS.iter().find(|def| {
-        words.len() >= def.path.len()
-            && words[..def.path.len()] == def.path[..]
-    })?;
+    let def = COMMANDS
+        .iter()
+        .find(|def| words.len() >= def.path.len() && words[..def.path.len()] == def.path[..])?;
     let allowed: Vec<String> = std::iter::once("json".to_owned())
         .chain(def.flags.iter().map(|flag| flag.to_string()))
         .map(|name| format!("--{name}"))
         .collect();
-    if flags.iter().any(|flag| !allowed.iter().any(|ok| ok == flag)) {
+    if flags
+        .iter()
+        .any(|flag| !allowed.iter().any(|ok| ok == flag))
+    {
         return None;
     }
     let json = flags.contains(&"--json");
@@ -188,6 +393,8 @@ pub fn parse(argv: &[String]) -> Option<Invocation> {
         args,
         flags.contains(&"--rotate"),
         flags.contains(&"--confirm"),
+        flags.contains(&"--full"),
+        flags.contains(&"--dry-run"),
     )?;
     Some(Invocation { command, json })
 }
@@ -197,6 +404,8 @@ fn parse_command(
     args: &[&str],
     rotate: bool,
     confirm: bool,
+    full: bool,
+    dry_run: bool,
 ) -> Option<Command> {
     match path {
         ["bot", "email-policy", action] => {
@@ -230,9 +439,8 @@ fn parse_command(
                 }
                 EmailPolicyAction::Allow | EmailPolicyAction::Deny => {
                     let [raw] = rest else { return None };
-                    let recipient = rakazo_contracts::bots_email::normalize_bot_email_recipient(
-                        raw.trim(),
-                    )?;
+                    let recipient =
+                        rakazo_contracts::bots_email::normalize_bot_email_recipient(raw.trim())?;
                     Some(EmailPolicyValue::Recipient(recipient))
                 }
             };
@@ -259,6 +467,110 @@ fn parse_command(
                 _ => return None,
             };
             Some(Command::AccountDelete { email, confirm })
+        }
+        ["credit-cap", "set"] => {
+            let [address, total] = args else { return None };
+            Some(Command::CreditCapSet {
+                email: arg_email(address)?,
+                cap_micros: cap_micros(total)?,
+            })
+        }
+        ["credit-cap", "clear"] => {
+            let [address] = args else { return None };
+            Some(Command::CreditCapClear {
+                email: arg_email(address)?,
+            })
+        }
+        ["credit-cap", "status"] => {
+            let [address] = args else { return None };
+            Some(Command::CreditCapStatus {
+                email: arg_email(address)?,
+            })
+        }
+        ["computer-allowance", "grant"] => {
+            let [organization_id, extra] = args else {
+                return None;
+            };
+            if !is_id_form(organization_id) {
+                return None;
+            }
+            Some(Command::ComputerAllowanceGrant {
+                organization_id: (*organization_id).to_owned(),
+                extra_cents: allowance_cents(extra)?,
+            })
+        }
+        ["computer-allowance", "status"] => {
+            let [organization_id] = args else { return None };
+            if !is_id_form(organization_id) {
+                return None;
+            }
+            Some(Command::ComputerAllowanceStatus {
+                organization_id: (*organization_id).to_owned(),
+            })
+        }
+        ["access", "grant"] => {
+            let (address, months, tier) = match args {
+                [address, months] => (address, months, None),
+                [address, months, tier] => (address, months, Some(tier)),
+                _ => return None,
+            };
+            let tier = match tier {
+                Some(text) => Some(byok_tier(text)?),
+                None => None,
+            };
+            Some(Command::AccessGrant {
+                email: arg_email(address)?,
+                free_months: free_months(months)?,
+                tier,
+            })
+        }
+        ["billing", "cancel"] => {
+            if args.len() > 2 {
+                return None;
+            }
+            Some(Command::BillingCancel {
+                email: arg_email(args.first()?)?,
+                organization_id: args
+                    .get(1)
+                    .and_then(|id| is_id_form(id).then_some((*id).to_owned())),
+                confirm,
+            })
+        }
+        ["billing", "refund"] => {
+            if args.len() > 2 {
+                return None;
+            }
+            let invoice = args
+                .get(1)
+                .and_then(|id| is_id_form(id).then_some((*id).to_owned()));
+            if confirm && invoice.is_none() {
+                return None;
+            }
+            Some(Command::BillingRefund {
+                email: arg_email(args.first()?)?,
+                invoice,
+                full,
+                confirm,
+            })
+        }
+        ["billing", "analytics-backfill"] => {
+            if !args.is_empty() {
+                return None;
+            }
+            Some(Command::BillingAnalyticsBackfill { dry_run })
+        }
+        ["billing", "model-credit-requeue"] => {
+            if args.len() > 2 {
+                return None;
+            }
+            Some(Command::BillingModelCreditRequeue {
+                started_after: iso_instant(args.first()?)?,
+                started_before: match args.get(1) {
+                    Some(text) => Some(iso_instant(text)?),
+                    None => None,
+                },
+                dry_run,
+            })
         }
         _ => None,
     }
@@ -306,7 +618,16 @@ mod tests {
 
     #[test]
     fn unknown_and_foreign_flags_are_usage_errors() {
-        assert!(parse(&argv(&["bot", "email-policy", "status", "a@b.c", "--rotate"])).is_none());
+        assert!(
+            parse(&argv(&[
+                "bot",
+                "email-policy",
+                "status",
+                "a@b.c",
+                "--rotate"
+            ]))
+            .is_none()
+        );
         assert!(parse(&argv(&["bot", "webhook-key", "b1", "--bogus"])).is_none());
         assert!(parse(&argv(&["bot", "webhook-key", "-r"])).is_none());
         assert!(parse(&argv(&["nope"])).is_none());
