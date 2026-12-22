@@ -293,6 +293,57 @@ impl EnvWebhookRegistry {
         platforms
     }
 
+    /// Photon receiving facts (MSG-30 V4/V7): the
+    /// default project mounts with its project id and
+    /// secret present; a named project mounts unless
+    /// it reuses the default project id (the mount
+    /// list skips it the same way). The webhook secret
+    /// is optional here; without one the decoder
+    /// refuses as the vendor adapter does.
+    fn photon_config(&self, provider: &str) -> Option<PlatformConfig> {
+        let webhook_secret = if provider == "photon" {
+            if self.env_nonempty("PHOTON_PROJECT_ID").is_none()
+                || self.env_nonempty("PHOTON_PROJECT_SECRET").is_none()
+            {
+                return None;
+            }
+            self.env_nonempty("PHOTON_WEBHOOK_SECRET")
+        } else {
+            let name = provider.strip_prefix("photon-")?;
+            let projects = rakazo_adapters::messaging_rest::photon_projects_from_env(&self.env);
+            let project = projects.iter().find(|project| project.name == name)?;
+            let default_id = if self.env_nonempty("PHOTON_PROJECT_ID").is_some()
+                && self.env_nonempty("PHOTON_PROJECT_SECRET").is_some()
+            {
+                self.env_nonempty("PHOTON_PROJECT_ID")
+            } else {
+                None
+            };
+            if default_id.as_deref() == Some(project.project_id.as_str()) {
+                return None;
+            }
+            project.webhook_secret.clone()
+        };
+        let mut options = BTreeMap::new();
+        if let Some(secret) = webhook_secret {
+            options.insert("photonWebhookSecret".to_owned(), secret);
+        }
+        Some(PlatformConfig {
+            provider: provider.to_owned(),
+            adapter_name: "imessage".into(),
+            family: PlatformFamily::Photon,
+            groups_enabled: false,
+            workspace_mode: false,
+            signing_secret: None,
+            webhook_secret: None,
+            bot_token: None,
+            bot_username: None,
+            bot_user_id: None,
+            bot_id: None,
+            options,
+        })
+    }
+
     fn other_config(&self, provider: &str) -> Option<PlatformConfig> {
         let descriptor = rakazo_adapters::messaging_rest::descriptor(provider)?;
         if descriptor.named != rakazo_adapters::messaging_rest::NamedShape::None {
@@ -311,6 +362,7 @@ impl EnvWebhookRegistry {
             "linq" => PlatformFamily::Linq,
             "linq-whatsapp" => PlatformFamily::LinqWhatsApp,
             "lark" => PlatformFamily::Lark,
+            "teams" => PlatformFamily::Teams,
             _ => PlatformFamily::Other,
         };
         let options: std::collections::BTreeMap<String, String> = descriptor
@@ -383,6 +435,9 @@ impl WebhookRegistry for EnvWebhookRegistry {
                         }
                         None => None,
                     }
+                }
+                named if named == "photon" || named.starts_with("photon-") => {
+                    self.photon_config(named)
                 }
                 _ => self.other_config(provider),
             };

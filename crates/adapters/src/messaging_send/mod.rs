@@ -17,8 +17,10 @@ pub mod http;
 pub mod lark;
 pub mod linq;
 pub mod linq_whatsapp;
+pub mod photon;
 pub mod sendblue;
 pub mod slack;
+pub mod teams;
 pub mod telegram;
 pub mod whatsapp;
 
@@ -141,6 +143,13 @@ pub(super) struct LarkTokenState {
     pub(super) expires_at: Option<Instant>,
 }
 
+/// Teams application-token cache state (MSG-30).
+pub(super) struct TeamsTokenState {
+    pub(super) app_id: Option<String>,
+    pub(super) token: Option<String>,
+    pub(super) expires_at: Option<Instant>,
+}
+
 /// Per-channel Slack name cache state (P16 in `slack.rs`).
 pub(super) struct SlackNameState {
     pub(super) name: Option<String>,
@@ -154,6 +163,7 @@ pub struct PlatformSender {
     http: Arc<dyn PlatformHttp>,
     slack_names: Mutex<HashMap<String, Arc<tokio::sync::Mutex<SlackNameState>>>>,
     lark_token_state: tokio::sync::Mutex<LarkTokenState>,
+    teams_token_state: tokio::sync::Mutex<TeamsTokenState>,
     lark_direct_chats: Mutex<HashSet<String>>,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
@@ -165,6 +175,11 @@ impl PlatformSender {
             http,
             slack_names: Mutex::new(HashMap::new()),
             lark_token_state: tokio::sync::Mutex::new(LarkTokenState {
+                token: None,
+                expires_at: None,
+            }),
+            teams_token_state: tokio::sync::Mutex::new(TeamsTokenState {
+                app_id: None,
                 token: None,
                 expires_at: None,
             }),
@@ -274,6 +289,11 @@ impl PlatformSender {
                 self.lark_send(&resolved, request.body, request.idempotency_key)
                     .await
             }
+            "teams" => self.teams_send(&resolved, request.body, request.file).await,
+            _ if mount.adapter_name == "imessage" => {
+                self.photon_send(&resolved, request.body, request.file)
+                    .await
+            }
             _ => Err(SendError::transient(format!(
                 "provider {provider} has no live send path"
             ))),
@@ -333,6 +353,8 @@ impl PlatformSender {
                 "Linq WhatsApp is reply-only; wait for an inbound customer message before sending.",
             )),
             (PlatformConfig::Lark { .. }, _) => self.lark_open_direct(mount, address).await,
+            (PlatformConfig::Teams { .. }, _) => self.teams_open_direct(mount, address).await,
+            (PlatformConfig::Photon { .. }, _) => self.photon_open_direct(mount, address).await,
             _ => Err(SendError::transient(format!(
                 "Unknown messaging provider: {provider}"
             ))),
@@ -362,6 +384,10 @@ impl PlatformSender {
             "linq" => self.linq_typing(resolved).await,
             "telegram" => self.telegram_typing(resolved).await,
             "sendblue" => self.sendblue_typing(resolved).await,
+            "teams" => self.teams_typing(resolved).await,
+            provider if provider == "photon" || provider.starts_with("photon-") => {
+                self.photon_typing(resolved).await
+            }
             _ => Ok(()),
         }
     }

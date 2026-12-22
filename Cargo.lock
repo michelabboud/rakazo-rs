@@ -2943,6 +2943,7 @@ dependencies = [
  "rakazo-core",
  "rakazo-db",
  "reqwest",
+ "ring",
  "rustls",
  "scraper",
  "serde",

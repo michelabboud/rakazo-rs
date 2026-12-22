@@ -1379,6 +1379,9 @@ pub struct MessagingMountOptions {
     /// Bot API origin for the Telegram `getMe` link-address lookup;
     /// production leaves this unset (the fixed Telegram origin).
     pub telegram_base_url: Option<String>,
+    /// Teams bot-token endpoint override (tests/emulator);
+    /// production leaves this unset (the Bot Framework tenant).
+    pub teams_token_url: Option<String>,
 }
 
 /// Telegram adapter mode (TS: auto long-polls only for the inbound owner).
@@ -1421,6 +1424,7 @@ pub enum PlatformConfig {
         app_password: String,
         app_tenant_id: String,
         app_type: &'static str,
+        token_url: Option<String>,
     },
     Whatsapp {
         access_token: String,
@@ -1489,12 +1493,17 @@ impl std::fmt::Debug for PlatformConfig {
                 .field("bot_token", &redacted)
                 .field("signing_secret", &redacted)
                 .finish(),
-            Self::Teams { app_type, .. } => f
+            Self::Teams {
+                app_type,
+                token_url,
+                ..
+            } => f
                 .debug_struct("Teams")
                 .field("app_id", &redacted)
                 .field("app_password", &redacted)
                 .field("app_tenant_id", &redacted)
                 .field("app_type", app_type)
+                .field("token_url", token_url)
                 .finish(),
             Self::Whatsapp {
                 bot_username,
@@ -1661,7 +1670,7 @@ fn mount_slack(env: &MessagingEnvironment) -> MountedPlatform {
     }
 }
 
-fn mount_teams(env: &MessagingEnvironment) -> MountedPlatform {
+fn mount_teams(env: &MessagingEnvironment, options: &MessagingMountOptions) -> MountedPlatform {
     MountedPlatform {
         provider: "teams".into(),
         adapter_name: "teams".into(),
@@ -1673,6 +1682,7 @@ fn mount_teams(env: &MessagingEnvironment) -> MountedPlatform {
             app_password: required(env, "teamsAppPassword").into(),
             app_tenant_id: required(env, "teamsAppTenantId").into(),
             app_type: "SingleTenant",
+            token_url: options.teams_token_url.clone(),
         },
         webhook: TEAMS_DESCRIPTOR.webhook,
     }
@@ -1845,6 +1855,15 @@ fn photon_platform(
     webhook_secret: Option<String>,
     poll_inbound: bool,
 ) -> MountedPlatform {
+    // V8: without a webhook secret the project has no inbound
+    // path here (the gRPC stream is not built); say so once at
+    // mount, naming only the provider.
+    if webhook_secret.is_none() {
+        tracing::warn!(
+            provider = %provider,
+            "photon project has no webhook secret; PHOTON_WEBHOOK_SECRET is needed for inbound messages"
+        );
+    }
     MountedPlatform {
         provider: provider.clone(),
         adapter_name: "imessage".into(),
@@ -1878,7 +1897,7 @@ pub fn messaging_platforms_from_env(
     }
     // teams
     if env.has_required(&TEAMS_DESCRIPTOR) {
-        platforms.push(mount_teams(env));
+        platforms.push(mount_teams(env, options));
     }
     // whatsapp
     if env.has_required(&WHATSAPP_DESCRIPTOR) {

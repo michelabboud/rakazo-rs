@@ -14,8 +14,11 @@ pub mod lark;
 pub mod links;
 pub mod linq;
 pub mod linq_whatsapp;
+pub mod photon;
 pub mod sendblue;
 pub mod slack;
+pub mod teams;
+pub mod teams_text;
 pub mod telegram;
 pub mod whatsapp;
 
@@ -38,6 +41,8 @@ pub enum PlatformFamily {
     Linq,
     LinqWhatsApp,
     Lark,
+    Teams,
+    Photon,
     /// A configured platform with no decoder: nothing is
     /// verified or stored.
     Other,
@@ -115,6 +120,9 @@ pub enum Decoded {
     /// Accepted and dropped (the bot's own message, a
     /// system notice, an unknown workspace).
     Ignore,
+    /// Accepted with no content (Photon's 204 for events
+    /// that are not messages).
+    NoContent,
 }
 
 /// A sink failure (TS: the inbound handler threw). The
@@ -223,6 +231,9 @@ pub struct DecodeCtx<'a> {
     /// WhatsApp per-mount identity aliases and routes
     /// (TS adapter state; MSG-9 identity continuity).
     pub whatsapp: &'a whatsapp::WhatsAppState,
+    /// Teams JWKS cache (signing keys fetched over HTTPS
+    /// and kept for a limited time, MSG-30 V2).
+    pub teams: &'a teams::TeamsState,
 }
 
 /// Verifies and decodes one webhook body into events.
@@ -245,6 +256,8 @@ pub async fn decode(
             linq_whatsapp::decode(platform, headers, body, now_secs).await
         }
         PlatformFamily::Lark => lark::decode(platform, headers, body, now_secs, ctx).await,
+        PlatformFamily::Teams => teams::decode(platform, headers, body, now_secs, ctx).await,
+        PlatformFamily::Photon => photon::decode(platform, headers, body, now_secs).await,
         PlatformFamily::Other => Decoded::Refused(Refused::failed()),
     }
 }

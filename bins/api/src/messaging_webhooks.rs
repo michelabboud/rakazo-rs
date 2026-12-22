@@ -69,6 +69,7 @@ pub struct MessagingWebhookState {
     albums: AlbumCollector,
     lark: rakazo_adapters::messaging_receive::lark::LarkState,
     whatsapp: rakazo_adapters::messaging_receive::whatsapp::WhatsAppState,
+    teams: rakazo_adapters::messaging_receive::teams::TeamsState,
     installations: Arc<dyn SlackInstallations>,
     names: Arc<dyn NameLookup>,
     channel_bots: Arc<dyn ChannelBotResolver>,
@@ -93,6 +94,7 @@ impl MessagingWebhookState {
             albums: AlbumCollector::new(),
             lark: rakazo_adapters::messaging_receive::lark::LarkState::new(),
             whatsapp: rakazo_adapters::messaging_receive::whatsapp::WhatsAppState::new(),
+            teams: rakazo_adapters::messaging_receive::teams::TeamsState::new(),
             installations,
             names,
             channel_bots,
@@ -225,11 +227,13 @@ async fn handle_webhook(
         budget: Default::default(),
         lark: &state.lark,
         whatsapp: &state.whatsapp,
+        teams: &state.teams,
     };
     match decode(&config, &headers_map, &body, (state.now)(), &mut ctx).await {
         Decoded::Refused(Refused { status, text }) => text_response(status, &text),
         Decoded::Challenge(value) => axum::Json(value).into_response(),
         Decoded::Ignore => StatusCode::OK.into_response(),
+        Decoded::NoContent => StatusCode::NO_CONTENT.into_response(),
         Decoded::Uninstalled { workspace_id } => {
             match state.installations.remove(&workspace_id).await {
                 Ok(()) => StatusCode::OK.into_response(),
@@ -281,10 +285,14 @@ impl MessagingWebhookState {
             budget: Default::default(),
             lark: &self.lark,
             whatsapp: &self.whatsapp,
+            teams: &self.teams,
         };
         match decode(config, &headers_map, body, (self.now)(), &mut ctx).await {
             Decoded::Refused(Refused { text, .. }) => Err(SinkFailure(text)),
-            Decoded::Challenge(_) | Decoded::Ignore | Decoded::Uninstalled { .. } => Ok(()),
+            Decoded::Challenge(_)
+            | Decoded::Ignore
+            | Decoded::NoContent
+            | Decoded::Uninstalled { .. } => Ok(()),
             Decoded::Events(events) => crate::telegram_polling::route_events(self, events).await,
         }
     }

@@ -117,6 +117,7 @@ async fn run_with_whatsapp(
     let installations = NoInstallations;
     let names = NoNames;
     let lark = LarkState::new();
+    let teams = rakazo_adapters::messaging_receive::teams::TeamsState::new();
     let mut ctx = DecodeCtx {
         albums: &albums,
         installations: &installations,
@@ -124,6 +125,7 @@ async fn run_with_whatsapp(
         budget: Default::default(),
         lark: &lark,
         whatsapp,
+        teams: &teams,
     };
     decode(platform, hdrs, body, NOW, &mut ctx).await
 }
