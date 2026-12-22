@@ -175,24 +175,53 @@ fn emulator_purchases() {
         Err(WalletError::Rejected("The purchase was not found.".to_owned()))
     );
 
-    // HTTP payment purchases refuse until BIL-18.
+    // HTTP payments (BIL-18): the private MppTest
+    // format reads, creates and authorizes; a changed
+    // ask refuses.
+    assert_eq!(
+        futures_block(provider.read_http_payment_challenge("x")),
+        Ok(None)
+    );
+    let challenge = futures_block(
+        provider.read_http_payment_challenge("MppTest amount=500 currency=USD"),
+    )
+    .expect("read")
+    .expect("challenge");
+    assert_eq!((challenge.amount, challenge.currency.as_str()), (500, "usd"));
     let http_request = PurchaseRequest {
         credential: PurchaseCredential::HttpPayment {
-            challenge: "challenge".to_owned(),
+            challenge: challenge.challenge.clone(),
         },
         amount: 500,
         currency: "usd".to_owned(),
         reason: "because".to_owned(),
         idempotency_key: "op-3".to_owned(),
     };
-    assert!(matches!(
-        futures_block(provider.create_purchase(&credential, &http_request)),
-        Err(WalletError::Rejected(_))
-    ));
+    let created = futures_block(provider.create_purchase(&credential, &http_request))
+        .expect("create http purchase");
+    assert!(created.id.ends_with("_http_payment"), "{}", created.id);
+    let read = futures_block(provider.get_purchase(&credential, &created.id)).expect("read");
+    assert_eq!(read.status, PurchaseStatus::Approved);
     assert_eq!(
-        futures_block(provider.read_http_payment_challenge("x")),
-        Ok(None)
+        futures_block(provider.authorize_http_payment(
+            &credential,
+            &created.id,
+            &challenge.challenge,
+            "MppTest amount=900 currency=usd",
+        )),
+        Err(WalletError::Rejected(
+            "The amount must match the payment request.".to_owned()
+        ))
     );
+    let authorization = futures_block(provider.authorize_http_payment(
+        &credential,
+        &created.id,
+        &challenge.challenge,
+        "MppTest amount=500 currency=usd",
+    ))
+    .expect("authorize");
+    assert_eq!(authorization.headers.len(), 1);
+    assert!(!format!("{authorization:?}").contains("proof="));
 }
 
 #[test]

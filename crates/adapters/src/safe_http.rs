@@ -67,6 +67,28 @@ pub struct SafeHttpRequest {
     pub body: Option<Vec<u8>>,
 }
 
+impl SafeHttpRequest {
+    /// Build from plain parts: unusable header or
+    /// method pairs are dropped (callers validate
+    /// their inputs first).
+    pub fn from_parts(method: &str, headers: &[(String, String)], body: Option<Vec<u8>>) -> Self {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_str(value),
+            ) {
+                map.insert(name, value);
+            }
+        }
+        Self {
+            method: Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET),
+            headers: map,
+            body,
+        }
+    }
+}
+
 pub struct SafeHttpResponse {
     pub status: StatusCode,
     pub content_type: Option<String>,

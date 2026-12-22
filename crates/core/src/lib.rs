@@ -11,6 +11,7 @@ pub mod bot_intro;
 pub mod bot_mail;
 pub mod billing;
 pub mod payment_wallet;
+pub mod purchase_gate;
 pub mod bot_messages;
 pub mod primitives;
 pub mod provider_transport;

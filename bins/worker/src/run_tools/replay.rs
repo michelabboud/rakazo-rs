@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
+use rakazo_db::purchases::paid_request::restore_paid_request;
+
 use super::context::RunToolContext;
 use super::execute::ToolOutcome;
 use super::registry::{Registry, ToolSpec};
@@ -683,7 +685,20 @@ pub fn apply_approved_replay(
         }
     } else {
         match approved_replay_args(&next.request, &prepared.args) {
-            Ok(args) => args,
+            Ok(approved) => {
+                // paid_request stored only a digest of
+                // its headers and body (Q13): the live
+                // copies come back only when they still
+                // match it (TS run-tool-request).
+                if prepared.name == "paid_request" {
+                    match restore_paid_request(&approved, &prepared.args) {
+                        Ok(restored) => restored,
+                        Err(message) => return refusal(message),
+                    }
+                } else {
+                    approved
+                }
+            }
             Err(message) => return refusal(message),
         }
     };

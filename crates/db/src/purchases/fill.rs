@@ -29,7 +29,7 @@ fn origin_of(merchant_url: &str) -> String {
 /// Seal a purchase secret once, only while its
 /// column is NULL; a losing concurrent copy is
 /// cleaned up (F5).
-async fn seal_once(
+pub(crate) async fn seal_once(
     service: &PurchaseService,
     row: &PurchaseRow,
     column_is_card: bool,

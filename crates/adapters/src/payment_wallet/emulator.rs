@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 
 use rakazo_core::payment_wallet::{
     BillingAddress, CardSecret, CardSummary, ConnectResult, ConnectStart, HttpPaymentAuthorization,
-    HttpPaymentChallenge, PurchaseCredentialKind, PurchaseRequest, PurchaseSnapshot,
-    PurchaseStatus, WalletCredential, WalletError, WalletFuture, WalletProvider,
+    HttpPaymentChallenge, PurchaseCredential, PurchaseCredentialKind, PurchaseRequest,
+    PurchaseSnapshot, PurchaseStatus, WalletCredential, WalletError, WalletFuture, WalletProvider,
 };
 
 /// Purchases above this many minor units are denied,
@@ -182,10 +182,14 @@ impl WalletProvider for EmulatorWalletProvider {
             self.check(credential)?;
             let kind = request.credential.kind();
             if kind == PurchaseCredentialKind::HttpPayment {
-                // Until BIL-18 adds the challenge reader.
-                return Err(WalletError::Rejected(
-                    "HTTP payments are not available yet.".to_owned(),
-                ));
+                let PurchaseCredential::HttpPayment { challenge } = &request.credential else {
+                    unreachable!("kind checked above");
+                };
+                if parse_mpp_test(challenge).is_none() {
+                    return Err(WalletError::Rejected(
+                        "The payment request could not be read.".to_owned(),
+                    ));
+                }
             }
             let digest = Sha256::digest(request.idempotency_key.as_bytes());
             let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -281,24 +285,65 @@ impl WalletProvider for EmulatorWalletProvider {
 
     fn read_http_payment_challenge<'a>(
         &'a self,
-        _www_authenticate: &'a str,
+        www_authenticate: &'a str,
     ) -> WalletFuture<'a, Option<HttpPaymentChallenge>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            Ok(parse_mpp_test(www_authenticate).map(|(amount, currency)| {
+                HttpPaymentChallenge {
+                    challenge: www_authenticate.to_owned(),
+                    amount,
+                    currency,
+                }
+            }))
+        })
     }
 
     fn authorize_http_payment<'a>(
         &'a self,
         credential: &'a WalletCredential,
         id: &'a str,
-        _approved: &'a str,
-        _www_authenticate: &'a str,
+        approved: &'a str,
+        www_authenticate: &'a str,
     ) -> WalletFuture<'a, HttpPaymentAuthorization> {
         Box::pin(async move {
             self.approved(credential, id, PurchaseCredentialKind::HttpPayment)?;
-            Err(WalletError::Rejected(
-                "HTTP payments are not available yet.".to_owned(),
-            ))
+            // The server's new ask must be the approved
+            // payment: same amount and currency.
+            if parse_mpp_test(approved) != parse_mpp_test(www_authenticate)
+                || parse_mpp_test(www_authenticate).is_none()
+            {
+                return Err(WalletError::Rejected(
+                    "The amount must match the payment request.".to_owned(),
+                ));
+            }
+            let proof = format!("MppTest proof={www_authenticate}");
+            Ok(HttpPaymentAuthorization {
+                headers: vec![("authorization".to_owned(), proof.clone())],
+                secrets: vec![proof],
+            })
         })
+    }
+}
+
+/// The emulator's private payment-request format
+/// (until the live `link` reader is planned):
+/// `MppTest amount=<minor> currency=<code>`.
+pub fn parse_mpp_test(header: &str) -> Option<(i64, String)> {
+    let rest = header.trim().strip_prefix("MppTest")?;
+    let mut amount: Option<i64> = None;
+    let mut currency: Option<String> = None;
+    for part in rest.split_whitespace() {
+        if let Some(value) = part.strip_prefix("amount=") {
+            amount = value.parse().ok();
+        } else if let Some(value) = part.strip_prefix("currency=") {
+            currency = Some(value.to_lowercase());
+        }
+    }
+    match (amount, currency) {
+        (Some(amount), Some(currency)) if amount > 0 && currency.len() == 3 => {
+            Some((amount, currency))
+        }
+        _ => None,
     }
 }
 

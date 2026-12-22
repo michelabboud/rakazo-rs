@@ -7,6 +7,7 @@
 //! purchase-service.ts` and `purchase-poll.ts`.
 
 pub mod fill;
+pub mod paid_request;
 pub mod redactions;
 pub mod rows;
 pub mod service;
