@@ -902,6 +902,12 @@ fn build_router(
             None => crate::rpc_voice2::router(),
         })
         .merge(artifacts_router)
+        .merge(match &state.pool {
+            // BIL-4: the Postgres usage reads win over
+            // the in-memory billing router in PG mode.
+            Some(pool) => crate::rpc_usage_pg::router_pg(pool.clone()),
+            None => Router::new(),
+        })
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))
         .merge(crate::rpc_billing2::router_for_mode(
             billing_store,

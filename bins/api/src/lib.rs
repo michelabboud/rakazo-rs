@@ -102,6 +102,7 @@ pub mod rpc_push_pg;
 pub mod notifications_stream;
 pub mod rpc_work_activity_pg;
 pub mod rpc_mail2;
+pub mod rpc_usage_pg;
 pub mod rpc_mcp2;
 pub(crate) mod rpc_me_pg;
 pub mod rpc_meetings2;

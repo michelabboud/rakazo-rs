@@ -3318,8 +3318,11 @@ pub fn router_with_store(store: Arc<Billing2Store>) -> Router {
 /// BIL-12): served by `billing_pg` in PG mode, so the
 /// memory twin must not register them again (axum
 /// refuses overlapping routes).
-const PG_BILLING_PROCEDURES: [(&str, &str); 19] = [
+const PG_BILLING_PROCEDURES: [(&str, &str); 22] = [
     ("usage", "limits"),
+    ("usage", "list"),
+    ("usage", "summary"),
+    ("usage", "breakdown"),
     ("billing", "status"),
     ("billing", "refresh"),
     ("billing", "computerUsage"),
