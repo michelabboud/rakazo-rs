@@ -19,6 +19,7 @@ pub mod gate;
 pub mod media;
 pub mod occurrence;
 pub mod owner_device;
+pub mod pay_click;
 pub mod phone_calls;
 pub mod post;
 pub mod preferences;

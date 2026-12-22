@@ -72,6 +72,10 @@ pub struct ScreenState {
     /// A failed or unsure browser step may have
     /// moved the page (T19-10).
     pub page_url_uncertain: bool,
+    /// Sites this run typed a wallet purchase's
+    /// card or pay token into (BIL-18 A9): a later
+    /// pay click there needs no second card, once.
+    pub wallet_hosts: std::collections::HashSet<String>,
 }
 
 /// The screen state cell on the run context.
@@ -200,6 +204,7 @@ pub fn register(registrar: &mut super::registry::ToolRegistrar, _deps: &ToolDeps
             "required": ["actions"],
         });
         spec.order = super::registry::ToolOrder::Sequential;
+        spec.prepare = Some(super::pay_click::prepare("computer_act"));
         spec.offer = offer_for("computer_act");
         spec
     });

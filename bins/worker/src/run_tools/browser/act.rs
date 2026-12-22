@@ -71,6 +71,19 @@ fn stamp_approved(wire: &mut [BrowserWireStep], approved: &PurchaseApproval) {
     }
 }
 
+/// The host of a fill's origin (TS
+/// `new URL(origin).host`): a wallet card or pay
+/// token typed there covers a later pay click on
+/// that site (BIL-18 A9).
+fn origin_host(origin: &str) -> Option<String> {
+    let url = reqwest::Url::parse(origin).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
 /// The common tail (TS `pageBrowserTool` after
 /// the tool answers): a download marks the
 /// computer dirty, a page step clears the
@@ -222,6 +235,16 @@ pub async fn browser_act(ctx: Arc<RunToolContext>, call: ToolCall) -> Result<Too
                         Ok(fill) => fill,
                         Err(message) => return Ok(refused(&message)),
                     };
+                if approved.is_none()
+                    && matches!(target, CardFillTarget::Purchase { .. })
+                    && let Some(host) = origin_host(&fill.origin)
+                {
+                    ctx.screen
+                        .lock()
+                        .expect("screen lock")
+                        .wallet_hosts
+                        .insert(host);
+                }
                 let Fill {
                     text,
                     origin,
@@ -301,6 +324,15 @@ pub async fn browser_act(ctx: Arc<RunToolContext>, call: ToolCall) -> Result<Too
                 let Some(merchant_account_id) = fill.merchant_account_id else {
                     return Ok(refused("This pay token could not be loaded."));
                 };
+                if approved.is_none()
+                    && let Some(host) = origin_host(&fill.origin)
+                {
+                    ctx.screen
+                        .lock()
+                        .expect("screen lock")
+                        .wallet_hosts
+                        .insert(host);
+                }
                 wire.push(BrowserWireStep::PayToken {
                     text: fill.text,
                     origin: fill.origin,

@@ -333,6 +333,7 @@ pub fn register(registrar: &mut super::registry::ToolRegistrar, _deps: &ToolDeps
             "required": ["actions"],
         });
         spec.order = super::registry::ToolOrder::Sequential;
+        spec.prepare = Some(super::pay_click::prepare("browser_act"));
         spec.offer = offer_for("browser_act");
         spec
     });

@@ -1109,7 +1109,10 @@ async fn worker_killed_mid_act_settles_uncertain() {
         let (executor, _ctx) = make_executor(&pool, &fx, &knobs(), stub.clone(), None, None).await;
         let out = executor.execute(call("browser_act", args.clone())).await.unwrap();
         assert_eq!(out.value["uncertain"], true, "{}", out.value);
-        assert!(browser_calls(&stub).is_empty(), "the batch ran on a settled-uncertain call");
+        assert!(
+            browser_calls(&stub).iter().all(|(action, _)| action != "act"),
+            "the batch ran on a settled-uncertain call"
+        );
         let status: String = sqlx::query_scalar(r#"SELECT status FROM external_effects WHERE "idempotencyKey" = $1"#)
             .bind(&base).fetch_one(&pool).await.unwrap();
         assert_eq!(status, "uncertain");

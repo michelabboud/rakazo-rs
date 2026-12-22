@@ -96,7 +96,7 @@ impl ToolDeps {
         let email_provider = std::env::var("BOT_EMAIL_SMTP_URL").ok().filter(|v| !v.trim().is_empty()).and_then(|url| rakazo_adapters::mailer::configured_bot_email_provider(Some(&url), rakazo_db::bot_mail_send::inbound_domain().as_deref()).ok().flatten());
         Self {
             queue: Arc::new(PgJobQueue::new(pool.clone())),
-            pool,
+            pool: pool.clone(),
             files: rakazo_db::artifact_files::ArtifactFiles::from_env(),
             ring,
             env: Arc::new(|name| std::env::var(name).ok()),
@@ -109,7 +109,7 @@ impl ToolDeps {
             phone_calls: None,
             computer_lifecycle: None,
             paired_computers: None,
-            payment_gate: Arc::new(super::screen::NoPaymentCheck),
+            payment_gate: Arc::new(super::pay_click::PayClickGate { pool }),
             fill_values: None,
             messaging_sender, email_provider,
         }

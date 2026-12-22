@@ -146,7 +146,7 @@ async fn spent_in_conn(
     stored: &StoredSpendingLimit,
     now: DateTime<Utc>,
 ) -> Result<i64> {
-    let timezone: Option<String> =
+    let timezone: Option<Option<String>> =
         sqlx::query_scalar(r#"SELECT timezone FROM "user" WHERE id = $1"#)
             .bind(user_id)
             .fetch_optional(&mut *conn)
@@ -154,7 +154,7 @@ async fn spent_in_conn(
     let since = spending_period_start(
         stored.limit.period,
         stored.starts_at,
-        timezone.as_deref(),
+        timezone.flatten().as_deref(),
         now,
     );
     let spent: Option<i64> = sqlx::query_scalar(
