@@ -34,6 +34,7 @@ pub mod messaging_twa;
 pub mod models;
 pub mod object_storage;
 pub mod page_browser;
+pub mod payment_wallet;
 pub mod plan_limits;
 pub mod page_browser_live;
 pub mod paired_computer;

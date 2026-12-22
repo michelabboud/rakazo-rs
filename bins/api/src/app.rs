@@ -902,16 +902,21 @@ fn build_router(
             None => crate::rpc_voice2::router(),
         })
         .merge(artifacts_router)
+        // BIL-4/BIL-15/BIL-16: the Postgres usage,
+        // spending-limit and payment-wallet routers
+        // win over the in-memory billing router in PG mode.
         .merge(match &state.pool {
-            // BIL-4: the Postgres usage reads win over
-            // the in-memory billing router in PG mode.
-            Some(pool) => crate::rpc_usage_pg::router_pg(pool.clone()),
-            None => Router::new(),
-        })
-        .merge(match &state.pool {
-            // BIL-15: the Postgres spending limit wins
-            // over the in-memory billing router in PG mode.
-            Some(pool) => crate::spending_pg::router_pg(pool.clone()),
+            Some(pool) => crate::rpc_usage_pg::router_pg(pool.clone())
+                .merge(crate::spending_pg::router_pg(pool.clone()))
+                .merge(crate::payment_wallet_pg::router_pg(
+                    pool.clone(),
+                    std::sync::Arc::new(
+                        rakazo_db::secrets::SecretStore::from_process_env().unwrap_or_else(|_| {
+                            rakazo_db::secrets::SecretStore::with_key(String::new())
+                        }),
+                    ),
+                    rakazo_adapters::payment_wallet::provider_from_env(),
+                )),
             None => Router::new(),
         })
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))

@@ -103,6 +103,7 @@ pub mod notifications_stream;
 pub mod rpc_work_activity_pg;
 pub mod rpc_mail2;
 pub mod rpc_usage_pg;
+pub mod payment_wallet_pg;
 pub mod spending_pg;
 pub mod rpc_mcp2;
 pub(crate) mod rpc_me_pg;
