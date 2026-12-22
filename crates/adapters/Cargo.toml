@@ -37,6 +37,10 @@ jiff = { version = "=1.1.1", default-features = false, features = ["std", "tzdb-
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 comrak = { version = "1.4", default-features = false }
 unicode-segmentation = "1"
+mail-parser = "0.11"
+mail-auth = "0.16"
+scraper = "0.24"
+ego-tree = "0.10"
 rakazo-core = { path = "../core" }
 rakazo-auth = { path = "../auth" }
 rakazo-contracts = { path = "../contracts" }

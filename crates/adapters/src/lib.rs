@@ -6,6 +6,7 @@
 //! `FakeSandboxProvider` (`SANDBOX_PROVIDER=fake`). Live providers land per
 //! provider kind in later waves; no network is touched here.
 
+pub mod inbound_email;
 pub mod agent_runtime;
 pub mod apns_activity;
 pub mod ai_recipient;

@@ -44,6 +44,29 @@ pub trait InboundEmailReader: Send + Sync {
     fn read<'a>(&'a self, raw: &'a [u8]) -> BoxFuture<'a, Result<InboundEmail, Unreadable>>;
 }
 
+/// The live reader (MSG-29): mail-parser plus mail-auth
+/// over the system resolver.
+pub struct LiveEmailReader {
+    inner: rakazo_adapters::inbound_email::LiveEmailReader,
+}
+
+impl LiveEmailReader {
+    pub fn new_system() -> Result<Self, String> {
+        rakazo_adapters::inbound_email::LiveEmailReader::new_system().map(|inner| Self { inner })
+    }
+}
+
+impl InboundEmailReader for LiveEmailReader {
+    fn read<'a>(&'a self, raw: &'a [u8]) -> BoxFuture<'a, Result<InboundEmail, Unreadable>> {
+        Box::pin(async move {
+            self.inner
+                .read(raw)
+                .await
+                .map_err(|_| Unreadable("unreadable email".to_owned()))
+        })
+    }
+}
+
 /// The route's derived state.
 pub struct EmailInboundStore {
     pool: PgPool,
@@ -100,8 +123,8 @@ pub fn settings_from_env() -> Result<Option<(String, String)>, String> {
 
 /// Mounts the route when settings are present (no route
 /// without them; invalid settings fail the start, as in
-/// TS env parsing). The route answers 503 to authorized
-/// requests until MSG-29's reader exists (N3).
+/// TS env parsing). With no live reader (no system DNS
+/// configuration) the route answers 503 (N3).
 pub fn mounted(pool: Option<PgPool>) -> Router {
     let Some(settings) = settings_from_env().unwrap_or_else(|error| panic!("{error}")) else {
         return Router::new();
@@ -109,7 +132,14 @@ pub fn mounted(pool: Option<PgPool>) -> Router {
     let Some(pool) = pool else {
         return Router::new();
     };
-    let store = Arc::new(EmailInboundStore::new(pool, settings.0, settings.1, None));
+    let reader: Option<Arc<dyn InboundEmailReader>> = match LiveEmailReader::new_system() {
+        Ok(reader) => Some(Arc::new(reader)),
+        Err(error) => {
+            tracing::warn!(error, "inbound email reader unavailable");
+            None
+        }
+    };
+    let store = Arc::new(EmailInboundStore::new(pool, settings.0, settings.1, reader));
     router_with_store(store)
 }
 
