@@ -908,6 +908,12 @@ fn build_router(
             Some(pool) => crate::rpc_usage_pg::router_pg(pool.clone()),
             None => Router::new(),
         })
+        .merge(match &state.pool {
+            // BIL-15: the Postgres spending limit wins
+            // over the in-memory billing router in PG mode.
+            Some(pool) => crate::spending_pg::router_pg(pool.clone()),
+            None => Router::new(),
+        })
         .merge(crate::billing_pg::merge_guarded(Router::new(), &billing_pg))
         .merge(crate::rpc_billing2::router_for_mode(
             billing_store,

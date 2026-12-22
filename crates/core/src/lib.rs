@@ -9,6 +9,7 @@ pub mod app_connect;
 pub mod bot_export;
 pub mod bot_intro;
 pub mod bot_mail;
+pub mod billing;
 pub mod bot_messages;
 pub mod primitives;
 pub mod provider_transport;

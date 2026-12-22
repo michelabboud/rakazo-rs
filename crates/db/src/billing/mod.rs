@@ -25,6 +25,7 @@ pub mod deployment;
 pub mod partner_sales;
 pub mod plan_limit_credentials;
 pub mod routine_run_health;
+pub mod spending;
 pub mod usage_reads;
 pub mod referrals;
 pub mod media_balance;

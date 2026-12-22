@@ -58,7 +58,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, post},
 };
-use rakazo_adapters::mailer::billing_time::{Span, TimeZone, Timestamp};
 use rakazo_contracts::{
     billing::{
         AccessGrant, AccessGrantInput, AccessGrantStatus, BillingClientInput, BillingFunding,
@@ -3128,36 +3127,21 @@ fn day_range(first_day: &str, last_day: &str) -> Vec<String> {
     days
 }
 
-/// TS `spendingPeriodStart`: pick the first wall date, then resolve midnight
-/// on that date. Its offset can differ from the current offset across DST.
+/// TS `spendingPeriodStart`, as milliseconds; the
+/// calculation lives in `rakazo_core::billing` (BIL-15).
 fn spending_period_start_ms(
     period: SpendingPeriod,
     starts_at_ms: i64,
     timezone: Option<&str>,
     now: i64,
 ) -> i64 {
-    if period == SpendingPeriod::None_ {
-        return starts_at_ms;
-    }
-    let zone = timezone
-        .and_then(|name| TimeZone::get(name).ok())
-        .unwrap_or(TimeZone::UTC);
-    let Ok(now) = Timestamp::from_millisecond(now) else {
+    let to_utc = |ms: i64| chrono::DateTime::from_timestamp_millis(ms);
+    let (Some(starts_at), Some(now)) = (to_utc(starts_at_ms), to_utc(now)) else {
         return starts_at_ms;
     };
-    let today = zone.to_datetime(now).date();
-    let first = match period {
-        SpendingPeriod::Day => today,
-        SpendingPeriod::Week => today
-            .checked_sub(Span::new().days(today.weekday().to_monday_zero_offset()))
-            .unwrap_or(today),
-        SpendingPeriod::Month => today.first_of_month(),
-        SpendingPeriod::None_ => unreachable!("handled above"),
-    };
-    let midnight = first.at(0, 0, 0, 0);
-    zone.to_timestamp(midnight)
-        .or_else(|_| TimeZone::UTC.to_timestamp(midnight))
-        .map_or(starts_at_ms, |start| start.as_millisecond())
+    let start =
+        rakazo_core::billing::spending_period_start(period, starts_at, timezone, now);
+    start.timestamp_millis()
 }
 
 /// TS `spendingStatus`: spent counts the limit's currency since the
@@ -3318,11 +3302,14 @@ pub fn router_with_store(store: Arc<Billing2Store>) -> Router {
 /// BIL-12): served by `billing_pg` in PG mode, so the
 /// memory twin must not register them again (axum
 /// refuses overlapping routes).
-const PG_BILLING_PROCEDURES: [(&str, &str); 22] = [
+const PG_BILLING_PROCEDURES: [(&str, &str); 25] = [
     ("usage", "limits"),
     ("usage", "list"),
     ("usage", "summary"),
     ("usage", "breakdown"),
+    ("spendingLimit", "get"),
+    ("spendingLimit", "set"),
+    ("spendingLimit", "payments"),
     ("billing", "status"),
     ("billing", "refresh"),
     ("billing", "computerUsage"),
