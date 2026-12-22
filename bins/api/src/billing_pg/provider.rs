@@ -169,6 +169,14 @@ pub fn build_from_process(
     let codes = super::credit_codes::parse_credit_codes(&codes_spec)
         .unwrap_or_else(|message| panic!("{message}"));
     service = service.with_credit_codes(codes);
+    // BIL-5: the deployment key plan limits opens
+    // sign-ins with; without it every sign-in reads as
+    // unreadable and is left out (L3).
+    if let Ok(secret_key) = std::env::var("BETTER_AUTH_SECRET")
+        && !secret_key.trim().is_empty()
+    {
+        service = service.with_secret_key(secret_key);
+    }
     // BIL-10: the deployment's sandbox provider prices
     // computer hours; an unportable or unconfigured
     // kind leaves the allowance unpriced (no sandbox).

@@ -63,6 +63,7 @@ pub fn router(state: BillingPg) -> Router {
         .merge(super::checkout::router(state.clone()))
         .merge(super::funding::router(state.clone()))
         .merge(super::monthly_credits::router(state.clone()))
+        .merge(super::plan_limits::router(state.clone()))
         .merge(super::plan_changes::router(state))
 }
 

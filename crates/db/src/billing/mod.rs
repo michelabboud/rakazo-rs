@@ -23,6 +23,7 @@ pub mod credit_lots;
 pub mod credit_purchase;
 pub mod deployment;
 pub mod partner_sales;
+pub mod plan_limit_credentials;
 pub mod referrals;
 pub mod media_balance;
 pub mod media_charge;

@@ -17,6 +17,7 @@ pub mod funding;
 pub mod grants;
 pub mod monthly_credits;
 pub mod partner_sales;
+pub mod plan_limits;
 pub mod plan_changes;
 pub mod provider;
 pub mod referrals;
@@ -78,6 +79,17 @@ pub struct BillingPg {
     media: Option<HostedMediaPrices>,
     managed_models: Option<bool>,
     seat_price_cache: Arc<std::sync::Mutex<Option<(serde_json::Value, std::time::Instant)>>>,
+    /// Deployment secret key for opening stored model
+    /// sign-ins (BIL-5); unset leaves them unreadable.
+    secret_key: Option<String>,
+    /// Subscription allowance readings (BIL-5): one
+    /// process-wide cache, as in TS.
+    plan_limits: Arc<rakazo_adapters::plan_limits::PlanLimitsReader>,
+    /// Starts a sign-in refresh for an expired token
+    /// (BIL-5 L4). The models refresh (MOD-8) is not
+    /// built yet, so the default does nothing beyond
+    /// the call itself.
+    plan_refresher: Arc<dyn Fn(String, String) + Send + Sync>,
 }
 
 /// The deployment's hosted-media prices (BIL-10 S11):
@@ -112,7 +124,55 @@ impl BillingPg {
             media: None,
             managed_models: None,
             seat_price_cache: Arc::new(std::sync::Mutex::new(None)),
+            secret_key: None,
+            plan_limits: Arc::new(
+                rakazo_adapters::plan_limits::PlanLimitsReader::new(Arc::new(
+                    rakazo_adapters::plan_limits::ReqwestPlanLimitsHttp::new(),
+                )),
+            ),
+            plan_refresher: Arc::new(|_, _| {}),
         }
+    }
+
+    /// Install the deployment secret key plan limits
+    /// opens sign-ins with (BIL-5).
+    pub fn with_secret_key(mut self, secret_key: String) -> Self {
+        self.secret_key = Some(secret_key);
+        self
+    }
+
+    pub(crate) fn secret_key(&self) -> Option<&str> {
+        self.secret_key.as_deref()
+    }
+
+    /// Install a plan-limits reader (tests inject a
+    /// fake provider HTTP surface here).
+    pub fn with_plan_limits(
+        mut self,
+        reader: Arc<rakazo_adapters::plan_limits::PlanLimitsReader>,
+    ) -> Self {
+        self.plan_limits = reader;
+        self
+    }
+
+    pub(crate) fn plan_limits(
+        &self,
+    ) -> &Arc<rakazo_adapters::plan_limits::PlanLimitsReader> {
+        &self.plan_limits
+    }
+
+    /// Install the expired-token refresh starter
+    /// (BIL-5 L4; production wires MOD-8 when it lands).
+    pub fn with_plan_refresher(
+        mut self,
+        refresher: Arc<dyn Fn(String, String) + Send + Sync>,
+    ) -> Self {
+        self.plan_refresher = refresher;
+        self
+    }
+
+    pub(crate) fn plan_refresher(&self) -> &Arc<dyn Fn(String, String) + Send + Sync> {
+        &self.plan_refresher
     }
 
     pub fn seat_price_cache(
