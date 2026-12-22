@@ -47,6 +47,7 @@ use rakazo_worker::device_expire;
 use rakazo_worker::dispatch;
 use rakazo_worker::drain;
 use rakazo_worker::health;
+use rakazo_worker::jobs::purchase_poll;
 use rakazo_worker::media;
 use rakazo_worker::member_computer_cleanup;
 use rakazo_worker::messaging_credential_cleanup;
@@ -229,6 +230,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // the recovery pass spawns once the stop signal exists.
     let mut media_deps: Option<Arc<media::MediaDeps>> = None;
     let mut cloud_agent_poll_deps: Option<Arc<cloud_agent_poll::CloudAgentPollDeps>> = None;
+    let mut purchase_poll_deps_for_sweep: Option<Arc<purchase_poll::PurchasePollDeps>> = None;
     // MSG-4: the outbound sweep loop spawns once the stop signal
     // exists, from the delivery built in the PG block below.
     let mut outbound_delivery: Option<Arc<messaging_delivery::MessagingDelivery>> = None;
@@ -343,6 +345,17 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             cloud_agent_poll::TASK,
             cloud_agent_poll::cloud_agent_poll_handler(cloud_agent_deps),
         );
+        // BIL-17: the purchase poll job; its sweep
+        // re-enqueues due polls whose job was lost.
+        let purchase_poll_deps = Arc::new(purchase_poll::PurchasePollDeps::new(
+            pool.clone(),
+            Arc::new(rakazo_db::queue::PgJobQueue::new(pool.clone())),
+        ));
+        registry.register(
+            purchase_poll::TASK,
+            purchase_poll::purchase_poll_handler(Arc::clone(&purchase_poll_deps)),
+        );
+        purchase_poll_deps_for_sweep = Some(purchase_poll_deps);
         // MTG-16: the phone-call recover job. A bad telephony
         // configuration refuses the start, as configuredPhoneCalls
         // throws; without a provider the handler fails so the
@@ -548,6 +561,11 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cloud_agent_reconcile_task = cloud_agent_poll_deps
         .map(|deps| cloud_agent_poll::spawn_reconcile_loop(deps, stopping.clone()));
 
+    // BIL-17 J9: the purchase reconcile pass queues
+    // every due poll whose job never landed.
+    let purchase_reconcile_task = purchase_poll_deps_for_sweep
+        .map(|deps| purchase_poll::spawn_sweep_loop(deps, stopping.clone()));
+
     // The PG scan commits each occurrence with its run wake. In-memory
     // routines use the local scan and wakeup handler.
     {
@@ -666,6 +684,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             && !error.is_cancelled()
         {
             error!("team chat sweep task panicked");
+        }
+    }
+    if let Some(purchase_reconcile_task) = purchase_reconcile_task {
+        purchase_reconcile_task.abort();
+        if let Err(error) = purchase_reconcile_task.await
+        {
+            tracing::warn!("purchase reconcile task ended: {error}");
         }
     }
     if let Some(cloud_agent_reconcile_task) = cloud_agent_reconcile_task {

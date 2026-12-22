@@ -296,7 +296,7 @@ pub fn valid_verification_url(text: &str) -> bool {
 
 /// Run one provider call under the caller's time
 /// limit; an elapsed call is a kind-only failure.
-pub(crate) async fn with_provider_timeout<T>(
+pub async fn with_provider_timeout<T>(
     future: Pin<Box<dyn std::future::Future<Output = std::result::Result<T, WalletError>> + Send + '_>>,
     timeout_ms: u64,
 ) -> std::result::Result<T, WalletError> {

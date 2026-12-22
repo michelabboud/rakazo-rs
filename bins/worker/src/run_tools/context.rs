@@ -324,20 +324,18 @@ pub struct RunToolScope {
     pub media_images_enabled: bool,
     /// Whether this run is offered `generate_video`.
     pub media_video_enabled: bool,
-    /// Another bot the run may message exists (MSG-27 B2):
-    /// the teammates fact is non-empty.
+    /// Another bot the run may message exists (MSG-27 B2).
     pub has_teammates: bool,
-    /// Waste no words: the agent-connection offer fact
-    /// (MSG-28 G2), computed at turn load.
+    /// Agent-connection offer fact (MSG-28 G2).
     pub agent_connections_enabled: bool,
-    /// The bot belongs to another threaded group (MSG-27
-    /// B2: `post_to_group` needs one).
+    /// Connected-wallet offer fact (BIL-17 B2).
+    pub payment_wallet_connected: bool,
+    /// The bot belongs to another threaded group (MSG-27 B2).
     pub has_groups: bool,
     /// The group send named nobody, so this member may
     /// skip replying (MSG-27 B2: handoff hidden).
     pub group_reply_optional: bool,
-    /// A cloud-agent connection may start work for
-    /// this run (TOOL-24 T24-3), computed at turn load.
+    /// A cloud-agent connection may start work (TOOL-24 T24-3).
     pub cloud_agent_configured: bool,
     /// No connection may start work, but the person
     /// still has agents: only status and cancel are
@@ -528,9 +526,10 @@ pub struct RunToolContext {
     pub media_video_enabled: bool,
     /// Another bot the run may message exists (MSG-27 B2).
     pub has_teammates: bool,
-    /// Waste no words: the agent-connection offer fact
-    /// (MSG-28 G2), computed at turn load.
+    /// Agent-connection offer fact (MSG-28 G2).
     pub agent_connections_enabled: bool,
+    /// Connected-wallet offer fact (BIL-17 B2).
+    pub payment_wallet_connected: bool,
     /// The bot belongs to another threaded group (MSG-27 B2).
     pub has_groups: bool,
     /// The group send named nobody (MSG-27 B2).
@@ -651,6 +650,7 @@ impl RunToolContext {
             media_video_enabled: scope.media_video_enabled,
             has_teammates: scope.has_teammates,
             agent_connections_enabled: scope.agent_connections_enabled,
+            payment_wallet_connected: scope.payment_wallet_connected,
             has_groups: scope.has_groups,
             group_reply_optional: scope.group_reply_optional,
             cloud_agent_configured: scope.cloud_agent_configured,

@@ -319,6 +319,25 @@ pub async fn release_unpaid(pool: &PgPool, operation_key: &str, status: &str) ->
     Ok(())
 }
 
+/// [`release_unpaid`] inside the caller's transaction
+/// (the purchase settle).
+pub async fn release_unpaid_tx(
+    conn: &mut PgConnection,
+    operation_key: &str,
+    status: &str,
+) -> Result<()> {
+    if matches!(status, "denied" | "expired" | "canceled" | "failed") {
+        sqlx::query(
+            r#"UPDATE payments SET "releasedAt" = clock_timestamp()
+               WHERE "operationKey" = $1 AND "releasedAt" IS NULL"#,
+        )
+        .bind(operation_key)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Stop counting the space's wallet purchases still
 /// waiting on the wallet owner (C5). Approved ones
 /// keep counting. Runs inside the space deletion's

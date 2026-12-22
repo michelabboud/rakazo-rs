@@ -23,6 +23,7 @@ pub mod device_expire;
 pub mod dispatch;
 pub mod drain;
 pub mod health;
+pub mod jobs;
 pub mod lifecycle_mail;
 pub mod media;
 pub mod member_computer_cleanup;

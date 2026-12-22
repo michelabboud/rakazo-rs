@@ -22,6 +22,7 @@ pub mod owner_device;
 pub mod phone_calls;
 pub mod post;
 pub mod preferences;
+pub mod purchases;
 pub mod read_usage;
 pub mod probe;
 pub mod receipts;
@@ -54,6 +55,7 @@ pub fn register_areas(registrar: &mut ToolRegistrar, _deps: &ToolDeps) {
     media::register(registrar, _deps);
     phone_calls::register(registrar, _deps);
     preferences::register(registrar, _deps);
+    purchases::register(registrar, _deps);
     read_usage::register(registrar, _deps);
     screen::register(registrar, _deps);
     team_chat::register(registrar, _deps);

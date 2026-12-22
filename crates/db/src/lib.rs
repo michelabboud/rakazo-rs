@@ -114,6 +114,7 @@ pub mod product_emails;
 pub mod provider_gate;
 pub mod public_tasks;
 pub mod payment_wallets;
+pub mod purchases;
 pub mod queue;
 pub mod realtime;
 pub mod queue_order;

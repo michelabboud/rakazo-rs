@@ -592,6 +592,7 @@ async fn make_executor(
         media_video_enabled: false,
         has_teammates: false,
         agent_connections_enabled: false,
+        payment_wallet_connected: false,
         has_groups: false,
         group_reply_optional: false,
         cloud_agent_configured: false,

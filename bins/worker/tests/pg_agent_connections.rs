@@ -916,6 +916,7 @@ fn scope(fx: &Fx, k: &Knobs) -> RunToolScope {
         media_video_enabled: false,
         has_teammates: false,
         agent_connections_enabled: k.enabled,
+        payment_wallet_connected: false,
         has_groups: false,
         group_reply_optional: false,
         cloud_agent_configured: false,
